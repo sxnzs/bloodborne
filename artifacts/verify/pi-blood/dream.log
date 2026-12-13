@@ -1,0 +1,12 @@
+v26.15.0 darwin arm64 bloodc 131bba71bf63ae30fd3ddb65ab1ce67a18b3fa82f48972f7726013b428f2dcdd
+Trusted policy 194785f6e38aedbf8f7f342e838c9a9106a629a75ae657f9afe573947c18064c, native build 497.49 ms
+PASS: 12 policy edges, malformed plans, unknown state, write and byte controls
+vm restart: inspect > preview > edit > write > reconcile > verify > done
+vm PASS: read-only, denied, ambiguous, stale, before, after, conflict, revoked, corrupt, foreign
+vm-plan restart: inspect > preview > edit > write > reconcile > verify > done
+vm-plan PASS: read-only, denied, ambiguous, stale, before, after, conflict, revoked, corrupt, foreign
+plan restart: inspect > preview > edit > write > reconcile > verify > done
+plan PASS: read-only, denied, ambiguous, stale, before, after, conflict, revoked, corrupt, foreign
+vm n=20 workflow ms p50/p95 19.99/21.44, cold wall ms p50/p95 113.49/122.37, median host peak KiB 88496.00
+vm-plan n=20 workflow ms p50/p95 12.14/12.49, cold wall ms p50/p95 104.74/107.14, median host peak KiB 88464.00
+plan n=20 workflow ms p50/p95 12.22/13.04, cold wall ms p50/p95 105.76/108.11, median host peak KiB 88560.00

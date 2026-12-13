@@ -1,0 +1,117 @@
+// Input: byte-length framed original, then (LF UTF-16 start, width, framed replacement).
+priv fn field(s: str, start: u64) -> u64 {
+    let mut i = start
+    while i < s.len() && s[i] != 10 {
+        assert(s[i] >= 48 && s[i] <= 57 && i - start < 5)
+        i += 1
+    }
+    assert(i > start && i < s.len())
+    i + 1
+}
+
+priv fn number(s: str, start: u64, end: u64) -> u64 {
+    let mut value: u64 = 0
+    let mut i = start
+    while i + 1 < end {
+        value = value * 10 + (s[i].to_u64() - 48)
+        i += 1
+    }
+    value
+}
+
+priv fn advance(s: str, start: u64, units: u64) -> u64 {
+    let mut i = start
+    let mut used: u64 = 0
+    while used < units {
+        let c = s[i]
+        used += 1
+        i += 1
+        if c == 13 && i < s.len() && s[i] == 10 {
+            i += 1
+        } else if c >= 240 {
+            used += 1
+            i += 3
+        } else if c >= 224 {
+            i += 2
+        } else if c >= 192 {
+            i += 1
+        }
+    }
+    assert(used == units)
+    i
+}
+
+priv fn ending(s: str, at: u64) -> str {
+    let mut i = at
+    while i < s.len() && s[i] != 10 { i += 1 }
+    if i == s.len() {
+        while i > 0 && s[i - 1] != 10 { i -= 1 }
+        if i == 0 {
+            while i < s.len() {
+                if s[i] == 13 { return "\r" }
+                i += 1
+            }
+            return "\n"
+        }
+        i -= 1
+    }
+    if i > 0 && s[i - 1] == 13 { return "\r\n" }
+    "\n"
+}
+
+// Insert a separator when a kept CR and a new LF would collapse into one break.
+priv fn append(part: str, cr: bool) -> bool needs { Output } {
+    if part.len() == 0 { return cr }
+    if cr && part[0] == 10 { print("\n") }
+    print(part)
+    part[part.len() - 1] == 13
+}
+
+priv fn replacement(text: str, eol: str, cr: bool) -> bool needs { Output } {
+    let mut tail = cr
+    let mut start: u64 = 0
+    let mut i: u64 = 0
+    while i < text.len() {
+        assert(text[i] != 13)
+        if text[i] == 10 {
+            tail = append(text.slice(start, i), tail)
+            tail = append(eol, tail)
+            start = i + 1
+        }
+        i += 1
+    }
+    append(text.slice(start, i), tail)
+}
+
+fn main() needs { Output } {
+    let frame = input()
+    assert(frame.len() <= 132000)
+    let header = field(frame, 0)
+    let size = number(frame, 0, header)
+    assert(size <= 65536)
+    let s = frame.slice(header, header + size)
+    let mut i = header + size
+    let mut count: u64 = 0
+    let mut pos: u64 = 0
+    let mut offset: u64 = 0
+    let mut cr = false
+    while i < frame.len() {
+        count += 1
+        assert(count <= 32)
+        let a = field(frame, i)
+        let b = field(frame, a)
+        let c = field(frame, b)
+        let start = number(frame, i, a)
+        let width = number(frame, a, b)
+        let bytes = number(frame, b, c)
+        assert(start >= offset && width > 0)
+        let at = advance(s, pos, start - offset)
+        cr = append(s.slice(pos, at), cr)
+        cr = replacement(frame.slice(c, c + bytes), ending(s, at), cr)
+        pos = advance(s, at, width)
+        offset = start + width
+        i = c + bytes
+    }
+    assert(count > 0)
+    append(s.slice(pos, s.len()), cr);
+}

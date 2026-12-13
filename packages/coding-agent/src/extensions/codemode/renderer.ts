@@ -8,6 +8,7 @@
  */
 
 import { Container, Spacer, Text } from "@earendil-works/pi-tui";
+import { isBloodborne } from "../../config.ts";
 import type { ToolDefinition } from "../../core/extensions/types.ts";
 import { getTextOutput, replaceTabs, startToolTimer, str, toolTimerText } from "../../core/tools/render-utils.ts";
 import { keyHint } from "../../modes/interactive/components/keybinding-hints.ts";
@@ -15,6 +16,7 @@ import { VisualLinePreview } from "../../modes/interactive/components/visual-tru
 import { CodeHighlighter, type Theme } from "../../modes/interactive/theme/theme.ts";
 import type { CodemodeNestedCall, CodemodeToolDetails } from "./tool.ts";
 
+export const CODEMODE_LABEL = isBloodborne() ? "Hunt Mode" : "codemode";
 const CODE_PREVIEW_LINES = 10;
 const CALL_PREVIEW_COUNT = 8;
 const OUTPUT_PREVIEW_LINES = 5;
@@ -76,7 +78,7 @@ export const codemodeRenderers: Pick<
 		startToolTimer(context);
 		// The code includes the `// @options:` line, so options show as part of the script.
 		const code = str((args as { code?: unknown } | undefined)?.code);
-		const title = theme.fg("toolTitle", theme.bold("codemode"));
+		const title = theme.fg("toolTitle", theme.bold(CODEMODE_LABEL));
 		const component = (context.lastComponent as Container | undefined) ?? new Container();
 		component.clear();
 		if (code === null) {

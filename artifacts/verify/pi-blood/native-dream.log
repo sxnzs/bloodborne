@@ -1,0 +1,4 @@
+PASS 32 calls accepted, 33rd refused
+PASS 13 rejected sources, 11 rejected plans or host states, 3 trace transitions
+PASS 14 answers, 26 logical tool requests matched pi-vm with recorded replies
+Native median 11.84 ms/query including process launches, mixed fixtures

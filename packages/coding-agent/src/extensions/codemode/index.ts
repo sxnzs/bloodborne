@@ -8,9 +8,12 @@
  * section, as they are when the prompt starts; pi appends the section when it changed.
  */
 
+import { isBloodborne } from "../../config.ts";
 import type { ExtensionAPI, ExtensionFactory } from "../../core/extensions/types.ts";
 import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
 import type { CodemodeMode } from "../../core/settings-manager.ts";
+import { registerBlood } from "./blood.ts";
+import { registerDream } from "./dream.ts";
 import { CODEMODE_TOOL_NAME, createCodemodeSection, createCodemodeToolDefinition } from "./tool.ts";
 
 export interface CodemodeExtensionOptions {
@@ -35,6 +38,16 @@ function readInlineBudget(pi: ExtensionAPI): number {
 
 export function createCodemodeExtension(options: CodemodeExtensionOptions = {}): ExtensionFactory {
 	return (pi) => {
+		if (isBloodborne()) {
+			const directory = process.env.BLOODBORNE_DREAM_DIR;
+			const file = process.env.BLOODBORNE_DREAM_FILE;
+			if (directory !== undefined || file !== undefined) {
+				if (!directory || !file) throw new Error("Dream requires BLOODBORNE_DREAM_DIR and BLOODBORNE_DREAM_FILE");
+				registerDream(pi, directory, file);
+				return;
+			}
+			registerBlood(pi);
+		}
 		const getMode = () => options.mode ?? readMode(pi);
 		// The direct tools active when the last `codemode` section was written; undefined before the first.
 		let listed: ReadonlySet<string> | undefined;

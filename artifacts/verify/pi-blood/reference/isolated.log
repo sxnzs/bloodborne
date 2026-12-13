@@ -1,0 +1,10 @@
+Isolated Pi profile, checkout CLI wrappers
+PASS arithmetic: blood (0 Bash starts)
+PASS five CLI tools: blood > bfd > bash > bawk > bash > bgrep > bash > bgrep > bash > bdu > bash > bjq > bash (6 Bash starts)
+PASS missing downstream capability: blood (0 Bash starts)
+PASS empty allowlist: blood (0 Bash starts)
+PASS no matches: blood > bgrep > bash (1 Bash starts)
+PASS nested permission denial: blood > bgrep > bash (0 Bash starts)
+PASS literal stdin: blood > bgrep > bash (1 Bash starts)
+PASS step budget: blood (0 Bash starts)
+PASS division by zero: blood (0 Bash starts)

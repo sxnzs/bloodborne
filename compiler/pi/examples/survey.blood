@@ -1,0 +1,11 @@
+// blood
+fn main() needs { Tools, Output } {
+    let sources = files("[.]blood$", "examples")
+    print("Blood files: ")
+    print(fields(sources, "END {print NR}"))
+    let hits = search("fn main", "examples")
+    print("Entry points: ")
+    print(fields(hits, "END {print NR}"))
+    print("Disk bytes: ")
+    print(json(disk("examples"), ".total_bytes"))
+}

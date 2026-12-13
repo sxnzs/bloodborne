@@ -1,0 +1,10 @@
+Profile 53 skills 28 custom themes reckoner-darkspace
+PASS arithmetic: blood
+PASS five CLI tools: blood > bfd > bash > bawk > bash > bgrep > bash > bgrep > bash > bdu > bash > bjq > bash
+PASS missing downstream capability: blood
+PASS empty allowlist: blood
+PASS no matches: blood > bgrep > bash
+PASS nested permission denial: blood > bgrep > bash
+PASS literal stdin: blood > bgrep > bash
+PASS step budget: blood
+PASS division by zero: blood

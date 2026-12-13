@@ -1,0 +1,16 @@
+Node v26.15.0 darwin/arm64, 12 measured runs per row
+task	variant	passed	median_ms	p90_ms	est_call_tokens	est_result_tokens
+arithmetic	Blood	12	2.17	2.46	18	1.0
+arithmetic	Code Mode	12	12.08	13.06	8	13.0
+json	Blood	12	11.33	11.95	28	1.0
+json	Code Mode	12	21.50	22.00	24	13.0
+json	JS inline	12	11.69	12.68	13	13.0
+no match	Blood	12	11.13	11.41	27	0.0
+no match	Code Mode	12	21.19	21.85	24	12.0
+no match	JS inline	12	11.42	11.66	16	12.0
+TS files	Blood	12	17.95	18.24	45	1.0
+TS files	Code Mode	12	28.71	29.09	51	13.0
+TS files	JS inline	12	20.13	20.24	45	12.0
+export lines	Blood	12	17.88	18.20	49	1.0
+export lines	Code Mode	12	28.34	28.94	52	13.0
+export lines	JS inline	12	19.64	19.80	47	13.0

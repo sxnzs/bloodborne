@@ -1,0 +1,18 @@
+// Count lines containing the byte sequence "fn ", including a final unterminated line.
+fn main() needs { Output } {
+    let data = input()
+    let mut matched = false
+    let mut count: u64 = 0
+    let mut i: u64 = 0
+    while i < data.len() {
+        if data[i] == 10 {
+            matched = false
+        } else if !matched && data.len() - i >= 3
+            && data[i] == 102 && data[i + 1] == 110 && data[i + 2] == 32 {
+            count += 1
+            matched = true
+        }
+        i += 1
+    }
+    println(count)
+}

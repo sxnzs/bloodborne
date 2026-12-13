@@ -1,0 +1,125 @@
+// The host supplies the granted file, tools, call budget and one bit per completed call.
+priv fn line(s: str, start: u64) -> str {
+    let mut i = start
+    while i < s.len() && s[i] != 10 {
+        assert(s[i] >= 32 && s[i] != 92)
+        i += 1
+    }
+    assert(i < s.len() && i - start <= 4097)
+    s.slice(start, i)
+}
+
+priv fn limit(s: str) -> u64 {
+    assert(s.len() > 0 && s.len() <= 2)
+    let mut i: u64 = 0
+    let mut value: u64 = 0
+    while i < s.len() {
+        assert(s[i] >= 48 && s[i] <= 57)
+        value = value * 10 + (s[i].to_u64() - 48)
+        i += 1
+    }
+    assert(value <= 32)
+    value
+}
+
+priv fn tool(op: str, count: bool) -> bool {
+    if op == "C" { assert(count); return true }
+    op.len() > 0 && op[0] == 70
+}
+
+priv fn terminal(s: str, start: u64) -> u64 {
+    let op = line(s, start)
+    let mut i = start
+    if op.len() > 0 && op[0] == 76 {
+        i += op.len() + 1
+    }
+    let end = line(s, i)
+    assert(end == "N" || end == "P")
+    i + 2
+}
+
+priv fn check(s: str, start: u64, count: bool) {
+    let first = line(s, start)
+    assert(first.len() > 0 && first[0] == 83)
+    let mut i = start + first.len() + 1
+    let mut calls: u64 = 1
+    let mut branch: u64 = 0
+    loop {
+        let op = line(s, i)
+        if tool(op, count) {
+            calls += 1
+            assert(calls <= 32)
+            i += op.len() + 1
+        } else if op == "B" {
+            assert(branch == 0)
+            branch = 1
+            i += 2
+        } else {
+            i = terminal(s, i)
+            if branch != 1 { break }
+            assert(line(s, i) == "E")
+            branch = 2
+            i += 2
+        }
+    }
+    assert(i == s.len())
+}
+
+priv fn schedule(s: str, start: u64, trace: str, budget: u64) needs { Output } {
+    let mut i = start
+    let mut done: u64 = 0
+    loop {
+        let op = line(s, i)
+        i += op.len() + 1
+        if op == "B" {
+            if trace[done - 1] == 49 {
+                while line(s, i) != "E" { i += line(s, i).len() + 1 }
+                i += 2
+            }
+        } else {
+            if op == "N" || op == "P" || op[0] == 76 {
+                assert(done == trace.len())
+                if op[0] == 76 {
+                    println(line(s, i))
+                    println(op)
+                } else {
+                    println(op)
+                }
+                return;
+            }
+            if done == trace.len() {
+                assert(done < budget)
+                println(op)
+                return;
+            }
+            assert(trace[done] == 48 || trace[done] == 49)
+            done += 1
+        }
+    }
+}
+
+fn main() needs { Output } {
+    let s = input()
+    assert(s.len() <= 74000)
+    let file = line(s, 0)
+    assert(file.len() > 0 && file.len() <= 4096 && file != "." && file != ".." && file != "-")
+    let mut i: u64 = 0
+    while i < file.len() {
+        assert(file[i] != 47 && file[i] != 58)
+        i += 1
+    }
+    i += 1
+    let grants = line(s, i)
+    assert(grants == "g" || grants == "gc")
+    i += grants.len() + 1
+    let cap = line(s, i)
+    let budget = limit(cap)
+    i += cap.len() + 1
+    let trace = line(s, i)
+    assert(trace.len() <= budget)
+    i += trace.len() + 1
+    assert(line(s, i) == "D1" && line(s, i + 3) == file)
+    i += 4 + file.len()
+    check(s, i, grants == "gc")
+    schedule(s, i, trace, budget)
+}

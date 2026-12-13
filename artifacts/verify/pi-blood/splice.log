@@ -1,0 +1,5 @@
+PASS 245 differential splices: CR, LF, CRLF, mixed endings, adjacent edits, deletions, Unicode
+PASS all scalar-aligned nonempty ranges across four mixed-ending files, including multiline replacements
+PASS 7 malformed frames including a split surrogate and overlapping spans
+PASS abort after native assembler launch yields no result
+PASS direct edit preserves BOM, mixed line endings and m²; missing native assembler stops without writing

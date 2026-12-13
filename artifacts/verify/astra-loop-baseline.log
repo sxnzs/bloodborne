@@ -1,0 +1,9 @@
+
+ RUN  v4.1.12 packages/agent
+
+········································
+
+ Test Files  1 passed (1)
+      Tests  40 passed (40)
+   Start at  15:55:02
+   Duration  595ms (transform 157ms, setup 0ms, import 197ms, tests 328ms, environment 0ms)

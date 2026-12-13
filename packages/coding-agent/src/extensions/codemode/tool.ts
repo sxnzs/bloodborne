@@ -41,7 +41,7 @@ import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
 import type { CodemodeMode } from "../../core/settings-manager.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "../../core/tools/tool-definition-wrapper.ts";
 import { loadCodemodeExecutor } from "./execute.lazy.ts";
-import { codemodeRenderers } from "./renderer.ts";
+import { CODEMODE_LABEL, codemodeRenderers } from "./renderer.ts";
 
 export const CODEMODE_TOOL_NAME = "codemode";
 
@@ -249,7 +249,7 @@ export function createCodemodeToolDefinition(
 ): ToolDefinition<typeof codemodeSchema, CodemodeToolDetails | undefined> {
 	return {
 		name: CODEMODE_TOOL_NAME,
-		label: CODEMODE_TOOL_NAME,
+		label: CODEMODE_LABEL,
 		description: describeScripts(options.models === true),
 		promptSnippet: codemodeToolSystemPromptContribution.snippet,
 		promptGuidelines: [...codemodeToolSystemPromptContribution.guidelines],

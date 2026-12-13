@@ -1,0 +1,64 @@
+
+ RUN  v4.1.12 packages/coding-agent
+
+·x·xxxxx
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 6 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  test/suite/precision-edit.test.ts > precision edits > edit preserves the unit when renaming Ａ
+ FAIL  test/suite/precision-edit.test.ts > precision edits > codemode preserves the unit when renaming Ａ
+AssertionError: expected 'const title = "New", unit = "m2";\n' to be 'const title = "New", unit = "m²";\n' // Object.is equality
+
+- Expected
++ Received
+
+- const title = "New", unit = "m²";
++ const title = "New", unit = "m2";
+
+
+ ❯ test/suite/precision-edit.test.ts:50:45
+     48|     expect(calls).toEqual(route === "edit" ? ["edit"] : ["codemode", "…
+     49|     expect(results).toHaveLength(1);
+     50|     expect.soft(readFileSync(file, "utf8")).toBe(expected);
+       |                                             ^
+     51|     expect.soft(preview).toEqual({ firstChangedLine: 1, diff: `-1 ${or…
+     52|     expect.soft(results[0].diff).toBe((preview as EditToolDetails).dif…
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/10]⎯
+
+ FAIL  test/suite/precision-edit.test.ts > precision edits > edit preserves the unit when renaming Ａ
+ FAIL  test/suite/precision-edit.test.ts > precision edits > codemode preserves the unit when renaming Ａ
+AssertionError: expected { …(2) } to deeply equal { firstChangedLine: 1, …(1) }
+
+- Expected
++ Received
+
+  {
+    "diff": "-1 const title = \"Ａ\", unit = \"m²\";
+- +1 const title = \"New\", unit = \"m²\";",
++ +1 const title = \"New\", unit = \"m2\";",
+    "firstChangedLine": 1,
+  }
+
+ ❯ test/suite/precision-edit.test.ts:51:26
+     49|     expect(results).toHaveLength(1);
+     50|     expect.soft(readFileSync(file, "utf8")).toBe(expected);
+     51|     expect.soft(preview).toEqual({ firstChangedLine: 1, diff: `-1 ${or…
+       |                          ^
+     52|     expect.soft(results[0].diff).toBe((preview as EditToolDetails).dif…
+     53|     expect(applyPatch(original, results[0].patch)).toBe(expected);
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/10]⎯
+
+ FAIL  test/suite/precision-edit.test.ts > precision edits > edit preserves the unit when renaming Ａ
+ FAIL  test/suite/precision-edit.test.ts > precision edits > codemode preserves the unit when renaming Ａ
+AssertionError: expected 'const title = "New", unit = "m2";\n' to be 'const title = "New", unit = "m²";\n' // Object.is equality
+
+- Expected
++ Received
+
+- const title = "New", unit = "m²";
++ const title = "New", unit = "m2";
+
+
+ ❯ test/suite/precision-edit.test.ts:53:52

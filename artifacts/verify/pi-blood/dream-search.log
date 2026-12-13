@@ -1,0 +1,9 @@
+v26.15.0 darwin arm64 batch=16 rounds=30
+bloodc 131bba71bf63ae30fd3ddb65ab1ce67a18b3fa82f48972f7726013b428f2dcdd
+bgrep f93298fdfb28bff443b0260eb4390074cc9463a358cc6aef9adf4b6a10504861
+bawk 43a0b95f606d4f245db1fb8b297e9615b0b2b4d33148b1f44fc81e9f419e5c9f
+direct PASS: resume without repeat search, cumulative limit, revoked grant, stale input
+vm PASS: resume without repeat search, cumulative limit, revoked grant, stale input
+direct: 480 answers, 840 calls, batch median 36.82 ms, p95 38.31 ms
+batch-vm: 480 answers, 840 calls, batch median 38.58 ms, p95 40.01 ms
+cold-vm: 480 answers, 840 calls, batch median 57.98 ms, p95 59.68 ms

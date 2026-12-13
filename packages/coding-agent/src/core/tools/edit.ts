@@ -1,7 +1,9 @@
 import { constants } from "fs";
 import { access as fsAccess, readFile as fsReadFile, writeFile as fsWriteFile } from "fs/promises";
 import { type Static, Type } from "typebox";
+import { isBloodborne } from "../../config.ts";
 import { splitBom } from "../../utils/text.ts";
+import { spliceBlood } from "../blood-native.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import {
 	applyEditsToNormalizedContent,
@@ -181,6 +183,7 @@ export function createEditToolDefinition(
 				const buffer = await ops.readFile(absolutePath);
 				const rawContent = buffer.toString("utf-8");
 				throwIfAborted();
+				if (!Buffer.from(rawContent).equals(buffer)) throw new Error(`Cannot safely edit non-UTF-8 file ${path}.`);
 
 				// Strip BOM before matching. The model will not include an invisible BOM in oldText.
 				const { bom, text: content } = splitBom(rawContent);
@@ -194,10 +197,24 @@ export function createEditToolDefinition(
 				const editDiff = generateEditDiff(path, baseContent, newContent, replacements);
 				throwIfAborted();
 
-				// Splice into the original text, so untouched lines keep their line endings. Without any CR
-				// the original is the normalized text, and the normalized result is already final.
-				const finalContent =
-					bom + (content === normalizedContent ? newContent : applyReplacementsToOriginal(content, replacements));
+				const directory =
+					isBloodborne() && absolutePath === process.env.BLOODBORNE_DREAM_FILE
+						? process.env.BLOODBORNE_DREAM_DIR
+						: undefined;
+				let assembled: string;
+				if (directory) {
+					assembled = await spliceBlood(directory, content, replacements, signal);
+					throwIfAborted();
+					if (normalizeToLF(assembled) !== newContent) throw new Error("Dream edit differs from preview");
+				} else {
+					assembled =
+						content === normalizedContent ? newContent : applyReplacementsToOriginal(content, replacements);
+				}
+				const finalContent = bom + assembled;
+				const current = await ops.readFile(absolutePath);
+				throwIfAborted();
+				if (!current.equals(buffer))
+					throw new Error(`${path} changed during editing. Read it again before retrying.`);
 				await ops.writeFile(absolutePath, finalContent);
 				throwIfAborted();
 

@@ -599,16 +599,21 @@ try {
 	if (err.code !== "ENOENT") throw e;
 }
 
-const piConfigName: string | undefined = pkg.piConfig?.name;
+export function isBloodborne(): boolean {
+	return process.env.BLOODBORNE === "1";
+}
+
+const appName = isBloodborne() ? "bloodborne" : pkg.piConfig?.name;
 export const PACKAGE_NAME: string = pkg.name || "@earendil-works/pi-coding-agent";
-export const APP_NAME: string = piConfigName || "pi";
-export const APP_TITLE: string = piConfigName ? APP_NAME : "π";
+export const APP_NAME: string = appName || "pi";
+export const APP_TITLE: string = appName || "π";
 export const CONFIG_DIR_NAME: string = pkg.piConfig?.configDir || ".pi";
 export const VERSION: string = pkg.version || "0.0.0";
 
-// e.g., PI_CODING_AGENT_DIR or TAU_CODING_AGENT_DIR
-export const ENV_AGENT_DIR = `${APP_NAME.toUpperCase()}_CODING_AGENT_DIR`;
-export const ENV_SESSION_DIR = `${APP_NAME.toUpperCase()}_CODING_AGENT_SESSION_DIR`;
+// Bloodborne shares Pi's profile and session overrides.
+const profilePrefix = (pkg.piConfig?.name || "pi").toUpperCase();
+export const ENV_AGENT_DIR = `${profilePrefix}_CODING_AGENT_DIR`;
+export const ENV_SESSION_DIR = `${profilePrefix}_CODING_AGENT_SESSION_DIR`;
 
 export function expandTildePath(path: string): string {
 	return normalizePath(path);

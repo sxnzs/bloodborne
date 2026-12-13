@@ -1,0 +1,23 @@
+priv fn search(pattern: str, path: str) -> str needs { Tools } {
+    pi.bgrep("-n", "--", pattern, path)
+}
+
+priv fn files(pattern: str, path: str) -> str needs { Tools } {
+    pi.bfd("-t", "f", "--", pattern, path)
+}
+
+priv fn disk(path: str) -> str needs { Tools } {
+    pi.bdu("--json", "--", path)
+}
+
+priv fn json(data: str, filter: str) -> str needs { Tools } {
+    pi.pipe_bjq(data, "-r", filter)
+}
+
+priv fn fields(data: str, program: str) -> str needs { Tools } {
+    pi.pipe_bawk(data, program)
+}
+
+priv fn matches(data: str, pattern: str) -> str needs { Tools } {
+    pi.pipe_bgrep(data, "--", pattern)
+}

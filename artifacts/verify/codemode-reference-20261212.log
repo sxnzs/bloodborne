@@ -1,0 +1,9 @@
+
+ RUN  v4.1.12 packages/coding-agent
+
+·····························
+
+ Test Files  1 passed (1)
+      Tests  29 passed (29)
+   Start at  16:04:17
+   Duration  3.66s (transform 1.02s, setup 0ms, import 1.53s, tests 2.07s, environment 0ms)

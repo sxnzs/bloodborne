@@ -1,0 +1,1 @@
+DREAM.md: opt-in Hunt and edit assembly work in Pi. Offline turn, recovery and lexer comparisons passed. Next: compare complete faux-provider traces and measure in-process turn overhead before promotion.
