@@ -1,5 +1,9 @@
 # Bloodborne
 
+<p align="center">
+  <img alt="Bloodborne Lantern Hunter mascot" src="artifacts/mascot/lantern-hunter.png" width="200">
+</p>
+
 Run `bloodborne` from your project. The launcher enables the native Blood tool in this local fork of Pi v1.9.1. It shares your Pi profile, sessions, skills, theme settings and extensions. Use `/blood-status` to inspect the runtime. Use `pi` for the managed installation.
 
 Ask the agent: “Use blood to count TODO lines in src, and return only the count.” The direct tool accepts:
@@ -33,11 +37,23 @@ If `edit` is enabled separately, its existing host checks still control writes. 
 
 Use Bash, Node 26, npm, Python 3 and a Rust 2024 toolchain with Cargo, rustfmt, Clippy and a system linker. The launcher uses `compiler/target/release/bloodc` from this checkout. The five external tools `bgrep`, `bfd`, `bdu`, `bjq` and `bawk` must be in `~/.local/bin` or a trusted absolute directory named by `BLOODBORNE_BIN_DIR`.
 
-From the checkout root, build the workspaces in order. If `packages/ai/src/providers/data` is missing, run `npm run hydrate:model-data` after installing dependencies, or supply the matching Pi 1.9.1 provider data for an offline build.
+From the checkout root, install dependencies and use the provider data published with Pi 1.9.1. `npm run hydrate:model-data` fetches today's catalog, which can omit models referenced by this fork's tests. For an offline build, supply the matching `packages/ai/src/providers/data` directory, including `.manifest.json`, yourself.
 
 ```sh
 npm ci --ignore-scripts
-test -f packages/ai/src/providers/data/.manifest.json || npm run hydrate:model-data
+if [ ! -d packages/ai/src/providers/data ]; then
+  out=$(mktemp -d)
+  npm pack --ignore-scripts --pack-destination "$out" @earendil-works/pi-ai@1.9.1
+  tar -xzf "$out/earendil-works-pi-ai-1.9.1.tgz" -C packages/ai/src/providers \
+    --strip-components=3 package/dist/providers/data
+  rm "$out/earendil-works-pi-ai-1.9.1.tgz" && rmdir "$out"
+fi
+npm run check:model-data
+```
+
+For the full build and verification:
+
+```sh
 npm run build:bloodborne
 npm run verify:bloodborne
 ```
@@ -58,7 +74,18 @@ Run `./bloodborne --help` from the checkout. To make the command available from 
 
 The [offline entry point](scripts/dream/turn-built.mjs) checks the policy digest and every row once at import. It exports `decideTurn(frame)` and `runTableLoop`. A missing, stale or invalid table stops startup. There is no runtime compiler, worker, retry or fallback. Pi still performs all streaming, permission checks and tool work. The default loop and installed packages do not load the table.
 
-After building, replay all 31 conversations without native executables, a profile or a live model:
+For replay only, you can skip the full build, Rust and the five external tools. After installing dependencies and provider data above, build the four required workspaces and explicitly select the archived table on a fresh checkout:
+
+```sh
+npm -w packages/telemetry run build
+npm -w packages/schema run build
+npm -w packages/ai run build:offline
+npm -w packages/agent run build
+mkdir -p .artifacts/dream
+test -e .artifacts/dream/turn.table || cp artifacts/verify/pi-blood/table/turn.table .artifacts/dream/
+```
+
+After either build, replay all 31 conversations without a profile or a live model. The verifier compares synchronous and promise-based decisions with Pi's events and checks the frozen export, including all 244 policy requests and answers:
 
 ```sh
 node --permission --allow-fs-read=. --disallow-code-generation-from-strings scripts/verify-turn-table.mjs
