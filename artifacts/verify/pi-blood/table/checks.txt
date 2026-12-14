@@ -1,0 +1,45 @@
+Native turn table, 2026-12-13. Apple M5 arm64, macOS 27.2.1, Node 26.15.0, rustc 1.98.1.
+Local blood branch, base 81227b89f369605ad0ae79f451ddbb34ef2ed829 plus checkout changes.
+See paired/summary.txt for compiler, source, generator, reader, benchmark and host SHA-256 values.
+
+PASS Native generation from the same trusted source in a separate temporary tree without
+     Pi dist, node_modules or worker code. Byte-identical 887-byte turn.table on rebuild.
+PASS Both stdin and file builds produced SHA-256
+     aa457437b3bbe7bb3ba814c8171185b18d0bd446e8905e8794747544cd0363b0.
+     Both binaries returned the table's exact 62 answers, including newlines.
+PASS In a disposable copy, deliberately changed the host expectation for T1B1111, the last row.
+     Native reply rejected. Prior table unchanged, no staged file or executable left behind.
+PASS Missing compiler failed the build. Missing table, modified source and a substituted
+     dispatch for T1Rl1 each failed module import. Rebuild restored a working entry point.
+PASS Restricted replay with empty PATH and temporary HOME. Node permissions allowed reads
+     of scripts, packages, node_modules, package.json and turn.table only. No child processes,
+     worker threads, network, filesystem writes or code generation from strings granted.
+PASS All 62 rows checked, all 558 substitutions with a different legal verdict rejected.
+     Version, source digest, truncation, extra lines, duplicates, reordering, malformed keys,
+     carriage return, NUL and impossible frame controls failed closed.
+PASS 18 of 4096 T1F suffixes admitted on alphabet encax01-.
+PASS 136254 batches: exhaustive widths 1 to 16, all ones, every one-zero and two-zero
+     placement through width 32. All 528 bad flag positions rejected, including late errors.
+PASS Built loop vs Pi under restricted replay: 31 conversations and 3392 observations.
+PASS Full verifier: 63 simulated requests, 244 decisions, 1020 additional long patterns,
+     16 incompatible verdicts. Export byte-identical to the frozen conversation corpus.
+PASS Existing output paths and combining --table-benchmark with either other mode refused.
+PASS 86 agent tests in 4 files and 63 coding-agent session tests in 4 files.
+PASS Black-box verifier independently exercised the checkout entry point and malformed inputs.
+     Repeated restricted checks after adding an explicit rejection for boxed long strings.
+PASS Offline npm run build:bloodborne and npm run verify:bloodborne, including npm run check.
+     rust-objcopy could not strip debug info (libLLVM.dylib missing). Two existing Biome
+     useLiteralKeys notices in Chord examples. Neither changed the tested code.
+PASS First, paired and balanced archive audit: 112 confidence intervals and 56 verdicts.
+     Changing the first text time delta from 5.9% to 1.9% in a temporary copy failed the audit.
+     The paired and balanced source digests match the measured checkout.
+NOTE Balanced control ran 05:10:31 to 05:14:24 local time. Build and verification started
+     at 05:13:15. The direct paired measurement finished at 05:10:19, before both.
+
+Startup diagnostic, 100 fresh processes per condition in rotating order. No conversations.
+Fixture imports only:                      median/p95 22.91/24.98 ms, 61536/61648 KiB
+Fixture imports plus loop:                           22.90/24.64 ms, 61520/61648 KiB
+Fixture imports plus loop and one SHA-256:           24.00/25.42 ms, 63216/63360 KiB
+Fixture imports plus built table entry:              24.88/26.65 ms, 64096/64224 KiB
+This diagnostic predates separating the frame enumeration from the file reader. It suggests
+that loading the hash implementation accounts for some, not all, of the cold overhead.

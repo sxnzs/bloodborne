@@ -1,0 +1,16 @@
+{ parentAddedMiB: 0, peakKiB: 59616, maxRSS: 59272, imagePeak: 59932 }
+{
+  parentAddedMiB: 128,
+  peakKiB: 59664,
+  maxRSS: 190348,
+  imagePeak: 59976
+}
+{
+  parentAddedMiB: 256,
+  peakKiB: 59720,
+  maxRSS: 453288,
+  imagePeak: 59844
+}
+PASS 62 built entries, 558 wrong verdicts rejected, stale policy, damaged and duplicate rows rejected
+PASS 18 of 4096 queue combinations admitted, 136254 batches, 528 invalid flag positions rejected
+PASS built loop vs Pi: 31 conversations, 3392 observations

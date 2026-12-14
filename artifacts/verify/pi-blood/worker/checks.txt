@@ -1,0 +1,42 @@
+Persistent turn comparison, 2026-12-13
+Local blood branch, base 81227b89f369605ad0ae79f451ddbb34ef2ed829 plus the uncommitted comparison work.
+Apple M5, arm64, 16 GiB, AC at preflight, macOS 27.2.1, Node v26.15.0, rustc 1.98.1.
+The fixture host uses a synthetic provider and in-memory handlers. No live calls or personal profile.
+
+PASS output guards: existing file, colliding paths and simultaneous benchmark modes refused.
+PASS node --check for scripts/verify-turn.mjs and scripts/dream/turn-*.mjs.
+PASS rustfmt --edition 2024 --check scripts/dream/turn-worker.rs.
+PASS rustc -Funsafe-code -Dwarnings -C overflow-checks=yes -O with the emitted policy.
+PASS clippy-driver on the same wrapper and emitted policy with warnings denied.
+
+Extra local wire checks on a separate build of the same adapter and policy:
+  PASS 244 recorded requests reversed, submitted one byte per write, exact ordered replies and final count.
+  PASS all 4096 T1F combinations over alphabet encax01-: 18 allowed, 4078 refused by the host.
+  Byte-wise writes may coalesce before the worker reads them.
+
+Expanding warm runs beyond the previous eight scenarios initially exposed a one-millisecond
+timestamp difference on sequential-cancel. The faux provider creates aborted messages with
+the current clock. Only the timed output comparison now normalizes those generated clocks,
+after recording latency. The separate parity comparison still includes every timestamp.
+
+PASS independent black-box rerun of node scripts/verify-turn.mjs --trace on a fresh build:
+  31 conversations, 63 requests, 3392 records per path, 244 ordered decisions in one worker.
+  Fresh trace matches the original 4931065 bytes by cmp and deep JSON comparison.
+  Separate from the failure assertions inside the verifier. See summary.txt for control results.
+PASS audit of 16 file hashes, sample counts, timing and memory sums, and primary p95 values.
+  See audit.txt for the independent recalculation and SHA-256 of the decompressed files.
+  measurements.json.gz passed gzip integrity and byte comparison against the raw export.
+PASS node artifacts/verify/pi-blood/worker/audit.mjs on the saved archives, independent
+  of the harness. Recomputed 48 paired confidence intervals from weighted observations
+  and confirmed all 24 labels: fold 8/8 within, seed 8/8 within, worker 0/8 within.
+PASS independent decision review against the benchmark and promotion rules. No blocking
+  findings. The review used summaries; the archive check above used the raw samples.
+PASS npm run verify:bloodborne including npm run check, compiler tests and the isolated
+  integration checks. Missing capability and nested denial both started zero shells.
+  Existing diagnostics: two useLiteralKeys infos in Chord examples 39 and 49, and a
+  rust-objcopy debug stripping warning about libLLVM.dylib on the compiler release build.
+PASS packages/agent: agent-loop, agent, proxy and agent-tool-typebox, 86 tests in 4 files.
+PASS packages/coding-agent: session tool-orchestration, queue, retry-events and compaction,
+  63 tests in 4 files.
+PASS final npm run check with no errors and the same two unrelated infos.
+Not run: full package suite, other hosts, paid providers or live user sessions.

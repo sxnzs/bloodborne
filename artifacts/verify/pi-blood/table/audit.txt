@@ -1,0 +1,31 @@
+initial: warm conversations following worker per scenario (ts/fold/seed): [ 300, 300, 600 ]
+initial: built time to first text, after worker vs other (median/p95 µs): 8.17/9.58 vs 5.75/7.58
+initial text p95 time 5.86%, peak 4.36%, within
+initial guarded p95 time 1.74%, peak 4.35%, within
+initial parallel p95 time 3.36%, peak 4.43%, within
+initial cancel p95 time 6.12%, peak 4.39%, inconclusive
+initial prepare p95 time 7.93%, peak 4.56%, within
+initial eight p95 time 3.95%, peak 4.44%, inconclusive
+initial five p95 time 2.40%, peak 4.45%, within
+initial combined p95 time 5.52%, peak 4.48%, within
+PASS initial: 302400 warm turns, 48 intervals. Within both limits: fold 8/8, seed 6/8, worker 0/8
+paired text p95 time 5.75%, peak 4.33%, within
+paired guarded p95 time 2.14%, peak 4.40%, within
+paired parallel p95 time 2.27%, peak 4.46%, within
+paired cancel p95 time 1.17%, peak 4.28%, within
+paired prepare p95 time 5.82%, peak 4.37%, within
+paired eight p95 time 1.70%, peak 4.46%, within
+paired five p95 time 1.42%, peak 4.29%, within
+paired combined p95 time 3.33%, peak 4.36%, within
+PASS paired: 604800 warm turns, 16 intervals. Within both limits: seed 8/8
+balanced: warm conversations following worker per scenario (ts/fold/seed): [ 375, 375, 375 ]
+balanced: built time to first text, after worker vs other (median/p95 µs): 7.83/20.54 vs 6.50/15.17
+balanced text p95 time 7.49%, peak 4.32%, inconclusive
+balanced guarded p95 time 1.46%, peak 4.37%, within
+balanced parallel p95 time -0.17%, peak 4.44%, within
+balanced cancel p95 time 0.00%, peak 4.41%, within
+balanced prepare p95 time -0.91%, peak 4.45%, within
+balanced eight p95 time 1.19%, peak 4.34%, within
+balanced five p95 time 1.05%, peak 4.39%, within
+balanced combined p95 time -4.83%, peak 4.34%, within
+PASS balanced: 302400 warm turns, 48 intervals. Within both limits: fold 7/8, seed 7/8, worker 0/8

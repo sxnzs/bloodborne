@@ -1,0 +1,17 @@
+Linux x64 emulated. Cached aafe9a09cc5057679736c70a974ea71a2180b520c5ca8602e3a6af97bed61b2f sha256:5e586866b4945d0b0048c9c88fa74d2764ea20cf9730d5f5a7056c4d0492b4d6
+Linux x86_64
+glibc 2.36
+Python 3.11.2
+PASS nonroot, no capabilities, no new privileges, read-only root, loopback only
+v22.23.3
+.artifacts/dream/turn.table: OK
+PASS 62 built entries, 558 wrong verdicts rejected, stale policy, damaged and duplicate rows rejected
+PASS 18 of 4096 queue combinations admitted, 136254 batches, 528 invalid flag positions rejected
+PASS built loop vs Pi: 31 conversations, 3392 observations
+PASS re-export: 63 faux requests, 244 decisions, 3392 observations
+334362be79477c5bbf726e1edccfcceba57561567cf94157aa7e42cb623d8970  -
+PASS import refused missing table
+PASS import refused stale table
+PASS import refused changed table
+PASS clean import after restoring the original bytes; disposable home still empty
+PASS Linux export matches the SHA-256 of the uncompressed frozen corpus

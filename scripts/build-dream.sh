@@ -10,4 +10,5 @@ mkdir -p "$out"
 for program in lower schedule splice; do
 	"$compiler" build "$root/packages/agent/blood/$program.blood" -o "$out/$program"
 done
+node "$root/scripts/build-turn-table.mjs" >&2
 printf '%s\n' "$out"

@@ -1,0 +1,24 @@
+text ts n=300 first turn 9.67/12.17 first text 8.29/10.38 vs n=900 first turn 6.75/8.88 first text 5.71/7.54
+text fold n=300 first turn 10.00/12.33 first text 8.17/9.88 vs n=900 first turn 7.13/9.29 first text 5.63/7.33
+text seed n=600 first turn 10.00/12.04 first text 8.17/9.58 vs n=600 first turn 7.25/9.42 first text 5.75/7.58
+guarded ts n=300 first turn 25.79/32.92 vs n=900 first turn 20.92/25.00
+guarded fold n=300 first turn 25.50/31.50 vs n=900 first turn 21.04/25.54
+guarded seed n=600 first turn 24.46/31.75 vs n=600 first turn 20.96/25.63
+parallel ts n=300 first turn 21.79/26.13 vs n=900 first turn 17.79/19.79
+parallel fold n=300 first turn 22.29/26.13 vs n=900 first turn 17.88/19.67
+parallel seed n=600 first turn 21.04/26.04 vs n=600 first turn 17.92/20.00
+cancel ts n=300 first turn 20.29/25.46 vs n=900 first turn 17.04/21.17
+cancel fold n=300 first turn 20.08/26.67 vs n=900 first turn 16.96/20.71
+cancel seed n=600 first turn 19.96/29.46 vs n=600 first turn 17.08/21.00
+prepare ts n=300 first turn 17.83/20.75 vs n=900 first turn 13.50/16.25
+prepare fold n=300 first turn 18.04/21.71 vs n=900 first turn 13.58/16.17
+prepare seed n=600 first turn 16.75/21.50 vs n=600 first turn 13.58/15.58
+eight ts n=300 first turn 45.96/117.96 vs n=900 first turn 41.38/119.50
+eight fold n=300 first turn 46.42/116.96 vs n=900 first turn 41.75/115.17
+eight seed n=600 first turn 45.96/145.00 vs n=600 first turn 41.88/122.88
+five ts n=300 first turn 33.21/43.54 vs n=900 first turn 29.88/37.46
+five fold n=300 first turn 33.33/41.46 vs n=900 first turn 30.00/37.17
+five seed n=600 first turn 32.92/42.50 vs n=600 first turn 29.96/37.29
+combined ts n=300 first turn 22.54/27.75 vs n=900 first turn 18.88/21.33
+combined fold n=300 first turn 23.63/28.75 vs n=900 first turn 19.13/22.08
+combined seed n=600 first turn 22.13/27.17 vs n=600 first turn 18.92/23.08

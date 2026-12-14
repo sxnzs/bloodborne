@@ -52,6 +52,54 @@ If your profile already supplies the wrappers, run `BLOODBORNE_BLOODC="$PWD/comp
 
 Run `./bloodborne --help` from the checkout. To make the command available from other directories, run `ln -s "$PWD/bloodborne" "$HOME/.local/bin/bloodborne"` once.
 
+## Build and replay the turn table
+
+`npm run build:bloodborne` runs the [native generator](scripts/build-turn-table.mjs) before building Pi. It compiles the checked-in [turn policy](packages/agent/blood/turn.blood) once, checks 62 native answers and publishes `.artifacts/dream/turn.table` by rename. The table is data, not a program. To rebuild only the table after changing the policy, use `node scripts/build-turn-table.mjs` with the trusted compiler built and the Rust compiler directory first on `PATH`.
+
+The [offline entry point](scripts/dream/turn-built.mjs) checks the policy digest and every row once at import. It exports `decideTurn(frame)` and `runTableLoop`. A missing, stale or invalid table stops startup. There is no runtime compiler, worker, retry or fallback. Pi still performs all streaming, permission checks and tool work. The default loop and installed packages do not load the table.
+
+After building, replay all 31 conversations without native executables, a profile or a live model:
+
+```sh
+node --permission --allow-fs-read=. --disallow-code-generation-from-strings scripts/verify-turn-table.mjs
+```
+
+To measure Pi against the actual file, including loading and validation in fresh processes:
+
+```sh
+out=$(mktemp -d)
+PATH="$(dirname "$(rustup which rustc)"):$PATH" node scripts/verify-turn.mjs \
+  --table-benchmark "$out/measurements.json"
+```
+
+The full verifier builds the comparison engines and checks the frozen trace before timing. Only Pi and the table run during this benchmark. See the [paired results, controls and audit](artifacts/verify/pi-blood/table/README.md). Use a new output path and only one benchmark option per run.
+
+## Compare complete offline conversations
+
+After the combined build, run from the checkout root with the Rust compiler directory first on `PATH`:
+
+```sh
+out=$(mktemp -d)
+PATH="$(dirname "$(rustup which rustc)"):$PATH" node scripts/verify-turn.mjs \
+  --trace "$out/conversations.json" --benchmark "$out/measurements.json"
+```
+
+Omit both flags for just the correctness checks included in `npm run verify:bloodborne`. Both output paths must be new. The harness compares the full messages sent to Pi's faux provider, streamed events, queue reads, synthetic tool invocations and returned history. It uses no account, session files or live provider. Only the checked-in turn policy is compiled. The checks include a persistent native worker, malformed messages and worker failure before and after dispatch.
+
+The optional benchmark measures in-process decisions and runs 3,200 separate fresh-process trials. A successful exit means the checks passed and the requested measurements completed, not that the candidate met the performance limit. See [results and limits](artifacts/verify/pi-blood/turns/README.md).
+
+### Benchmark the persistent worker
+
+Run on an idle machine with `/bin/ps` and `/usr/bin/time` (macOS or GNU time on Linux). Use the same build as above.
+
+```sh
+out=$(mktemp -d)
+PATH="$(dirname "$(rustup which rustc)"):$PATH" node scripts/verify-turn.mjs \
+  --trace "$out/conversations.json" --worker-benchmark "$out/measurements.json"
+```
+
+This run checks the frozen conversation digest before measuring. It compares Pi (`ts`), the original grouped table (`fold`), the built file (`seed`) and one native process answering every decision (`worker`). Only `worker` crosses a process boundary during a turn. The benchmark measures all 31 warm workloads and repeats the original eight in fresh processes. Separate memory trials include both the host and worker. The [original worker study](artifacts/verify/pi-blood/worker/README.md) used inline answers. The [file comparison](artifacts/verify/pi-blood/table/README.md) also balances engine order across rounds.
+
 ## Compare Blood with Pi Code Mode
 
 After the build, run `node scripts/benchmark-blood.mjs` from the checkout. It uses the local profile and an in-memory session without contacting a model. Each task gets one warmup per variant and 12 timed runs in rotating order. The script checks the answers and nested calls, and requires identical shell commands for Blood and Code Mode. The separate **JS inline** rows let Code Mode skip a subprocess by doing the final operation in JavaScript.

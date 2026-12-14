@@ -278,7 +278,7 @@ async function runLoop(
 						? await failToolCallsFromTruncatedMessage(toolCalls, emit)
 						: await executeToolCalls(currentContext, message, config, signal, emit);
 				toolResults.push(...executedToolBatch.messages);
-				hasMoreToolCalls = !executedToolBatch.terminate;
+				hasMoreToolCalls = !shouldTerminateToolBatch(executedToolBatch.finalizedCalls);
 
 				for (const result of toolResults) {
 					currentContext.messages.push(result);
@@ -339,7 +339,7 @@ async function runLoop(
  * the executable set, so replay always yields exactly `context.tools`. Otherwise a new
  * system message is inserted before the first non-system pending message.
  */
-function declareToolChanges(context: AgentContext, pendingMessages: AgentMessage[]): AgentMessage[] {
+export function declareToolChanges(context: AgentContext, pendingMessages: AgentMessage[]): AgentMessage[] {
 	let systemIndex = -1;
 	for (let i = pendingMessages.length - 1; i >= 0; i--) {
 		if (pendingMessages[i].role === "system") {
@@ -387,7 +387,7 @@ function withToolChanges(message: SystemMessage, { toolsAdded, toolsRemoved }: T
  * Stream an assistant response from the LLM.
  * This is where AgentMessage[] gets transformed to Message[] for the LLM.
  */
-async function streamAssistantResponse(
+export async function streamAssistantResponse(
 	context: AgentContext,
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
@@ -485,7 +485,7 @@ async function streamAssistantResponse(
  * whose arguments parse and validate but are silently incomplete. None of them
  * are safe to execute; report each as an error so the model can re-issue them.
  */
-async function failToolCallsFromTruncatedMessage(
+export async function failToolCallsFromTruncatedMessage(
 	toolCalls: AgentToolCall[],
 	emit: AgentEventSink,
 ): Promise<ExecutedToolCallBatch> {
@@ -509,13 +509,13 @@ async function failToolCallsFromTruncatedMessage(
 		await emitToolResultMessage(toolResultMessage, emit);
 		messages.push(toolResultMessage);
 	}
-	return { messages, terminate: false };
+	return { messages, finalizedCalls: [] };
 }
 
 /**
  * Execute tool calls from an assistant message.
  */
-async function executeToolCalls(
+export async function executeToolCalls(
 	currentContext: AgentContext,
 	assistantMessage: AssistantMessage,
 	config: AgentLoopConfig,
@@ -534,7 +534,7 @@ async function executeToolCalls(
 
 type ExecutedToolCallBatch = {
 	messages: ToolResultMessage[];
-	terminate: boolean;
+	finalizedCalls: FinalizedToolCallOutcome[];
 };
 
 async function executeToolCallsSequential(
@@ -583,10 +583,7 @@ async function executeToolCallsSequential(
 		messages.push(toolResultMessage);
 	}
 
-	return {
-		messages,
-		terminate: shouldTerminateToolBatch(finalizedCalls),
-	};
+	return { messages, finalizedCalls };
 }
 
 async function executeToolCallsParallel(
@@ -653,10 +650,7 @@ async function executeToolCallsParallel(
 		messages.push(toolResultMessage);
 	}
 
-	return {
-		messages,
-		terminate: shouldTerminateToolBatch(orderedFinalizedCalls),
-	};
+	return { messages, finalizedCalls: orderedFinalizedCalls };
 }
 
 type PreparedToolCall = {

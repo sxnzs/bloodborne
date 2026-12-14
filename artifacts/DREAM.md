@@ -1,4 +1,4 @@
-# Bloodborne: where we left off | 2026-12-12
+# Bloodborne: where we left off | 2026-12-13
 
 **Bloodborne** is our coding agent, built in the existing Pi fork. **Hunt Mode** is Pi-style scripting for multi-step work, not a separate agent or a mode users need to switch into. **Dream** is the runtime behind it. **Blood** is the language we want the model to write.
 
@@ -22,7 +22,15 @@ The [opt-in launcher](../BLOOD.md#hunt-mode) now registers just `hunt` for scrip
 
 ## Offline Blood stages
 
-[turn.blood](../packages/agent/blood/turn.blood) decides whether to dispatch or reject a batch, whether all tools requested termination and which queue to read next. The [offline driver](../scripts/verify-turn.mjs) matched nine projected Pi traces, including denial, truncation, abort, mixed termination and explicit continuation. It compares call IDs, errors, queue reads and request summaries, not full provider payloads. [All three backends](verify/pi-blood/turn.log) matched 40 decisions and rejected 14 invalid inputs. The live agent loop remains TypeScript. Run `PATH="$(dirname "$(rustup which rustc)"):$PATH" node scripts/verify-turn.mjs`.
+[turn.blood](../packages/agent/blood/turn.blood) classifies a completed response, decides whether all tools requested termination and selects the next queue action. The [offline comparison](verify/pi-blood/turns/README.md) now checks complete faux-provider requests, not just the [old summaries](verify/pi-blood/turn.log). All six paths matched Pi on 31 conversations, 63 requests and 3,392 observations each. Checking the caller's history exposed a resume bug that comparing only the return value missed. The fix is confined to the offline driver.
+
+Keep the live loop in TypeScript. In the [benchmark](verify/pi-blood/turns/summary.txt), calling Blood-generated JavaScript for every decision missed the 10% warm p95 limit on all eight workloads. A 62-entry table that combines groups of flags met the latency and memory limits on all eight, at the cost of extra startup time. Neither result measures a native loop or model latency. [Reproduce the comparison](../BLOOD.md#compare-complete-offline-conversations).
+
+The [persistent native worker](verify/pi-blood/worker/README.md) matched the frozen traces, but p95 turn time rose by 102.3% to 398.8% on the eight primary workloads. One process handled 390,400 warm requests including warmup. Communication still cost more than the policy. Filling the grouped table with native answers before startup passed all eight comparisons, with at most 6.8% more p95 time and 0.3% more p95 peak memory. This remains a JavaScript controller. [Repeat on a second host](../BLOOD.md#benchmark-the-persistent-worker) before considering a default change.
+
+**Build output:** [Native generation](../BLOOD.md#build-and-replay-the-turn-table) now produces 62 checked decisions in `.artifacts/dream/turn.table`. The [paired file comparison](verify/pi-blood/table/README.md) includes loading the file and checking its source digest in cold trials. On the Mac, all eight workloads met both limits, with at most 5.8% more p95 warm turn time and 4.5% more p95 peak memory. In a separate four-way check, seven passed and text was inconclusive.
+
+**Second host:** the [Intel NUC](verify/pi-blood/table/nuc/README.md) built the same file on native Linux x64 and reproduced the frozen export. Seven of eight workloads met both limits. Text latency was inconclusive. All eight memory comparisons passed after fixing the Linux sampler. Keep Pi as the default and profile text-only overhead next.
 
 [recover.blood](../packages/agent/blood/recover.blood) compares file and receipt digests on explicit resume. It never requests another write on resume. [Twelve scenarios](verify/pi-blood/recovery-final.log) matched three reference paths on outcomes, events, bytes and write counts. Starting a process per decision cost time: median 19.70 ms versus 12.29 ms for a single native plan. The journal is a test fixture, not live session storage.
 

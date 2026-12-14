@@ -1,0 +1,44 @@
+Offline turn comparison, 2026-12-12
+Base: 81227b89f369605ad0ae79f451ddbb34ef2ed829 plus the local comparison changes.
+Apple M5, arm64, 16 GiB, AC power at start, macOS 27.2.1, Node v26.15.0, rustc 1.98.1.
+See summary.txt for SHA-256 of the rebuilt host, provider, compiler, generated code and comparison sources.
+
+Independent reference check, separate from timing:
+  a2c7dc92644bae8655a263e1f5b6ecca6a0d3057002f978e709ed27ec8dd5a92  original packages/agent/src/agent-loop.ts
+  804c6b15e67f265cb1fe5f09b4e0c7a3fd502e3e5f086ae0378ca6864436b75e  saved pre-change dist/agent-loop.js
+  Loaded the original source from git show and the pre-change build separately, each with its own stream-fn.
+  Ran every fixture through each original and the rebuilt package with the same clocks as the verifier.
+  Compared immediate structured clones of all observations using strict deep equality before JSON export.
+  Original source vs rebuilt package: PASS 31 conversations, 3392 identical observations.
+  Original build vs rebuilt package: PASS 31 conversations, 3392 identical observations.
+  The timed TypeScript path is the rebuilt package, not the saved build.
+
+Guard checks:
+  PASS existing output refused, colliding trace and measurement paths refused.
+  PASS node --check scripts/verify-turn.mjs and each scripts/dream/turn-*.mjs file.
+  PASS git diff --check.
+
+Scoped Vitest results:
+  packages/agent: test/{agent-loop,agent,proxy,agent-tool-typebox}.test.ts
+  Test Files  4 passed (4)
+       Tests  86 passed (86)
+  packages/coding-agent: test/suite/agent-session-{tool-orchestration,queue,retry-events,compaction}.test.ts
+  Test Files  4 passed (4)
+       Tests  63 passed (63)
+
+Repository checks:
+  PASS npm run build:bloodborne.
+  PASS npm run verify:bloodborne, including npm run check, compiler tests, isolated Pi
+  permission checks, graph, native queries, splice, turn parity, recovery and Hunt.
+  Existing diagnostics: two useLiteralKeys infos in Chord examples 39 and 49.
+  rust-objcopy could not load libLLVM.dylib to strip debug info. Release build and native checks passed.
+  The full offline package suite, a second host and live providers were not tested.
+
+Evidence audit:
+  PASS separate run of node scripts/verify-turn.mjs --trace produced byte-identical JSON.
+  PASS source hashes, bounded inputs, terminal events, 244 policy calls per path and balanced trial orders.
+  PASS independent p95 recomputation and sample counts: 38400 warm conversations,
+  86400 measured warm turns and 3200 cold conversations. Both gzip archives round-tripped.
+  SHA-256 of decompressed files:
+  334362be79477c5bbf726e1edccfcceba57561567cf94157aa7e42cb623d8970  conversations.json
+  108d30bb3b1caddf6ec7985241696a9ffbb5b92b244b3a9633772a333c47c040  measurements.json

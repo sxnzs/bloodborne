@@ -1,0 +1,127 @@
+Sun Dec 13 09:56:06 PM UTC 2026
+Linux 7.3.7-2-cachyos x86_64 GNU/Linux
+12
+powersave
+0.92 1.12 1.35
+some avg10=0.00 avg60=0.00 avg300=0.00 total=57890631
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+cpu  455728 276987 201991 15475703 376283 53765 13655 0 0 0
+First post-build worker launch to ready: 2.08 ms (one observation)
+PASS missing worker, exit before and after dispatch, timeout, partial, stale, extra, oversized, wrong-phase replies and incorrect final count
+PASS worker: 66 frames, 15 host rejections, 20 fatal wire inputs after a correct reply
+v26.14.0 {
+  rustc: 'rustc 1.100.1 (20ddd0171 2026-11-25) (Arch Linux rust 1:1.100.1-1)',
+  rust: 'ca4490a1d054b909a9d8cd12b7d527fe518dec779bc8d42d04582a68fdede5fd',
+  wrapper: 'f8bb928639c6e266c7cebe618d1812223e686f301461dc419b2b954ab750c500',
+  worker: 'fd151ad950bb0246ba6a8da557285beca4ac2f70743d65a5443a915180c304a2',
+  transport: '0e9a9c4371309ea36b2f592dda7500f8303c7801097398d29dfc34fe9b7c9f71',
+  workerChecks: '332a4b6c15942b4721ad6385c82272aea9824e1b7a59e260c58abb2ca08cfac8',
+  faults: '08e69b4fcf764bee6720bf6a36db3b6830307cc80dc7437ce08140b930cbf9d8',
+  bloodc: 'caa4d04a7c8c54ebd1ce9cfe7bb292fd37899662be2ceddf0fe9ef1aedb62ef1',
+  policy: '718ac055cce2682d3b84b23ea2faa763b7acffecbe0b5e2045246ee5321182ce',
+  js: 'e268885ec5d2df2abda89d0d84b08b31caa8d2a26d0a54772e49d287f1162a31',
+  native: 'fc71a48f3282b654bd7407ec4e820a93764e2eebd653e3d8885e730e8ae6c177',
+  verifier: '07d1c31a76bd3155bafdfad2605a7a4f48c8960aebc66244dc8a5aebaf02af9c',
+  agentSource: '6b53dadeec1962eac5f3e4dadad342c484d379a81d189031734df454ea4e3bcc',
+  agent: '41c00ea48958538aac3cbaffd1e283e6f8edb6757234f24564f962a28c925484',
+  faux: 'cb92830dc8b586949b23f93b250526f1d98a47b9fbdcdb8dc8ffecffe9433c27',
+  fixtures: '979bf9fe11538bc0a9f404cb558b9c040760b3fe596adb197c62cfc4179ca0f5',
+  controller: '19ac0ffccbbdacf73ed4cf98b52385b4bfb87a922d2a25f02a517ff878ae3e21',
+  tables: '27ac6d0ced460cb6447fb3e9e61d92927c0fdd7b66d28a5e76858522c0cfae74',
+  benchmark: 'df1f87b6c885107ff3b60feea1503d24964c47f14848b70bb9c7aee55c5b9c48',
+  table: 'bebb791a2e79fd9590df86b49508d140390c6846f8124fc481c27ec554630ad3',
+  contract: 'fe5741e8f8d3be5651e79e25a3cb915d439631c5c9b5b62123e9efbcc0e18173',
+  reader: '32f88c143c665a905735af30deb07efdc37961006d21a353cd00f0be73aeaaf9',
+  generator: 'c132390f0ce8f777a442295139e7a28e0954086c7e2ab7c5dffa4f8207e28118',
+  built: '9114446dc0a2c884ae9deab6b857afab645c6c28b80a3cc7597d1833a4426ff9',
+  workerBenchmark: 'cd9c487e5eab98b67fe51469b2082f7145e95904714b15016c9bd77d2650639b',
+  runtime: '30d26f4b8399cd5d174ea66cab25ef4b5804c93f66516d10dff5170c4be9d5d8'
+}
+Comparing checked turn decisions. Pi owns streaming, tool dispatch and hooks in every variant.
+PASS JS, fixed, small, folded and built tables, VM, native: 66 decisions, 15 invalid frames
+PASS 1020 folded batch patterns vs generated JS
+PASS text: 1 requests, 24 records, 4 decisions
+PASS guarded: 3 requests, 103 records, 12 decisions
+PASS guarded-steer: 3 requests, 104 records, 12 decisions
+PASS guarded-continue: 4 requests, 121 records, 16 decisions
+PASS guarded-follow: 4 requests, 122 records, 16 decisions
+PASS parallel: 2 requests, 64 records, 8 decisions
+PASS cancel: 1 requests, 39 records, 3 decisions
+PASS sequential-cancel: 2 requests, 63 records, 5 decisions
+PASS abort: 1 requests, 24 records, 1 decisions
+PASS stream-cancel: 1 requests, 22 records, 1 decisions
+PASS error: 1 requests, 24 records, 1 decisions
+PASS end: 1 requests, 52 records, 3 decisions
+PASS steering: 3 requests, 88 records, 11 decisions
+PASS prepare: 3 requests, 83 records, 12 decisions
+PASS continue: 2 requests, 41 records, 8 decisions
+PASS natural: 2 requests, 50 records, 8 decisions
+PASS follow: 2 requests, 43 records, 8 decisions
+PASS priority: 3 requests, 61 records, 11 decisions
+PASS mixed: 3 requests, 103 records, 12 decisions
+PASS settled: 1 requests, 54 records, 5 decisions
+PASS post-hook: 1 requests, 34 records, 5 decisions
+PASS failures: 2 requests, 67 records, 8 decisions
+PASS resume: 2 requests, 48 records, 8 decisions
+PASS empty-batch: 1 requests, 19 records, 4 decisions
+PASS deferred: 1 requests, 19 records, 4 decisions
+PASS eight: 2 requests, 148 records, 8 decisions
+PASS limit: 2 requests, 506 records, 8 decisions
+PASS wide-mixed: 2 requests, 521 records, 10 decisions
+PASS wide-settled: 1 requests, 504 records, 7 decisions
+PASS five: 2 requests, 104 records, 8 decisions
+PASS combined: 4 requests, 137 records, 17 decisions
+PASS 31 conversations, 63 requests, 3392 records per engine
+PASS controls: two invalid resumes, changed request text and 16 incompatible verdicts
+PASS persistent worker: 31 complete conversations, 244 live decisions in one worker
+Intel(R) Core(TM) i7-10710U CPU @ 1.10GHz linux/x64; 400 warmups, 4800 warm, 100 cold per variant/workload
+Fresh Node latency trials: 1600. Intervals: 95% paired bootstrap.
+ts = Pi; seed = built turn.table. No worker during timing. Frozen corpus SHA-256 334362be79477c5bbf726e1edccfcceba57561567cf94157aa7e42cb623d8970
+p50/p95. Warm: us per turn, total, first text and abort to return. Cold: ms from Node start, peak KiB per fresh process.
+text ts turn=23.51/26.38 total=23.51/26.38 first=20.22/22.71 coldReady=54.57/62.75 coldEnd=56.51/64.74 coldFirst=56.38/64.61 peak=59052.00/59348.00 maxKiB=59512
+text seed turn=25.42/28.63 total=25.42/28.63 first=20.57/23.25 coldReady=59.75/67.56 coldEnd=62.26/70.09 coldFirst=61.92/69.81 peak=61624.00/61936.00 maxKiB=62100 p95 vs ts: time=8.5% CI=[6.9, 10.1]% peak=4.4% CI=[4.2, 4.5]% 10% gate: inconclusive
+guarded ts turn=48.24/79.10 total=158.36/176.82 first=48.63/53.98 coldReady=55.16/64.37 coldEnd=61.70/70.73 coldFirst=58.02/67.18 peak=59400.00/59640.00 maxKiB=59748
+guarded seed turn=50.78/81.97 total=165.67/188.10 first=48.60/54.13 coldReady=60.50/70.11 coldEnd=67.55/77.54 coldFirst=63.76/73.68 peak=61800.00/62132.00 maxKiB=62396 p95 vs ts: time=3.6% CI=[3.1, 4.0]% peak=4.2% CI=[4.1, 4.4]% 10% gate: within
+parallel ts turn=59.30/66.25 total=95.03/103.37 first=91.22/99.21 coldReady=55.18/60.78 coldEnd=61.08/66.76 coldFirst=61.01/66.69 peak=59296.00/59680.00 maxKiB=59848
+parallel seed turn=61.02/68.16 total=98.54/107.04 first=93.24/101.42 coldReady=59.65/65.88 coldEnd=66.32/72.48 coldFirst=66.24/72.39 peak=61780.00/62172.00 maxKiB=62280 p95 vs ts: time=2.9% CI=[2.2, 3.4]% peak=4.2% CI=[3.9, 4.4]% 10% gate: within
+cancel ts turn=61.66/67.82 total=61.66/67.82 cancel=8.77/10.05 coldReady=54.48/62.40 coldEnd=59.84/67.79 coldCancelUs=345.51/385.48 peak=59216.00/59516.00 maxKiB=59688
+cancel seed turn=62.52/68.64 total=62.52/68.64 cancel=9.66/11.12 coldReady=60.13/65.65 coldEnd=66.18/71.43 coldCancelUs=436.23/478.21 peak=61796.00/62104.00 maxKiB=62300 p95 vs ts: time=1.2% CI=[0.2, 2.0]% peak=4.3% CI=[4.1, 4.6]% 10% gate: within
+prepare ts turn=43.74/54.64 total=130.34/146.49 first=126.42/141.85 coldReady=54.78/60.38 coldEnd=61.03/66.64 coldFirst=60.88/66.59 peak=59312.00/59664.00 maxKiB=59812
+prepare seed turn=46.82/58.63 total=138.61/156.26 first=132.93/149.29 coldReady=59.98/65.65 coldEnd=66.92/72.56 coldFirst=66.85/72.49 peak=61884.00/62220.00 maxKiB=62348 p95 vs ts: time=7.3% CI=[6.8, 7.9]% peak=4.3% CI=[4.1, 4.5]% 10% gate: within
+eight ts turn=122.33/134.70 total=165.37/180.07 first=161.48/175.49 coldReady=55.14/60.50 coldEnd=62.33/67.37 coldFirst=62.27/67.32 peak=59408.00/59820.00 maxKiB=59976
+eight seed turn=125.64/138.69 total=170.58/186.12 first=165.13/180.18 coldReady=60.10/65.18 coldEnd=67.77/72.59 coldFirst=67.71/72.52 peak=61916.00/62324.00 maxKiB=62432 p95 vs ts: time=3.0% CI=[2.5, 3.3]% peak=4.2% CI=[4.0, 4.5]% 10% gate: within
+five ts turn=89.86/99.73 total=128.65/140.30 first=124.98/136.15 coldReady=55.11/58.78 coldEnd=61.53/65.16 coldFirst=61.48/65.11 peak=59376.00/59668.00 maxKiB=59884
+five seed turn=92.64/102.88 total=133.60/144.93 first=128.31/139.04 coldReady=59.29/65.81 coldEnd=66.58/72.81 coldFirst=66.51/72.72 peak=61800.00/62136.00 maxKiB=62404 p95 vs ts: time=3.2% CI=[2.7, 3.6]% peak=4.1% CI=[3.9, 4.3]% 10% gate: within
+combined ts turn=50.65/68.99 total=206.16/223.31 first=202.23/218.88 coldReady=54.97/60.61 coldEnd=62.06/67.58 coldFirst=62.03/67.55 peak=59480.00/59776.00 maxKiB=59844
+combined seed turn=53.84/72.22 total=218.11/238.79 first=212.27/232.15 coldReady=59.01/64.92 coldEnd=66.85/72.63 coldFirst=66.82/72.60 peak=61932.00/62208.00 maxKiB=62356 p95 vs ts: time=4.7% CI=[4.3, 5.1]% peak=4.1% CI=[3.9, 4.2]% 10% gate: within
+guarded-steer warm only: ts=48.03/74.37 seed=50.63/77.46
+guarded-continue warm only: ts=45.03/72.03 seed=47.41/74.74
+guarded-follow warm only: ts=45.01/71.03 seed=47.47/73.71
+sequential-cancel warm only: ts=76.79/85.71 seed=79.83/89.58
+abort warm only: ts=41.67/45.82 seed=42.80/47.12
+stream-cancel warm only: ts=40.70/44.60 seed=41.52/45.52
+error warm only: ts=41.38/62.25 seed=41.99/62.56
+end warm only: ts=67.25/73.44 seed=68.98/75.34
+steering warm only: ts=32.95/65.60 seed=34.78/68.11
+continue warm only: ts=32.74/34.90 seed=33.81/36.39
+natural warm only: ts=46.36/50.23 seed=48.05/52.30
+follow warm only: ts=32.63/34.65 seed=33.75/36.20
+priority warm only: ts=27.38/35.10 seed=29.20/36.52
+mixed warm only: ts=46.47/74.37 seed=49.13/76.74
+settled warm only: ts=68.45/74.58 seed=70.34/77.39
+post-hook warm only: ts=51.35/56.03 seed=53.27/57.94
+failures warm only: ts=85.44/93.99 seed=87.21/96.37
+resume warm only: ts=39.12/42.23 seed=40.93/44.70
+empty-batch warm only: ts=29.10/31.12 seed=30.33/32.55
+deferred warm only: ts=29.67/32.03 seed=30.96/33.12
+limit warm only: ts=411.38/447.27 seed=418.22/456.51
+wide-mixed warm only: ts=429.52/459.35 seed=434.70/468.72
+wide-settled warm only: ts=442.76/477.82 seed=449.12/484.90
+cpu  458900 298667 204873 15721309 376383 54396 13761 0 0 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=58473209
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+1.71 1.45 1.43
+Sun Dec 13 09:59:56 PM UTC 2026
+334362be79477c5bbf726e1edccfcceba57561567cf94157aa7e42cb623d8970  verified.json
+4c04e5b4427458bb5e13e1000a8e99fa7a922e42d8f71d9db525cbd0eb8e7534  paired.json
+bebb791a2e79fd9590df86b49508d140390c6846f8124fc481c27ec554630ad3  .artifacts/dream/turn.table

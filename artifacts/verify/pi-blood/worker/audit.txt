@@ -1,0 +1,30 @@
+PASS current file digests: 16 files. Frozen trace SHA-256: 334362be79477c5bbf726e1edccfcceba57561567cf94157aa7e42cb623d8970
+PASS balanced order design, per-worker count, IPC sample counts and RSS checkpoints
+Raw measurements SHA-256: 77c008794b1044fa63fdad63eab0cd0077e7e2102147b2a9b09942112bc5a143
+{
+  node: 'v26.15.0',
+  platform: 'darwin',
+  arch: 'arm64',
+  cpu: 'Apple M5'
+}
+RSS checkpoints KiB: 1968 2016 min,max
+Replay (us, p50/p95 over corpus means): 7.38/12.90 echo 7.91/14.69 policy 0.7254050819672131 instrumented policy mean
+text p95 us 10.42 10.83 11.13 51.96 worker % 398.83 peak % 4.38 startup deltas ms 1.62 0.20 2.42
+guarded p95 us 24.58 25.25 25.42 67.25 worker % 173.55 peak % 4.63 startup deltas ms 2.05 0.63 2.68
+parallel p95 us 23.58 23.83 23.83 61.79 worker % 162.02 peak % 4.37 startup deltas ms 1.69 0.22 2.87
+cancel p95 us 23.88 23.79 23.96 52.00 worker % 117.80 peak % 4.37 startup deltas ms 1.94 0.34 2.62
+prepare p95 us 17.58 17.92 18.42 60.71 worker % 245.25 peak % 4.64 startup deltas ms 1.94 0.46 2.59
+eight p95 us 47.21 47.38 47.83 97.67 worker % 106.89 peak % 4.52 startup deltas ms 1.65 0.03 2.34
+five p95 us 36.00 35.83 36.08 72.83 worker % 102.32 peak % 4.50 startup deltas ms 1.74 0.40 2.52
+five predicted/observed paired median extra us 78.67 78.50
+combined p95 us 21.33 21.71 22.38 71.13 worker % 233.40 peak % 4.70 startup deltas ms 1.89 0.06 2.23
+combined predicted/observed paired median extra us 167.17 176.67
+PASS verified sample sizes, all warm turn sums, memory sums, reported primary turn and peak p95s
+Total 148800 warm conversations, 302400 warm turns, 3200 fresh latency trials plus 800 memory trials
+Worker within 10% time on p95 point estimates: 0 of 31
+Worst case against the latency conclusion: minimum p95 penalty by rotation position 91.63% across 32 strata, by 100-round block 44.60% across 96 blocks
+fold primary p95 latency %, peak %, median startup and p95 cold end differences ms (min,max) [ '-0.46', '4.01' ] [ '3.32', '3.62' ] [ '1.62', '2.05' ] [ '-6.63', '10.92' ]
+seed primary p95 latency %, peak %, median startup and p95 cold end differences ms (min,max) [ '0.23', '6.81' ] [ '0.13', '0.26' ] [ '0.03', '0.63' ] [ '-13.03', '1.77' ]
+worker primary p95 latency %, peak %, median startup and p95 cold end differences ms (min,max) [ '102.32', '398.83' ] [ '4.37', '4.70' ] [ '2.23', '2.87' ] [ '-6.79', '8.89' ]
+10% time allowance per decision in us (equal division heuristic, not a gate): 0.260 0.615 0.590 0.796 0.440 1.180 0.900 0.502
+Lower median of six paired median costs per decision us 9.8335 test on 25 other conversations; median absolute % error 2.71 within 20% 25

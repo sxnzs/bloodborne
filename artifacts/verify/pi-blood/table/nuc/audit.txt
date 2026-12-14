@@ -1,0 +1,9 @@
+nuc text p95 time 8.54%, peak 4.36%, inconclusive
+nuc guarded p95 time 3.63%, peak 4.18%, within
+nuc parallel p95 time 2.88%, peak 4.18%, within
+nuc cancel p95 time 1.20%, peak 4.35%, within
+nuc prepare p95 time 7.30%, peak 4.28%, within
+nuc eight p95 time 2.96%, peak 4.19%, within
+nuc five p95 time 3.16%, peak 4.14%, within
+nuc combined p95 time 4.68%, peak 4.07%, within
+PASS nuc: 604800 warm turns, 16 intervals. Within both limits: seed 7/8

@@ -1,0 +1,9 @@
+Linux x64 emulated. Cached python:3.12-slim sha256:05a994d2344eb364cc186910f4fc8786a38215f39f00d0acc25bff33a08f4177
+Linux x86_64
+glibc 2.41
+Python 3.12.16
+PASS nonroot, no capabilities, no new privileges, read-only root, loopback only
+PASS frozen corpus, policy digest and 62-row table snapshot
+PASS independent Python reader: 244 recorded decisions across 31 conversations
+PASS 32 all-settled patterns, 528 single-zero cases and 528 invalid positions
+Scope: table data only, not a Linux build, Pi loop replay or benchmark.
