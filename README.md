@@ -1,5 +1,9 @@
 # Bloodborne
 
+<p align="center">
+  <img alt="Bloodborne" src="artifacts/mascot/bloodborne-banner.png" width="100%">
+</p>
+
 Bloodborne is a coding agent based on [Pi](https://pi.dev) v1.9.1. This repository includes the [experimental Blood compiler](compiler/README.md), the [Blood programs](packages/agent/blood) and the agent that hosts them.
 
 After [setup](BLOOD.md#build-and-verify-without-a-pi-profile), run `npm run build:bloodborne` and `npm run verify:bloodborne`. Start with `./bloodborne` or try `./bloodborne --hunt-file README.md --tools hunt` for read-only scripting on one public file. See the [measurements and limitations](artifacts/DREAM.md).
