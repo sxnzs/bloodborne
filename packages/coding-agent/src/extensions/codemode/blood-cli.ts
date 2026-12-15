@@ -43,6 +43,23 @@ const readOnlyAnnotations = {
 	openWorldHint: false,
 } as const;
 
+const BFD_VALUE_SHORT_OPTIONS = new Set(["e", "t", "d", "E", "C", "S", "j", "c"]);
+const BDU_VALUE_SHORT_OPTIONS = new Set(["d", "j", "E", "f", "t"]);
+
+function hasShortOption(arg: string, forbidden: ReadonlySet<string>, valueTaking: ReadonlySet<string>): boolean {
+	if (!arg.startsWith("-") || arg.startsWith("--") || arg.length < 2) return false;
+	for (let i = 1; i < arg.length; i++) {
+		const flag = arg[i];
+		if (forbidden.has(flag)) return true;
+		// Remaining characters in this token are the attached value for this option, not further flags.
+		if (valueTaking.has(flag)) return false;
+	}
+	return false;
+}
+
+const BFD_FORBIDDEN_SHORT_OPTIONS = new Set(["x", "X", "l"]);
+const BDU_FORBIDDEN_SHORT_OPTIONS = new Set(["o"]);
+
 /** Validate options before `--` and prepend safety flags for a Blood CLI tool. */
 export function commandArgs(name: BloodCliName, args: readonly string[]): string[] {
 	const terminator = args.indexOf("--");
@@ -50,11 +67,24 @@ export function commandArgs(name: BloodCliName, args: readonly string[]): string
 	if (options.some((arg) => /^--self-update(?:=|$)/.test(arg))) {
 		throw new Error("Self-update is disabled");
 	}
-	if (name === "bfd" && options.some((arg) => /^--(?:exec(?:-batch)?|list-details)(?:=|$)|^-[^-]*[xXl]/.test(arg))) {
+	if (
+		name === "bfd" &&
+		options.some(
+			(arg) =>
+				/^--(?:exec(?:-batch)?|list-details)(?:=|$)/.test(arg) ||
+				hasShortOption(arg, BFD_FORBIDDEN_SHORT_OPTIONS, BFD_VALUE_SHORT_OPTIONS),
+		)
+	) {
 		throw new Error("bfd command execution is disabled");
 	}
 	if (name === "bdu") {
-		if (options.some((arg) => /^--export-json(?:=|$)|^-[^-]*o/.test(arg))) {
+		if (
+			options.some(
+				(arg) =>
+					/^--export-json(?:=|$)/.test(arg) ||
+					hasShortOption(arg, BDU_FORBIDDEN_SHORT_OPTIONS, BDU_VALUE_SHORT_OPTIONS),
+			)
+		) {
 			throw new Error("bdu file export is disabled");
 		}
 		return ["--no-tui", ...args];
@@ -157,13 +187,13 @@ export function registerBloodScout(pi: ExtensionAPI, options: { exposure: "direc
 		async execute(_id, { symbol, path }, signal, _update, ctx) {
 			const common = ["--no-config", "--color", "never", "--sort", "path", "-H", "-n", "-m", "2", "-M", "240"];
 			const [code, tests] = await Promise.all([
-				callNestedCli(
+				callNestedBloodCli(
 					ctx,
 					"bgrep",
 					[...common, "-F", "-w", "-g", SKIP_TEST_DIRS, "-g", SKIP_TEST_FILES, "--", symbol, path],
 					signal,
 				),
-				callNestedCli(
+				callNestedBloodCli(
 					ctx,
 					"bgrep",
 					[...common, "-F", "-w", "-g", ONLY_TEST_DIRS, "-g", ONLY_TEST_FILES, "--", symbol, path],
@@ -171,7 +201,7 @@ export function registerBloodScout(pi: ExtensionAPI, options: { exposure: "direc
 				),
 			]);
 			if (!code && !tests) {
-				const paths = await callNestedCli(
+				const paths = await callNestedBloodCli(
 					ctx,
 					"bfd",
 					["--color", "never", "-t", "f", "-F", "-i", "--max-results", "8", "--", symbol, path],
@@ -183,7 +213,7 @@ export function registerBloodScout(pi: ExtensionAPI, options: { exposure: "direc
 			const parts = ["Sample: up to 2 hits/file, 240 columns.\n"];
 			if (code) {
 				const declaration = `\\b(fn|func|function|class|def|type|interface|struct|enum|const|let|var|trait)\\s+${symbol}\\b`;
-				const defs = await callNestedCli(
+				const defs = await callNestedBloodCli(
 					ctx,
 					"bgrep",
 					[...common, "-A", "2", "-g", SKIP_TEST_DIRS, "-g", SKIP_TEST_FILES, "--", declaration, path],
@@ -198,16 +228,32 @@ export function registerBloodScout(pi: ExtensionAPI, options: { exposure: "direc
 	});
 }
 
-async function callNestedCli(
+// Profile extensions supply JSON schemas. An argv-only wrapper can silently discard stdin.
+export function acceptsStdin(params: object): boolean {
+	return (
+		"properties" in params &&
+		params.properties !== null &&
+		typeof params.properties === "object" &&
+		"stdin" in params.properties
+	);
+}
+
+/** Invoke a callable Blood CLI tool wrapper and validate its structured or text response. */
+export async function callNestedBloodCli(
 	ctx: ExtensionToolContext,
 	tool: BloodCliName,
 	args: string[],
 	signal: AbortSignal | undefined,
+	stdin?: string,
 ): Promise<string> {
 	signal?.throwIfAborted();
 	const wrapper = ctx.tools.find((candidate) => candidate.name === tool);
 	if (!wrapper) throw new Error(`Blood tool not callable: ${tool}`);
-	const input = wrapper.outputSchema ? { args, timeout: 30 } : { args };
+	if (stdin !== undefined && !acceptsStdin(wrapper.parameters)) {
+		throw new Error(`${tool} does not accept stdin. Use the Bloodborne pipeline wrappers.`);
+	}
+	const input =
+		stdin !== undefined ? { args, stdin, timeout: 30 } : wrapper.outputSchema ? { args, timeout: 30 } : { args };
 	const { result, isError } = await ctx.executeTool(tool, input, { signal });
 	signal?.throwIfAborted();
 	const data = result.structuredContent;
@@ -233,12 +279,13 @@ async function callNestedCli(
 		);
 	}
 	if ("truncated" in data && data.truncated) throw new Error(`Truncated output: ${tool}`);
-	const empty = tool === "bgrep" && data.exit_code === 1;
+	const empty = tool === "bgrep" && data.exit_code === 1 && !isError && !data.output;
 	if (!empty && (isError || data.exit_code !== 0)) throw new Error(`${tool}: ${data.output.slice(0, 512)}`);
 	return empty ? "" : data.output;
 }
 
-function sampleSection(title: string, data: string, maxLines: number, maxBytes: number): string {
+/** Clip text to at most `maxLines` lines and `maxBytes` UTF-8 bytes without splitting code points. */
+export function sampleSection(title: string, data: string, maxLines: number, maxBytes: number): string {
 	if (!data) return "";
 	const buf = Buffer.from(data, "utf8");
 	let end = 0;
@@ -254,7 +301,15 @@ function sampleSection(title: string, data: string, maxLines: number, maxBytes: 
 	if (i === buf.length) {
 		return `${title}\n${data}${end !== i ? "\n" : ""}`;
 	}
-	const preview = end > 0 ? buf.subarray(0, end).toString("utf8") : `${data.slice(0, maxBytes)}...\n`;
+	let preview: string;
+	if (end > 0) {
+		preview = buf.subarray(0, end).toString("utf8");
+	} else {
+		// Step back across UTF-8 continuation bytes so an overlong line never splits a character.
+		let cut = Math.min(buf.length, maxBytes);
+		while (cut > 0 && (buf[cut] & 0xc0) === 0x80) cut--;
+		preview = `${buf.subarray(0, cut).toString("utf8")}...\n`;
+	}
 	const totalLines = countLines(data);
 	return `${title}\n${preview}[sample clipped; ${totalLines} lines returned by tool]\n`;
 }

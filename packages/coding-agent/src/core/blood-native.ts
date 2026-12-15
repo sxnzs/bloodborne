@@ -29,7 +29,12 @@ export function runBloodBinary(
 				}
 			},
 		);
-		child.stdin?.on("error", reject).end(input);
+		child.stdin
+			?.on("error", (error: NodeJS.ErrnoException) => {
+				// Let the execFile callback report exit status when a tool closes stdin early.
+				if (error.code !== "EPIPE") reject(error);
+			})
+			.end(input);
 	});
 }
 

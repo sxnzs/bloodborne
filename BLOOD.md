@@ -4,7 +4,7 @@
   <img alt="Bloodborne Lantern Hunter mascot" src="artifacts/mascot/lantern-hunter.png" width="200">
 </p>
 
-After [setup](#build-and-verify-without-a-pi-profile), run `./bloodborne` from the checkout or `bloodborne` from your project if the launcher is on your `PATH`. The launcher loads checked tables for turn scheduling and enables the native `blood` tool in this fork of Pi v1.9.1.
+After [setup](#build-and-verify-without-a-pi-profile), run `./bloodborne` from the checkout or `bloodborne` from your project if the launcher is on your `PATH`. The launcher loads checked tables for turn scheduling, replaces `grep`/`find`/`ls` with the five native Blood CLI tools, enables `blood_scout` and `codemode`, and registers the experimental `blood` VM tool opt-in (`--tools +blood`) in this fork of Pi v1.9.1.
 
 Bloodborne shares your Pi profile, sessions, skills, theme settings, and extensions. Run `/blood-status` inside a session to inspect the runtime. Use `pi` to start the managed upstream installation.
 
@@ -12,7 +12,7 @@ Bloodborne shares your Pi profile, sessions, skills, theme settings, and extensi
 
 Use `pi-blood` to get `blood`, `blood_scout`, `/blood-status` and the five [Blood commands](https://blood-lang.org/) without switching to the fork's agent loop. The plugin uses Pi's built-in Code Mode. It does not install a second JavaScript runtime, change Pi's scheduler or enable Hunt Mode.
 
-After the [full build](#build-and-verify-without-a-pi-profile), choose a **new** directory for the local package. The builder copies the host-specific VM and Scout program there. The five CLI binaries stay in `~/.local/bin` or `BLOODBORNE_BIN_DIR`.
+After the [full build](#build-and-verify-without-a-pi-profile), choose a **new** directory for the local package. The builder bundles the extension and copies the host-specific VM binary there. The five CLI binaries stay in `~/.local/bin` or `BLOODBORNE_BIN_DIR`.
 
 ```sh
 plugin="$HOME/.local/share/pi-blood"
@@ -22,7 +22,7 @@ pi install "$plugin"
 pi --tools +codemode
 ```
 
-To enable Code Mode persistently, add `"defaultTools": ["+codemode"]` to `~/.pi/agent/settings.json` and run `/reload`. Do not load two sets of wrappers: if you have `~/.pi/agent/extensions/blood.ts`, add `"-extensions/blood.ts"` to the `extensions` list to exclude it. With the shared profile, `bloodborne` keeps its own VM and model-only Scout; the plugin supplies only the five commands there. To roll back, run `pi remove "$plugin"`, remove the exclusion if added, and reload.
+To enable Code Mode persistently, add `"defaultTools": ["+codemode"]` to `~/.pi/agent/settings.json` and run `/reload`. Do not load two sets of wrappers: if you have `~/.pi/agent/extensions/blood.ts`, add `"-extensions/blood.ts"` to the `extensions` list to exclude it. With the shared profile, `bloodborne` registers the five native CLI tools, model-only Scout, and VM itself, so the plugin returns early when `BLOODBORNE=1`. To roll back, run `pi remove "$plugin"`, remove the exclusion if added, and reload.
 
 In upstream Pi, all seven tools work directly or inside Code Mode. `await api("blood_cli")` lists the commands. They return `{ output, exit_code, truncated }` rather than the legacy wrapper's text. `blood` and `blood_scout` return text. Example Code Mode script:
 
@@ -92,7 +92,7 @@ Ask “Use `blood_scout` to trace `runAgentLoop` in `packages/agent`.” The mod
 { "symbol": "runAgentLoop", "path": "packages/agent" }
 ```
 
-The [Blood program](packages/coding-agent/blood/scout.blood) searches code and test paths separately. It includes likely non-test declarations with two lines of context after each. Test doubles stay in the test sample rather than displacing the implementation. Scout tries filenames only if neither search finds a match. The agent gets one compact result.
+The [Scout implementation](packages/coding-agent/src/extensions/codemode/blood-cli.ts) searches code and test paths in parallel. It includes likely non-test declarations with two lines of context after each. Test doubles stay in the test sample rather than displacing the implementation. Scout tries filenames only if neither search finds a match. The agent gets one compact result.
 
 Scout runs only when requested. Both `bgrep` and `bfd` must be callable for the model to see Scout. Pi checks permissions on each nested call.
 
@@ -151,7 +151,7 @@ npm run build:bloodborne
 npm run verify:bloodborne
 ```
 
-The verifier creates a temporary Pi profile, loads the [checkout wrappers](packages/coding-agent/examples/extensions/blood-tools.ts) and runs an in-memory session without a live provider. It checks all five commands and counts Bash starts. A missing downstream capability must stop the entire pipeline before the first tool call. A blocked Bash request must start no shell and reach no later tool.
+The verifier creates a temporary Pi profile, uses the built-in native Blood CLI tools, and runs an in-memory session without a live provider. It checks all five commands and verifies zero Bash starts. A missing downstream capability must stop the entire pipeline before the first tool call. A blocked nested request must reach no later tool.
 
 To use the wrappers interactively on a fresh profile, run `./bloodborne -e ./packages/coding-agent/examples/extensions/blood-tools.ts`. Do not load them alongside another extension that already registers the same tools.
 

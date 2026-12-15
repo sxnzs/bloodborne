@@ -3,7 +3,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
-import { BLOOD_CLI_NAMES, commandArgs } from "../../src/extensions/codemode/blood-cli.ts";
+import type { ExtensionAPI, ExtensionToolContext } from "../../src/core/extensions/types.ts";
+import { registerBlood } from "../../src/extensions/codemode/blood.ts";
+import {
+	BLOOD_CLI_NAMES,
+	callNestedBloodCli,
+	commandArgs,
+	sampleSection,
+} from "../../src/extensions/codemode/blood-cli.ts";
 import { createCodemodeExtension } from "../../src/extensions/codemode/index.ts";
 import { createHarness, getToolResult } from "./harness.ts";
 
@@ -64,6 +71,93 @@ describe("commandArgs", () => {
 			"file.txt",
 		]);
 		expect(commandArgs("bjq", ["--", "--self-update"])).toEqual(["--", "--self-update"]);
+	});
+
+	it("allows attached values on value-taking short options", () => {
+		expect(commandArgs("bfd", ["-tx", ".", "src"])).toEqual(["-tx", ".", "src"]);
+		expect(commandArgs("bfd", ["-exml", ".", "src"])).toEqual(["-exml", ".", "src"]);
+		expect(commandArgs("bfd", ["-E*.xml", ".", "src"])).toEqual(["-E*.xml", ".", "src"]);
+		expect(commandArgs("bdu", ["-Efoo", "."])).toEqual(["--no-tui", "-Efoo", "."]);
+		expect(() => commandArgs("bdu", ["-oout.json", "."])).toThrow(/export is disabled/);
+	});
+});
+
+describe("sampleSection", () => {
+	it("clips overlong multi-byte UTF-8 lines on a byte boundary without splitting code points", () => {
+		const line = "é".repeat(20);
+		const clipped = sampleSection("Matches:", line, 5, 11);
+		const previewLine = clipped.split("\n")[1];
+		expect(previewLine).toBe(`${"é".repeat(5)}...`);
+		expect(Buffer.byteLength(previewLine.slice(0, -3), "utf8")).toBeLessThanOrEqual(11);
+		expect(clipped).toContain("[sample clipped; 1 lines returned by tool]");
+	});
+});
+
+describe("callNestedBloodCli", () => {
+	function makeContext(result: {
+		output: string;
+		exit_code: number;
+		truncated?: boolean;
+		isError: boolean;
+	}): ExtensionToolContext {
+		return {
+			tools: [
+				{
+					name: "bgrep",
+					description: "bgrep",
+					parameters: { type: "object", properties: { args: { type: "array" }, stdin: { type: "string" } } },
+					outputSchema: { type: "object" },
+				},
+			],
+			executeTool: async () => ({
+				result: {
+					content: [{ type: "text", text: result.output }],
+					details: {},
+					structuredContent: {
+						output: result.output,
+						exit_code: result.exit_code,
+						truncated: result.truncated ?? false,
+					},
+				},
+				isError: result.isError,
+			}),
+		} as unknown as ExtensionToolContext;
+	}
+
+	it("returns empty string on clean bgrep no-match exit 1", async () => {
+		const ctx = makeContext({ output: "", exit_code: 1, isError: false });
+		await expect(callNestedBloodCli(ctx, "bgrep", ["absent", "."], undefined)).resolves.toBe("");
+	});
+
+	it("propagates bgrep exit 1 errors instead of swallowing them as empty", async () => {
+		const ctx = makeContext({ output: "permission denied", exit_code: 1, isError: true });
+		await expect(callNestedBloodCli(ctx, "bgrep", ["needle", "."], undefined)).rejects.toThrow(
+			/bgrep: permission denied/,
+		);
+	});
+});
+
+describe("registerBlood", () => {
+	const previousBinDir = process.env.BLOODBORNE_BIN_DIR;
+	const previousBloodc = process.env.BLOODBORNE_BLOODC;
+
+	afterEach(() => {
+		if (previousBinDir === undefined) delete process.env.BLOODBORNE_BIN_DIR;
+		else process.env.BLOODBORNE_BIN_DIR = previousBinDir;
+		if (previousBloodc === undefined) delete process.env.BLOODBORNE_BLOODC;
+		else process.env.BLOODBORNE_BLOODC = previousBloodc;
+	});
+
+	it("reads BLOODBORNE_BIN_DIR at registration time and skips validating it when assets.compiler is provided", () => {
+		delete process.env.BLOODBORNE_BLOODC;
+		process.env.BLOODBORNE_BIN_DIR = "relative/path";
+		const api = {
+			registerTool() {},
+			on() {},
+			registerCommand() {},
+		} as unknown as ExtensionAPI;
+		expect(() => registerBlood(api)).toThrow(/BLOODBORNE_BIN_DIR must be an absolute path/);
+		expect(() => registerBlood(api, { compiler: "/abs/bloodc" })).not.toThrow();
 	});
 });
 

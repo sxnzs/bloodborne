@@ -4,15 +4,18 @@ import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionToolContext } from "../../core/extensions/types.ts";
-import { BLOOD_CLI_NAMES } from "./blood-cli.ts";
+import { acceptsStdin, BLOOD_CLI_NAMES, callNestedBloodCli } from "./blood-cli.ts";
 
 const names = BLOOD_CLI_NAMES;
 const bloodDescription = "Bounded Blood. Allow only tools used. Local: line_count(text).";
-const binDir = process.env.BLOODBORNE_BIN_DIR ?? join(homedir(), ".local", "bin");
 
 export function registerBlood(pi: ExtensionAPI, assets: { compiler?: string; defaultActive?: boolean } = {}) {
-	const compiler = process.env.BLOODBORNE_BLOODC ?? assets.compiler ?? join(binDir, "bloodc");
-	if (!isAbsolute(binDir)) throw new Error("BLOODBORNE_BIN_DIR must be an absolute path");
+	let compiler = process.env.BLOODBORNE_BLOODC ?? assets.compiler;
+	if (compiler === undefined) {
+		const binDir = process.env.BLOODBORNE_BIN_DIR ?? join(homedir(), ".local", "bin");
+		if (!isAbsolute(binDir)) throw new Error("BLOODBORNE_BIN_DIR must be an absolute path");
+		compiler = join(binDir, "bloodc");
+	}
 	if (!isAbsolute(compiler)) throw new Error("BLOODBORNE_BLOODC must be an absolute path");
 	pi.registerTool({
 		name: "blood",
@@ -76,29 +79,20 @@ export function registerBlood(pi: ExtensionAPI, assets: { compiler?: string; def
 		async handler(_args, ctx) {
 			const skills = pi.getCommands().filter((c) => c.source === "skill");
 			const available = new Set(pi.getAllTools().map((t) => t.name));
+			const bloodTools = names.filter((n) => available.has(n));
 			const result = await pi.exec(compiler, ["--help"], { timeout: 3000 });
 			const ready = result.code === 0 && result.stdout.includes("pi-vm");
 			ctx.ui.notify(
 				[
-					`Blood tools: ${names.filter((n) => available.has(n)).join(", ") || "none"}`,
+					`Blood tools: ${bloodTools.join(", ") || "none"}`,
 					`Blood VM: ${ready ? "installed" : "missing"}`,
 					`${skills.length} skills`,
 					`${ctx.ui.getAllThemes().length} themes: ${ctx.ui.theme.name}`,
 				].join(" · "),
-				available.size > 0 ? "info" : "warning",
+				bloodTools.length > 0 ? "info" : "warning",
 			);
 		},
 	});
-}
-
-// Profile extensions supply JSON schemas. An argv-only wrapper can silently discard stdin.
-function acceptsStdin(params: object): boolean {
-	return (
-		"properties" in params &&
-		params.properties !== null &&
-		typeof params.properties === "object" &&
-		"stdin" in params.properties
-	);
 }
 
 async function executeBlood(
@@ -121,6 +115,7 @@ async function executeBlood(
 	const closed = new Promise<number | null>((resolve) => {
 		child.once("error", (e) => {
 			error = e.message;
+			resolve(null);
 		});
 		child.once("close", resolve);
 	});
@@ -151,50 +146,14 @@ async function executeBlood(
 				typeof frame.piped !== "boolean"
 			)
 				throw new Error("Invalid Blood request");
-			const tool = frame.tool;
-			if (!names.some((n) => n === tool) || !allow.includes(tool))
-				throw new Error(`Blood capability denied: ${tool}`);
+			const tool = names.find((n) => n === frame.tool);
+			if (!tool || !allow.includes(tool)) throw new Error(`Blood capability denied: ${frame.tool}`);
 			if (++count > 32) throw new Error("Blood call limit exceeded");
 			const args: string[] = frame.args;
+			if (frame.piped && args.length === 0) throw new Error("Invalid Blood request");
 			const stdin = frame.piped ? args.shift() : undefined;
-			const wrapper = ctx.tools.find((candidate) => candidate.name === tool);
-			if (!wrapper) throw new Error(`Blood tool not callable: ${tool}`);
-			if (frame.piped && !acceptsStdin(wrapper.parameters)) {
-				throw new Error(`${tool} does not accept stdin. Use the Bloodborne pipeline wrappers.`);
-			}
-			const input = frame.piped
-				? { args, stdin, timeout: 30 }
-				: wrapper.outputSchema
-					? { args, timeout: 30 }
-					: { args };
-			const { result, isError } = await ctx.executeTool(tool, input, { signal });
-			signal.throwIfAborted();
-			const data = result.structuredContent;
-			if (!wrapper.outputSchema && data === undefined) {
-				const text = result.content.map((x) => (x.type === "text" ? x.text : "")).join("");
-				if (isError) throw new Error(text || `Failed Blood tool: ${tool}`);
-				const details: unknown = result.details;
-				if (details && typeof details === "object" && "truncated" in details && details.truncated) {
-					throw new Error(`Truncated output: ${tool}`);
-				}
-				const empty = text === "(no output)" || (tool === "bgrep" && text === "No matches");
-				child.stdin.write(`${JSON.stringify(empty ? "" : text)}\n`);
-				continue;
-			}
-			if (
-				!data ||
-				typeof data !== "object" ||
-				!("output" in data) ||
-				typeof data.output !== "string" ||
-				!("exit_code" in data)
-			)
-				throw new Error(
-					result.content.map((x) => (x.type === "text" ? x.text : "")).join("") || "Missing tool output",
-				);
-			if ("truncated" in data && data.truncated) throw new Error(`Truncated output: ${tool}`);
-			const empty = tool === "bgrep" && data.exit_code === 1;
-			if (!empty && (isError || data.exit_code !== 0)) throw new Error(`${tool}: ${data.output.slice(0, 512)}`);
-			child.stdin.write(`${JSON.stringify(empty ? "" : data.output)}\n`);
+			const reply = await callNestedBloodCli(ctx, tool, args, signal, stdin);
+			child.stdin.write(`${JSON.stringify(reply)}\n`);
 		}
 		const code = await closed;
 		signal.throwIfAborted();
