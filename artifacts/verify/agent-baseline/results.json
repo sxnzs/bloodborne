@@ -1,0 +1,486 @@
+{
+  "config": {
+    "version": "1.9.1",
+    "node": "v22.24.0",
+    "platform": "linux/arm64",
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "thinking": "low",
+    "rounds": 2,
+    "wrapperSha256": "0279488cfb94d7512f82ef379b6f80641348e6a3a4ad2c0c2a0176e0a7cb9271"
+  },
+  "summary": {
+    "pi": {
+      "attempts": 6,
+      "solved": 6,
+      "median_wallMs": 5549,
+      "median_turns": 3.5,
+      "median_firstPrompt": 1888,
+      "median_modelMs": 5254.5,
+      "input": 17635,
+      "cacheRead": 30080,
+      "cacheWrite": 0,
+      "output": 1449,
+      "totalTokens": 49164,
+      "estimatedUsd": 0.0036048900000000004,
+      "tokensPerSolve": 8194,
+      "estimatedUsdPerSolve": 0.0006008150000000001
+    },
+    "bloodborne": {
+      "attempts": 6,
+      "solved": 6,
+      "median_wallMs": 5603.5,
+      "median_turns": 2.5,
+      "median_firstPrompt": 2601,
+      "median_modelMs": 5291,
+      "input": 19750,
+      "cacheRead": 30208,
+      "cacheWrite": 0,
+      "output": 1017,
+      "totalTokens": 50975,
+      "estimatedUsd": 0.003663324,
+      "tokensPerSolve": 8495.833333333334,
+      "estimatedUsdPerSolve": 0.000610554
+    }
+  },
+  "rows": [
+    {
+      "round": 0,
+      "arm": "pi",
+      "task": "count",
+      "passed": true,
+      "treeOK": true,
+      "answerOK": true,
+      "wallMs": 7699,
+      "turns": 4,
+      "errors": 0,
+      "modelMs": 7404,
+      "untimedTurns": 0,
+      "firstPrompt": 1883,
+      "input": 2762,
+      "cacheRead": 6016,
+      "cacheWrite": 0,
+      "output": 260,
+      "totalTokens": 9038,
+      "estimatedUsd": 0.0005883479999999999,
+      "tools": {
+        "grep": {
+          "calls": 2,
+          "errors": 0,
+          "ms": 17,
+          "untimed": 0,
+          "bytes": 974
+        },
+        "ls": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 2,
+          "untimed": 0,
+          "bytes": 29
+        }
+      }
+    },
+    {
+      "round": 0,
+      "arm": "bloodborne",
+      "task": "count",
+      "passed": true,
+      "treeOK": true,
+      "answerOK": true,
+      "wallMs": 3744,
+      "turns": 2,
+      "errors": 0,
+      "modelMs": 3423,
+      "untimedTurns": 0,
+      "firstPrompt": 2596,
+      "input": 2722,
+      "cacheRead": 2560,
+      "cacheWrite": 0,
+      "output": 81,
+      "totalTokens": 5363,
+      "estimatedUsd": 0.00046458,
+      "tools": {
+        "blood": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 10,
+          "untimed": 0,
+          "bytes": 2
+        }
+      }
+    },
+    {
+      "round": 0,
+      "arm": "bloodborne",
+      "task": "trace",
+      "passed": true,
+      "treeOK": true,
+      "answerOK": true,
+      "wallMs": 7101,
+      "turns": 3,
+      "errors": 0,
+      "modelMs": 6786,
+      "untimedTurns": 0,
+      "firstPrompt": 2615,
+      "input": 4679,
+      "cacheRead": 6912,
+      "cacheWrite": 0,
+      "output": 318,
+      "totalTokens": 11909,
+      "estimatedUsd": 0.000913386,
+      "tools": {
+        "grep": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 6,
+          "untimed": 0,
+          "bytes": 5375
+        },
+        "find": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 7,
+          "untimed": 0,
+          "bytes": 31
+        },
+        "read": {
+          "calls": 2,
+          "errors": 0,
+          "ms": 13,
+          "untimed": 0,
+          "bytes": 127
+        }
+      }
+    },
+    {
+      "round": 0,
+      "arm": "pi",
+      "task": "trace",
+      "passed": true,
+      "treeOK": true,
+      "answerOK": true,
+      "wallMs": 5543,
+      "turns": 3,
+      "errors": 0,
+      "modelMs": 5248,
+      "untimedTurns": 0,
+      "firstPrompt": 1902,
+      "input": 3917,
+      "cacheRead": 5376,
+      "cacheWrite": 0,
+      "output": 242,
+      "totalTokens": 9535,
+      "estimatedUsd": 0.0007488779999999999,
+      "tools": {
+        "grep": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 9,
+          "untimed": 0,
+          "bytes": 5375
+        },
+        "read": {
+          "calls": 2,
+          "errors": 0,
+          "ms": 2,
+          "untimed": 0,
+          "bytes": 127
+        }
+      }
+    },
+    {
+      "round": 0,
+      "arm": "pi",
+      "task": "fix",
+      "passed": true,
+      "treeOK": true,
+      "answerOK": true,
+      "wallMs": 5374,
+      "turns": 4,
+      "errors": 0,
+      "modelMs": 5074,
+      "untimedTurns": 0,
+      "firstPrompt": 1888,
+      "input": 2345,
+      "cacheRead": 5760,
+      "cacheWrite": 0,
+      "output": 213,
+      "totalTokens": 8318,
+      "estimatedUsd": 0.00049683,
+      "tools": {
+        "grep": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 5,
+          "untimed": 0,
+          "bytes": 61
+        },
+        "read": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 5,
+          "untimed": 0,
+          "bytes": 86
+        },
+        "edit": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 7,
+          "untimed": 0,
+          "bytes": 50
+        }
+      }
+    },
+    {
+      "round": 0,
+      "arm": "bloodborne",
+      "task": "fix",
+      "passed": true,
+      "treeOK": true,
+      "answerOK": true,
+      "wallMs": 8179,
+      "turns": 4,
+      "errors": 0,
+      "modelMs": 7881,
+      "untimedTurns": 0,
+      "firstPrompt": 2601,
+      "input": 3162,
+      "cacheRead": 7808,
+      "cacheWrite": 0,
+      "output": 211,
+      "totalTokens": 11181,
+      "estimatedUsd": 0.000624324,
+      "tools": {
+        "bgrep": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 2,
+          "untimed": 0,
+          "bytes": 63
+        },
+        "read": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 5,
+          "untimed": 0,
+          "bytes": 86
+        },
+        "edit": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 5,
+          "untimed": 0,
+          "bytes": 50
+        }
+      }
+    },
+    {
+      "round": 1,
+      "arm": "bloodborne",
+      "task": "count",
+      "passed": true,
+      "treeOK": true,
+      "answerOK": true,
+      "wallMs": 3908,
+      "turns": 2,
+      "errors": 0,
+      "modelMs": 3611,
+      "untimedTurns": 0,
+      "firstPrompt": 2596,
+      "input": 3005,
+      "cacheRead": 2560,
+      "cacheWrite": 0,
+      "output": 92,
+      "totalTokens": 5657,
+      "estimatedUsd": 0.00051363,
+      "tools": {
+        "bgrep": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 4,
+          "untimed": 0,
+          "bytes": 928
+        }
+      }
+    },
+    {
+      "round": 1,
+      "arm": "pi",
+      "task": "count",
+      "passed": true,
+      "treeOK": true,
+      "answerOK": true,
+      "wallMs": 5555,
+      "turns": 2,
+      "errors": 0,
+      "modelMs": 5261,
+      "untimedTurns": 0,
+      "firstPrompt": 1883,
+      "input": 2347,
+      "cacheRead": 1792,
+      "cacheWrite": 0,
+      "output": 302,
+      "totalTokens": 4441,
+      "estimatedUsd": 0.000538626,
+      "tools": {
+        "grep": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 11,
+          "untimed": 0,
+          "bytes": 867
+        }
+      }
+    },
+    {
+      "round": 1,
+      "arm": "pi",
+      "task": "trace",
+      "passed": true,
+      "treeOK": true,
+      "answerOK": true,
+      "wallMs": 5541,
+      "turns": 3,
+      "errors": 0,
+      "modelMs": 5197,
+      "untimedTurns": 0,
+      "firstPrompt": 1902,
+      "input": 3917,
+      "cacheRead": 5376,
+      "cacheWrite": 0,
+      "output": 215,
+      "totalTokens": 9508,
+      "estimatedUsd": 0.000732678,
+      "tools": {
+        "grep": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 9,
+          "untimed": 0,
+          "bytes": 5375
+        },
+        "read": {
+          "calls": 2,
+          "errors": 0,
+          "ms": 6,
+          "untimed": 0,
+          "bytes": 127
+        }
+      }
+    },
+    {
+      "round": 1,
+      "arm": "bloodborne",
+      "task": "trace",
+      "passed": true,
+      "treeOK": true,
+      "answerOK": true,
+      "wallMs": 4106,
+      "turns": 2,
+      "errors": 0,
+      "modelMs": 3796,
+      "untimedTurns": 0,
+      "firstPrompt": 2615,
+      "input": 3021,
+      "cacheRead": 2560,
+      "cacheWrite": 0,
+      "output": 107,
+      "totalTokens": 5688,
+      "estimatedUsd": 0.00052503,
+      "tools": {
+        "blood_scout": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 20,
+          "untimed": 0,
+          "bytes": 891
+        }
+      }
+    },
+    {
+      "round": 1,
+      "arm": "bloodborne",
+      "task": "fix",
+      "passed": true,
+      "treeOK": true,
+      "answerOK": true,
+      "wallMs": 8566,
+      "turns": 4,
+      "errors": 0,
+      "modelMs": 8235,
+      "untimedTurns": 0,
+      "firstPrompt": 2601,
+      "input": 3161,
+      "cacheRead": 7808,
+      "cacheWrite": 0,
+      "output": 208,
+      "totalTokens": 11177,
+      "estimatedUsd": 0.000622374,
+      "tools": {
+        "bgrep": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 11,
+          "untimed": 0,
+          "bytes": 63
+        },
+        "read": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 5,
+          "untimed": 0,
+          "bytes": 86
+        },
+        "edit": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 5,
+          "untimed": 0,
+          "bytes": 50
+        }
+      }
+    },
+    {
+      "round": 1,
+      "arm": "pi",
+      "task": "fix",
+      "passed": true,
+      "treeOK": true,
+      "answerOK": true,
+      "wallMs": 5917,
+      "turns": 4,
+      "errors": 0,
+      "modelMs": 5618,
+      "untimedTurns": 0,
+      "firstPrompt": 1888,
+      "input": 2347,
+      "cacheRead": 5760,
+      "cacheWrite": 0,
+      "output": 217,
+      "totalTokens": 8324,
+      "estimatedUsd": 0.00049953,
+      "tools": {
+        "grep": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 9,
+          "untimed": 0,
+          "bytes": 61
+        },
+        "read": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 4,
+          "untimed": 0,
+          "bytes": 86
+        },
+        "edit": {
+          "calls": 1,
+          "errors": 0,
+          "ms": 5,
+          "untimed": 0,
+          "bytes": 50
+        }
+      }
+    }
+  ]
+}
