@@ -5,6 +5,7 @@ import { isBloodborne } from "../../config.ts";
 import { splitBom } from "../../utils/text.ts";
 import { spliceBlood } from "../blood-native.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+import { writeFileAtomic } from "./atomic-write.ts";
 import {
 	applyEditsToNormalizedContent,
 	applyReplacementsToOriginal,
@@ -88,7 +89,8 @@ export interface EditOperations {
 
 const defaultEditOperations: EditOperations = {
 	readFile: (path) => fsReadFile(path),
-	writeFile: (path, content) => fsWriteFile(path, content, "utf-8"),
+	writeFile: (path, content) =>
+		isBloodborne() ? writeFileAtomic(path, content) : fsWriteFile(path, content, "utf-8"),
 	access: (path) => fsAccess(path, constants.R_OK | constants.W_OK),
 };
 

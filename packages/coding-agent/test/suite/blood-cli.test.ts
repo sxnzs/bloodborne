@@ -1,17 +1,31 @@
-import { accessSync, constants, mkdirSync, writeFileSync } from "node:fs";
+import {
+	accessSync,
+	chmodSync,
+	constants,
+	lstatSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ExtensionAPI, ExtensionToolContext } from "../../src/core/extensions/types.ts";
+import { buildSystemPrompt } from "../../src/core/system-prompt.ts";
+import { writeFileAtomic } from "../../src/core/tools/atomic-write.ts";
 import { registerBlood } from "../../src/extensions/codemode/blood.ts";
 import {
 	BLOOD_CLI_NAMES,
 	callNestedBloodCli,
 	commandArgs,
+	createBloodCliToolDefinitions,
 	sampleSection,
 } from "../../src/extensions/codemode/blood-cli.ts";
 import { createCodemodeExtension } from "../../src/extensions/codemode/index.ts";
+import { createCodemodeSection } from "../../src/extensions/codemode/tool.ts";
 import { createHarness, getToolResult } from "./harness.ts";
 
 const binDir = process.env.BLOODBORNE_BIN_DIR ?? join(homedir(), ".local", "bin");
@@ -23,6 +37,16 @@ const hasBloodBinaries = BLOOD_CLI_NAMES.every((name) => {
 		return false;
 	}
 });
+const checkoutBloodc = resolve(import.meta.dirname, "../../../../compiler/target/release/bloodc");
+const bloodcPath = process.env.BLOODBORNE_BLOODC ?? checkoutBloodc;
+const hasBloodc = (() => {
+	try {
+		accessSync(bloodcPath, constants.X_OK);
+		return true;
+	} catch {
+		return false;
+	}
+})();
 
 describe("commandArgs", () => {
 	it("prepends mandatory safety flags", () => {
@@ -175,7 +199,7 @@ describe("Bloodborne tool defaults", () => {
 		else process.env.BLOODBORNE_COMPACT = previousCompact;
 	});
 
-	it("replaces grep/find/ls with the five Blood CLI tools, blood_scout, and codemode when BLOODBORNE=1", async () => {
+	it("replaces grep/find/ls with the five Blood CLI tools, blood_scout, and codemode while keeping blood VM opt-in when BLOODBORNE=1", async () => {
 		process.env.BLOODBORNE = "1";
 		const harness = await createHarness({
 			extensionFactories: [createCodemodeExtension()],
@@ -189,9 +213,33 @@ describe("Bloodborne tool defaults", () => {
 			for (const legacy of ["grep", "find", "ls"]) {
 				expect(all).not.toContain(legacy);
 			}
-			// Experimental blood VM is registered opt-in, not active by default.
+			// Experimental blood VM stays opt-in so default prompts stay lean.
 			expect(all).toContain("blood");
 			expect(active).not.toContain("blood");
+			// System prompt omits the bash ls/rg/find fallback and deduplicates the shared Blood CLI guideline.
+			const prompt = buildSystemPrompt({
+				selectedTools: active,
+				toolSnippets: Object.fromEntries(
+					Object.entries(createBloodCliToolDefinitions()).map(([name, def]) => [name, def.promptSnippet ?? ""]),
+				),
+				toolGuidelines: Object.fromEntries(
+					Object.entries(createBloodCliToolDefinitions()).map(([name, def]) => [name, def.promptGuidelines ?? []]),
+				),
+				cwd: harness.tempDir,
+			});
+			expect(prompt).not.toContain("Use bash for file operations like ls, rg, find");
+			expect(prompt.match(/Use Blood CLI tools \(bgrep, bfd, bdu, bjq, bawk\)/g)?.length).toBe(1);
+
+			// Compact mode keeps blood_cli discoverable inside the codemode section.
+			const section = createCodemodeSection(
+				harness.session.getAllTools(),
+				new Set(active),
+				"on",
+				2000,
+				new Set<string>(BLOOD_CLI_NAMES),
+			);
+			expect(section).toContain("blood_cli");
+			expect(section).toContain("bgrep");
 		} finally {
 			harness.cleanup();
 		}
@@ -333,4 +381,112 @@ describe("Bloodborne tool defaults", () => {
 			}
 		},
 	);
+
+	it("reports an actionable error when a Blood binary is missing", async () => {
+		const definitions = createBloodCliToolDefinitions({ binDir: "/nonexistent/blood-bin" });
+		const ctx = { cwd: process.cwd() } as unknown as ExtensionToolContext;
+		await expect(definitions.bgrep.execute("1", { args: ["x", "."] }, undefined, undefined, ctx)).rejects.toThrow(
+			/Blood binary not found: \/nonexistent\/blood-bin\/bgrep \(check BLOODBORNE_BIN_DIR or ~\/\.local\/bin\)/,
+		);
+	});
+
+	it.skipIf(!hasBloodc)(
+		"allows Blood VM read_file and read_lines through nested read with capability and permission checks",
+		async () => {
+			process.env.BLOODBORNE = "1";
+			process.env.BLOODBORNE_BLOODC = bloodcPath;
+			const calls: string[] = [];
+			let blockRead = false;
+			const harness = await createHarness({
+				extensionFactories: [
+					createCodemodeExtension(),
+					(pi) => {
+						pi.on("tool_call", (event) => {
+							calls.push(event.toolName);
+							if (blockRead && event.toolName === "read") {
+								return { block: true, reason: "read blocked by test" };
+							}
+							return undefined;
+						});
+					},
+				],
+			});
+			try {
+				harness.session.setActiveToolsByName([...harness.session.getActiveToolNames(), "blood"]);
+				writeFileSync(join(harness.tempDir, "notes.txt"), "alpha\nbeta\ngamma\ndelta\n");
+				const source = 'fn main() needs { Tools, Output } { print(read_lines("notes.txt", "2", "2")) }';
+
+				// 1. Read works when allowed.
+				harness.setResponses([
+					fauxAssistantMessage([fauxToolCall("blood", { source, allow: ["read"] })], { stopReason: "toolUse" }),
+					fauxAssistantMessage("done"),
+				]);
+				await harness.session.prompt("Read lines 2-3.");
+				const ok = getToolResult(harness, "blood");
+				expect(ok.isError).toBe(false);
+				expect(ok.content[0].type === "text" ? ok.content[0].text : "").toContain("beta\ngamma");
+				expect(calls).toEqual(["blood", "read"]);
+
+				// 2. Capability denial stops before dispatch when read is not in allow.
+				calls.length = 0;
+				harness.setResponses([
+					fauxAssistantMessage([fauxToolCall("blood", { source, allow: ["bgrep"] })], { stopReason: "toolUse" }),
+					fauxAssistantMessage("done"),
+				]);
+				await harness.session.prompt("Read without capability.");
+				const deniedCap = getToolResult(harness, "blood");
+				expect(deniedCap.isError).toBe(true);
+				expect(deniedCap.content[0].type === "text" ? deniedCap.content[0].text : "").toContain(
+					"capability denied: read",
+				);
+				expect(calls).toEqual(["blood"]);
+
+				// 3. Nested tool_call permission hook blocks read cleanly.
+				calls.length = 0;
+				blockRead = true;
+				harness.setResponses([
+					fauxAssistantMessage([fauxToolCall("blood", { source, allow: ["read"] })], { stopReason: "toolUse" }),
+					fauxAssistantMessage("done"),
+				]);
+				await harness.session.prompt("Read while blocked.");
+				const blocked = getToolResult(harness, "blood");
+				expect(blocked.isError).toBe(true);
+				expect(blocked.content[0].type === "text" ? blocked.content[0].text : "").toContain("read blocked by test");
+				expect(calls).toEqual(["blood", "read"]);
+			} finally {
+				harness.cleanup();
+			}
+		},
+	);
+});
+
+describe("writeFileAtomic", () => {
+	it("writes atomically, preserves file mode and symlinks, and leaves no temp files behind", async () => {
+		const harness = await createHarness({});
+		try {
+			const file = join(harness.tempDir, "target.sh");
+			writeFileSync(file, "old\n");
+			chmodSync(file, 0o751);
+
+			await writeFileAtomic(file, "new\n");
+			expect(readFileSync(file, "utf8")).toBe("new\n");
+			expect(lstatSync(file).mode & 0o777).toBe(0o751);
+
+			const link = join(harness.tempDir, "link.sh");
+			symlinkSync(file, link);
+			await writeFileAtomic(link, "through-link\n");
+			expect(lstatSync(link).isSymbolicLink()).toBe(true);
+			expect(readFileSync(file, "utf8")).toBe("through-link\n");
+
+			const controller = new AbortController();
+			controller.abort();
+			await expect(writeFileAtomic(file, "aborted\n", controller.signal)).rejects.toThrow(/Operation aborted/);
+			expect(readFileSync(file, "utf8")).toBe("through-link\n");
+
+			const leftovers = readdirSync(harness.tempDir).filter((name) => name.startsWith(".bloodborne-tmp-"));
+			expect(leftovers).toEqual([]);
+		} finally {
+			harness.cleanup();
+		}
+	});
 });

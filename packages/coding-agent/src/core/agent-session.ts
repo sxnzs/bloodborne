@@ -59,6 +59,7 @@ import {
 } from "@earendil-works/pi-ai/compat";
 import { isBloodborne } from "../config.ts";
 import { createBloodCliToolDefinitions } from "../extensions/codemode/blood-cli.ts";
+import { createBloodCliRenderers } from "../extensions/codemode/blood-renderers.ts";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { processImage } from "../utils/image-process.ts";
@@ -3870,7 +3871,9 @@ export class AgentSession {
 				.map(([name, tool]) => [name, tool as ToolDefinition]),
 		);
 		if (replaceWithBloodCli) {
-			for (const [name, tool] of Object.entries(createBloodCliToolDefinitions())) {
+			for (const [name, tool] of Object.entries(
+				createBloodCliToolDefinitions({ getRenderers: createBloodCliRenderers }),
+			)) {
 				this._baseToolDefinitions.set(name, tool);
 			}
 		}

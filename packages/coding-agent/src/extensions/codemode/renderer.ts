@@ -16,7 +16,7 @@ import { VisualLinePreview } from "../../modes/interactive/components/visual-tru
 import { CodeHighlighter, type Theme } from "../../modes/interactive/theme/theme.ts";
 import type { CodemodeNestedCall, CodemodeToolDetails } from "./tool.ts";
 
-export const CODEMODE_LABEL = isBloodborne() ? "Hunt Mode" : "codemode";
+export const CODEMODE_LABEL = isBloodborne() ? "Code Mode" : "codemode";
 const CODE_PREVIEW_LINES = 10;
 const CALL_PREVIEW_COUNT = 8;
 const OUTPUT_PREVIEW_LINES = 5;

@@ -117,8 +117,9 @@ function buildRules(
 	const hasGrep = selectedTools.includes("grep");
 	const hasFind = selectedTools.includes("find");
 	const hasLs = selectedTools.includes("ls");
+	const hasBloodSearch = selectedTools.includes("bgrep") || selectedTools.includes("bfd");
 
-	if ((hasBash || hasPowerShell) && !hasGrep && !hasFind && !hasLs) {
+	if ((hasBash || hasPowerShell) && !hasGrep && !hasFind && !hasLs && !hasBloodSearch) {
 		if (hasBash && hasPowerShell) {
 			addRule("Use bash or PowerShell for file operations like listing, searching, and finding files");
 		} else if (hasPowerShell) {

@@ -523,11 +523,11 @@ impl<'a> Compiler<'a> {
         let method = self.c.next()?;
         let piped = method.text.starts_with("pipe_");
         let requested = method.text.strip_prefix("pipe_").unwrap_or(method.text);
-        let name = ["bgrep", "bfd", "bdu", "bjq", "bawk"]
+        let name = ["bgrep", "bfd", "bdu", "bjq", "bawk", "read"]
             .into_iter()
             .find(|&s| s == requested)
             .ok_or_else(|| method.error("unknown Pi Blood tool"))?;
-        if piped && matches!(name, "bfd" | "bdu") {
+        if piped && matches!(name, "bfd" | "bdu" | "read") {
             return Err(method.error("this tool expects a filesystem path, not piped input"));
         }
         self.c.want("(")?;

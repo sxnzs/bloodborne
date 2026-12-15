@@ -13,7 +13,8 @@ import type { ExtensionAPI, ExtensionFactory } from "../../core/extensions/types
 import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
 import type { CodemodeMode } from "../../core/settings-manager.ts";
 import { registerBlood } from "./blood.ts";
-import { registerBloodScout } from "./blood-cli.ts";
+import { BLOOD_CLI_NAMES, registerBloodScout } from "./blood-cli.ts";
+import { bloodScoutRenderers } from "./blood-renderers.ts";
 import { registerDream } from "./dream.ts";
 import { CODEMODE_TOOL_NAME, createCodemodeSection, createCodemodeToolDefinition } from "./tool.ts";
 
@@ -48,8 +49,8 @@ export function createCodemodeExtension(options: CodemodeExtensionOptions = {}):
 				registerDream(pi, directory, file);
 				return;
 			}
-			registerBloodScout(pi, { exposure: "model-only" });
-			registerBlood(pi, { defaultActive: false });
+			registerBloodScout(pi, { exposure: "model-only", renderers: bloodScoutRenderers });
+			registerBlood(pi, { defaultActive: false, checkOverrides: true });
 		}
 		const getMode = () => options.mode ?? readMode(pi);
 		// The direct tools active when the last `codemode` section was written; undefined before the first.
@@ -73,8 +74,16 @@ export function createCodemodeExtension(options: CodemodeExtensionOptions = {}):
 			listed = new Set(
 				tools.filter((tool) => tool.exposure === "direct" && active.has(tool.name)).map((tool) => tool.name),
 			);
+			const compactHidden =
+				bloodborne && process.env.BLOODBORNE_COMPACT === "1" ? new Set<string>(BLOOD_CLI_NAMES) : undefined;
 			const section = active.has(CODEMODE_TOOL_NAME)
-				? createCodemodeSection(tools, active, getMode(), options.inlineBudget ?? readInlineBudget(pi))
+				? createCodemodeSection(
+						tools,
+						active,
+						getMode(),
+						options.inlineBudget ?? readInlineBudget(pi),
+						compactHidden,
+					)
 				: undefined;
 			if (section) sections[CODEMODE_TOOL_NAME] = section;
 			else delete sections[CODEMODE_TOOL_NAME];

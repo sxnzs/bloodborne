@@ -18,7 +18,15 @@ const bgrepError = createHost({
   bgrep: async () => ({ output: "permission denied", exit_code: 1 }),
 }, String, fail);
 await assert.rejects(bgrepError("bgrep", [], false), /tool_failed/);
-console.log("PASS call limit, truncated output, and bgrep exit-1 errors");
+const readCalls = [];
+const reader = createHost({
+  read: async (req) => { readCalls.push(req); return "hello\n"; },
+}, String, fail);
+assert.equal(await reader("read", [{ text: "a.txt" }], false), "hello\n");
+assert.equal(await reader("read", [{ text: "a.txt" }, { text: "2" }, { text: "5" }], false), "hello\n");
+assert.deepEqual(readCalls, [{ path: "a.txt" }, { path: "a.txt", offset: 2, limit: 5 }]);
+await assert.rejects(reader("read", [{ text: "a.txt" }, { text: "0" }], false), /invalid_tool_argument/);
+console.log("PASS call limit, truncated output, bgrep exit-1 errors, and read requests");
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const sdk = process.argv[2];

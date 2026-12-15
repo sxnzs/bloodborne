@@ -169,8 +169,10 @@ export function createCodemodeSection(
 	active: ReadonlySet<string>,
 	mode: CodemodeMode,
 	budget: number,
+	extraListed?: ReadonlySet<string>,
 ): string | undefined {
-	const hidden = (tool: ToolInfo) => mode === "only" && tool.exposure === "direct" && active.has(tool.name);
+	const hidden = (tool: ToolInfo) =>
+		tool.exposure === "direct" && active.has(tool.name) && (mode === "only" || extraListed?.has(tool.name) === true);
 	const listed = tools.filter((tool) => tool.exposure === "codemode" || tool.exposure === "deferred" || hidden(tool));
 	const namespaces = new Map(
 		listed.flatMap((tool) => (tool.namespace ? [[tool.namespace.name, tool.namespace] as const] : [])),

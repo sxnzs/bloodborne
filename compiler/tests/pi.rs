@@ -55,6 +55,7 @@ fn tool_calls_are_typed_and_restricted() {
     for (expr, reason) in [
         ("pi.bash(\"pwd\")", "unknown Pi Blood tool"),
         ("pi.pipe_bdu(\"test\")", "filesystem path"),
+        ("pi.pipe_read(\"test\")", "filesystem path"),
         ("pi.pipe_bjq()", "text to pipe"),
         ("pi.bgrep(1)", "expected Str"),
         ("pi.bgrep(true)", "expected Str"),
@@ -78,4 +79,59 @@ fn pi_example_compiles_without_host_io() {
     let program = include_str!("../pi/examples/survey.blood");
     assert!(pi_script(program).is_ok());
     assert!(compile(program).is_err());
+}
+
+#[test]
+fn pi_read_helpers_emit_read_requests_and_enforce_allowlist() {
+    let program = r#"fn main() needs { Tools, Output } {
+    print(read_file("a.txt"))
+    print(read_lines("a.txt", "2", "3"))
+}"#;
+    let mut denied = Command::new(env!("CARGO_BIN_EXE_bloodc"))
+        .args(["pi-vm", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        denied.stdin.take().unwrap(),
+        "{}",
+        json!([program, ["bgrep"]])
+    )
+    .unwrap();
+    let denied_out = denied.wait_with_output().unwrap();
+    assert!(!denied_out.status.success());
+    assert!(
+        String::from_utf8(denied_out.stderr)
+            .unwrap()
+            .contains("Blood capability denied: read")
+    );
+
+    let mut vm = Command::new(env!("CARGO_BIN_EXE_bloodc"))
+        .args(["pi-vm", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = vm.stdin.take().unwrap();
+    writeln!(stdin, "{}", json!([program, ["read"]])).unwrap();
+    writeln!(stdin, "{}", json!("line1\n")).unwrap();
+    writeln!(stdin, "{}", json!("line2\n")).unwrap();
+    drop(stdin);
+    let output = vm.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let lines: Vec<&str> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(
+        lines[0],
+        json!({"tool": "read", "piped": false, "args": ["a.txt"]}).to_string()
+    );
+    assert_eq!(
+        lines[1],
+        json!({"tool": "read", "piped": false, "args": ["a.txt", "2", "3"]}).to_string()
+    );
+    assert_eq!(lines[2], json!({"output": "line1\nline2\n"}).to_string());
 }

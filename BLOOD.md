@@ -4,9 +4,9 @@
   <img alt="Bloodborne Lantern Hunter mascot" src="artifacts/mascot/lantern-hunter.png" width="200">
 </p>
 
-After [setup](#build-and-verify-without-a-pi-profile), run `./bloodborne` from the checkout or `bloodborne` from your project if the launcher is on your `PATH`. The launcher loads checked tables for turn scheduling, replaces `grep`/`find`/`ls` with the five native Blood CLI tools, enables `blood_scout` and `codemode`, and registers the experimental `blood` VM tool opt-in (`--tools +blood`) in this fork of Pi v1.9.1.
+After [setup](#build-and-verify-without-a-pi-profile), run `./bloodborne` from the checkout or `bloodborne` from your project if the launcher is on your `PATH`. The launcher loads checked tables for turn scheduling, replaces `grep`/`find`/`ls` with the five native Blood CLI tools, uses atomic writes for `write` and `edit`, enables `blood_scout` and `codemode` (`Code Mode`), and registers the experimental `blood` VM tool opt-in (`--tools +blood`, supporting the five CLI tools plus `read_file`/`read_lines`) in this fork of Pi v1.9.1.
 
-Bloodborne shares your Pi profile, sessions, skills, theme settings, and extensions. Run `/blood-status` inside a session to inspect the runtime. Use `pi` to start the managed upstream installation.
+Bloodborne shares your Pi profile, sessions, skills, theme settings, and extensions. Run `/blood-status` inside a session to inspect tool overrides, binary availability, and Blood VM state. Use `pi` to start the managed upstream installation.
 
 ## Install the Code Mode plugin in upstream Pi
 
@@ -111,7 +111,7 @@ Start a new `bloodborne` process after rebuilding. The managed `pi` command and 
 
 ## Hunt Mode
 
-Use Hunt Mode for read-only scripting on one public file. Outside Hunt Mode, `blood` runs VM programs and `codemode` runs JavaScript when enabled (for example, with `--tools +codemode`). The combined build below compiles the native Hunt programs. Only build from a trusted checkout.
+Use Hunt Mode (`--hunt-file`) for read-only native Blood scripting on one public file. Outside `--hunt-file`, `blood` runs VM programs and `codemode` (`Code Mode`) runs JavaScript. The combined build below compiles the native Hunt programs. Only build from a trusted checkout.
 
 ```sh
 ./bloodborne --hunt-file README.md --tools hunt

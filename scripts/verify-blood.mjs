@@ -127,6 +127,10 @@ async function verify() {
 			/test block/, ["bgrep"], true);
 		await run("literal stdin", `fn main() needs { Tools, Output } { print(matches("it's $(printf x)","it")) }`,
 			["bgrep"], /^it's \$\(printf x\)\n$/, ["bgrep"]);
+		await run("read_lines", 'fn main() needs { Tools, Output } { print(read_lines("bloodborne", "1", "2")) }',
+			["read"], /^#!\/bin\/sh\nset -eu/, ["read"]);
+		await run("missing read capability", 'fn main() needs { Tools, Output } { print(read_file("bloodborne")) }',
+			["bgrep"], /capability denied: read/, [], true);
 		await run("step budget", "fn main() { loop {} }", [], /step_budget_exceeded/, [], true);
 		await run("division by zero", "fn main() needs { Output } { println(1/0) }", [], /division_by_zero/, [], true);
 		if (!profile) {

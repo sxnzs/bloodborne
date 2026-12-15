@@ -14,6 +14,17 @@ const SKIP_TEST_FILES = "!*{.test.,.spec.,_test.,test_}*" as const;
 const ONLY_TEST_DIRS = "**/{test,tests,__tests__}/**";
 const ONLY_TEST_FILES = "*{.test.,.spec.,_test.,test_}*" as const;
 
+const COMMAND_SNIPPETS: Record<BloodCliName, string> = {
+	bgrep: "Search file contents (ripgrep syntax)",
+	bfd: "Find files and directories (fd syntax)",
+	bdu: "Measure disk usage (non-interactive)",
+	bjq: "Query JSON/NDJSON files or stdin (jq syntax)",
+	bawk: "Process text fields (safe AWK)",
+};
+
+const BLOOD_CLI_GUIDELINE =
+	"Use Blood CLI tools (bgrep, bfd, bdu, bjq, bawk) instead of shell grep, rg, find, ls, du, jq, or awk.";
+
 const COMMAND_DESCRIPTIONS: Record<BloodCliName, string> = {
 	bgrep: 'Search text with Blood bgrep (ripgrep syntax). Include a path or stdin. Exit 1 = no matches. Example: ["-n","TODO","."].',
 	bfd: 'Find files/dirs with Blood bfd (fd syntax, no exec). Supports --tracked for Git index. Example: ["-e","ts",".","src"].',
@@ -95,7 +106,10 @@ export function commandArgs(name: BloodCliName, args: readonly string[]): string
 }
 
 /** Create tool definitions for the five native Blood CLI binaries (`bgrep`, `bfd`, `bdu`, `bjq`, `bawk`). */
-export function createBloodCliToolDefinitions(options?: { binDir?: string }): Record<BloodCliName, ToolDefinition> {
+export function createBloodCliToolDefinitions(options?: {
+	binDir?: string;
+	getRenderers?: (name: BloodCliName) => Pick<ToolDefinition<any, any>, "renderCall" | "renderResult">;
+}): Record<BloodCliName, ToolDefinition> {
 	const dir = options?.binDir ?? process.env.BLOODBORNE_BIN_DIR ?? join(homedir(), ".local", "bin");
 	if (!isAbsolute(dir)) throw new Error("BLOODBORNE_BIN_DIR must be an absolute path");
 	const namespace = {
@@ -111,8 +125,8 @@ export function createBloodCliToolDefinitions(options?: { binDir?: string }): Re
 			label: name,
 			namespace,
 			description,
-			promptSnippet: description,
-			promptGuidelines: [`Prefer ${name} over equivalent shell commands when its options fit the task.`],
+			promptSnippet: COMMAND_SNIPPETS[name],
+			promptGuidelines: [BLOOD_CLI_GUIDELINE],
 			parameters: cliParameters,
 			outputSchema: cliOutputSchema,
 			annotations: readOnlyAnnotations,
@@ -131,11 +145,12 @@ export function createBloodCliToolDefinitions(options?: { binDir?: string }): Re
 					: message;
 				return {
 					content: [{ type: "text", text }],
-					details: { truncated: result.truncated },
+					details: { truncated: result.truncated, exitCode: code },
 					structuredContent: { output: result.content, exit_code: code, truncated: result.truncated },
 					isError: failed,
 				};
 			},
+			...options?.getRenderers?.(name),
 		};
 	}
 	return definitions;
@@ -149,7 +164,13 @@ export function registerBloodCliTools(pi: ExtensionAPI, options?: { binDir?: str
 }
 
 /** Register pure-TypeScript parallel `blood_scout` backed by nested `bgrep` and `bfd` tool calls. */
-export function registerBloodScout(pi: ExtensionAPI, options: { exposure: "direct" | "model-only" }): void {
+export function registerBloodScout(
+	pi: ExtensionAPI,
+	options: {
+		exposure: "direct" | "model-only";
+		renderers?: Pick<ToolDefinition<any, any>, "renderCall" | "renderResult">;
+	},
+): void {
 	pi.registerTool({
 		name: "blood_scout",
 		label: "Blood Scout",
@@ -225,6 +246,7 @@ export function registerBloodScout(pi: ExtensionAPI, options: { exposure: "direc
 			parts.push(sampleSection("Test paths:", tests, 5, 1000));
 			return { content: [{ type: "text" as const, text: parts.join("") }], details: { symbol, path } };
 		},
+		...options.renderers,
 	});
 }
 
@@ -347,6 +369,11 @@ function runBloodCli(
 			},
 			(error, stdout, stderr) => {
 				// A signal, missing executable or full buffer is not a CLI exit status.
+				if (error && error.code === "ENOENT") {
+					return reject(
+						new Error(`Blood binary not found: ${executable} (check BLOODBORNE_BIN_DIR or ~/.local/bin)`),
+					);
+				}
 				const code = error ? error.code : 0;
 				if (typeof code !== "number") return reject(error);
 				resolve({ stdout, stderr, code });

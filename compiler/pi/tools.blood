@@ -78,3 +78,11 @@ priv fn fields(data: str, program: str) -> str needs { Tools } {
 priv fn matches(data: str, pattern: str) -> str needs { Tools } {
     pi.pipe_bgrep(data, "--", pattern)
 }
+
+priv fn read_file(path: str) -> str needs { Tools } {
+    pi.read(path)
+}
+
+priv fn read_lines(path: str, offset: str, limit: str) -> str needs { Tools } {
+    pi.read(path, offset, limit)
+}
