@@ -58,7 +58,7 @@ export function registerBlood(
 						if (acceptsStdin(parameters)) helpers.push("json(text,filter)");
 						break;
 					case "read":
-						helpers.push("read: read_file(path) or read_lines(path,offset,limit)");
+						helpers.push('read: read_file(path) or read_lines(path,"1","20") (1-based offset, line count)');
 						break;
 				}
 			}
@@ -184,6 +184,11 @@ async function callNestedRead(
 	if (isError) {
 		const message = result.content.map((item) => (item.type === "text" ? item.text : "")).join("");
 		throw new Error(message || "Failed Blood tool: read");
+	}
+	// Nested tool details are supplied by the registered read implementation, including extensions.
+	const details: unknown = result.details;
+	if (details && typeof details === "object" && "truncation" in details && details.truncation) {
+		throw new Error("Truncated Blood read: request a smaller range with read_lines");
 	}
 	if (result.structuredContent !== undefined) {
 		if (typeof result.structuredContent !== "string") {

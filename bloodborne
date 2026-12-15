@@ -2,6 +2,16 @@
 set -eu
 root=$(dirname "$(realpath "$0")")
 export BLOODBORNE=1
+native="$root/.artifacts/dream"
+export BLOODBORNE_BREAD="$native/bread"
+export BLOODBORNE_BWRITE="$native/bwrite"
+export BLOODBORNE_SPLICE="$native/splice"
+for program in bread bwrite splice; do
+    if [ ! -x "$native/$program" ]; then
+        echo "Missing trusted $program. Run npm run build:bloodborne from the Bloodborne checkout." >&2
+        exit 1
+    fi
+done
 export BLOODBORNE_BLOODC="${BLOODBORNE_BLOODC:-$root/compiler/target/release/bloodc}"
 case "${1-}" in
     --help|-h) echo "Bloodborne: --hunt-file NAME as the first option selects native read-only Hunt scripting for one public file." ;;
@@ -10,10 +20,10 @@ if [ "${1-}" = "--hunt-file" ]; then
     case "${2-}" in
         ''|.|..|-|*/*) echo "Usage: bloodborne --hunt-file NAME [options] (one file in the current directory)" >&2; exit 2 ;;
     esac
-    export BLOODBORNE_DREAM_DIR="$root/.artifacts/dream"
+    export BLOODBORNE_DREAM_DIR="$native"
     BLOODBORNE_DREAM_FILE="$(pwd -P)/$2"
     export BLOODBORNE_DREAM_FILE
-    for program in lower schedule splice; do
+    for program in lower schedule; do
         if [ ! -x "$BLOODBORNE_DREAM_DIR/$program" ]; then
             echo "Missing trusted $program. Run bash scripts/build-dream.sh from the Bloodborne checkout." >&2
             exit 1

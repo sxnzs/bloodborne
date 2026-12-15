@@ -128,7 +128,11 @@ async function verify() {
 		await run("literal stdin", `fn main() needs { Tools, Output } { print(matches("it's $(printf x)","it")) }`,
 			["bgrep"], /^it's \$\(printf x\)\n$/, ["bgrep"]);
 		await run("read_lines", 'fn main() needs { Tools, Output } { print(read_lines("bloodborne", "1", "2")) }',
-			["read"], /^#!\/bin\/sh\nset -eu/, ["read"]);
+			["read"], /^#!\/bin\/sh\nset -eu$/, ["read"]);
+		await run("read_lines count", 'fn main() needs { Tools, Output } { println(line_count(read_lines("bloodborne", "1", "2"))) }',
+			["read"], /^2\n$/, ["read"]);
+		await run("truncated read", 'fn main() needs { Tools, Output } { print(read_file("packages/coding-agent/src/core/agent-session.ts")) }',
+			["read"], /Truncated Blood read/, ["read"], true);
 		await run("missing read capability", 'fn main() needs { Tools, Output } { print(read_file("bloodborne")) }',
 			["bgrep"], /capability denied: read/, [], true);
 		await run("step budget", "fn main() { loop {} }", [], /step_budget_exceeded/, [], true);

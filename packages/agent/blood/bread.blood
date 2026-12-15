@@ -1,0 +1,37 @@
+// Trusted text reader: two five-digit fields (zero-based start and line count), then UTF-8.
+// The host opens the file and bounds the snapshot. No path or file capability crosses stdin.
+priv fn field(frame: str, start: u64) -> u64 {
+    let mut value: u64 = 0
+    let mut i = start
+    while i < start + 5 {
+        let c = frame[i]
+        assert(c >= 48 && c <= 57)
+        value = value * 10 + (c.to_u64() - 48)
+        i += 1
+    }
+    value
+}
+
+fn main() needs { Output } {
+    let frame = input()
+    assert(frame.len() >= 10 && frame.len() <= 51210)
+    let start = field(frame, 0)
+    let limit = field(frame, 5)
+    let text = frame.slice(10, frame.len())
+    let mut first = text.len()
+    let mut last = text.len()
+    let mut line: u64 = 0
+    let mut i: u64 = 0
+    if start == 0 { first = 0 }
+    while i < text.len() {
+        if text[i] == 10 {
+            line += 1
+            if line == start { first = i + 1 }
+            if line == start + limit { last = i }
+        }
+        i += 1
+    }
+    // Pi counts the empty line after a final LF. Preserve CR, BOM and all internal separators.
+    println(line + 1)
+    if limit > 0 { print(text.slice(first, last)) }
+}

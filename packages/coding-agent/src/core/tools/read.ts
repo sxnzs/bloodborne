@@ -1,10 +1,14 @@
+import { isUtf8 } from "node:buffer";
+import { buffer } from "node:stream/consumers";
 import type { ImageContent, ModelImageResizeOptions, TextContent } from "@earendil-works/pi-ai";
 import { constants } from "fs";
 import { access as fsAccess, open as fsOpen, readFile as fsReadFile } from "fs/promises";
 import { type Static, Type } from "typebox";
 import { TextDecoder } from "util";
+import { isBloodborne } from "../../config.ts";
 import { processImage } from "../../utils/image-process.ts";
 import { detectSupportedImageMimeTypeFromFile } from "../../utils/mime.ts";
+import { runBloodBinary } from "../blood-native.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { resolveReadPathAsync } from "./path-utils.ts";
 import { readRenderers } from "./renderers/read.ts";
@@ -67,29 +71,9 @@ export interface ReadOperations {
 
 const defaultReadOperations: ReadOperations = {
 	readFile: (path) => fsReadFile(path),
-	createReadStream: readLocalFileChunks,
 	access: (path) => fsAccess(path, constants.R_OK),
 	detectImageMimeType: detectSupportedImageMimeTypeFromFile,
 };
-
-/**
- * Stream a local file the way fs.readFile reads it: a regular file up to its size when opened, so text
- * appended during the read is not counted and a growing file still ends; a file reporting size 0 (such
- * as /proc files) and other file types until EOF. Abort is left to the read tool, which stops consuming
- * the stream when its signal aborts; leaving its loop closes the stream.
- */
-async function* readLocalFileChunks(path: string): AsyncIterable<Uint8Array> {
-	const handle = await fsOpen(path, "r");
-	try {
-		const stats = await handle.stat();
-		const end = stats.isFile() && stats.size > 0 ? stats.size - 1 : undefined;
-		// No signal for the stream: one that aborts before the stream's iterator attaches makes the stream
-		// emit an 'error' no listener handles, which crashes the process (#11956).
-		yield* handle.createReadStream({ end, autoClose: false });
-	} finally {
-		await handle.close();
-	}
-}
 
 export interface ReadToolOptions {
 	/** Whether to auto-resize images. Default: true */
@@ -124,6 +108,61 @@ function isStreamableRange(offset: number | undefined, limit: number | undefined
 		(offset === undefined || Number.isInteger(offset)) &&
 		(limit === undefined || (Number.isInteger(limit) && limit >= 0))
 	);
+}
+
+async function selectTextLines(
+	ops: ReadOperations,
+	path: string,
+	offset: number | undefined,
+	startLine: number,
+	limit: number | undefined,
+	signal?: AbortSignal,
+): Promise<SelectedLines> {
+	if (!isStreamableRange(offset, limit)) return selectLinesFromBuffer(await ops.readFile(path), startLine, limit);
+	if (ops !== defaultReadOperations) {
+		return ops.createReadStream
+			? selectLinesFromStream(ops.createReadStream(path, { signal }), startLine, limit, signal)
+			: selectLinesFromBuffer(await ops.readFile(path), startLine, limit);
+	}
+
+	const handle = await fsOpen(path, "r");
+	try {
+		// Cap regular files at their size when opened, even if they grow. Zero-size reports
+		// (such as /proc) and special files must stream to EOF, never into a whole-file buffer.
+		const stats = await handle.stat();
+		const end = stats.isFile() && stats.size > 0 ? stats.size - 1 : undefined;
+		// An abort before the iterator attaches must not emit an unhandled stream error (#11956).
+		const stream = handle.createReadStream({ end, autoClose: false });
+		const reader = isBloodborne() ? process.env.BLOODBORNE_BREAD : undefined;
+		if (reader && end !== undefined && end < DEFAULT_MAX_BYTES) {
+			const bytes = await buffer(stream);
+			if (!isUtf8(bytes)) return selectLinesFromBuffer(bytes, startLine, limit);
+			return await selectBloodLines(reader, bytes.toString("utf8"), startLine, limit, signal);
+		}
+		return await selectLinesFromStream(stream, startLine, limit, signal);
+	} finally {
+		await handle.close();
+	}
+}
+
+async function selectBloodLines(
+	reader: string,
+	text: string,
+	startLine: number,
+	limit: number | undefined,
+	signal?: AbortSignal,
+): Promise<SelectedLines> {
+	// No snapshot can contain more than one line per byte plus the final empty line.
+	const max = DEFAULT_MAX_BYTES + 1;
+	const field = (n: number) => String(Math.min(n, max)).padStart(5, "0");
+	const frame = await runBloodBinary(reader, [], field(startLine) + field(limit ?? max) + text, signal);
+	const header = /^([1-9]\d{0,4})\n/.exec(frame);
+	if (!header || Number(header[1]) > max) throw new Error("Invalid bread line count");
+	return {
+		totalFileLines: Number(header[1]),
+		truncation: truncateHead(frame.slice(header[0].length)),
+		firstLineBytes: 0, // A bounded snapshot cannot exceed the byte limit.
+	};
 }
 
 /** Select lines from a whole file in memory: for operations without createReadStream and unusual ranges. */
@@ -249,6 +288,7 @@ export function createReadToolDefinition(
 			_onUpdate?,
 			ctx?: ExtensionContext,
 		) {
+			let rangeText: string | undefined;
 			return new Promise<{ content: (TextContent | ImageContent)[]; details: ReadToolDetails | undefined }>(
 				(resolve, reject) => {
 					if (signal?.aborted) {
@@ -297,15 +337,14 @@ export function createReadToolDefinition(
 								// Read text content. Convert offset from 1-indexed input to 0-indexed line access.
 								const startLine = offset ? Math.max(0, offset - 1) : 0;
 								const startLineDisplay = startLine + 1;
-								const { totalFileLines, truncation, firstLineBytes } =
-									ops.createReadStream && isStreamableRange(offset, limit)
-										? await selectLinesFromStream(
-												ops.createReadStream(absolutePath, { signal }),
-												startLine,
-												limit,
-												signal,
-											)
-										: selectLinesFromBuffer(await ops.readFile(absolutePath), startLine, limit);
+								const { totalFileLines, truncation, firstLineBytes } = await selectTextLines(
+									ops,
+									absolutePath,
+									offset,
+									startLine,
+									limit,
+									signal,
+								);
 								if (aborted) return;
 								// Check if offset is out of bounds.
 								if (startLine >= totalFileLines) {
@@ -333,6 +372,8 @@ export function createReadToolDefinition(
 									details = { truncation };
 								} else if (userLimitedLines !== undefined && startLine + userLimitedLines < totalFileLines) {
 									// User-specified limit stopped early, but the file still has more content.
+									// Keep continuation hints in the transcript, not in Bloodborne pipelines.
+									if (isBloodborne()) rangeText = truncation.content;
 									const remaining = totalFileLines - (startLine + userLimitedLines);
 									const nextOffset = startLine + userLimitedLines + 1;
 									outputText = `${truncation.content}\n\n[${remaining} more lines in file. Use offset=${nextOffset} to continue.]`;
@@ -352,7 +393,7 @@ export function createReadToolDefinition(
 						}
 					})();
 				},
-			).then((result) => ({ ...result, structuredContent: toReadOutput(result.content) }));
+			).then((result) => ({ ...result, structuredContent: rangeText ?? toReadOutput(result.content) }));
 		},
 		...readRenderers,
 	};

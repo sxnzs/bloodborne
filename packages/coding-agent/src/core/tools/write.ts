@@ -2,6 +2,7 @@ import { mkdir as fsMkdir, writeFile as fsWriteFile } from "fs/promises";
 import { dirname } from "path";
 import { type Static, Type } from "typebox";
 import { isBloodborne } from "../../config.ts";
+import { planBloodWrite } from "../blood-native.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { withFileMutationQueue } from "./file-mutation-queue.ts";
@@ -33,8 +34,7 @@ export interface WriteOperations {
 }
 
 const defaultWriteOperations: WriteOperations = {
-	writeFile: (path, content) =>
-		isBloodborne() ? writeFileAtomic(path, content) : fsWriteFile(path, content, "utf-8"),
+	writeFile: (path, content) => fsWriteFile(path, content, "utf-8"),
 	mkdir: (dir) => fsMkdir(dir, { recursive: true }).then(() => {}),
 };
 
@@ -76,12 +76,14 @@ export function createWriteToolDefinition(
 				};
 
 				throwIfAborted();
+				const localBlood = ops === defaultWriteOperations && isBloodborne();
+				const stage = localBlood ? planBloodWrite(content) : undefined;
 				// Create parent directories if needed.
 				await ops.mkdir(dir);
 				throwIfAborted();
 
-				// Write the file contents.
-				await ops.writeFile(absolutePath, content);
+				if (localBlood) await writeFileAtomic(absolutePath, content, signal, { stage });
+				else await ops.writeFile(absolutePath, content);
 				throwIfAborted();
 
 				return {

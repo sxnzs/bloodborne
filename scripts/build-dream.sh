@@ -7,7 +7,7 @@ compiler="${DREAM_BLOODC:-$root/compiler/target/release/bloodc}"
 }
 out="$root/.artifacts/dream"
 mkdir -p "$out"
-for program in lower schedule splice; do
+for program in lower schedule splice bread bwrite; do
 	"$compiler" build "$root/packages/agent/blood/$program.blood" -o "$out/$program"
 done
 node "$root/scripts/build-turn-table.mjs" >&2

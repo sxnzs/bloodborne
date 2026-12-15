@@ -46,6 +46,28 @@ BLOODBORNE_COMPACT=1 ./bloodborne --tools read,edit,blood,blood_scout,bgrep,bfd
 
 The explicit tool list also leaves out Pi's `grep`, `find`, `ls` and shell. The model sees four declarations. Include `bdu,bjq,bawk` in the list if you need their helpers. This preset is not for the Bash-backed checkout wrappers, which need `bash` active.
 
+## Native text reads
+
+The launcher uses the trusted `bread` program for line selection in nonempty regular UTF-8 files up to 50 KiB. The tool is still named `read`: the host checks access, opens the file and passes a bounded snapshot over stdin, never a filename. Large files and files reporting zero size keep Pi's streaming reader. Images, custom read operations and invalid UTF-8 keep their existing handling.
+
+With `./bloodborne --tools +blood`, use `allow: ["read"]` and pass a 1-based offset and line count as decimal strings:
+
+```blood
+fn main() needs { Tools, Output } {
+    println(line_count(read_lines("bloodborne", "1", "2")))
+}
+```
+
+This prints `2`. The built-in reader keeps continuation hints in the transcript, not in the requested text. The VM rejects truncated reads instead of processing incomplete input. Use `read_file(path)` for small complete files.
+
+## Native edits and writes
+
+The launcher keeps the `edit` and `write` tool names and permission hooks. For local files, the trusted `splice` program assembles up to 32 disjoint edits when the original and final files each fit 64 KiB, including the BOM. The trusted `bwrite` program checks a length-prefixed UTF-8 frame and writes up to 64 KiB. Larger operations keep the host's atomic writer. Custom filesystem adapters and stock Pi do not need either executable.
+
+The host opens a temporary file beside the target. Blood gets the input on stdin and the temporary file on stdout, not the destination path. The host checks the staged bytes against the requested content or edit preview, rechecks the source for edits, then renames the file. A native failure or mismatch stops the operation without retrying through another writer. Hunt Mode keeps its separate single-file edit checks. Model-written VM programs cannot invoke `edit` or `write`.
+
+After building, run `node scripts/verify-bwrite.mjs` and `node scripts/verify-splice.mjs` to exercise these paths in temporary directories.
+
 ## Run a Blood program
 
 Ask the agent: “Use blood to count TODO lines in src, and return only the count.” The direct tool accepts:

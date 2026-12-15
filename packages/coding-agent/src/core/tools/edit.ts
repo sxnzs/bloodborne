@@ -3,7 +3,7 @@ import { access as fsAccess, readFile as fsReadFile, writeFile as fsWriteFile } 
 import { type Static, Type } from "typebox";
 import { isBloodborne } from "../../config.ts";
 import { splitBom } from "../../utils/text.ts";
-import { spliceBlood } from "../blood-native.ts";
+import { planBloodEdit, spliceBlood } from "../blood-native.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
 import {
@@ -89,8 +89,7 @@ export interface EditOperations {
 
 const defaultEditOperations: EditOperations = {
 	readFile: (path) => fsReadFile(path),
-	writeFile: (path, content) =>
-		isBloodborne() ? writeFileAtomic(path, content) : fsWriteFile(path, content, "utf-8"),
+	writeFile: (path, content) => fsWriteFile(path, content, "utf-8"),
 	access: (path) => fsAccess(path, constants.R_OK | constants.W_OK),
 };
 
@@ -213,11 +212,17 @@ export function createEditToolDefinition(
 						content === normalizedContent ? newContent : applyReplacementsToOriginal(content, replacements);
 				}
 				const finalContent = bom + assembled;
-				const current = await ops.readFile(absolutePath);
-				throwIfAborted();
-				if (!current.equals(buffer))
-					throw new Error(`${path} changed during editing. Read it again before retrying.`);
-				await ops.writeFile(absolutePath, finalContent);
+				if (ops === defaultEditOperations && isBloodborne()) {
+					// Hunt has already assembled its scoped edit. Never run the native producer twice.
+					const stage = directory ? undefined : planBloodEdit(rawContent, bom, replacements, finalContent);
+					await writeFileAtomic(absolutePath, finalContent, signal, { stage, original: buffer });
+				} else {
+					const current = await ops.readFile(absolutePath);
+					throwIfAborted();
+					if (!current.equals(buffer))
+						throw new Error(`${path} changed during editing. Read it again before retrying.`);
+					await ops.writeFile(absolutePath, finalContent);
+				}
 				throwIfAborted();
 
 				return {

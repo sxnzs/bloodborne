@@ -6,10 +6,13 @@ if command -v rustup >/dev/null; then
 	export PATH="${rustc%/*}:$PATH"
 fi
 export BLOODBORNE_BLOODC="$PWD/compiler/target/release/bloodc"
+export BLOODBORNE_BREAD="$PWD/.artifacts/dream/bread"
+export BLOODBORNE_BWRITE="$PWD/.artifacts/dream/bwrite"
+export BLOODBORNE_SPLICE="$PWD/.artifacts/dream/splice"
 compiler/scripts/verify
 npm run check
 node --test scripts/agent-metrics.test.mjs
-node node_modules/vitest/dist/cli.js --run --root packages/coding-agent test/suite/blood-cli.test.ts test/suite/precision-edit.test.ts
+BLOODBORNE=1 node node_modules/vitest/dist/cli.js --run --root packages/coding-agent test/suite/blood-cli.test.ts test/suite/precision-edit.test.ts
 node --import ./scripts/bloodborne-loop.mjs scripts/verify-blood.mjs
 node --import ./scripts/bloodborne-loop.mjs scripts/verify-scout.mjs
 node --permission --disallow-code-generation-from-strings \
@@ -19,6 +22,8 @@ node --permission --disallow-code-generation-from-strings \
 node scripts/verify-dream-graph.mjs
 python3 scripts/verify-native-dream.py
 node scripts/verify-splice.mjs
+node scripts/verify-bread.mjs
+node scripts/verify-bwrite.mjs
 node --permission --disallow-code-generation-from-strings \
 	--allow-fs-read=./scripts --allow-fs-read=./packages --allow-fs-read=./node_modules \
 	--allow-fs-read=./package.json --allow-fs-read=./.artifacts/dream/turn.table scripts/verify-turn-table.mjs
