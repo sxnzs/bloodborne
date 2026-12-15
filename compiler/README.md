@@ -1,8 +1,12 @@
 # bloodc
 
-An independent compiler for the part of [Blood](https://blood-lang.org/) visible in public examples. This is not Anomaly's compiler. The five released applications are compiled programs, not a compiler distribution. No official compiler, standard library source, or conformance suite was available for comparison.
+`bloodc` is an independent experimental compiler for the subset of [Blood](https://blood-lang.org/) visible in public examples. [Bloodborne](../BLOOD.md) uses it to run programs in a bounded VM and build trusted native tools.
+
+This is not Anomaly's compiler. The five released applications are compiled binaries, not a compiler distribution. No official compiler, standard library source, or conformance suite was available for comparison.
 
 ## Try it
+
+Run these commands from the `compiler/` directory:
 
 ```sh
 cargo build --release --offline
@@ -38,7 +42,9 @@ This returns `{ outputs: ["0", "2", "3"] }`. Both tools use `bloodc batch -` wit
 
 ## Pi Code Mode
 
-After `/reload`, start a **Code Mode script** with `// blood` on its own line, after any `// @options:` line. Pi compiles it with `bloodc emit-pi -` and runs the generated JavaScript in its existing QuickJS sandbox. Unmarked JavaScript scripts are unchanged. This is a local language extension, not an upstream Pi or Blood feature.
+This section describes an earlier local bridge for Pi Code Mode. It is separate from Bloodborne's native `blood` tool and Hunt Mode. Neither upstream Pi nor Blood provides this bridge.
+
+With the bridge installed, run `/reload`, then put `// blood` on its own line at the start of a **Code Mode script**, after any `// @options:` line. The bridge calls `bloodc emit-pi -` and runs the generated JavaScript in Pi's QuickJS sandbox. Unmarked JavaScript runs as usual.
 
 ```rust
 // blood
@@ -64,8 +70,6 @@ return result.output
 
 For a reusable function, `bloodc emit-js pi/examples/count.blood` compiles to a JavaScript expression that takes a string and returns the program's printed text. The target uses UTF-8 byte indexing, BigInt arithmetic, a million instruction steps and up to 64 call frames. It removes index checks on straight-line paths guarded by `i < data.len()` or `i + 32 <= data.len()`, invalidating the proof on reassignment or a control flow join. Pi keeps its QuickJS sandbox and tool permissions.
 
-Run `python3 pi/probe.py` on the Apple silicon Mac to compare the five installed releases. The probe reads their Mach-O sections without running the binaries. Local macOS builds emit the observed sorted, NUL-terminated `__TEXT,__blood_blame` record format. The `local.` prefix and 48-bit FNV-derived IR fingerprints are specific to this compiler, not recovered upstream IDs.
-
 ## Evidence and limits
 
 | Evidence | Implemented interpretation |
@@ -75,7 +79,9 @@ Run `python3 pi/probe.py` on the Apple silicon Mac to compare the five installed
 | [bjq planner](https://blood-lang.org/bjq), [bfd traversal](https://blood-lang.org/bfd) | Dotted names, `loop`, `break` and semicolon conventions. Not their structs, generics, moves, patterns, closures or concurrency. |
 | [Local binary observations](artifacts/verify/macho-evidence.json) | The five macOS executables contain 5,864 `__TEXT,__blood_blame` records in total. Each table is sorted by a 12-digit hexadecimal suffix. 204 identical `std.` records occur in all five. This does not establish the upstream hash algorithm, calling convention, exact trap semantics or source grammar. |
 
-`python3 pi/probe.py` reproduces the binary survey from `~/.local/bin`. Native macOS builds add a local `__blood_blame` section using independent IR fingerprints. The `local.` prefix distinguishes these from upstream records. The [prefilter example](examples/prefilter.blood) reconstructs the published candidate loop with a new scalar tail and validation function. It searches for `blood` even when several earlier candidates have matching first and last bytes.
+On an Apple silicon Mac, run `python3 pi/probe.py` to inspect the Mach-O sections of the five releases in `~/.local/bin` without executing them. Local macOS builds reproduce the observed sorted, NUL-terminated `__TEXT,__blood_blame` record format. The `local.` prefix and 48-bit FNV-derived IR fingerprints identify this compiler's records, not recovered upstream IDs.
+
+The [prefilter example](examples/prefilter.blood) reconstructs the published candidate loop with a new scalar tail and validation function. It searches for `blood` even when several earlier candidates have matching first and last bytes.
 
 `input()`, `print`, `println`, `assert`, the `Output` effect and CLI spelling are local conventions. `input()` returns immutable text supplied by the host. Output must be declared by every caller. Types include `str`, `bool`, `()`, `u8`, `u32`, `u64`, `i32`, `i64` and the vector above. Unsuffixed integers use the expected integer type when available, otherwise `u64` for positive literals and `i64` for negative literals. Use explicit suffixes for mixed expressions. Indexing returns a byte. Locals are immutable unless declared `let mut`.
 

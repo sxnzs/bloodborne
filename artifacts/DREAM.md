@@ -1,12 +1,14 @@
 # Bloodborne: where we left off | 2026-12-13
 
-**Bloodborne** is our coding agent, built in the existing Pi fork. **Hunt Mode** is Pi-style scripting for multi-step work, not a separate agent or a mode users need to switch into. **Dream** is the runtime behind it. **Blood** is the language we want the model to write.
+This log covers offline runtime design, verification, and local timings through 2026-12-13. For complete tasks with a live model, see the [paired CLI pilot](verify/agent-baseline/README.md).
+
+**Bloodborne** is our fork of Pi. **Hunt Mode** lets the agent script multi-step work in **Blood**. **Dream** is the runtime behind it.
 
 ## What we decided
 
-Keep Pi's simple interface. The model should have one scripting tool, `hunt`, alongside direct tools for simple actions. Dream should run the program, enforce limits and resume interrupted work without asking the model to reconstruct it. The host checks permissions on every dispatch and records what actually happened. Trusted tools can run natively. Never run model-generated native binaries directly.
+**Goal:** Give the model one scripting tool, `hunt`, alongside direct tools for simple actions. Dream should enforce limits and resume interrupted work without asking the model to reconstruct state. The host checks permissions on every dispatch and records what happened. Trusted tools can run natively. Never run model-generated native binaries directly.
 
-The [opt-in launcher](../BLOOD.md#hunt-mode) now registers just `hunt` for scripting. Without `--hunt-file`, `codemode` still runs JavaScript and `blood` is separate. The installed Pi is unchanged. The bootstrap is our experimental `bloodc`, not the upstream compiler.
+**What the launcher supports:** With [`--hunt-file`](../BLOOD.md#hunt-mode), `hunt` is the only scripting tool for that session. Without it, `blood` runs VM programs and `codemode`, when enabled, runs JavaScript. The launcher leaves stock Pi unchanged. The bootstrap compiler is our experimental `bloodc`, not Anomaly's compiler.
 
 ## Where to resume
 
@@ -69,7 +71,7 @@ PATH="$(dirname "$(rustup which rustc)"):$PATH" python3 scripts/verify-native-dr
 
 The experimental `bloodc emit-plan` accepts one `main` with immutable bindings, literal single-file `search`, piped `matches`, `fields` limited to `END {print NR}`, and one final `print` or `println` per path. An optional final `if hits.len() == 0` selects two output branches. The compiler checks Blood types and effects and caps the whole graph at 32 calls. It emits data, never a native binary for the supplied program. The host checks file names against a grant set. Real filesystem confinement, including symlinks, remains the responsibility of the dispatch host. Only synthetic workspaces were tested.
 
-From the Bloodborne checkout with the sibling experimental compiler built in release mode, run:
+Build the compiler in `compiler/` in release mode, then run these commands from the Bloodborne checkout root:
 
 ```sh
 compiler/target/release/bloodc emit-plan packages/agent/blood/count-exports.blood

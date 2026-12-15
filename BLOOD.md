@@ -4,7 +4,11 @@
   <img alt="Bloodborne Lantern Hunter mascot" src="artifacts/mascot/lantern-hunter.png" width="200">
 </p>
 
-Run `bloodborne` from your project. The launcher enables the native Blood tool in this local fork of Pi v1.9.1. It shares your Pi profile, sessions, skills, theme settings and extensions. Use `/blood-status` to inspect the runtime. Use `pi` for the managed installation.
+After [setup](#build-and-verify-without-a-pi-profile), run `./bloodborne` from the checkout or `bloodborne` from your project if the launcher is on your `PATH`. The launcher enables the native `blood` tool in this fork of Pi v1.9.1.
+
+Bloodborne shares your Pi profile, sessions, skills, theme settings, and extensions. Run `/blood-status` inside a session to inspect the runtime. Use `pi` to start the managed upstream installation.
+
+## Run a Blood program
 
 Ask the agent: “Use blood to count TODO lines in src, and return only the count.” The direct tool accepts:
 
@@ -15,21 +19,28 @@ Ask the agent: “Use blood to count TODO lines in src, and return only the coun
 }
 ```
 
-The local compiler checks effects and the VM checks the allowlist across reachable functions before execution. The VM passes requests back to Pi. Pi independently checks each tool name and runs the registered extension through its normal nested permission hooks. The allowlist restricts tool names, not filesystem paths or what a command can do. Use the existing guard. Do not pass secrets into pipelines: input may appear in command history.
+**`allow` restricts tool names, not file paths, arguments, or what a command can do.** Keep your permission guard in place. Do not pass secrets into pipelines: input may appear in command history.
 
-The VM allows 32 tool calls, 64 call frames, one million instructions and 64 KiB of output. Pi sets a 60 second deadline. The agent loop, provider adapters and terminal UI remain TypeScript.
+- **Before execution**, the compiler checks effects and the VM checks `allow` across all reachable functions.
+- **At dispatch**, the VM sends each request back to Pi. Pi independently checks the tool name and runs the registered extension through its normal nested permission hooks.
+- **Per program**, the VM allows 32 tool calls, 64 call frames, one million instructions, and 64 KiB of output. Pi sets a 60-second deadline. These limits do not cap the number of tools an assistant turn can request.
+
+The agent loop, provider adapters and terminal UI remain TypeScript.
 
 ## Hunt Mode
 
-The default session has `codemode` (JavaScript) and `blood` (VM). The combined build below also compiles the trusted Hunt programs. Only build from a trusted checkout.
+Use Hunt Mode for read-only scripting on one public file. Outside Hunt Mode, `blood` runs VM programs and `codemode` runs JavaScript when enabled (for example, with `--tools +codemode`). The combined build below compiles the native Hunt programs. Only build from a trusted checkout.
 
 ```sh
 ./bloodborne --hunt-file README.md --tools hunt
 ```
 
-`--hunt-file` must come first. Supply one public UTF-8 filename in the current directory, not a path. This replaces the two scripting tools with `hunt` for that session. Other tools retain their own permissions. `--tools hunt` requests only Hunt. The grant permits the full file to appear in the answer. Do not point it at private material. The tool runs search, filters, line counts and a final empty-result branch. It does not execute model code as a native binary or fall back to JavaScript.
+**The full file may appear in the answer.** Do not point `--hunt-file` at private material. Use a trusted workspace and binary directory.
 
-Pi checks `dream_bgrep` and `dream_bawk` as nested calls. They run trusted binaries directly, so rules specific to `bash` or `read` do not cover them. File data travels over stdin, not through shell arguments. Configure policy for the nested names before broader use. Hunt rejects links, non-text input, files and outputs over 64 KiB, and plans over 32 calls. Use a trusted workspace and binary directory.
+- **Scope:** `--hunt-file` must come first. Supply one UTF-8 filename in the current directory, not a path. It replaces `codemode` and `blood` with `hunt` for that session. Other tools retain their own permissions. `--tools hunt` requests only Hunt.
+- **Execution:** Hunt supports search, filters, line counts, and a final branch on an empty result. It never executes model code as a native binary or falls back to JavaScript.
+- **Limits:** Hunt rejects links, non-text input, files and outputs over 64 KiB, and plans over 32 calls.
+- **Permissions:** Pi checks `dream_bgrep` and `dream_bawk` as nested calls. They run trusted binaries directly and pass file data over stdin, not through shell arguments. Rules specific to `bash` or `read` do not cover them. Configure policy for the nested names before broader use.
 
 If `edit` is enabled separately, its existing host checks still control writes. For the selected file, trusted Blood assembles up to 32 replacements and the host checks the result against the normalized preview before rereading the file. Hunt cannot call `edit`. See the [runtime notes](artifacts/DREAM.md) for limitations.
 
@@ -131,4 +142,4 @@ This run checks the frozen conversation digest before measuring. It compares Pi 
 
 After the build, run `node scripts/benchmark-blood.mjs` from the checkout. It uses the local profile and an in-memory session without contacting a model. Each task gets one warmup per variant and 12 timed runs in rotating order. The script checks the answers and nested calls, and requires identical shell commands for Blood and Code Mode. The separate **JS inline** rows let Code Mode skip a subprocess by doing the final operation in JavaScript.
 
-The [local results](artifacts/verify/blood-benchmark.log) measure tool execution, not a full agent turn. Token counts use Pi's estimate of the tool call and visible result, including the Code Mode header. They exclude the system prompt, tool definitions and model reasoning. Passing checks show that the supplied programs work, not how often a model writes the right program.
+For complete tasks with a live model, see the [paired CLI pilot](artifacts/verify/agent-baseline/README.md). The [local results](artifacts/verify/blood-benchmark.log) measure offline tool execution, not a full agent turn. Token counts use Pi's estimate of the tool call and visible result, including the Code Mode header. They exclude the system prompt, tool definitions and model reasoning. Passing checks show that the supplied programs work, not how often a model writes the right program.

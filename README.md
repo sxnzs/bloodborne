@@ -4,9 +4,11 @@
   <img alt="Bloodborne" src="artifacts/mascot/bloodborne-banner.png" width="100%">
 </p>
 
-Bloodborne is a coding agent based on [Pi](https://pi.dev) v1.9.1. This repository includes the [experimental Blood compiler](compiler/README.md), the [Blood programs](packages/agent/blood) and the agent that hosts them.
+Bloodborne is a fork of [Pi](https://pi.dev) v1.9.1. It lets the agent combine several tool calls in one [Blood program](packages/agent/blood) and return just the result. For example, the agent can search a directory and count matching lines without sending every match back to the model. The [experimental compiler](compiler/README.md) and the agent that runs these programs live in this repository.
 
-After [setup](BLOOD.md#build-and-verify-without-a-pi-profile), run `npm run build:bloodborne` and `npm run verify:bloodborne`. Start with `./bloodborne` or try `./bloodborne --hunt-file README.md --tools hunt` for read-only scripting on one public file. See the [measurements and limitations](artifacts/DREAM.md).
+**Start Bloodborne.** Follow the [setup instructions](BLOOD.md#build-and-verify-without-a-pi-profile), then run `npm run build:bloodborne` and `npm run verify:bloodborne`. Launch with `./bloodborne`, or try `./bloodborne --hunt-file README.md --tools hunt` for read-only scripting on one public file.
+
+**Compare with Pi.** The [paired CLI pilot](artifacts/verify/agent-baseline/README.md) measures complete tasks with a live model. The [offline benchmarks](artifacts/DREAM.md) measure the scheduler, VM, and Hunt Mode without model latency.
 
 ## Upstream Pi
 

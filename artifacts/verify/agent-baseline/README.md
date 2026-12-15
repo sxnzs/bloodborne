@@ -1,6 +1,6 @@
 # Paired CLI baseline
 
-No clear overall winner in this small pilot. Both solved all six attempts. Bloodborne saved three model turns but added **713 first-request tokens in every pair**. Test a smaller tool declaration set next, before tuning the scheduler: the CLI runs spent 67.53 of 71.23 seconds in reported assistant durations, versus 184 ms of summed top-level tool durations. These durations are not an exclusive wall-time breakdown.
+This two-round pilot found **no clear overall winner**. Both CLIs solved all six attempts with nearly identical median times. Bloodborne used three fewer model turns overall, but its first request carried **713 extra tokens in every pair**.
 
 | [Measured runs](results.json) | Upstream Pi | Bloodborne |
 | --- | ---: | ---: |
@@ -11,13 +11,23 @@ No clear overall winner in this small pilot. Both solved all six attempts. Blood
 | Total tokens per solve, including cache hits | 8,194 | 8,496 |
 | Estimated USD per solve | 0.000601 | 0.000611 |
 
-Counting was faster in both Bloodborne trials; editing was slower in both. The trace task split: the one Scout call returned 891 bytes and finished in two turns; the other Bloodborne trace used grep, find and read and took three. Two repeats cannot establish a general speedup, cost advantage or quality difference. Provider latency, sampling and cache state were uncontrolled. USD uses Pi's usage estimates, not subscription charges.
+## What changed by task
+
+- **Count:** Bloodborne was faster in both trials.
+- **Trace:** Each CLI won once. In Bloodborne's faster trial, one Scout call returned 891 bytes and the model finished in two turns. The other trial used `grep`, `find`, and `read` and took three turns.
+- **Fix:** Bloodborne was slower in both trials. Both CLIs took four turns each time.
+
+**Next measurement:** Test a smaller set of tool declarations before tuning the scheduler. Across 71.23 seconds of CLI wall time, reported assistant durations totaled 67.53 seconds and top-level tool durations totaled 184 ms. These durations can overlap.
+
+Two repeats cannot establish a general speedup, cost advantage, or quality difference. We did not control provider latency, sampling, or cache state. USD figures are Pi's usage estimates, not subscription charges.
 
 ## What was measured
 
-Linux ARM64, Node 22.24.0, OpenCode Go `deepseek-v4.1-flash`, low thinking. The upstream CLI was built from Pi 1.9.1 (`85d8aa110`), not the installed 1.10.0. The fork was a **working build** based on `0eb0954be` with local Scout, compiler and agent-loop changes. Those changes and the external argv-only wrappers are not shipped in this benchmark commit. The wrapper digest is in the JSON. Do not attribute these results to a clean checkout of `0eb0954be`.
-
-Both CLIs got read, grep, find, ls and edit, without discovered extensions, skills, project instructions or MCP. Bloodborne also got blood, blood_scout, bgrep and bfd. This compares configured tool sets, not defaults or the scheduler in isolation. Trials ran serially in fresh processes on the same regenerated synthetic fixture, reversing order on round two. Setup probes are excluded. Wall time includes startup through process exit, not fixture setup or grading. Only final message events count toward usage. A failed answer consumes tokens; an incomplete stream invalidates the batch.
+- **Host and model:** Linux ARM64, Node 22.24.0, OpenCode Go `deepseek-v4.1-flash` with low thinking.
+- **Builds:** Upstream Pi 1.9.1 (`85d8aa110`), not the installed 1.10.0, versus a Bloodborne working build based on `0eb0954be`. The benchmark commit excludes the local Scout, compiler, and agent-loop changes and external argv-only wrappers used in the pilot. The wrapper digest is in [results.json](results.json). A clean checkout of `0eb0954be` is not the measured build.
+- **Tools:** Both CLIs received `read`, `grep`, `find`, `ls`, and `edit`. Bloodborne also received `blood`, `blood_scout`, `bgrep`, and `bfd`. We disabled extension discovery, skills, project instructions, and MCP. This compares configured tool sets, not defaults or the scheduler in isolation.
+- **Timing:** Trials ran one at a time in fresh processes on the same regenerated synthetic fixture. We reversed the order in round two. Wall time spans startup through process exit, excluding setup probes, fixture preparation, and grading.
+- **Usage:** Only final message events count. A failed answer consumes tokens; an incomplete stream invalidates the batch.
 
 Count and trace require exact answers and unchanged files. Fix requires the exact one-operator patch, not a claim of success. No generated code is executed by the grader. The temporary directory is **not a security sandbox**; run only with trusted extensions in a disposable environment.
 

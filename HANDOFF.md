@@ -1,6 +1,12 @@
 # Bloodborne
 
-Fork of Pi v1.9.1 on `blood`. The agent and experimental compiler now build together. See [BLOOD.md](BLOOD.md) for setup and [Dream](artifacts/DREAM.md) for the latest measurements.
+Bloodborne is a fork of Pi v1.9.1 on `blood`. The agent and experimental compiler build together. See [BLOOD.md](BLOOD.md) for setup and [Dream](artifacts/DREAM.md) for offline runtime measurements.
+
+## Paired CLI pilot
+
+The [live comparison](artifacts/verify/agent-baseline/README.md) found no clear winner. Pi and Bloodborne each solved all six attempts, with median times of 5.549 s and 5.604 s respectively. The Bloodborne build included local Scout, compiler, and agent-loop changes. Two runs per task are too few to establish a general speed or cost difference.
+
+**Next:** Test a smaller set of tool declarations before tuning the scheduler. Bloodborne used three fewer model turns overall (17 vs 20), but its first request carried 713 extra tokens in every pair.
 
 ## Turn comparison, 2026-12-13
 
