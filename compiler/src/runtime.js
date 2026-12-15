@@ -22,7 +22,12 @@
   }
   function bytes(s) {
     if (typeof s !== "string" || s.length > 1048576) trap("host_memory_limit");
-    const encoded = encodeURIComponent(s);
+    let encoded;
+    try {
+      encoded = encodeURIComponent(s);
+    } catch {
+      trap("utf8_boundary");
+    }
     const buf = new Uint8Array(encoded.length);
     let n = 0;
     for (let i = 0; i < encoded.length; ++i) {

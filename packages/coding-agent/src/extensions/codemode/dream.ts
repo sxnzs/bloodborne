@@ -60,7 +60,11 @@ export function registerDream(pi: ExtensionAPI, directory: string, file: string)
 				const search = op.startsWith("S");
 				const input = search ? await snapshot(path, signal) : request.input;
 				const args =
-					tool === "bawk" ? ["END {print NR}"] : search ? ["-n", "--", op.slice(1)] : ["--", op.slice(1)];
+					tool === "bawk"
+						? ["-safe", "END {print NR}"]
+						: search
+							? ["--no-config", "-n", "--", op.slice(1)]
+							: ["--no-config", "--", op.slice(1)];
 				if (
 					!search &&
 					args.reduce((size, arg) => size + Buffer.byteLength(arg), Buffer.byteLength(input)) > limit

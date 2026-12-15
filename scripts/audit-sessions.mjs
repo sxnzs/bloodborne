@@ -14,8 +14,11 @@ const repeatedReads = { calls: 0, bytes: 0 };
 const overhead = { entries: 0, tokens: 0 };
 let userMessages = 0;
 for (const path of paths) {
-	const [header, ...entries] = readFileSync(path, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
-	assert(header.type === "session" && header.version === 3 && !header.parentSession, "Expected non-fork Pi v3 sessions");
+	const [header, ...entries] = readFileSync(path, "utf8")
+		.split("\n")
+		.filter((line) => line.trim())
+		.map((line) => JSON.parse(line));
+	assert(header?.type === "session" && header.version === 3 && !header.parentSession, "Expected non-fork Pi v3 sessions");
 	assert(!ids.has(header.id), "Duplicate session");
 	ids.add(header.id);
 	const seen = new Set();

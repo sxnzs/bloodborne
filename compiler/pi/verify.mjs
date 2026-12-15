@@ -14,7 +14,11 @@ await assert.rejects(bounded("bgrep", [], false), /host_step_limit/);
 assert.equal(invoked, 32);
 const limited = createHost({ bjq: async () => ({ truncated: true }) }, String, fail);
 await assert.rejects(limited("bjq", [], false), /truncated_tool_output/);
-console.log("PASS call limit and truncated output");
+const bgrepError = createHost({
+  bgrep: async () => ({ output: "permission denied", exit_code: 1 }),
+}, String, fail);
+await assert.rejects(bgrepError("bgrep", [], false), /tool_failed/);
+console.log("PASS call limit, truncated output, and bgrep exit-1 errors");
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const sdk = process.argv[2];

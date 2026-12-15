@@ -118,6 +118,8 @@ function applyReplacements(content: string, replacements: TextReplacement[]): st
 	return result;
 }
 
+const graphemeSegmenter = new Intl.Segmenter();
+
 /** Map a fuzzy UTF-16 boundary back to the LF source without rewriting its surrounding line. */
 function originalBoundary(source: string, fuzzy: string, offset: number, path: string): number {
 	const line = countLineFeeds(fuzzy, 0, offset);
@@ -129,7 +131,7 @@ function originalBoundary(source: string, fuzzy: string, offset: number, path: s
 	const text = source.slice(start, end === -1 ? source.length : end);
 	// Only NFKC changes widths. Stop before stripped whitespace unless the match crosses the newline.
 	let width = 0;
-	for (const { index, segment } of new Intl.Segmenter().segment(text)) {
+	for (const { index, segment } of graphemeSegmenter.segment(text)) {
 		width += segment.normalize("NFKC").length;
 		if (width === column) return start + index + segment.length;
 		if (width > column) break;

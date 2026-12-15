@@ -20,6 +20,11 @@ test("failed attempts count towards cost, reasoning is already in output", () =>
 	assert.equal(summary.tokensPerSolve, 40);
 	assert.equal(summary.estimatedUsdPerSolve, 0.5);
 	assert.equal(summarize([failed]).tokensPerSolve, null);
+	assert.equal(summarize([]).median_wallMs, null);
+	const aborted = metrics();
+	record(aborted, { role: "assistant", stopReason: "aborted" });
+	assert.equal(aborted.errors, 1);
+	assert.equal(aborted.firstPrompt, null);
 });
 
 test("audit includes compaction and nested usage, counts UTF-8 repeats and omits text", (t) => {

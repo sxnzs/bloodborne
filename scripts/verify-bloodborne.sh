@@ -8,6 +8,8 @@ fi
 export BLOODBORNE_BLOODC="$PWD/compiler/target/release/bloodc"
 compiler/scripts/verify
 npm run check
+node --test scripts/agent-metrics.test.mjs
+node node_modules/vitest/dist/cli.js --run --root packages/coding-agent test/suite/blood-cli.test.ts test/suite/precision-edit.test.ts
 node --import ./scripts/bloodborne-loop.mjs scripts/verify-blood.mjs
 node --import ./scripts/bloodborne-loop.mjs scripts/verify-scout.mjs
 node --permission --disallow-code-generation-from-strings \

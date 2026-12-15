@@ -128,3 +128,27 @@ fn fallthrough_bounds_are_local_to_the_guard() {
         assert!(run(&source, "a").unwrap_err().contains("bounds_check"));
     }
 }
+
+#[test]
+fn lone_surrogate_input_traps_instead_of_throwing_uri_error() {
+    let js =
+        quickjs::javascript(&compile("fn main() needs { Output } { print(input()) }").unwrap())
+            .unwrap();
+    let mut child = Command::new("node")
+        .args(["--input-type=commonjs", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Node is required to test JavaScript output");
+    writeln!(
+        child.stdin.take().unwrap(),
+        "const main = {js}; main('\\ud800');"
+    )
+    .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("blood trap: utf8_boundary"), "{stderr}");
+    assert!(!stderr.contains("URIError"), "{stderr}");
+}

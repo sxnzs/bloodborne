@@ -18,8 +18,10 @@ export function record(stats, message) {
 		if (message.stopReason === "error" || message.stopReason === "aborted") stats.errors++;
 		if (message.durationMs === undefined) stats.untimedTurns++;
 		else stats.modelMs += message.durationMs;
-		const { input, cacheRead, cacheWrite } = message.usage;
-		stats.firstPrompt ??= input + cacheRead + cacheWrite;
+		if (message.usage) {
+			const { input, cacheRead, cacheWrite } = message.usage;
+			stats.firstPrompt ??= input + cacheRead + cacheWrite;
+		}
 	} else if (message.role === "toolResult") {
 		const tool = stats.tools[message.toolName] ??= { calls: 0, errors: 0, ms: 0, untimed: 0, bytes: 0 };
 		tool.calls++;
@@ -32,6 +34,7 @@ export function record(stats, message) {
 }
 
 function median(values) {
+	if (!values.length) return null;
 	values.sort((a, b) => a - b);
 	const mid = Math.floor(values.length / 2);
 	return (values[mid] + values[values.length - 1 - mid]) / 2;
