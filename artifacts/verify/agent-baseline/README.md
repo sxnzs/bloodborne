@@ -11,6 +11,21 @@ This two-round pilot found **no clear overall winner**. Both CLIs solved all six
 | Total tokens per solve, including cache hits | 8,194 | 8,496 |
 | Estimated USD per solve | 0.000601 | 0.000611 |
 
+## Compact follow-up
+
+**Keep compact mode opt-in.** With a runnable count example, the first prompt was 207 tokens smaller than upstream in each pair. Bloodborne solved count and fix but missed the exact trace answer. This is not a quality or speed win.
+
+| One round per variant | Solved (Pi / fork) | Median first prompt (Pi / fork) | Tokens per solve (Pi / fork) |
+| --- | --- | --- | --- |
+| [Compact, syntax hint](compact.json) | 3 / 3 | 1,881 / 1,650 | 9,812 / 10,103 |
+| [Compact, runnable example](compact-example.json) | 3 / 2 | 1,880 / 1,673 | 7,477 / 6,547 |
+
+Each row has its own fresh upstream control. The first compact count took eight Blood calls with seven errors. After replacing the placeholder with a complete program, the next count took one call with no error. The reports omit call arguments and answer text, so they cannot establish why those calls failed or whether trace failed on content or formatting. Failed attempts count toward tokens per solve.
+
+Both comparisons used the pilot's upstream version, model, wrapper digest, tasks and grading. The fork was a working build based on `25f5d692f` with local policy tables, compiler, Scout and compact changes. To repeat the final configuration, use the live command below with `--compact --rounds 1` instead of `--rounds 2`. The fork requests read, edit, Blood and Scout, leaving bgrep and bfd available for nested calls. The control is unchanged. This tests the combined tool selection and declaration changes, not either in isolation.
+
+An earlier two-round compact batch was invalidated by the 60-second timeout on Pi's second count. Its seven completed sessions are excluded, not zero-cost. The two complete batches each ran only one round, without reversing order on the same task. Don't pool the variants or extrapolate from these three tasks.
+
 ## What changed by task
 
 - **Count:** Bloodborne was faster in both trials.

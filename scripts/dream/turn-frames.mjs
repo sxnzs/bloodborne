@@ -21,6 +21,22 @@ export function* fixedFrames() {
 	}
 }
 
+// Independent admission rules for the agent's additional scheduling decisions.
+export function* agentFrames() {
+	for (const a of [0, 1]) {
+		yield [`A1P${a}`, a ? "keep" : "steering"];
+		for (const pending of ["a", "c", "d"]) {
+			yield [`A1D${pending}${a}`, !a && pending !== "d" ? "keep" : pending === "a" ? "insert" : "replace"];
+		}
+		for (const b of [0, 1]) {
+			yield [`A1X${a}${b}`, a || b ? "sequential" : "parallel"];
+			for (const c of [0, 1]) {
+				yield [`A1R${a}${b}${c}`, !a ? "context" : b ? "steering" : c ? "followup" : "reject"];
+			}
+		}
+	}
+}
+
 // A 64-entry budget fits all 32 fixed observations plus all 30 groups of one to four flags.
 export function* boundedFrames() {
 	yield* fixedFrames();

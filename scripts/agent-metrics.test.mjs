@@ -43,17 +43,20 @@ test("audit includes compaction and nested usage, counts UTF-8 repeats and omits
 	assert.deepEqual(audit.repeatedReads, { calls: 1, bytes: 9 });
 });
 
-test("archived summaries reproduce from complete, order-balanced pairs", () => {
-	const { rows, config, summary } = JSON.parse(readFileSync("artifacts/verify/agent-baseline/results.json", "utf8"));
-	for (const arm of ["pi", "bloodborne"]) {
-		assert.deepEqual(summarize(rows.filter((r) => r.arm === arm)), summary[arm]);
-	}
-	for (const task of ["count", "trace", "fix"]) {
-		const runs = rows.filter((r) => r.task === task);
-		assert.equal(runs.length, config.rounds * 2);
-		assert.deepEqual(runs.map((r) => r.round), [0, 0, 1, 1]);
-		assert.notEqual(runs[0].arm, runs[1].arm);
-		assert.equal(runs[1].arm, runs[2].arm);
-		assert.equal(runs[0].arm, runs[3].arm);
-	}
-});
+for (const file of ["results.json", "compact.json", "compact-example.json"]) {
+	test(`${file}: summaries reproduce from complete pairs in alternating order`, () => {
+		const { rows, config, summary } = JSON.parse(readFileSync(`artifacts/verify/agent-baseline/${file}`, "utf8"));
+		const arms = ["pi", "bloodborne"];
+		for (const arm of arms) {
+			assert.deepEqual(summarize(rows.filter((r) => r.arm === arm)), summary[arm]);
+		}
+		assert.equal(config.rounds, file === "results.json" ? 2 : 1);
+		assert.equal(rows.length, config.rounds * 6);
+		for (let round = 0; round < config.rounds; round++) {
+			for (const [index, task] of ["count", "trace", "fix"].entries()) {
+				const pair = rows.filter((r) => r.round === round && r.task === task);
+				assert.deepEqual(pair.map((r) => r.arm), (round + index) % 2 ? [...arms].reverse() : arms);
+			}
+		}
+	});
+}

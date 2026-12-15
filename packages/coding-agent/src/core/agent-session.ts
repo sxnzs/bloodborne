@@ -57,6 +57,8 @@ import {
 	resetApiProviders,
 	streamSimple,
 } from "@earendil-works/pi-ai/compat";
+import { isBloodborne } from "../config.ts";
+import { createBloodCliToolDefinitions } from "../extensions/codemode/blood-cli.ts";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { processImage } from "../utils/image-process.ts";
@@ -135,7 +137,7 @@ import {
 import {
 	applyToolModifiers,
 	type CacheWarmingMode,
-	DEFAULT_TOOL_NAMES,
+	getDefaultToolNames,
 	type SettingsManager,
 } from "./settings-manager.ts";
 import type { SlashCommandInfo } from "./slash-commands.ts";
@@ -3860,9 +3862,18 @@ export class AgentSession {
 					bash: { commandPrefix: shellCommandPrefix, shellPath },
 				});
 
+		const replaceWithBloodCli = !this._baseToolsOverride && isBloodborne() && !process.env.BLOODBORNE_DREAM_FILE;
 		this._baseToolDefinitions = new Map(
-			Object.entries(baseToolDefinitions).map(([name, tool]) => [name, tool as ToolDefinition]),
+			Object.entries(baseToolDefinitions)
+				// Bloodborne replaces stock grep/find/ls with the native Blood CLI tools.
+				.filter(([name]) => !replaceWithBloodCli || (name !== "grep" && name !== "find" && name !== "ls"))
+				.map(([name, tool]) => [name, tool as ToolDefinition]),
 		);
+		if (replaceWithBloodCli) {
+			for (const [name, tool] of Object.entries(createBloodCliToolDefinitions())) {
+				this._baseToolDefinitions.set(name, tool);
+			}
+		}
 
 		const extensionsResult = this._resourceLoader.getExtensions();
 		if (options.flagValues) {
@@ -3886,7 +3897,7 @@ export class AgentSession {
 
 		const defaultActiveToolNames = this._baseToolsOverride
 			? Object.keys(this._baseToolsOverride)
-			: ["read", "bash", "edit", "write"];
+			: [...getDefaultToolNames()];
 		const baseActiveToolNames = options.activeToolNames ?? defaultActiveToolNames;
 		this._refreshToolRegistry({
 			activeToolNames: baseActiveToolNames,
@@ -3909,7 +3920,7 @@ export class AgentSession {
 		const getDefaultTools = () =>
 			this._usesDefaultTools
 				? applyToolModifiers(
-						this.settingsManager.getDefaultTools() ?? DEFAULT_TOOL_NAMES,
+						this.settingsManager.getDefaultTools() ?? getDefaultToolNames(),
 						this._defaultToolModifiers,
 					)
 				: [];

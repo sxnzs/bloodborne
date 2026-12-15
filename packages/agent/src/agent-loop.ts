@@ -19,11 +19,13 @@ import {
 	validateToolArguments,
 } from "@earendil-works/pi-ai";
 import { getDefaultStreamFn } from "./stream-fn.ts";
+import { turnPolicy } from "./turn-policy.ts";
 import type {
 	AgentContext,
 	AgentEvent,
 	AgentLoopConfig,
 	AgentMessage,
+	AgentRequestUpdate,
 	AgentTool,
 	AgentToolCall,
 	AgentToolCallOutcome,
@@ -166,6 +168,15 @@ function createAgentStream(): EventStream<AgentEvent, AgentMessage[]> {
 	);
 }
 
+function updateConfig(config: AgentLoopConfig, update: AgentRequestUpdate): AgentLoopConfig {
+	const level = update.thinkingLevel;
+	return {
+		...config,
+		model: update.model ?? config.model,
+		reasoning: level === undefined ? config.reasoning : level === "off" ? undefined : level,
+	};
+}
+
 /**
  * Main loop logic shared by agentLoop and agentLoopContinue.
  */
@@ -180,150 +191,92 @@ async function runLoop(
 	let currentContext = initialContext;
 	let config = initialConfig;
 	let lastCompletedTurn: PrepareNextTurnContext | undefined;
-	let explicitContinuation = false;
-	// Check for steering messages at start (user may have typed while waiting)
-	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
+	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) ?? [];
 
-	// Outer loop: continues when queued follow-up messages arrive after agent would stop
 	while (true) {
-		let hasMoreToolCalls = true;
-
-		// Inner loop: process tool calls and steering messages
-		while (hasMoreToolCalls || pendingMessages.length > 0) {
-			let preparedMessages: AgentMessage[] = [];
-			if (lastCompletedTurn) {
-				const nextTurnSnapshot = await config.prepareNextTurn?.(lastCompletedTurn);
-				if (nextTurnSnapshot) {
-					currentContext = nextTurnSnapshot.context ?? currentContext;
-					preparedMessages = nextTurnSnapshot.messages ?? [];
-					config = {
-						...config,
-						model: nextTurnSnapshot.model ?? config.model,
-						reasoning:
-							nextTurnSnapshot.thinkingLevel === undefined
-								? config.reasoning
-								: nextTurnSnapshot.thinkingLevel === "off"
-									? undefined
-									: nextTurnSnapshot.thinkingLevel,
-					};
-				}
-				// Preparation can be long-running (for example, compaction). Pick up steering
-				// queued while it ran. Only poll again if the earlier poll returned nothing;
-				// otherwise one-at-a-time mode would deliver two messages in this turn.
-				if (pendingMessages.length === 0) {
-					pendingMessages = (await config.getSteeringMessages?.()) || [];
-				}
-				await emit({ type: "turn_start" });
+		let preparedMessages: AgentMessage[] = [];
+		if (lastCompletedTurn) {
+			const nextTurnSnapshot = await config.prepareNextTurn?.(lastCompletedTurn);
+			if (nextTurnSnapshot) {
+				currentContext = nextTurnSnapshot.context ?? currentContext;
+				preparedMessages = nextTurnSnapshot.messages ?? [];
+				config = updateConfig(config, nextTurnSnapshot);
 			}
-
-			// Process prepared and queued messages before the next assistant response.
-			for (const message of declareToolChanges(currentContext, [...preparedMessages, ...pendingMessages])) {
-				await emit({ type: "message_start", message });
-				await emit({ type: "message_end", message });
-				currentContext.messages.push(message);
-				newMessages.push(message);
+			// Preparation can be long-running (for example, compaction). Pick up steering
+			// queued while it ran. Only poll again if the earlier poll returned nothing;
+			// otherwise one-at-a-time mode would deliver two messages in this turn.
+			if (turnPolicy.repoll(pendingMessages.length > 0)) {
+				pendingMessages = (await config.getSteeringMessages?.()) ?? [];
 			}
-			pendingMessages = [];
+			await emit({ type: "turn_start" });
+		}
 
-			const requestUpdate = await config.prepareRequest?.(
-				{
-					context: currentContext,
-					model: config.model,
-					thinkingLevel: config.reasoning ?? "off",
-				},
-				signal,
-			);
-			if (requestUpdate) {
-				currentContext = requestUpdate.context ?? currentContext;
-				config = {
-					...config,
-					model: requestUpdate.model ?? config.model,
-					reasoning:
-						requestUpdate.thinkingLevel === undefined
-							? config.reasoning
-							: requestUpdate.thinkingLevel === "off"
-								? undefined
-								: requestUpdate.thinkingLevel,
-				};
-			}
-
-			// Stream assistant response
-			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
+		// Process prepared and queued messages before the next assistant response.
+		for (const message of declareToolChanges(currentContext, [...preparedMessages, ...pendingMessages])) {
+			await emit({ type: "message_start", message });
+			await emit({ type: "message_end", message });
+			currentContext.messages.push(message);
 			newMessages.push(message);
+		}
 
-			if (message.stopReason === "error" || message.stopReason === "aborted") {
-				lastCompletedTurn = {
-					message,
-					toolResults: [],
-					context: currentContext,
-					newMessages,
-				};
-				await config.finishTurn?.(lastCompletedTurn, signal);
-				await emit({ type: "turn_end", message, toolResults: [] });
-				await emit({ type: "agent_end", messages: newMessages });
-				return;
-			}
-
-			// Check for tool calls
-			const toolCalls = message.content.filter((c) => c.type === "toolCall");
-
-			const toolResults: ToolResultMessage[] = [];
-			hasMoreToolCalls = false;
-			if (toolCalls.length > 0) {
-				// A "length" stop means the output was cut off by the token limit, so
-				// every tool call in the message may carry truncated arguments. Fail
-				// them all instead of executing potentially borked calls.
-				const executedToolBatch =
-					message.stopReason === "length"
-						? await failToolCallsFromTruncatedMessage(toolCalls, emit)
-						: await executeToolCalls(currentContext, message, config, signal, emit);
-				toolResults.push(...executedToolBatch.messages);
-				hasMoreToolCalls = !shouldTerminateToolBatch(executedToolBatch.finalizedCalls);
-
-				for (const result of toolResults) {
-					currentContext.messages.push(result);
-					newMessages.push(result);
-				}
-			}
-
-			lastCompletedTurn = {
-				message,
-				toolResults,
+		const requestUpdate = await config.prepareRequest?.(
+			{
 				context: currentContext,
-				newMessages,
-			};
-			const decision = await config.finishTurn?.(lastCompletedTurn, signal);
-			await emit({ type: "turn_end", message, toolResults });
+				model: config.model,
+				thinkingLevel: config.reasoning ?? "off",
+			},
+			signal,
+		);
+		if (requestUpdate) {
+			currentContext = requestUpdate.context ?? currentContext;
+			config = updateConfig(config, requestUpdate);
+		}
 
-			if (decision?.action === "end") {
-				await emit({ type: "agent_end", messages: newMessages });
-				return;
+		// Stream assistant response
+		const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
+		newMessages.push(message);
+
+		const toolCalls = message.content.filter((c) => c.type === "toolCall");
+		const action = turnPolicy.response(message.stopReason, toolCalls.length > 0);
+		let toolResults: ToolResultMessage[] = [];
+		let more = false;
+		if (action === "dispatch" || action === "truncate") {
+			const batch =
+				action === "truncate"
+					? await failToolCallsFromTruncatedMessage(toolCalls, emit)
+					: await executeToolCalls(currentContext, message, config, signal, emit, toolCalls);
+			toolResults = batch.messages;
+			more = turnPolicy.more(batch.finalizedCalls, toolCalls.length);
+
+			for (const result of toolResults) {
+				currentContext.messages.push(result);
+				newMessages.push(result);
 			}
-
-			explicitContinuation = decision?.action === "continue";
-			pendingMessages = (await config.getSteeringMessages?.()) || [];
-			if (hasMoreToolCalls || pendingMessages.length > 0) {
-				explicitContinuation = false;
-			}
 		}
 
-		// Agent would stop here. Check for follow-up messages.
-		const followUpMessages = (await config.getFollowUpMessages?.()) || [];
-		if (followUpMessages.length > 0) {
-			// Set as pending so inner loop processes them
-			explicitContinuation = false;
-			pendingMessages = followUpMessages;
-			continue;
-		}
+		lastCompletedTurn = {
+			message,
+			toolResults,
+			context: currentContext,
+			newMessages,
+		};
+		const decision = await config.finishTurn?.(lastCompletedTurn, signal);
+		await emit({ type: "turn_end", message, toolResults });
 
-		// No natural request was selected, so fulfill the continuation decision with one context-only turn.
-		if (explicitContinuation) {
-			explicitContinuation = false;
-			continue;
-		}
+		if (action === "halt") break;
 
-		// No more messages, exit
-		break;
+		// Queue reads consume input. An unobserved queue is distinct from an empty one.
+		const hook = decision?.action;
+		let next = turnPolicy.schedule(hook, more);
+		if (next === "steering") {
+			pendingMessages = (await config.getSteeringMessages?.()) ?? [];
+			next = turnPolicy.schedule(hook, more, pendingMessages.length > 0);
+		}
+		if (next === "followup") {
+			pendingMessages = (await config.getFollowUpMessages?.()) ?? [];
+			next = turnPolicy.schedule(hook, more, false, pendingMessages.length > 0);
+		}
+		if (next === "end") break;
 	}
 
 	await emit({ type: "agent_end", messages: newMessages });
@@ -357,14 +310,12 @@ export function declareToolChanges(context: AgentContext, pendingMessages: Agent
 		getCurrentTools([...context.messages, ...baseline]),
 		(context.tools ?? []).map(toToolDeclaration),
 	);
-	const unchanged = changes.toolsAdded.length === 0 && changes.toolsRemoved.length === 0;
-
-	if (pending) {
-		// Keep the caller's message object when it already declares no tool changes.
-		if (unchanged && !pending.toolsAdded?.length && !pending.toolsRemoved?.length) return pendingMessages;
+	const state = !pending ? "absent" : pending.toolsAdded?.length || pending.toolsRemoved?.length ? "dirty" : "clean";
+	const action = turnPolicy.declaration(state, changes.toolsAdded.length > 0 || changes.toolsRemoved.length > 0);
+	if (action === "keep") return pendingMessages;
+	if (action === "replace" && pending) {
 		return baseline.map((message, index) => (index === systemIndex ? withToolChanges(pending, changes) : message));
 	}
-	if (unchanged) return pendingMessages;
 	const update = withToolChanges({ role: "system", content: "", timestamp: Date.now() }, changes);
 	const insertIndex = pendingMessages.findIndex((message) => message.role !== "system");
 	const index = insertIndex === -1 ? pendingMessages.length : insertIndex;
@@ -521,12 +472,12 @@ export async function executeToolCalls(
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
+	toolCalls = assistantMessage.content.filter((c) => c.type === "toolCall"),
 ): Promise<ExecutedToolCallBatch> {
-	const toolCalls = assistantMessage.content.filter((c) => c.type === "toolCall");
 	const hasSequentialToolCall = toolCalls.some(
 		(tc) => currentContext.tools?.find((t) => t.name === tc.name)?.executionMode === "sequential",
 	);
-	if (config.toolExecution === "sequential" || hasSequentialToolCall) {
+	if (turnPolicy.execution(config.toolExecution === "sequential", hasSequentialToolCall) === "sequential") {
 		return executeToolCallsSequential(currentContext, assistantMessage, toolCalls, config, signal, emit);
 	}
 	return executeToolCallsParallel(currentContext, assistantMessage, toolCalls, config, signal, emit);
@@ -680,10 +631,6 @@ export type ToolCallHooks = Pick<AgentLoopConfig, "beforeToolCall" | "afterToolC
 type ToolUpdateSink = (partialResult: AgentToolResult<any>) => Promise<void> | void;
 
 type FinalizedToolCallEntry = FinalizedToolCallOutcome | (() => Promise<FinalizedToolCallOutcome>);
-
-function shouldTerminateToolBatch(finalizedCalls: FinalizedToolCallOutcome[]): boolean {
-	return finalizedCalls.length > 0 && finalizedCalls.every((finalized) => finalized.result.terminate === true);
-}
 
 function prepareToolCallArguments(tool: AgentTool<any>, toolCall: AgentToolCall): AgentToolCall {
 	if (!tool.prepareArguments) {

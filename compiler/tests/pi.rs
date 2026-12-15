@@ -1,4 +1,38 @@
 use bloodc::{compile, quickjs::pi_script};
+use serde_json::json;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+#[test]
+fn line_count_matches_records_within_the_vm_budget() {
+    let program = r#"fn main() needs { Tools, Output } { println(line_count(search("x", "."))) }"#;
+    for input in [
+        String::new(),
+        "a\nb".to_string(),
+        "λ\n".repeat(11),
+        "\n".repeat(31),
+        "\n".repeat(32),
+        "\n".repeat(65_536),
+        "x".repeat(65_536),
+        "a\nb\n\nc\n".repeat(8192),
+    ] {
+        let mut vm = Command::new(env!("CARGO_BIN_EXE_bloodc"))
+            .args(["pi-vm", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = vm.stdin.take().unwrap();
+        writeln!(stdin, "{}", json!([program, ["bgrep"]])).unwrap();
+        writeln!(stdin, "{}", json!(input)).unwrap();
+        drop(stdin);
+        let output = vm.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let expected = json!({"output":format!("{}\n", input.lines().count())});
+        assert_eq!(text.lines().nth(1).unwrap(), expected.to_string());
+    }
+}
 
 #[test]
 fn tool_effects_are_transitive_and_isolated_to_pi() {

@@ -14,6 +14,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { runAgentLoop, runAgentLoopContinue } from "./agent-loop.ts";
 import { getDefaultStreamFn } from "./stream-fn.ts";
+import { turnPolicy } from "./turn-policy.ts";
 import type {
 	AfterToolCallContext,
 	AfterToolCallResult,
@@ -400,23 +401,21 @@ export class Agent {
 			throw new Error("No messages to continue from");
 		}
 
-		if (lastMessage.role === "assistant") {
-			const queuedSteering = this.steeringQueue.drain();
-			if (queuedSteering.length > 0) {
-				await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });
-				return;
-			}
-
-			const queuedFollowUps = this.followUpQueue.drain();
-			if (queuedFollowUps.length > 0) {
-				await this.runPromptMessages(queuedFollowUps);
-				return;
-			}
-
-			throw new Error("Cannot continue from message role: assistant");
+		const source = turnPolicy.resume(
+			lastMessage.role === "assistant",
+			this.steeringQueue.hasItems(),
+			this.followUpQueue.hasItems(),
+		);
+		switch (source) {
+			case "steering":
+				return this.runPromptMessages(this.steeringQueue.drain(), { skipInitialSteeringPoll: true });
+			case "followup":
+				return this.runPromptMessages(this.followUpQueue.drain());
+			case "context":
+				return this.runContinuation();
+			case "reject":
+				throw new Error("Cannot continue from message role: assistant");
 		}
-
-		await this.runContinuation();
 	}
 
 	private normalizePromptInput(

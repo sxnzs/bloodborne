@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { parseArgs } from "node:util";
 import { runToolCall } from "@earendil-works/pi-agent-core";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { createFauxCore, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import {
 	createAgentSession,
 	createBashToolDefinition,
@@ -48,13 +48,17 @@ async function verify() {
 		noThemes: !profile,
 		noPromptTemplates: !profile,
 		noContextFiles: !profile,
-		additionalExtensionPaths: profile ? [] : [join(cwd, "packages/coding-agent/examples/extensions/blood-tools.ts")],
+		additionalExtensionPaths: [],
 		extensionFactories: [
 			createCodemodeExtension(),
 			(pi) => {
 				pi.on("tool_call", (event) => {
 					calls.push(event.toolName);
-					if (event.toolName === "bash" && event.input.command.includes("BLOOD_GUARD_TEST")) {
+					if (
+						event.toolName === "bgrep" &&
+						((typeof event.input.stdin === "string" && event.input.stdin.includes("BLOOD_GUARD_TEST")) ||
+							(Array.isArray(event.input.args) && event.input.args.some((arg) => String(arg).includes("BLOOD_GUARD_TEST"))))
+					) {
 						return { block: true, reason: "test block" };
 					}
 				});
@@ -64,7 +68,7 @@ async function verify() {
 	await resourceLoader.reload();
 	assert.deepEqual(resourceLoader.getExtensions().errors, []);
 	if (profile) await checkProfile(resourceLoader, settingsManager);
-	else console.log("Isolated Pi profile, checkout CLI wrappers");
+	else console.log("Isolated Pi profile, built-in native Blood CLI tools");
 
 	const sessionManager = SessionManager.inMemory(cwd);
 	sessionManager.appendMessage(fauxAssistantMessage([], { stopReason: "toolUse" }));
@@ -74,6 +78,7 @@ async function verify() {
 		settingsManager,
 		resourceLoader,
 		sessionManager,
+		tools: ["+blood"],
 		customTools: profile ? [] : [createBashToolDefinition(cwd, {
 			spawnHook(context) {
 				spawns++;
@@ -98,8 +103,8 @@ async function verify() {
 		const text = result.content.map((block) => block.text).join("");
 		assert.equal(isError, error, `${label}: ${text}`);
 		assert.match(text, expected, `${label}: ${text}`);
-		assert.deepEqual(calls, ["blood", ...sequence.flatMap((name) => [name, "bash"])], label);
-		if (!profile) assert.equal(spawns, error ? 0 : sequence.length, `${label}: unexpected Bash execution`);
+		assert.deepEqual(calls, ["blood", ...sequence], label);
+		if (!profile) assert.equal(spawns, 0, `${label}: unexpected Bash execution`);
 		console.log(`PASS ${label}: ${calls.join(" > ")}${profile ? "" : ` (${spawns} Bash starts)`}`);
 	}
 
@@ -110,7 +115,7 @@ async function verify() {
 		await run("five CLI tools", `fn main() needs { Tools, Output } {
 			let dir = "packages/coding-agent/src/extensions/codemode"
 			print(fields(files("[.]ts$",dir),"END { print NR }"))
-			print(matches(search("registerBlood",dir),"function registerBlood"))
+			print(matches(search("registerBlood[(]",dir),"function registerBlood[(]"))
 			print(json(disk(dir),".total_bytes"))
 		}`, tools, /^[1-9]\d*\n.*function registerBlood.*\n[1-9]/, ["bfd", "bawk", "bgrep", "bgrep", "bdu", "bjq"]);
 		const pipeline = 'fn main() needs { Tools, Output } { print(fields(matches("abc","a"),"{print $1}")) }';
@@ -124,6 +129,23 @@ async function verify() {
 			["bgrep"], /^it's \$\(printf x\)\n$/, ["bgrep"]);
 		await run("step budget", "fn main() { loop {} }", [], /step_budget_exceeded/, [], true);
 		await run("division by zero", "fn main() needs { Output } { println(1/0) }", [], /division_by_zero/, [], true);
+		if (!profile) {
+			// Real agent dispatch, VM, nested wrappers, and second request. No provider or profile.
+			const faux = createFauxCore({ api: "faux", models: [{ id: "local" }] });
+			const call = fauxToolCall("blood", { source: pipeline, allow: ["bgrep", "bawk"] });
+			faux.setResponses([fauxAssistantMessage(call, { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
+			const { agent } = session;
+			agent.state.model = faux.getModel();
+			agent.streamFunction = faux.streamSimple.bind(faux);
+			calls.length = 0;
+			await agent.prompt("Run the fixture");
+			assert.equal(faux.state.callCount, 2);
+			const result = agent.state.messages.findLast((message) => message.role === "toolResult");
+			assert.equal(result?.isError, false);
+			assert.equal(result.content[0].text, "abc\n");
+			assert.deepEqual(calls, ["blood", "bgrep", "bawk"]);
+			console.log("PASS agent prompt > Blood VM > bgrep > bawk > second request");
+		}
 	} finally {
 		session.dispose();
 	}

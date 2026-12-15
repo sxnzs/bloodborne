@@ -13,6 +13,7 @@ import type { ExtensionAPI, ExtensionFactory } from "../../core/extensions/types
 import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
 import type { CodemodeMode } from "../../core/settings-manager.ts";
 import { registerBlood } from "./blood.ts";
+import { registerBloodScout } from "./blood-cli.ts";
 import { registerDream } from "./dream.ts";
 import { CODEMODE_TOOL_NAME, createCodemodeSection, createCodemodeToolDefinition } from "./tool.ts";
 
@@ -38,7 +39,8 @@ function readInlineBudget(pi: ExtensionAPI): number {
 
 export function createCodemodeExtension(options: CodemodeExtensionOptions = {}): ExtensionFactory {
 	return (pi) => {
-		if (isBloodborne()) {
+		const bloodborne = isBloodborne();
+		if (bloodborne) {
 			const directory = process.env.BLOODBORNE_DREAM_DIR;
 			const file = process.env.BLOODBORNE_DREAM_FILE;
 			if (directory !== undefined || file !== undefined) {
@@ -46,7 +48,8 @@ export function createCodemodeExtension(options: CodemodeExtensionOptions = {}):
 				registerDream(pi, directory, file);
 				return;
 			}
-			registerBlood(pi);
+			registerBloodScout(pi, { exposure: "model-only" });
+			registerBlood(pi, { defaultActive: false });
 		}
 		const getMode = () => options.mode ?? readMode(pi);
 		// The direct tools active when the last `codemode` section was written; undefined before the first.
@@ -61,7 +64,7 @@ export function createCodemodeExtension(options: CodemodeExtensionOptions = {}):
 				getMode,
 				getListedTools: () => listed,
 			}),
-			defaultActive: false,
+			defaultActive: bloodborne,
 		});
 		pi.on("before_agent_start", (event) => {
 			const { sections } = event.systemPromptOptions;

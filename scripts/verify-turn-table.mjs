@@ -1,9 +1,11 @@
 // Exercise the actual checkout entry point with child processes and code generation disabled.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mock } from "node:test";
 import { decideTurn, runTableLoop } from "./dream/turn-built.mjs";
 import { conversations, converse, runTypeScript } from "./dream/turn-fixtures.mjs";
+import { runBloodLoop } from "./dream/turn-loop.mjs";
 import { checkedTable, turnSource, turnTable } from "./dream/turn-table.mjs";
 
 const text = readFileSync(turnTable, "utf8");
@@ -70,6 +72,9 @@ for (let width = 1; width <= 32; width++) {
 }
 console.log(`PASS ${queues} of 4096 queue combinations admitted, ${batches} batches, 528 invalid flag positions rejected`);
 
+// Identical events alone cannot detect a swapped frame when both keys return the same verdict.
+// Replay with promise replies as well, so this check needs no native worker.
+const traces = {};
 let records = 0;
 try {
 	mock.method(Date, "now", () => 1000);
@@ -77,16 +82,28 @@ try {
 	for (const scenario of conversations) {
 		const expected = [];
 		await converse(scenario, runTypeScript, (event) => expected.push(structuredClone(event)));
-		let i = 0;
-		await converse(scenario, runTableLoop, (event) => {
-			assert.deepEqual(structuredClone(event), expected[i], `${scenario.name}: event ${i}`);
-			i++;
+		const decisions = [];
+		const deferred = runBloodLoop.bind(null, async (frame) => {
+			const answer = decideTurn(frame);
+			decisions.push({ frame, answer });
+			return answer;
 		});
-		assert.equal(i, expected.length);
-		records += i;
+		for (const run of [runTableLoop, deferred]) {
+			let i = 0;
+			await converse(scenario, run, (event) => {
+				assert.deepEqual(structuredClone(event), expected[i], `${scenario.name}: event ${i}`);
+				i++;
+			});
+			assert.equal(i, expected.length);
+		}
+		traces[scenario.name] = { decisions, trace: expected };
+		records += expected.length;
 	}
 } finally {
 	mock.restoreAll();
 }
 assert.deepEqual([conversations.length, records], [31, 3392]);
-console.log(`PASS built loop vs Pi: ${conversations.length} conversations, ${records} observations`);
+console.log(`PASS built loop vs Pi with sync and async verdicts: ${conversations.length} conversations, ${records} observations each`);
+const digest = createHash("sha256").update(JSON.stringify(traces)).digest("hex");
+assert.equal(digest, "334362be79477c5bbf726e1edccfcceba57561567cf94157aa7e42cb623d8970", "Frozen conversation corpus changed");
+console.log(`PASS frozen conversation and decision export: ${digest}`);

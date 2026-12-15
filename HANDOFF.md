@@ -6,7 +6,13 @@ Bloodborne is a fork of Pi v1.9.1 on `blood`. The agent and experimental compile
 
 The [live comparison](artifacts/verify/agent-baseline/README.md) found no clear winner. Pi and Bloodborne each solved all six attempts, with median times of 5.549 s and 5.604 s respectively. The Bloodborne build included local Scout, compiler, and agent-loop changes. Two runs per task are too few to establish a general speed or cost difference.
 
-**Next:** Test a smaller set of tool declarations before tuning the scheduler. Bloodborne used three fewer model turns overall (17 vs 20), but its first request carried 713 extra tokens in every pair.
+The [compact follow-up](artifacts/verify/agent-baseline/README.md#compact-follow-up) reversed the 713-token initial overhead: with the runnable example, Bloodborne sent 207 fewer tokens than Pi in all three pairs. Keep it opt-in: the fork missed the exact trace answer (2/3 against 3/3). Next: distinguish trace formatting from wrong paths or values in the grader and test more tasks before changing defaults.
+
+## Text-only profile, Linux ARM64
+
+The [restricted replay](BLOOD.md#build-and-replay-the-turn-table) matched all 3,392 observations with synchronous and asynchronous replies on Linux ARM64 (Apple M5, Node 22.24.0). The 244 decisions and Pi trace reproduced the frozen digest using the archived table. Substituting the pending key for stop in a disposable copy preserved events but failed the digest check. No compiler or worker ran.
+
+The offline controller now reuses response and queue keys, avoids collecting tool calls except on truncation and polls queues without an extra promise. Against `58b9ecb3a`, warm text p95 from first text to return fell from 1.54 to 1.42 µs. Whole-turn p95 was 7.25 µs before, 7.14 µs after and 7.08 µs for Pi. These are medians of five per-run p95s using the `text` fixture, 2,400 warmups and 12,000 measured conversations per engine per run, cycling through all six engine orders on CPU 9. This is a local diagnostic, not a full benchmark. Next: repeat the paired latency and memory comparison on the updated controller. Keep Pi as the default.
 
 ## Turn comparison, 2026-12-13
 

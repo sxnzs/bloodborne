@@ -4,9 +4,47 @@
   <img alt="Bloodborne Lantern Hunter mascot" src="artifacts/mascot/lantern-hunter.png" width="200">
 </p>
 
-After [setup](#build-and-verify-without-a-pi-profile), run `./bloodborne` from the checkout or `bloodborne` from your project if the launcher is on your `PATH`. The launcher enables the native `blood` tool in this fork of Pi v1.9.1.
+After [setup](#build-and-verify-without-a-pi-profile), run `./bloodborne` from the checkout or `bloodborne` from your project if the launcher is on your `PATH`. The launcher loads checked tables for turn scheduling and enables the native `blood` tool in this fork of Pi v1.9.1.
 
 Bloodborne shares your Pi profile, sessions, skills, theme settings, and extensions. Run `/blood-status` inside a session to inspect the runtime. Use `pi` to start the managed upstream installation.
+
+## Install the Code Mode plugin in upstream Pi
+
+Use `pi-blood` to get `blood`, `blood_scout`, `/blood-status` and the five [Blood commands](https://blood-lang.org/) without switching to the fork's agent loop. The plugin uses Pi's built-in Code Mode. It does not install a second JavaScript runtime, change Pi's scheduler or enable Hunt Mode.
+
+After the [full build](#build-and-verify-without-a-pi-profile), choose a **new** directory for the local package. The builder copies the host-specific VM and Scout program there. The five CLI binaries stay in `~/.local/bin` or `BLOODBORNE_BIN_DIR`.
+
+```sh
+plugin="$HOME/.local/share/pi-blood"
+node scripts/build-pi-blood.mjs "$plugin"
+node scripts/verify-pi-blood.mjs "$plugin"
+pi install "$plugin"
+pi --tools +codemode
+```
+
+To enable Code Mode persistently, add `"defaultTools": ["+codemode"]` to `~/.pi/agent/settings.json` and run `/reload`. Do not load two sets of wrappers: if you have `~/.pi/agent/extensions/blood.ts`, add `"-extensions/blood.ts"` to the `extensions` list to exclude it. With the shared profile, `bloodborne` keeps its own VM and model-only Scout; the plugin supplies only the five commands there. To roll back, run `pi remove "$plugin"`, remove the exclusion if added, and reload.
+
+In upstream Pi, all seven tools work directly or inside Code Mode. `await api("blood_cli")` lists the commands. They return `{ output, exit_code, truncated }` rather than the legacy wrapper's text. `blood` and `blood_scout` return text. Example Code Mode script:
+
+```js
+const hits = await tools.bgrep({ args: ["-n", "TODO", "src"] });
+if (hits.truncated || hits.exit_code > 1) throw Error("Incomplete search");
+return hits.exit_code === 1 ? [] : hits.output.trimEnd().split("\n").slice(0, 5);
+```
+
+Commands accept literal `args`, optional `stdin` (1 MiB) and `timeout` (1–60 seconds). Results are capped at 2,000 lines or 50 KiB; process buffer overflow is an error. The plugin uses `execFile` with an empty environment, not Bash. Apply permission rules to the five tool names, not just `bash` or `read`. The plugin forces `bawk -safe` and blocks self-update, `bfd` execution and `bdu` export flags. It is not a filesystem sandbox.
+
+## Compact tool declarations
+
+With `blood` active, `BLOODBORNE_COMPACT=1` omits the five native command schemas, snippets and guidelines from model requests. Blood still lists helpers for callable tools. Scout and Blood can still call the wrappers through the same permission checks. This saves prompt space, not permissions. Leave it unset to advertise direct CLI calls.
+
+For a small search-and-edit session with direct wrappers such as `pi-blood` installed:
+
+```sh
+BLOODBORNE_COMPACT=1 ./bloodborne --tools read,edit,blood,blood_scout,bgrep,bfd
+```
+
+The explicit tool list also leaves out Pi's `grep`, `find`, `ls` and shell. The model sees four declarations. Include `bdu,bjq,bawk` in the list if you need their helpers. This preset is not for the Bash-backed checkout wrappers, which need `bash` active.
 
 ## Run a Blood program
 
@@ -14,8 +52,8 @@ Ask the agent: “Use blood to count TODO lines in src, and return only the coun
 
 ```json
 {
-  "source": "fn main() needs { Tools, Output } { print(fields(search(\"TODO\", \"src\"), \"END {print NR}\")) }",
-  "allow": ["bgrep", "bawk"]
+  "source": "fn main() needs { Tools, Output } { println(count_literal(\"TODO\", \"src\")) }",
+  "allow": ["bgrep"]
 }
 ```
 
@@ -25,7 +63,51 @@ Ask the agent: “Use blood to count TODO lines in src, and return only the coun
 - **At dispatch**, the VM sends each request back to Pi. Pi independently checks the tool name and runs the registered extension through its normal nested permission hooks.
 - **Per program**, the VM allows 32 tool calls, 64 call frames, one million instructions, and 64 KiB of output. Pi sets a 60-second deadline. These limits do not cap the number of tools an assistant turn can request.
 
-The agent loop, provider adapters and terminal UI remain TypeScript.
+`count_literal(text, path)` counts matching lines, not occurrences. For `TODO TODO` it returns one. It asks `bgrep` for one count per matching file, so large matches don't fill the VM's 64 KiB reply budget. The counts themselves still have to fit the wrapper and VM limits. Use `search(regex, path)` when you need the matching lines and `line_count(text)` to count records already in the VM, including an unterminated final line. Neither count needs `bawk` or stdin.
+
+Blood accepts both the checkout wrappers' structured results and the local argv-only wrappers' text results. Only wrappers with an explicit stdin parameter support `matches`, `fields` or `json`. Unsupported pipes fail before dispatch to that wrapper.
+
+## Summarize a package in one call
+
+Ask the agent to run this with `allow: ["bjq", "bfd", "bgrep", "bawk", "bdu"]`. It works with either wrapper setup, without piping file contents through the VM.
+
+```blood
+fn main() needs { Tools, Output } {
+    let dir = "packages/agent/src"
+    print(json_file("packages/agent/package.json", ".name"))
+    println(line_count(files("[.]ts$", dir)))
+    println(count_literal("runAgentLoop", dir))
+    print(fields_file("packages/agent/src/agent.ts", "END { print NR }"))
+    print(disk_summary(dir))
+}
+```
+
+This returns the package name, TypeScript file count, matching line count, record count for `agent.ts`, and disk totals. `json_file` and `fields_file` filter at the file using `bjq -r` and `bawk -safe`, so only their output needs to fit the tool limits. `files` still returns a list to the VM; narrow the directory for large trees. `disk_summary` omits ranked paths; use `disk` for the full ranking output.
+
+## Scout a symbol
+
+Ask “Use `blood_scout` to trace `runAgentLoop` in `packages/agent`.” The model can request this directly, without writing code:
+
+```json
+{ "symbol": "runAgentLoop", "path": "packages/agent" }
+```
+
+The [Blood program](packages/coding-agent/blood/scout.blood) searches code and test paths separately. It includes likely non-test declarations with two lines of context after each. Test doubles stay in the test sample rather than displacing the implementation. Scout tries filenames only if neither search finds a match. The agent gets one compact result.
+
+Scout runs only when requested. Both `bgrep` and `bfd` must be callable for the model to see Scout. Pi checks permissions on each nested call.
+
+Use an ASCII identifier and a directory. This is a sample, not a language index: each search takes up to two hits per file, long lines may be omitted, and test paths and definitions are heuristics. Narrow the directory if a wrapper truncates results or a reply exceeds the VM's 64 KiB limit. Verify the actual file before editing.
+
+## Agent loop
+
+Before the CLI starts, `bloodborne` loads two checked policy tables:
+
+- [turn.blood](packages/agent/blood/turn.blood) decides whether to halt, finish, dispatch, or reject truncated calls. It also decides whether a completed batch needs another request and which queue to poll next.
+- [agent.blood](packages/agent/blood/agent.blood) selects where to resume, whether to recheck steering after preparation, how to update tool declarations, and whether to run a batch sequentially or in parallel.
+
+TypeScript still streams provider responses, maintains the transcript, validates arguments, applies permission and cancellation checks, executes tools and awaits hooks. Only flags and tags enter policy lookups. A large batch is reduced four flags at a time without splitting dispatch. The loop does not spawn a worker, compile code or call the model-written `blood` tool to schedule a turn.
+
+Start a new `bloodborne` process after rebuilding. The managed `pi` command and direct imports of `pi-agent-core` keep the TypeScript policy.
 
 ## Hunt Mode
 
@@ -69,21 +151,34 @@ npm run build:bloodborne
 npm run verify:bloodborne
 ```
 
-The verifier creates a temporary Pi profile, loads the [checkout wrappers](packages/coding-agent/examples/extensions/blood-tools.ts) and runs an in-memory session without a model request. It checks all five commands and counts Bash starts. A missing downstream capability must stop the entire pipeline before the first tool call. A blocked Bash request must start no shell and reach no later tool.
+The verifier creates a temporary Pi profile, loads the [checkout wrappers](packages/coding-agent/examples/extensions/blood-tools.ts) and runs an in-memory session without a live provider. It checks all five commands and counts Bash starts. A missing downstream capability must stop the entire pipeline before the first tool call. A blocked Bash request must start no shell and reach no later tool.
 
 To use the wrappers interactively on a fresh profile, run `./bloodborne -e ./packages/coding-agent/examples/extensions/blood-tools.ts`. Do not load them alongside another extension that already registers the same tools.
 
 ## Local profile smoke test
 
-If your profile already supplies the wrappers, run `BLOODBORNE_BLOODC="$PWD/compiler/target/release/bloodc" node scripts/verify-blood.mjs --profile` to check the local skills, themes and tool integration instead of the isolated setup.
+For argv-only tools, check Scout, in-VM counting and the five-tool package summary against your trusted extension in isolation. Substitute the path to your extension. Omit `--wrappers` to use the checkout wrappers. Add `--grep` to compare result bytes against Pi's `grep` on a 42-hit fixture (requires ripgrep). This compares a sample against all hits, not speed or completeness.
+
+```sh
+BLOODBORNE_BLOODC="$PWD/compiler/target/release/bloodc" node --import ./scripts/bloodborne-loop.mjs \
+  scripts/verify-scout.mjs --wrappers ~/.pi/agent/extensions/blood.ts
+```
+
+For the native plugin use `scripts/verify-pi-blood.mjs` above. If your profile instead supplies the Bash-backed pipeline wrappers, themes, and the `debug` and `ui-design` skills, run `BLOODBORNE_BLOODC="$PWD/compiler/target/release/bloodc" node scripts/verify-blood.mjs --profile` to check the local skills, themes and tool integration instead of the isolated setup.
 
 Run `./bloodborne --help` from the checkout. To make the command available from other directories, run `ln -s "$PWD/bloodborne" "$HOME/.local/bin/bloodborne"` once.
 
 ## Build and replay the turn table
 
-`npm run build:bloodborne` runs the [native generator](scripts/build-turn-table.mjs) before building Pi. It compiles the checked-in [turn policy](packages/agent/blood/turn.blood) once, checks 62 native answers and publishes `.artifacts/dream/turn.table` by rename. The table is data, not a program. To rebuild only the table after changing the policy, use `node scripts/build-turn-table.mjs` with the trusted compiler built and the Rust compiler directory first on `PATH`.
+`npm run build:bloodborne` runs the [native generator](scripts/build-turn-table.mjs) before building Pi. It checks 62 native answers for `turn.table` and 20 for `agent.table`, then publishes both data files in `.artifacts/dream/` by rename. To rebuild only the tables after changing either policy, use `node scripts/build-turn-table.mjs` with the trusted compiler built and the Rust compiler directory first on `PATH`.
 
-The [offline entry point](scripts/dream/turn-built.mjs) checks the policy digest and every row once at import. It exports `decideTurn(frame)` and `runTableLoop`. A missing, stale or invalid table stops startup. There is no runtime compiler, worker, retry or fallback. Pi still performs all streaming, permission checks and tool work. The default loop and installed packages do not load the table.
+The [launcher preload](scripts/bloodborne-loop.mjs) checks both policy digests and every row before installing the scheduler. A missing, stale or invalid table stops startup. To compare the live agent loop with and without the Blood policy using a faux provider, run:
+
+```sh
+node --permission --allow-fs-read=. --disallow-code-generation-from-strings scripts/verify-agent-loop.mjs
+```
+
+The separate [offline comparison controller](scripts/dream/turn-built.mjs) exports `decideTurn(frame)` and `runTableLoop` and requires only `turn.table`. The archived table below is sufficient for that comparison, not for launching `bloodborne`.
 
 For replay only, you can skip the full build, Rust and the five external tools. After installing dependencies and provider data above, build the four required workspaces and explicitly select the archived table on a fresh checkout:
 
@@ -140,6 +235,6 @@ This run checks the frozen conversation digest before measuring. It compares Pi 
 
 ## Compare Blood with Pi Code Mode
 
-After the build, run `node scripts/benchmark-blood.mjs` from the checkout. It uses the local profile and an in-memory session without contacting a model. Each task gets one warmup per variant and 12 timed runs in rotating order. The script checks the answers and nested calls, and requires identical shell commands for Blood and Code Mode. The separate **JS inline** rows let Code Mode skip a subprocess by doing the final operation in JavaScript.
+This benchmark expects the Bash-backed wrappers, not `pi-blood`. After the build, run `node scripts/benchmark-blood.mjs` from the checkout. It uses the local profile and an in-memory session without contacting a model. Each task gets one warmup per variant and 12 timed runs in rotating order. The script checks the answers and nested calls, and requires identical shell commands for Blood and Code Mode. The separate **JS inline** rows let Code Mode skip a subprocess by doing the final operation in JavaScript.
 
 For complete tasks with a live model, see the [paired CLI pilot](artifacts/verify/agent-baseline/README.md). The [local results](artifacts/verify/blood-benchmark.log) measure offline tool execution, not a full agent turn. Token counts use Pi's estimate of the tool call and visible result, including the Code Mode header. They exclude the system prompt, tool definitions and model reasoning. Passing checks show that the supplied programs work, not how often a model writes the right program.

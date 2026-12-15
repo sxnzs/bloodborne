@@ -8,7 +8,12 @@ fi
 export BLOODBORNE_BLOODC="$PWD/compiler/target/release/bloodc"
 compiler/scripts/verify
 npm run check
-node scripts/verify-blood.mjs
+node --import ./scripts/bloodborne-loop.mjs scripts/verify-blood.mjs
+node --import ./scripts/bloodborne-loop.mjs scripts/verify-scout.mjs
+node --permission --disallow-code-generation-from-strings \
+	--allow-fs-read=./scripts --allow-fs-read=./packages --allow-fs-read=./node_modules \
+	--allow-fs-read=./package.json --allow-fs-read=./.artifacts/dream/turn.table \
+	--allow-fs-read=./.artifacts/dream/agent.table scripts/verify-agent-loop.mjs
 node scripts/verify-dream-graph.mjs
 python3 scripts/verify-native-dream.py
 node scripts/verify-splice.mjs

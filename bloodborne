@@ -21,4 +21,4 @@ if [ "${1-}" = "--hunt-file" ]; then
     done
     shift 2
 fi
-exec node "$root/packages/coding-agent/dist/cli.js" "$@"
+exec node --import "$root/scripts/bloodborne-loop.mjs" "$root/packages/coding-agent/dist/cli.js" "$@"

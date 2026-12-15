@@ -9,12 +9,12 @@ import { parseArgs } from "node:util";
 import { metrics, record, summarize } from "./agent-metrics.mjs";
 
 const { values } = parseArgs({ options: {
-	live: { type: "boolean" }, vanilla: { type: "string" }, wrappers: { type: "string" },
+	live: { type: "boolean" }, compact: { type: "boolean" }, vanilla: { type: "string" }, wrappers: { type: "string" },
 	model: { type: "string" }, rounds: { type: "string", default: "2" },
 } });
 const rounds = Number(values.rounds);
 assert(values.live && values.vanilla && values.model && Number.isInteger(rounds) && rounds > 0 && rounds <= 20,
-	"Requires --live --vanilla PATH --model PROVIDER/MODEL [--wrappers PATH] [--rounds 1..20]. Uses provider quota.");
+	"Requires --live --vanilla PATH --model PROVIDER/MODEL [--wrappers PATH] [--compact] [--rounds 1..20]. Uses provider quota.");
 const wrappers = values.wrappers && resolve(values.wrappers);
 const cli = { pi: resolve(values.vanilla), bloodborne: resolve("bloodborne") };
 assert.notEqual(cli.pi, cli.bloodborne);
@@ -24,7 +24,7 @@ const versions = Object.values(cli).map((bin) => execFileSync(bin, ["--offline",
 assert.deepEqual(versions, ["1.9.1", "1.9.1"], "Use the fork's matching upstream release");
 const config = {
 	version: versions[0], node: process.version, platform: `${process.platform}/${process.arch}`,
-	model: values.model, thinking: "low", rounds,
+	model: values.model, thinking: "low", rounds, compact: values.compact ?? false,
 	wrapperSha256: wrappers ? createHash("sha256").update(readFileSync(wrappers)).digest("hex") : null,
 };
 const files = {
@@ -56,7 +56,9 @@ try {
 				}
 				const row = run(arm, task);
 				rows.push({ round, arm, task: task.name, ...row });
-				console.error(round, arm, task.name, row.passed ? "PASS" : "FAIL", row.wallMs, "ms", row.totalTokens, "tokens");
+				const toolErrors = Object.values(row.tools).reduce((sum, tool) => sum + tool.errors, 0);
+				console.error(round, arm, task.name, row.passed ? "PASS" : "FAIL", row.wallMs, "ms",
+					row.firstPrompt, "first prompt", row.totalTokens, "total tokens", row.turns, "turns", toolErrors, "tool errors");
 				rmSync(cwd, { recursive: true, force: true });
 			}
 		}
@@ -68,17 +70,23 @@ const summary = Object.fromEntries(Object.keys(cli).map((arm) => [arm, summarize
 console.log(JSON.stringify({ config, summary, rows }, null, 2));
 
 function run(arm, task) {
-	const tools = ["read", "grep", "find", "ls", "edit"];
+	const compact = arm === "bloodborne" && config.compact;
+	const tools = arm === "bloodborne"
+		? ["read", "edit", "blood_scout", "codemode", "bgrep", "bfd"]
+		: ["read", "grep", "find", "ls", "edit"];
 	const extensions = [];
-	if (arm === "bloodborne" && wrappers) {
-		tools.push("blood", "blood_scout", "bgrep", "bfd");
-		extensions.push("-e", "builtin:codemode", "-e", wrappers);
+	if (arm === "bloodborne") {
+		extensions.push("-e", "builtin:codemode");
+		if (wrappers) extensions.push("-e", wrappers);
 	}
 	const args = ["--offline", "--no-session", "--no-extensions", ...extensions, "--no-skills", "--no-context-files",
 		"--no-mcp", "--no-themes", "--no-prompt-templates", "--no-approve", "--mode", "json", "--model", config.model,
 		"--thinking", config.thinking, "--tools", tools.join(","), `Work only inside the current project. ${task.prompt}`];
 	const start = performance.now();
-	const child = spawnSync(cli[arm], args, { env, cwd, encoding: "utf8", timeout: 60000, killSignal: "SIGKILL", maxBuffer: 16 << 20 });
+	const child = spawnSync(cli[arm], args, {
+		env: compact ? { ...env, BLOODBORNE_COMPACT: "1" } : env,
+		cwd, encoding: "utf8", timeout: 60000, killSignal: "SIGKILL", maxBuffer: 16 << 20,
+	});
 	const wallMs = Math.round(performance.now() - start);
 	// An incomplete stream cannot provide trustworthy usage. Invalidate the batch instead of scoring it as cheap.
 	if (child.error) throw child.error;
@@ -98,7 +106,8 @@ function run(arm, task) {
 		}
 		record(stats, m);
 	}
-	assert.deepEqual(declared?.sort(), tools.sort(), "Unexpected tool declarations");
+	// The JSON transcript lists active tools, before request-only declaration filtering.
+	assert.deepEqual(declared?.sort(), tools.sort(), "Unexpected active tools");
 	assert(settled && last && stats.totalTokens > 0, "Incomplete session or missing provider usage");
 	const answer = last.content.filter((p) => p.type === "text").map((p) => p.text).join("").trim();
 	const entries = readdirSync(cwd, { recursive: true, withFileTypes: true }).filter((e) => !e.isDirectory());

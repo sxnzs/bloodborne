@@ -5,7 +5,7 @@ import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import lockfile from "proper-lockfile";
-import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
+import { CONFIG_DIR_NAME, getAgentDir, isBloodborne } from "../config.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
@@ -86,6 +86,13 @@ function deepMergeObjects(base: Record<string, unknown>, overrides: Record<strin
 /** Tools enabled at startup when `defaultTools` does not change them. */
 export const DEFAULT_TOOL_NAMES: readonly string[] = ["read", "bash", "edit", "write"];
 
+const BLOODBORNE_DEFAULT_TOOL_NAMES: readonly string[] = [...DEFAULT_TOOL_NAMES, "bgrep", "bfd", "bdu", "bjq", "bawk"];
+
+/** Default built-in tools enabled at startup for the active runtime. */
+export function getDefaultToolNames(): readonly string[] {
+	return isBloodborne() && !process.env.BLOODBORNE_DREAM_FILE ? BLOODBORNE_DEFAULT_TOOL_NAMES : DEFAULT_TOOL_NAMES;
+}
+
 /** Whether a tool selection entry is a `+name` or `-name` modifier. */
 export function isToolModifier(entry: unknown): boolean {
 	return typeof entry === "string" && (entry.startsWith("+") || entry.startsWith("-"));
@@ -138,7 +145,7 @@ function mergeDefaultTools(base: string[] | undefined, overrides: string[] | und
  */
 function resolveDefaultTools(entries: string[]): string[] {
 	const plain = entries.filter((entry) => !isToolModifier(entry));
-	return applyToolModifiers(plain.length > 0 || entries.length === 0 ? plain : DEFAULT_TOOL_NAMES, entries);
+	return applyToolModifiers(plain.length > 0 || entries.length === 0 ? plain : getDefaultToolNames(), entries);
 }
 
 /** Deep merge settings: project/overrides take precedence, nested objects merge recursively */

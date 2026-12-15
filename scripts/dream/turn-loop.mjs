@@ -6,7 +6,9 @@ import {
 	streamAssistantResponse,
 } from "../../packages/agent/dist/agent-loop.js";
 
+// Reuse the fixed wire keys, not the verdicts. Each engine still sees every observation in order.
 const reasons = { stop: "s", toolUse: "t", length: "l", aborted: "a", error: "e", pending: "p", deferred: "d" };
+const responses = Object.fromEntries(Object.entries(reasons).map(([reason, tag]) => [reason, [`T1R${tag}0`, `T1R${tag}1`]]));
 
 function checked(frame, expected, answer) {
 	if (answer !== expected) throw new Error(`Invalid Blood verdict for ${frame}: ${answer}`);
@@ -19,10 +21,11 @@ function decision(decide, frame, expected) {
 	return checked(frame, expected, answer);
 }
 
-function response(decide, reason, count) {
-	const frame = `T1R${reasons[reason]}${Number(count > 0)}`;
+function response(decide, reason, hasCalls) {
+	const frame = responses[reason]?.[Number(hasCalls)];
+	if (!frame) throw new Error("Unknown turn frame");
 	if (reason === "aborted" || reason === "error") return decision(decide, frame, "halt\n");
-	if (!count) return decision(decide, frame, "finish\n");
+	if (!hasCalls) return decision(decide, frame, "finish\n");
 	return decision(decide, frame, reason === "length" ? "truncate\n" : "dispatch\n");
 }
 
@@ -52,20 +55,20 @@ function updateConfig(config, update) {
 	};
 }
 
-async function nextMessages(decide, config, hook, more) {
-	const prefix = `T1F${hook}${Number(more)}`;
-	let action = decision(decide, `${prefix}--`, hook === "e" ? "end\n" : "steering\n");
-	if (action instanceof Promise) action = await action;
-	if (action === "end\n") return;
-	let pending = (await config.getSteeringMessages?.()) ?? [];
-	action = decision(decide, `${prefix}${Number(pending.length > 0)}-`, more || pending.length ? "next\n" : "followup\n");
-	if (action instanceof Promise) action = await action;
-	if (action === "next\n") return pending;
-	pending = (await config.getFollowUpMessages?.()) ?? [];
-	action = decision(decide, `${prefix}0${Number(pending.length > 0)}`, pending.length || hook === "c" ? "next\n" : "end\n");
-	if (action instanceof Promise) action = await action;
-	if (action === "next\n") return pending;
+function queueFrames(hook, more) {
+	const prefix = `T1F${hook}${more}`;
+	const start = `${prefix}--`;
+	if (hook === "e") return { start };
+	return {
+		start,
+		steering: [`${prefix}0-`, `${prefix}1-`],
+		followup: more ? undefined : [`${prefix}00`, `${prefix}01`],
+	};
 }
+
+const queues = Object.fromEntries(["e", "c", "n"].map((hook) => [hook, [queueFrames(hook, 0), queueFrames(hook, 1)]]));
+
+const isToolCall = (block) => block.type === "toolCall";
 
 export async function runBloodLoop(decide, prompts, context, config, emit, signal, stream) {
 	if (!prompts) {
@@ -83,7 +86,7 @@ export async function runBloodLoop(decide, prompts, context, config, emit, signa
 	}
 	let pending = (await config.getSteeringMessages?.()) ?? [];
 	let last;
-	while (pending) {
+	while (true) {
 		let prepared = [];
 		if (last) {
 			const update = await config.prepareNextTurn?.(last);
@@ -106,16 +109,18 @@ export async function runBloodLoop(decide, prompts, context, config, emit, signa
 		config = updateConfig(config, update);
 		const message = await streamAssistantResponse(context, config, signal, emit, stream);
 		newMessages.push(message);
-		const calls = message.content.filter((block) => block.type === "toolCall");
-		let action = response(decide, message.stopReason, calls.length);
+		// Only truncation needs a snapshot of the calls. Pi collects its own list for dispatch.
+		const truncated = message.stopReason === "length" ? message.content.filter(isToolCall) : undefined;
+		const hasCalls = truncated ? truncated.length > 0 : message.content.some(isToolCall);
+		let action = response(decide, message.stopReason, hasCalls);
 		if (action instanceof Promise) action = await action;
 		let more = false;
 		const toolResults = [];
 		if (action === "dispatch\n" || action === "truncate\n") {
 			const batch = action === "truncate\n"
-				? await failToolCallsFromTruncatedMessage(calls, emit)
+				? await failToolCallsFromTruncatedMessage(truncated, emit)
 				: await executeToolCalls(context, message, config, signal, emit);
-			let flags = action === "truncate\n" ? "0".repeat(calls.length) : "";
+			let flags = action === "truncate\n" ? "0".repeat(truncated.length) : "";
 			for (const call of batch.finalizedCalls) flags += call.result.terminate === true ? "1" : "0";
 			const verdict = batchVerdict(decide, flags, 32);
 			more = (verdict instanceof Promise ? await verdict : verdict) === "more\n";
@@ -127,7 +132,23 @@ export async function runBloodLoop(decide, prompts, context, config, emit, signa
 		const hook = await config.finishTurn?.(last, signal);
 		await emit({ type: "turn_end", message, toolResults });
 		if (action === "halt\n") break;
-		pending = await nextMessages(decide, config, hook?.action === "continue" ? "c" : hook?.action === "end" ? "e" : "n", more);
+
+		// Read each queue only after its verdict, without an extra async hop on every turn.
+		const tag = hook?.action === "continue" ? "c" : hook?.action === "end" ? "e" : "n";
+		const frames = queues[tag][Number(more)];
+		action = decision(decide, frames.start, tag === "e" ? "end\n" : "steering\n");
+		if (action instanceof Promise) action = await action;
+		if (action === "end\n") break;
+
+		pending = (await config.getSteeringMessages?.()) ?? [];
+		action = decision(decide, frames.steering[Number(pending.length > 0)], more || pending.length ? "next\n" : "followup\n");
+		if (action instanceof Promise) action = await action;
+		if (action === "next\n") continue;
+
+		pending = (await config.getFollowUpMessages?.()) ?? [];
+		action = decision(decide, frames.followup[Number(pending.length > 0)], pending.length || tag === "c" ? "next\n" : "end\n");
+		if (action instanceof Promise) action = await action;
+		if (action === "end\n") break;
 	}
 	await emit({ type: "agent_end", messages: newMessages });
 	return newMessages;
