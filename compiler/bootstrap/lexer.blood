@@ -11,7 +11,7 @@
 
 fn is_single(b: u8) -> bool {
     b == 123 || b == 125 || b == 91 || b == 93 || b == 40 || b == 41
-        || b == 44 || b == 46 || b == 58 || b == 59
+        || b == 44 || b == 46 || b == 58 || b == 59 || b == 63 || b == 64
         || b == 43 || b == 45 || b == 42 || b == 47 || b == 37
         || b == 61 || b == 60 || b == 62 || b == 33 || b == 38 || b == 124 || b == 94
 }
@@ -25,7 +25,9 @@ fn is_two(data: str, at: u64, end: u64) -> bool {
     if a == 45 {
         return b == 62 || b == 61
     }
-    if a == 61 || a == 33 || a == 43 || a == 42 || a == 47 || a == 37 || a == 94 {
+    if a == 46 || a == 63 { return b == a }
+    if a == 61 { return b == 61 || b == 62 }
+    if a == 33 || a == 43 || a == 42 || a == 47 || a == 37 || a == 94 {
         return b == 61
     }
     if a == 60 || a == 62 {
@@ -103,11 +105,11 @@ fn scan(data: str, emit: bool) -> u64 needs { Output } {
                     }
                 }
                 len = j - at
-            } else if first == 34 {
+            } else if first == 34 || first == 39 {
                 let mut j = at + 1
                 let mut closed = false
                 while j < content_end {
-                    if data[j] == 34 {
+                    if data[j] == first {
                         closed = true
                         break
                     }

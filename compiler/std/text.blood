@@ -1,0 +1,64 @@
+// Local scalar implementations inferred from the public applications.
+pub fn is_ascii_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+pub fn is_ascii_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+pub fn is_ascii_alnum(c: u8) -> bool {
+    std.text.is_ascii_digit(c) || std.text.is_ascii_lower(c) || (c >= 'A' && c <= 'Z')
+}
+
+pub fn find_byte_in(s: str, start: u64, end: u64, needle: u8) -> u64 {
+    assert(start <= end && end <= s.len)
+    for i in start..end {
+        if s.byte(i) == needle { return i }
+    }
+    end
+}
+
+// A failed byte comparison can end in the middle of a UTF-8 character.
+// Slice only after the entire separator has matched.
+priv fn matches_at(s: str, needle: str, start: u64) -> bool {
+    for i in 0..needle.len {
+        if s.byte(start + i) != needle.byte(i) { return false }
+    }
+    true
+}
+
+pub fn starts_with(s: str, needle: str) -> bool {
+    needle.len <= s.len && matches_at(s, needle, 0)
+}
+
+pub fn ends_with(s: str, needle: str) -> bool {
+    needle.len <= s.len && matches_at(s, needle, s.len - needle.len)
+}
+
+priv fn find_from(s: str, needle: str, start: u64) -> u64 {
+    if needle.len > s.len { return s.len }
+    for i in start..s.len - needle.len + 1 {
+        if s.byte(i) == needle.byte(0) && matches_at(s, needle, i) { return i }
+    }
+    s.len
+}
+
+pub fn contains(s: str, needle: str) -> bool {
+    needle.len == 0 || find_from(s, needle, 0) < s.len
+}
+
+priv fn part_count(s: str, sep: str) -> u64 {
+    let mut n = 1
+    let mut start = 0
+    loop {
+        let end = find_from(s, sep, start)
+        if end == s.len { return n }
+        start = end + sep.len
+        n += 1
+    }
+}
+
+priv fn part_at(s: str, sep: str, index: u64) -> str {
+    let mut start = 0
+    for _ in 0..index {
+        let end = find_from(s, sep, start)
+        assert(end < s.len)
+        start = end + sep.len
+    }
+    s[start..find_from(s, sep, start)]
+}

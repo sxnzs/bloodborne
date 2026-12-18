@@ -5,6 +5,7 @@ use std::fmt::Write;
 pub enum Value<'a> {
     Num(i128),
     Text(&'a str),
+    Parts(&'a str, &'a str),
     Lanes([u8; 32]),
 }
 
@@ -81,6 +82,20 @@ impl<'a> Machine<'a> {
                 Num(0)
             }
             Len => Num(s.pop().unwrap().string()?.len() as i128),
+            Split => {
+                let sep = s.pop().unwrap().string()?;
+                if sep.is_empty() {
+                    return Err("empty_separator");
+                }
+                Value::Parts(s.pop().unwrap().string()?, sep)
+            }
+            UnpackSplit => {
+                let Value::Parts(text, sep) = s.pop().unwrap() else {
+                    return Err("invalid_value");
+                };
+                s.push(Text(text));
+                Text(sep)
+            }
             Index | Load32 => {
                 let i = usize::try_from(s.pop().unwrap().number()?).map_err(|_| "bounds_check")?;
                 let tail = s

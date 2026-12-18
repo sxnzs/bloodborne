@@ -9,7 +9,7 @@ from pathlib import Path
 TOOLS = ("bgrep", "bfd", "bdu", "bjq", "bawk")
 
 
-def section(image: bytes, name: bytes) -> bytes:
+def text_section(image: bytes, name: bytes) -> tuple[int, bytes]:
     magic, cpu, _, _, count, size = struct.unpack_from("<6I", image)
     if (magic, cpu) != (0xFEEDFACF, 0x0100000C) or size > len(image) - 32:
         raise ValueError("expected an arm64 Mach-O executable")
@@ -24,15 +24,19 @@ def section(image: bytes, name: bytes) -> bytes:
                 raise ValueError("malformed section table")
             for i in range(nsects):
                 entry = pos + 72 + 80 * i
-                label, _, _, extent, offset = struct.unpack_from(
+                label, _, address, extent, offset = struct.unpack_from(
                     "<16s16sQQI", image, entry
                 )
                 if label.rstrip(b"\0") == name:
                     if offset + extent > len(image):
                         raise ValueError("truncated section")
-                    return image[offset : offset + extent]
+                    return address, image[offset : offset + extent]
         pos += length
     raise ValueError(f"missing section {name!r}")
+
+
+def section(image: bytes, name: bytes) -> bytes:
+    return text_section(image, name)[1]
 
 
 def main() -> None:

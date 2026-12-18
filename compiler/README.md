@@ -1,8 +1,8 @@
 # bloodc
 
-`bloodc` is an independent experimental compiler for the subset of [Blood](https://blood-lang.org/) visible in public examples. [Bloodborne](../BLOOD.md) uses it to run programs in a bounded VM and build trusted native tools.
+`bloodc` is an independent experimental compiler for a subset of [Blood](https://blood-lang.org/) reconstructed from public examples, application sources and release metadata. [Bloodborne](../BLOOD.md) uses it to run programs in a bounded VM and build trusted native tools.
 
-This is not Anomaly's compiler. The five released applications are compiled binaries, not a compiler distribution. No official compiler, standard library source, or conformance suite was available for comparison.
+Anomaly's compiler, standard library source and conformance suite were unavailable for comparison. The [bpack, Thorn and Casket investigation](RECONSTRUCTION.md) records the source revisions, binary observations and runnable checks.
 
 ## Try it
 
@@ -77,11 +77,16 @@ For a reusable function, `bloodc emit-js pi/examples/count.blood` compiles to a 
 | [bgrep prefilter](https://blood-lang.org/bgrep), `apps/bgrep/prefilter.blood` | `simd<u8, 32>`, load, splat, lane equality, mask intersection, bitmask, `to_u64`, `trailing_zeros`. The example uses strings as byte buffers. Lane semantics, not a promise of hardware vectorization. |
 | [bdu scan](https://blood-lang.org/bdu), [bawk plans](https://blood-lang.org/bawk) | `priv fn`, typed parameters, `->`, `needs`, constants, integer suffixes, `if` expressions, mutation, loops, early return and tail values. |
 | [bjq planner](https://blood-lang.org/bjq), [bfd traversal](https://blood-lang.org/bfd) | Dotted names, `loop`, `break` and semicolon conventions. Not their structs, generics, moves, patterns, closures or concurrency. |
+| [Application source probes](pi/corpus.py) | Twenty unmodified functions run with local wrappers over 65 cases. Single-file `namespace`, `pub` and `priv` are accepted without enforcing package visibility. `for i in lo..hi` and `for i: u64 in lo..hi` evaluate both `u64` bounds once, increment on `continue` and exclude `hi`. |
 | [Local binary observations](artifacts/verify/macho-evidence.json) | The five macOS executables contain 5,864 `__TEXT,__blood_blame` records in total. Each table is sorted by a 12-digit hexadecimal suffix. 204 identical `std.` records occur in all five. This does not establish the upstream hash algorithm, calling convention, exact trap semantics or source grammar. |
 
 On an Apple silicon Mac, run `python3 pi/probe.py` to inspect the Mach-O sections of the five releases in `~/.local/bin` without executing them. Local macOS builds reproduce the observed sorted, NUL-terminated `__TEXT,__blood_blame` record format. The `local.` prefix and 48-bit FNV-derived IR fingerprints identify this compiler's records, not recovered upstream IDs.
 
 The [prefilter example](examples/prefilter.blood) reconstructs the published candidate loop with a new scalar tail and validation function. It searches for `blood` even when several earlier candidates have matching first and last bytes.
+
+`s.len`, `s.byte(i)` and `s[a..b]` lower to the same operations as `s.len()`, `s[i]` and `s.slice(a, b)`. Single quotes denote one byte, e.g. `'a'` or `'\n'`. [Local text helpers](std/text.blood) implement `std.text.is_ascii_digit`, `is_ascii_lower`, `is_ascii_alnum` and `find_byte_in(s, start, end, needle)`. The last searches `[start, end)` and returns `end` on a miss. These functions run under the same instruction budget as the caller.
+
+Strings support `.starts_with`, `.ends_with`, `.contains` and `.clone()`. Cloning retains the immutable string value. `$$` produces a literal dollar. `$name` and `${expr}` interpolation remain unsupported. `s.split(sep)` and `std.text.split(s, sep)` create a view of the two strings. `for field in view` scans forward, including empty fields. `view.len()` and `view[i]` rescan from the start under the instruction budget. Empty separators trap with `empty_separator`, and an out-of-range field triggers `assertion_failed`. These are local choices. There is no general `Vec` type.
 
 `input()`, `print`, `println`, `assert`, the `Output` effect and CLI spelling are local conventions. `input()` returns immutable text supplied by the host. Output must be declared by every caller. Types include `str`, `bool`, `()`, `u8`, `u32`, `u64`, `i32`, `i64` and the vector above. Unsuffixed integers use the expected integer type when available, otherwise `u64` for positive literals and `i64` for negative literals. Use explicit suffixes for mixed expressions. Indexing returns a byte. Locals are immutable unless declared `let mut`.
 

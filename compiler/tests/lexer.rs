@@ -80,7 +80,7 @@ fn blood_files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn corpus() -> (Vec<(PathBuf, String)>, bool) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut paths = Vec::new();
-    for relative in ["examples", "pi", "pi/examples", "bootstrap"] {
+    for relative in ["examples", "pi", "pi/examples", "bootstrap", "std"] {
         blood_files(&root.join(relative), &mut paths);
     }
     let sibling = root.join("../packages/agent/blood");
@@ -144,7 +144,13 @@ fn differential_lexer_matches_rust_on_edge_and_malformed_input() {
             "\u{85}a\u{a0}b\u{1680}c\u{2000}d\u{200a}e\u{2028}f\u{2029}g\u{202f}h\u{205f}i\u{3000}// end",
         ),
         ("zero width space is not whitespace", "a\u{200b}b"),
-        ("unicode space before invalid token", "x\n\u{a0}\u{2003}@"),
+        ("unicode space before invalid token", "x\n\u{a0}\u{2003}~"),
+        ("byte literals", r#"'0' '"' '\\' '\t' '\''"#),
+        ("unterminated byte", "'a"),
+        (
+            "ranges and patterns",
+            "@derive(Copy) 0..s.len .Some(x) => f()? ?? '?'",
+        ),
         ("comment only", "// only comment"),
         ("comment tail", "x // tail\n y"),
         ("string escapes", "let s = \"hi\\n\\t\\\"\""),

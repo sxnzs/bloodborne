@@ -2,13 +2,31 @@ use crate::ir::{Bin, Builtin, Function, Op, Program, Ty};
 use crate::syntax::{self, Cursor, Result, Signature, Symbols, Token};
 use std::collections::HashMap;
 
+fn text_method(name: &str) -> bool {
+    matches!(name, "starts_with" | "ends_with" | "contains" | "split")
+}
+
 pub fn compile(source: &str) -> Result<Program> {
     lower(source, false)
 }
 
 pub(crate) fn lower(source: &str, pi: bool) -> Result<Program> {
-    let tokens = syntax::lex(source)?;
-    let symbols = syntax::declarations(&tokens, pi)?;
+    let mut tokens = syntax::lex(source)?;
+    let end = tokens.len();
+    if tokens.windows(3).any(|w| {
+        w[1].text == "." && ((w[0].text == "std" && w[2].text == "text") || text_method(w[2].text))
+    }) {
+        tokens.extend(syntax::lex(include_str!("../std/text.blood"))?);
+    }
+    // Keep the user's EOF and namespace separate from the trusted library.
+    let mut symbols = syntax::declarations(&tokens[..end], pi)?;
+    if end < tokens.len() {
+        for mut sig in syntax::declarations(&tokens[end..], false)?.functions {
+            sig.body += end;
+            symbols.text_ids.insert(sig.name, symbols.functions.len());
+            symbols.functions.push(sig);
+        }
+    }
     let main = *symbols.ids.get("main").ok_or("1:1: missing fn main()")?;
     if !symbols.functions[main].params.is_empty() {
         return Err(tokens[symbols.functions[main].body].error("main takes no arguments"));
@@ -24,9 +42,14 @@ pub(crate) fn lower(source: &str, pi: bool) -> Result<Program> {
                     at: sig.body,
                 },
                 symbols: &symbols,
+                library: sig.body >= end,
                 sig,
                 function: Function {
-                    name: sig.name.into(),
+                    name: if sig.body >= end {
+                        format!("std.text.{}", sig.name)
+                    } else {
+                        sig.name.into()
+                    },
                     params,
                     locals: 0,
                     code: vec![],
@@ -70,7 +93,10 @@ fn verify_stack(program: &Program, f: &Function) -> Result<()> {
         let (pop, push) = match op {
             Op::Num(_) | Op::Load(_) | Op::Str(_) | Op::Builtin(Builtin::Input) => (0, 1),
             Op::Drop | Op::Store(_) => (1, 0),
-            Op::Binary(..) | Op::Builtin(Builtin::Index | Builtin::Load32) => (2, 1),
+            Op::Binary(..) | Op::Builtin(Builtin::Index | Builtin::Load32 | Builtin::Split) => {
+                (2, 1)
+            }
+            Op::Builtin(Builtin::UnpackSplit) => (1, 2),
             Op::Builtin(Builtin::Slice) => (3, 1),
             Op::Builtin(_) => (1, 1),
             Op::Call(id) => (program.functions[*id].params, 1),
@@ -110,6 +136,7 @@ struct Loop {
 struct Compiler<'a> {
     c: Cursor<'a>,
     symbols: &'a Symbols<'a>,
+    library: bool,
     sig: &'a Signature<'a>,
     function: Function,
     scopes: Vec<HashMap<&'a str, Local>>,
@@ -176,13 +203,17 @@ impl<'a> Compiler<'a> {
         }
     }
     fn declare(&mut self, name: &'a str, ty: Ty, mutable: bool) -> Result<usize> {
-        let slot = self.function.locals;
-        if slot >= 256 {
-            return Err(self.previous().error("local variable limit exceeded"));
-        }
+        let slot = self.slot()?;
         let scope = self.scopes.last_mut().unwrap();
         if scope.insert(name, Local { slot, ty, mutable }).is_some() {
             return Err(self.previous().error(format!("duplicate local `{name}`")));
+        }
+        Ok(slot)
+    }
+    fn slot(&mut self) -> Result<usize> {
+        let slot = self.function.locals;
+        if slot >= 256 {
+            return Err(self.previous().error("local variable limit exceeded"));
         }
         self.function.locals += 1;
         Ok(slot)
@@ -232,19 +263,18 @@ impl<'a> Compiler<'a> {
                 }
                 self.emit(t, Op::Ret);
                 result = None;
-            } else if self.c.eat("while") || self.c.eat("loop") {
-                let start = self.pc();
-                let mut exits = vec![];
-                if t.text == "while" {
-                    self.typed(Ty::Bool, d)?;
-                    exits.push(self.emit(t, Op::JumpFalse(0)));
-                }
-                self.loops.push(Loop { start, exits });
+            } else if self.c.eat("while") || self.c.eat("loop") || self.c.eat("for") {
+                let frame = self.loop_header(t, d)?;
+                let start = frame.start;
+                self.loops.push(frame);
                 if self.block(None, d + 1)?.is_some() {
                     self.emit(t, Op::Drop);
                     self.emit(t, Op::Jump(start));
                 }
                 let frame = self.loops.pop().unwrap();
+                if t.text == "for" {
+                    self.scopes.pop();
+                }
                 if frame.exits.is_empty() {
                     result = None;
                 }
@@ -316,6 +346,100 @@ impl<'a> Compiler<'a> {
         }
         Ok(result)
     }
+    fn loop_header(&mut self, t: Token<'a>, d: usize) -> Result<Loop> {
+        let mut start = self.pc();
+        if t.text == "loop" {
+            return Ok(Loop {
+                start,
+                exits: vec![],
+            });
+        }
+        if t.text == "while" {
+            self.typed(Ty::Bool, d)?;
+        } else {
+            let name = self.c.ident()?;
+            let annotation = if self.c.eat(":") {
+                Some(self.c.ty()?)
+            } else {
+                None
+            };
+            self.c.want("in")?;
+            let iterable = self.expr(0, Some(Ty::U64), d + 1)?;
+            if iterable == Ty::Split {
+                if let Some(ty) = annotation {
+                    expect(t, Ty::Str, ty)?;
+                }
+                return self.split_loop(t, name);
+            }
+            expect(t, Ty::U64, iterable)?;
+            if let Some(ty) = annotation {
+                expect(t, Ty::U64, ty)?;
+            }
+            self.c.want("..")?;
+            self.typed(Ty::U64, d)?;
+            // Both bounds see the enclosing scope.
+            self.scopes.push(HashMap::new());
+            let index = self.declare(name, Ty::U64, false)?;
+            let limit = self.slot()?;
+            self.emit(t, Op::Store(limit));
+            self.emit(t, Op::Store(index));
+            // The first iteration skips the increment; continue lands on it.
+            let first = self.emit(t, Op::Jump(0));
+            start = self.pc();
+            self.emit(t, Op::Load(index));
+            self.emit(t, Op::Num(1));
+            self.emit(t, Op::Binary(Bin::Add, Ty::U64));
+            self.emit(t, Op::Store(index));
+            self.patch(first);
+            self.emit(t, Op::Load(index));
+            self.emit(t, Op::Load(limit));
+            self.emit(t, Op::Binary(Bin::Lt, Ty::U64));
+        }
+        Ok(Loop {
+            start,
+            exits: vec![self.emit(t, Op::JumpFalse(0))],
+        })
+    }
+    fn split_loop(&mut self, t: Token<'a>, name: &'a str) -> Result<Loop> {
+        self.scopes.push(HashMap::new());
+        let part = self.declare(name, Ty::Str, false)?;
+        let text = self.slot()?;
+        let sep = self.slot()?;
+        let from = self.slot()?;
+        let end = self.slot()?;
+        self.emit(t, Op::Builtin(Builtin::UnpackSplit));
+        self.emit(t, Op::Store(sep));
+        self.emit(t, Op::Store(text));
+        self.emit(t, Op::Num(0));
+        self.emit(t, Op::Store(from));
+        // from == len yields the final empty field. Advance before the body
+        // so a continue cannot repeat the same field.
+        let start = self.pc();
+        self.emit(t, Op::Load(from));
+        self.emit(t, Op::Load(text));
+        self.emit(t, Op::Builtin(Builtin::Len));
+        self.emit(t, Op::Binary(Bin::Le, Ty::U64));
+        let exit = self.emit(t, Op::JumpFalse(0));
+        self.emit(t, Op::Load(text));
+        self.emit(t, Op::Load(sep));
+        self.emit(t, Op::Load(from));
+        self.emit(t, Op::Call(self.symbols.text_ids["find_from"]));
+        self.emit(t, Op::Store(end));
+        self.emit(t, Op::Load(text));
+        self.emit(t, Op::Load(from));
+        self.emit(t, Op::Load(end));
+        self.emit(t, Op::Builtin(Builtin::Slice));
+        self.emit(t, Op::Store(part));
+        self.emit(t, Op::Load(end));
+        self.emit(t, Op::Load(sep));
+        self.emit(t, Op::Builtin(Builtin::Len));
+        self.emit(t, Op::Binary(Bin::Add, Ty::U64));
+        self.emit(t, Op::Store(from));
+        Ok(Loop {
+            start,
+            exits: vec![exit],
+        })
+    }
     fn branch(&mut self, t: Token<'a>, hint: Option<Ty>, d: usize) -> Result<Option<Ty>> {
         depth(t, d)?;
         self.typed(Ty::Bool, d)?;
@@ -347,17 +471,57 @@ impl<'a> Compiler<'a> {
         loop {
             let t = self.c.peek();
             if self.c.eat("[") {
+                if ty == Ty::Split {
+                    self.emit(t, Op::Builtin(Builtin::UnpackSplit));
+                    self.typed(Ty::U64, d)?;
+                    self.c.want("]")?;
+                    self.emit(t, Op::Call(self.symbols.text_ids["part_at"]));
+                    ty = Ty::Str;
+                    continue;
+                }
                 expect(t, Ty::Str, ty)?;
                 self.typed(Ty::U64, d)?;
+                if self.c.eat("..") {
+                    self.typed(Ty::U64, d)?;
+                    self.emit(t, Op::Builtin(Builtin::Slice));
+                } else {
+                    self.emit(t, Op::Builtin(Builtin::Index));
+                    ty = Ty::U8;
+                }
                 self.c.want("]")?;
-                self.emit(t, Op::Builtin(Builtin::Index));
-                ty = Ty::U8;
                 continue;
             }
             if self.c.eat(".") {
                 let name = self.c.next()?;
+                if ty == Ty::Split && name.text == "len" {
+                    if self.c.eat("(") {
+                        self.c.want(")")?;
+                    }
+                    self.emit(name, Op::Builtin(Builtin::UnpackSplit));
+                    self.emit(name, Op::Call(self.symbols.text_ids["part_count"]));
+                    ty = Ty::U64;
+                    continue;
+                }
+                if ty == Ty::Str && name.text == "len" && self.c.peek().text != "(" {
+                    self.emit(name, Op::Builtin(Builtin::Len));
+                    ty = Ty::U64;
+                    continue;
+                }
                 self.c.want("(")?;
+                if ty == Ty::Str && text_method(name.text) {
+                    ty = self.text_method_call(name, d)?;
+                    continue;
+                }
                 let (builtin, result) = match (ty, name.text) {
+                    (Ty::Str, "clone") => {
+                        // Local strings borrow immutable storage for the entire run.
+                        self.c.want(")")?;
+                        continue;
+                    }
+                    (Ty::Str, "byte") => {
+                        self.typed(Ty::U64, d)?;
+                        (Builtin::Index, Ty::U8)
+                    }
                     (Ty::Str, "slice") => {
                         self.typed(Ty::U64, d)?;
                         self.c.want(",")?;
@@ -477,9 +641,36 @@ impl<'a> Compiler<'a> {
                 self.emit(t, Op::Str(syntax::string(t)?));
                 Ok(Ty::Str)
             }
+            s if s.starts_with('\'') => {
+                let value = syntax::string(t)?;
+                let [byte] = value.as_bytes() else {
+                    return Err(t.error("expected a single byte"));
+                };
+                self.emit(t, Op::Num(i128::from(*byte)));
+                Ok(Ty::U8)
+            }
             "pi" if self.c.peek().text == "." => self.tool(t, d),
             "std" => {
-                for s in [".", "simd", ".", "u8x32", "."] {
+                self.c.want(".")?;
+                if self.c.eat("text") {
+                    self.c.want(".")?;
+                    let name = self.c.next()?;
+                    if name.text == "split" {
+                        self.c.want("(")?;
+                        self.typed(Ty::Str, d)?;
+                        self.c.want(",")?;
+                        return self.text_method_call(name, d);
+                    }
+                    let id = *self
+                        .symbols
+                        .text_ids
+                        .get(name.text)
+                        .filter(|&&id| self.symbols.functions[id].public)
+                        .ok_or_else(|| name.error("unknown std.text function"))?;
+                    self.c.want("(")?;
+                    return self.invoke(name, id, d);
+                }
+                for s in ["simd", ".", "u8x32", "."] {
                     self.c.want(s)?;
                 }
                 let name = self.c.next()?;
@@ -513,6 +704,18 @@ impl<'a> Compiler<'a> {
                     Err(t.error(format!("unknown variable `{name}`")))
                 }
             }
+        }
+    }
+    fn text_method_call(&mut self, name: Token<'_>, d: usize) -> Result<Ty> {
+        self.typed(Ty::Str, d)?;
+        self.c.eat(",");
+        self.c.want(")")?;
+        if name.text == "split" {
+            self.emit(name, Op::Builtin(Builtin::Split));
+            Ok(Ty::Split)
+        } else {
+            self.emit(name, Op::Call(self.symbols.text_ids[name.text]));
+            Ok(Ty::Bool)
         }
     }
     fn tool(&mut self, t: Token<'_>, d: usize) -> Result<Ty> {
@@ -570,25 +773,15 @@ impl<'a> Compiler<'a> {
                 (Op::Builtin(Builtin::Assert), Ty::Unit, false)
             }
             name => {
-                let id = *self
-                    .symbols
-                    .ids
+                let ids = if self.library {
+                    &self.symbols.text_ids
+                } else {
+                    &self.symbols.ids
+                };
+                let id = *ids
                     .get(name)
                     .ok_or_else(|| t.error(format!("unknown function `{name}`")))?;
-                let sig = &self.symbols.functions[id];
-                if sig.tools && !self.sig.tools {
-                    return Err(t.error("call requires needs { Tools }"));
-                }
-                for (i, (_, ty, _)) in sig.params.iter().enumerate() {
-                    if i > 0 {
-                        self.c.want(",")?;
-                    }
-                    self.typed(*ty, d)?;
-                }
-                if !sig.params.is_empty() {
-                    self.c.eat(",");
-                }
-                (Op::Call(id), sig.result, sig.output)
+                return self.invoke(t, id, d);
             }
         };
         self.c.want(")")?;
@@ -597,5 +790,26 @@ impl<'a> Compiler<'a> {
         }
         self.emit(t, op);
         Ok(result)
+    }
+    fn invoke(&mut self, t: Token<'_>, id: usize, d: usize) -> Result<Ty> {
+        let sig = &self.symbols.functions[id];
+        if sig.tools && !self.sig.tools {
+            return Err(t.error("call requires needs { Tools }"));
+        }
+        if sig.output && !self.sig.output {
+            return Err(t.error("call requires needs { Output }"));
+        }
+        for (i, (_, ty, _)) in sig.params.iter().enumerate() {
+            if i > 0 {
+                self.c.want(",")?;
+            }
+            self.typed(*ty, d)?;
+        }
+        if !sig.params.is_empty() {
+            self.c.eat(",");
+        }
+        self.c.want(")")?;
+        self.emit(t, Op::Call(id));
+        Ok(sig.result)
     }
 }

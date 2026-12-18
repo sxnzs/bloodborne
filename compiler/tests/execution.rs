@@ -170,6 +170,91 @@ fn str_slice_borrows_and_checks_utf8_boundaries() {
 }
 
 #[test]
+fn range_loops_evaluate_bounds_once_and_continue_at_increment() {
+    let source = r#"namespace demo;
+    fn bound() -> u64 needs { Output } { print("b"); 4 }
+    fn is_ascii_digit(c: u8) -> bool { false }
+    pub fn main() needs { Output } {
+        let i = 1
+        for i: u64 in i..bound() {
+            if i == 2 { continue }
+            for j in 0..i {
+                if j == 2 { break }
+                print(j)
+            }
+        }
+        println(i)
+        for _ in 4..3 { assert(false) }
+        for _ in 0..0 { assert(false) }
+        for k in 18446744073709551614..18446744073709551615 { println(k) }
+        let s = "λ3\n"
+        println(s[0..s.len - 2])
+        println(std.text.is_ascii_alnum(s.byte(2)))
+        println(is_ascii_digit('3'))
+        println(std.text.find_byte_in(s, 1, s.len, '\n'))
+        println(std.text.find_byte_in(s, 0, 2, '3'))
+    }"#;
+    let dir = std::env::temp_dir().join(format!("bloodc-range-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("range");
+    native(source, &path);
+    for result in [vm(source, ""), pipe(Command::new(&path), "")] {
+        assert_eq!(
+            ok(result),
+            "b0011\n18446744073709551614\nλ\ntrue\nfalse\n3\n2\n"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn split_views_and_text_search_match_native() {
+    let source = r#"fn sep() -> str needs { Output } { print("s"); "λ" }
+    fn matches_at() -> bool { false }
+    fn main() needs { Output } {
+        let mut text = input()
+        let parts = text.split(sep())
+        text = ""
+        println(parts.len())
+        println(parts[1].clone())
+        for p: str in parts {
+            if p == "skip" { continue }
+            if p == "stop" { break }
+            print("["); print(p); print("]")
+        }
+        for p in std.text.split("aaaaa", "aa") { print(p.len) }
+        println("")
+        assert(!matches_at())
+        assert("aab".contains("ab") && !"λ".contains("β"))
+        assert("λz".starts_with("λ") && "zλ".ends_with("λ"))
+        assert(!"λ".starts_with("λλ") && !"x".ends_with("xy"))
+        assert("".contains("") && "a".starts_with("") && "".ends_with(""))
+        assert("a\0b".contains("\0"))
+        println("$$name")
+    }"#;
+    let dir = std::env::temp_dir().join(format!("bloodc-split-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("split");
+    native(source, &path);
+    for (input, expected) in [
+        ("λéλλskipλ", "s5\né\n[][é][][]001\n$name\n"),
+        ("aλstopλb", "s3\nstop\n[a]001\n$name\n"),
+    ] {
+        assert_eq!(ok(vm(source, input)), expected);
+        assert_eq!(ok(pipe(Command::new(&path), input)), expected);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn text_search_is_metered() {
+    let source = r#"fn main() { input().contains("aaaaaaaaaaaaaaaaaaab"); }"#;
+    let result = vm(source, &"a".repeat(5000));
+    assert_eq!(result.status.code(), Some(101));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("step_budget_exceeded"));
+}
+
+#[test]
 fn bounded_runtime() {
     for (body, trap) in [
         ("255u8 + 1;", "integer_overflow"),
@@ -181,6 +266,7 @@ fn bounded_runtime() {
         ("1 / 0;", "division_by_zero"),
         ("1u32 << 32;", "shift_out_of_bounds"),
         ("std.simd.u8x32.load(input(), 0);", "bounds_check"),
+        (r#"let parts = "abc".split(input())"#, "empty_separator"),
         ("assert(false)", "assert"),
         ("main()", "host_depth_limit"),
         ("loop {}", "step_budget_exceeded"),

@@ -94,6 +94,55 @@ fn literal_ranges_and_conversions() {
 }
 
 #[test]
+fn range_and_text_errors() {
+    reject(
+        "fn main(){ for i in 0..3 {} let n = i }",
+        "unknown variable",
+    );
+    reject("fn main(){ for i in 0..3 { i += 1 } }", "immutable");
+    reject("fn main(){ for i in 0..true {} }", "expected U64");
+    reject("fn main(){ for i in 0..3u32 {} }", "expected U64");
+    reject("fn main(){ let c = '' }", "single byte");
+    reject("fn main(){ let c = 'λ' }", "single byte");
+    reject("fn main(){ let c = 'ab' }", "single byte");
+    reject("fn main(){ let c = input().byte(1u8) }", "expected U64");
+    reject("fn main(){ let s = input()[0..false] }", "expected U64");
+    reject("fn main(){ std.text.unknown() }", "unknown std.text");
+    reject(
+        "fn main(){ std.text.is_ascii_digit(1); is_ascii_digit(1) }",
+        "unknown function",
+    );
+    reject("fn main(){ std.text.is_ascii_digit(1)", "end of file");
+}
+
+#[test]
+fn split_views_are_typed_and_scoped() {
+    reject(r#"fn main(){ let x = "a".contains(1) }"#, "expected Str");
+    reject(r#"fn main(){ input().split(1); }"#, "expected Str");
+    reject(
+        r#"fn main(){ for i:u64 in input().split(",") {} }"#,
+        "expected Str",
+    );
+    reject(r#"fn main(){ for i:str in 0..1 {} }"#, "expected U64");
+    reject(
+        r#"fn main(){ for i in input().split(",") {} let s=i }"#,
+        "unknown variable",
+    );
+    reject(
+        r#"fn main(){ let s = input().split("/")[true] }"#,
+        "expected U64",
+    );
+    reject(
+        r#"fn main(){ std.text.find_from("", "", 0); }"#,
+        "unknown std.text",
+    );
+    reject(
+        r#"fn main(){ let s = input().split(","); s.byte(0); }"#,
+        "unsupported method",
+    );
+}
+
+#[test]
 fn malformed_and_excessively_nested_input() {
     for (source, message) in [
         ("", "missing fn main"),

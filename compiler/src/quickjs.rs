@@ -77,6 +77,8 @@ fn builtin(b: Builtin) -> String {
             format!("s.push(write({expr},{}));", matches!(b, Println(_)))
         }
         Len => "s.push(BigInt(s.pop().data.length));".into(),
+        Split => "b=s.pop();if(!b.data.length)trap('empty_separator');s.push([s.pop(),b]);".into(),
+        UnpackSplit => "s.push(...s.pop());".into(),
         Index | Load32 => {
             let width = if matches!(b, Index) { 1 } else { 32 };
             format!("b=s.pop();s.push(read(s.pop(),b,{width}));")

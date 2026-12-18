@@ -34,11 +34,11 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>> {
                 rest.bytes()
                     .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
                     .count()
-            } else if first == b'"' {
+            } else if matches!(first, b'"' | b'\'') {
                 let mut chars = rest.char_indices().skip(1);
                 loop {
                     match chars.next() {
-                        Some((end, '"')) => break end + 1,
+                        Some((end, ch)) if ch == char::from(first) => break end + 1,
                         Some((_, '\\')) => {
                             chars.next();
                         }
@@ -48,13 +48,13 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>> {
                 }
             } else if [
                 "->", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "+=", "-=", "*=", "/=", "%=",
-                "&=", "|=", "^=",
+                "&=", "|=", "^=", "..", "??", "=>",
             ]
             .iter()
             .any(|s| rest.starts_with(s))
             {
                 2
-            } else if b"{}[](),.:;+-*/%=<>!&|^".contains(&first) {
+            } else if b"{}[](),.:;+-*/%=<>!&|^?@".contains(&first) {
                 1
             } else {
                 return Err(tok.error("unexpected character"));
@@ -92,9 +92,13 @@ pub fn string(tok: Token<'_>) -> Result<String> {
                 Some('r') => '\r',
                 Some('t') => '\t',
                 Some('0') => '\0',
+                Some('\'') if tok.text.starts_with('\'') => '\'',
                 Some(c @ ('\\' | '"')) => c,
                 _ => return Err(tok.error("invalid string escape")),
             }
+        } else if ch == '$' && chars.as_str().starts_with('$') {
+            chars.next();
+            '$'
         } else {
             ch
         });
@@ -184,6 +188,10 @@ impl<'a> Cursor<'a> {
             || matches!(
                 t.text,
                 "fn" | "priv"
+                    | "pub"
+                    | "namespace"
+                    | "for"
+                    | "in"
                     | "const"
                     | "let"
                     | "mut"
@@ -222,6 +230,7 @@ impl<'a> Cursor<'a> {
 
 pub struct Signature<'a> {
     pub name: &'a str,
+    pub public: bool,
     pub params: Vec<(&'a str, Ty, bool)>,
     pub result: Ty,
     pub output: bool,
@@ -233,14 +242,19 @@ pub struct Signature<'a> {
 pub struct Symbols<'a> {
     pub functions: Vec<Signature<'a>>,
     pub ids: HashMap<&'a str, usize>,
+    pub text_ids: HashMap<&'a str, usize>,
     pub constants: HashMap<&'a str, (Ty, i128)>,
 }
 
 pub fn declarations<'a>(tokens: &'a [Token<'a>], pi: bool) -> Result<Symbols<'a>> {
     let mut c = Cursor { tokens, at: 0 };
     let mut symbols = Symbols::default();
+    if c.eat("namespace") {
+        c.ident()?;
+        c.eat(";");
+    }
     while !c.peek().text.is_empty() {
-        c.eat("priv");
+        let public = !c.eat("priv") && c.eat("pub");
         let constant = c.eat("const");
         if !constant {
             c.want("fn")?;
@@ -316,6 +330,7 @@ pub fn declarations<'a>(tokens: &'a [Token<'a>], pi: bool) -> Result<Symbols<'a>
         symbols.ids.insert(name, symbols.functions.len());
         symbols.functions.push(Signature {
             name,
+            public,
             params,
             result,
             output,

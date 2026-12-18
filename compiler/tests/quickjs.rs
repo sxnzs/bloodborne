@@ -109,6 +109,41 @@ fn str_slice_matches_utf8_byte_ranges() {
 }
 
 #[test]
+fn byte_ranges_and_text_helpers() {
+    let source = r#"namespace sample
+    pub fn main() needs { Output } {
+        let s = input()
+        for i in 0..s.len {
+            if !std.text.is_ascii_digit(s.byte(i)) { continue }
+            print(s[i..i+1])
+        }
+        println(std.text.find_byte_in(s, 0, s.len, '!'))
+    }"#;
+    assert_eq!(run(source, "xλ2!3").unwrap(), "234\n");
+    assert_eq!(run(source, "").unwrap(), "0\n");
+}
+
+#[test]
+fn split_views_preserve_empty_fields_and_utf8() {
+    let src = r#"fn main() needs { Output } {
+        let fields = std.text.split(input(), "λ")
+        print(fields.len())
+        for field in fields { print("["); print(field); print("]") }
+        println(fields[fields.len - 1].clone())
+        assert("αβ".contains("β") && !"αβ".ends_with("α"))
+    }"#;
+    assert_eq!(run(src, "λαλλβ").unwrap(), "4[][α][][β]β\n");
+    assert_eq!(run(src, "").unwrap(), "1[]\n");
+    for (body, trap) in [
+        (r#"input().split("");"#, "empty_separator"),
+        (r#"input().split(",")[1];"#, "assertion_failed"),
+    ] {
+        let source = format!("fn main() {{ {body} }}");
+        assert!(run(&source, "").unwrap_err().contains(trap));
+    }
+}
+
+#[test]
 fn fallthrough_bounds_are_local_to_the_guard() {
     let safe = include_str!("../pi/examples/count.blood");
     let js = quickjs::javascript(&compile(safe).unwrap()).unwrap();
