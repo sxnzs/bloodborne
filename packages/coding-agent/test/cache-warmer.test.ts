@@ -104,7 +104,10 @@ function fakeRuntime(
 				} as unknown as AssistantMessageEventStream;
 			},
 		},
-		{ appendUsage, getBranch: () => state.branch },
+		{
+			appendUsage,
+			findLastOnBranch: (match: (entry: SessionEntry) => boolean) => state.branch.findLast(match),
+		} as Pick<SessionManager, "appendUsage" | "findLastOnBranch">,
 		() => state.mode,
 		async (event) => {
 			events.push(event);

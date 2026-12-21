@@ -478,7 +478,11 @@ export function buildContextEntries(
 	leafId?: string | null,
 	byId?: Map<string, SessionEntry>,
 ): SessionEntry[] {
-	const path = buildSessionPath(entries, leafId, byId);
+	return contextEntriesFromPath(buildSessionPath(entries, leafId, byId));
+}
+
+/** The compaction-aware context entries of an already built leaf path. */
+function contextEntriesFromPath(path: SessionEntry[]): SessionEntry[] {
 	let compaction: CompactionEntry | null = null;
 
 	for (const entry of path) {
@@ -550,7 +554,8 @@ export function buildSessionProjection(
 ): SessionProjection {
 	const path = buildSessionPath(entries, leafId, byId);
 	const { thinkingLevel, model } = getSessionContextSettings(path);
-	const contextEntries = buildContextEntries(entries, leafId, byId);
+	// Reuse the path: walking it twice was a measurable share of every prompt on long sessions.
+	const contextEntries = contextEntriesFromPath(path);
 	const edits = new Map<string, ContextEditEntry>();
 	for (const entry of contextEntries) {
 		if (entry.type === "context_edit") edits.set(entry.targetId, entry);
@@ -1505,6 +1510,21 @@ export class SessionManager {
 	 * Includes all entry types (messages, compaction, model changes, etc.).
 	 * Use buildSessionContext() to get the resolved messages for the LLM.
 	 */
+	/**
+	 * The newest entry on the current branch that matches, walking from the leaf to the root.
+	 * Unlike `getBranch()` it copies nothing and stops at the first match.
+	 */
+	findLastOnBranch<T extends SessionEntry>(match: (entry: SessionEntry) => entry is T): T | undefined;
+	findLastOnBranch(match: (entry: SessionEntry) => boolean): SessionEntry | undefined;
+	findLastOnBranch(match: (entry: SessionEntry) => boolean): SessionEntry | undefined {
+		let current = this.leafId ? this.byId.get(this.leafId) : undefined;
+		while (current) {
+			if (match(current)) return current;
+			current = current.parentId ? this.byId.get(current.parentId) : undefined;
+		}
+		return undefined;
+	}
+
 	getBranch(fromId?: string): SessionEntry[] {
 		const path: SessionEntry[] = [];
 		const startId = fromId ?? this.leafId;

@@ -15,21 +15,20 @@ import {
 	type ModelsSimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "./model-runtime.ts";
-import type { SessionEntry, SessionManager, UsageEntry } from "./session-manager.ts";
+import type { SessionManager, SessionMessageEntry, UsageEntry } from "./session-manager.ts";
 import type { CacheWarmingMode } from "./settings-manager.ts";
 
 export type { CacheWarmingAction, CacheWarmingDecision };
 
 /** Prompt size of the most recent real request on the branch, as reported by the provider. */
-function lastPromptTokens(entries: SessionEntry[]): number {
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index];
-		if (entry.type === "message" && entry.message.role === "assistant") {
-			const usage = entry.message.usage;
-			return usage.input + usage.cacheRead + usage.cacheWrite;
-		}
-	}
-	return 0;
+function lastPromptTokens(sessionManager: Pick<SessionManager, "findLastOnBranch">): number {
+	const entry = sessionManager.findLastOnBranch(
+		(candidate): candidate is SessionMessageEntry =>
+			candidate.type === "message" && candidate.message.role === "assistant",
+	);
+	if (entry?.message.role !== "assistant") return 0;
+	const usage = entry.message.usage;
+	return usage.input + usage.cacheRead + usage.cacheWrite;
 }
 
 /**
@@ -90,7 +89,7 @@ export class CacheWarmer {
 	private run?: ActiveRun;
 	private inactive: CacheWarmingStatus;
 	private readonly models: Pick<ModelRuntime, "streamSimple">;
-	private readonly sessionManager: Pick<SessionManager, "appendUsage" | "getBranch">;
+	private readonly sessionManager: Pick<SessionManager, "appendUsage" | "findLastOnBranch">;
 	private readonly getMode: () => CacheWarmingMode;
 	/** Lets extensions override `event.action`; failures fall back to pi's decision. */
 	private readonly decide: (event: CacheWarmingDecisionEvent) => Promise<CacheWarmingAction>;
@@ -99,7 +98,7 @@ export class CacheWarmer {
 
 	constructor(
 		models: Pick<ModelRuntime, "streamSimple">,
-		sessionManager: Pick<SessionManager, "appendUsage" | "getBranch">,
+		sessionManager: Pick<SessionManager, "appendUsage" | "findLastOnBranch">,
 		getMode: () => CacheWarmingMode,
 		decide: (event: CacheWarmingDecisionEvent) => Promise<CacheWarmingAction> = async (event) => event.action,
 	) {
@@ -299,7 +298,7 @@ export class CacheWarmer {
 	}
 
 	private evaluate(run: ActiveRun): CacheWarmingDecision {
-		return evaluateCacheWarming(run.model, lastPromptTokens(this.sessionManager.getBranch()), run.phase);
+		return evaluateCacheWarming(run.model, lastPromptTokens(this.sessionManager), run.phase);
 	}
 }
 

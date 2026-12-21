@@ -173,6 +173,31 @@ describe("SessionManager append and tree traversal", () => {
 		});
 	});
 
+	describe("findLastOnBranch", () => {
+		it("returns undefined for an empty session or no match", () => {
+			const session = SessionManager.inMemory();
+			expect(session.findLastOnBranch(() => true)).toBeUndefined();
+			session.appendMessage(userMsg("1"));
+			expect(session.findLastOnBranch((entry) => entry.type === "compaction")).toBeUndefined();
+		});
+
+		it("returns the newest match on the current branch, like getBranch().findLast()", () => {
+			const session = SessionManager.inMemory();
+			session.appendThinkingLevelChange("low");
+			const fork = session.appendMessage(userMsg("1"));
+			const onBranch = session.appendThinkingLevelChange("high");
+			session.appendMessage(assistantMsg("2"));
+			session.branch(fork);
+			session.appendMessage(userMsg("other branch"));
+			const match = (entry: { type: string }) => entry.type === "thinking_level_change";
+
+			expect(session.findLastOnBranch(match)).toBe(session.getBranch().findLast(match));
+			expect(session.findLastOnBranch(match)?.id).not.toBe(onBranch);
+			session.branch(onBranch);
+			expect(session.findLastOnBranch(match)?.id).toBe(onBranch);
+		});
+	});
+
 	describe("getTree", () => {
 		it("returns empty array for empty session", () => {
 			const session = SessionManager.inMemory();

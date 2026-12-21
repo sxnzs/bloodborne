@@ -93,6 +93,22 @@ async function waitFor(condition: () => boolean, timeoutMs = 3000): Promise<void
 	}
 }
 
+describe("FooterDataProvider extension statuses", () => {
+	it("reports whether the shown text changed", () => {
+		const provider = new FooterDataProvider(tmpdir());
+		try {
+			expect(provider.setExtensionStatus("ext", "on")).toBe(true);
+			expect(provider.setExtensionStatus("ext", "on")).toBe(false);
+			expect(provider.setExtensionStatus("ext", "off")).toBe(true);
+			expect(provider.setExtensionStatus("ext", undefined)).toBe(true);
+			expect(provider.setExtensionStatus("ext", undefined)).toBe(false);
+			expect(provider.getExtensionStatuses().size).toBe(0);
+		} finally {
+			provider.dispose();
+		}
+	});
+});
+
 describe("FooterDataProvider reftable branch detection", () => {
 	let originalCwd: string;
 	let tempDir: string;

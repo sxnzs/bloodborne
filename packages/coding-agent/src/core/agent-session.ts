@@ -1311,9 +1311,10 @@ export class AgentSession {
 	private _findPersistedMessageEntryId(message: AgentMessage): string | undefined {
 		const mapped = this._entryIdsByMessage.get(message);
 		if (mapped) return mapped;
-		for (const entry of [...this.sessionManager.getBranch()].reverse()) {
-			if (entry.type === "message" && entry.message === message) return entry.id;
-		}
+		const persisted = this.sessionManager.findLastOnBranch(
+			(entry) => entry.type === "message" && entry.message === message,
+		);
+		if (persisted) return persisted.id;
 
 		const messageIndex = this.agent.state.messages.indexOf(message);
 		if (messageIndex < 0) return undefined;
@@ -3202,7 +3203,8 @@ export class AgentSession {
 		// Skip compaction checks if this assistant message is older than the latest
 		// compaction boundary. This prevents a stale pre-compaction usage/error
 		// from retriggering compaction on the first prompt after compaction.
-		const compactionEntry = getLatestCompactionEntry(this.sessionManager.getBranch());
+		const compactionEntry =
+			this.sessionManager.findLastOnBranch((entry): entry is CompactionEntry => entry.type === "compaction") ?? null;
 		const assistantIsFromBeforeCompaction =
 			compactionEntry !== null && assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
 		if (assistantIsFromBeforeCompaction) {

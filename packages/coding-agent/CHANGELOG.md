@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Fixed per-prompt overhead that grew with session length. Requests no longer deep-copy the transcript when no extension handles `context` or `context_with_system`; compaction, cache warming and entry lookup no longer copy the whole branch; and the session projection walks the branch once. At 10k entries the host's time per prompt went from 13.2 ms to 4.1 ms (p50). `test/turn-overhead-bench.ts` measures this.
+- Fixed extension statuses redrawing the TUI when an extension republished unchanged text
+
 ## [1.9.1] - 2026-12-10
 
 ### New Features

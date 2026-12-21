@@ -2549,8 +2549,8 @@ export class InteractiveMode {
 	 * Set extension status text in the footer.
 	 */
 	private setExtensionStatus(key: string, text: string | undefined): void {
-		this.footerDataProvider.setExtensionStatus(key, text);
-		this.ui.requestRender();
+		// Extensions often republish the same status every turn; only a change needs a frame.
+		if (this.footerDataProvider.setExtensionStatus(key, text)) this.ui.requestRender();
 	}
 
 	private setEditorWorkingStatusIndicator(indicator: StatusIndicator | undefined): boolean {

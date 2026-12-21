@@ -1316,6 +1316,9 @@ export class ExtensionRunner {
 	 * handlers then see the full transcript and their output is used as returned.
 	 */
 	async emitContext(messages: AgentMessage[]): Promise<AgentMessage[]> {
+		// The clone only shields the transcript from handlers. Without any, it is the largest
+		// per-request cost on long sessions (about 10 ms at 10k entries), so skip it.
+		if (!this.hasHandlers("context") && !this.hasHandlers("context_with_system")) return messages;
 		const ctx = this.createContext();
 		let currentMessages = structuredClone(messages);
 

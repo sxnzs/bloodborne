@@ -602,6 +602,32 @@ describe("ExtensionRunner", () => {
 	});
 
 	describe("error handling", () => {
+		it("returns the transcript as is when no context handlers are registered", async () => {
+			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
+			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);
+			const messages = [{ role: "user" as const, content: "hi", timestamp: 1 }];
+
+			expect(await runner.emitContext(messages)).toBe(messages);
+		});
+
+		it("gives context handlers a copy, so edits never reach the transcript", async () => {
+			const extCode = `
+				export default function(pi) {
+					pi.on("context", async (event) => {
+						event.messages[0].content = "edited";
+					});
+				}
+			`;
+			fs.writeFileSync(path.join(extensionsDir, "edits.ts"), extCode);
+			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
+			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);
+			const messages = [{ role: "user" as const, content: "hi", timestamp: 1 }];
+
+			const returned = await runner.emitContext(messages);
+			expect(returned).not.toBe(messages);
+			expect(messages[0].content).toBe("hi");
+		});
+
 		it("calls error listeners when handler throws", async () => {
 			const extCode = `
 				export default function(pi) {
