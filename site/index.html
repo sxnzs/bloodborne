@@ -1,0 +1,549 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width,initial-scale=1">
+	<title>Bloodborne — A local coding agent wired with Blood</title>
+	<meta name="description" content="Open-source MIT fork of Pi v1.9.1 with the five native Blood CLI tools, effect-checked Blood VM scripting, verified policy tables, native file I/O, and Hunt Mode.">
+	<meta name="theme-color" content="#090909">
+	<meta property="og:type" content="website">
+	<meta property="og:site_name" content="Bloodborne">
+	<meta property="og:url" content="https://github.com/sxnzs/bloodborne">
+	<meta property="og:title" content="Bloodborne — A local coding agent wired with Blood">
+	<meta property="og:description" content="Open-source MIT fork of Pi v1.9.1 combining Pi's minimal agent harness with native Blood tools, checked policy tables, and Hunt Mode.">
+	<meta property="og:image" content="./assets/og-card.png">
+	<meta property="og:image:width" content="1280">
+	<meta property="og:image:height" content="640">
+	<meta property="og:image:alt" content="Bloodborne Lantern Hunter mascot banner">
+	<meta name="twitter:card" content="summary_large_image">
+	<link rel="icon" type="image/png" href="./assets/favicon.png">
+	<link rel="preconnect" href="https://fonts.googleapis.com">
+	<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+	<link href="https://fonts.googleapis.com/css2?family=Anton&family=JetBrains+Mono:ital,wght@0,400;0,500;0,700;1,400&display=swap" rel="stylesheet">
+	<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+	<!-- Hand-inked SVG displacement filters inspired by blood-lang.org -->
+	<svg width="0" height="0" class="bb-defs" aria-hidden="true">
+		<defs>
+			<filter id="bb-ink" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
+				<feTurbulence type="fractalNoise" baseFrequency="0.025 0.0325" numOctaves="2" seed="3" result="n"></feTurbulence>
+				<feDisplacementMap in="SourceGraphic" in2="n" scale="1.6" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+			</filter>
+			<filter id="bb-stamp-ink" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+				<feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="7" result="n"></feTurbulence>
+				<feDisplacementMap in="SourceGraphic" in2="n" scale="3.0" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+			</filter>
+		</defs>
+	</svg>
+
+	<div class="bb-grain" aria-hidden="true"></div>
+
+	<header class="bb-topbar">
+		<a class="bb-brand" href="#top">
+			<img src="./assets/favicon.png" alt="Bloodborne Lantern Hunter icon" width="24" height="24">
+			<span>BLOODBORNE</span>
+		</a>
+		<nav class="bb-nav" aria-label="Primary">
+			<a href="#tools">tools <span class="bb-count">5</span></a>
+			<a href="#benchmarks">benchmarks</a>
+			<a href="#architecture">architecture</a>
+			<a href="#port">blood port</a>
+			<a href="#credits">credits</a>
+			<a class="bb-nav-ext" href="https://github.com/sxnzs/bloodborne" target="_blank" rel="noopener noreferrer">github <span aria-hidden="true">&#8599;</span></a>
+		</nav>
+	</header>
+
+	<main class="bb-page">
+		<!-- HERO -->
+		<section id="top" class="bb-hero">
+			<div class="bb-hero-copy">
+				<p class="bb-eyebrow">MIT OPEN SOURCE &middot; PI v1.9.1 FORK &middot; BLOOD</p>
+				<h1 class="bb-title">BLOODBORNE</h1>
+				<p class="bb-tagline">A local coding agent wired with <mark>Blood</mark>.</p>
+				<p class="bb-lead">
+					Bloodborne pairs <a href="https://pi.dev" target="_blank" rel="noopener noreferrer">Pi</a>'s minimal agent harness with the five native <a href="https://blood-lang.org/" target="_blank" rel="noopener noreferrer">Blood</a> CLI tools, effect-checked VM scripting, verified turn and agent policy tables, native file I/O, and read-only Hunt Mode. No telemetry, no hidden shell calls, reproducible offline checks.
+				</p>
+
+				<div class="bb-cmd" role="group" aria-label="Quick launch command">
+					<code><span class="tk-p">$</span> ./bloodborne --hunt-file README.md --tools hunt</code>
+					<button type="button" class="bb-copy" data-copy="./bloodborne --hunt-file README.md --tools hunt" aria-label="Copy command">copy</button>
+				</div>
+
+				<div class="bb-hero-actions">
+					<a class="bb-btn bb-btn-primary" href="https://github.com/sxnzs/bloodborne" target="_blank" rel="noopener noreferrer">GitHub <span aria-hidden="true">&#8599;</span></a>
+					<a class="bb-btn" href="https://github.com/sxnzs/bloodborne/blob/blood/BLOOD.md" target="_blank" rel="noopener noreferrer">Read BLOOD.md</a>
+					<a class="bb-btn bb-btn-ghost" href="#credits">Credits</a>
+				</div>
+			</div>
+
+			<div class="bb-hero-art">
+				<canvas class="ember-canvas" aria-hidden="true"></canvas>
+				<div class="bb-art-frame">
+					<span class="bb-corner tl" aria-hidden="true"></span>
+					<span class="bb-corner tr" aria-hidden="true"></span>
+					<span class="bb-corner bl" aria-hidden="true"></span>
+					<span class="bb-corner br" aria-hidden="true"></span>
+					<img src="./assets/lantern-hunter.png" alt="Bloodborne Lantern Hunter mascot holding a glowing crimson lantern" width="512" height="512">
+				</div>
+				<div class="bb-art-caption">
+					<span>LANTERN HUNTER // SXNZS</span>
+					<span>PI v1.9.1 + BLOODC</span>
+				</div>
+			</div>
+		</section>
+
+		<!-- BAND 1: TOOLS -->
+		<section id="tools" class="bb-band">
+			<div class="bb-rail">
+				<h2>tools</h2>
+				<p>Five native Blood CLI utilities replace <code>grep</code>, <code>find</code>, and <code>ls</code>, alongside parallel <code>blood_scout</code> and opt-in VM scripting.</p>
+				<p class="bb-rail-note">All five run via <code>execFile</code> with an empty environment &mdash; zero Bash starts.</p>
+			</div>
+
+			<div class="bb-body" data-tabs="tools">
+				<div class="bb-tabs" role="tablist" aria-label="Bloodborne tools">
+					<button type="button" role="tab" id="tab-bgrep" aria-controls="panel-bgrep" aria-selected="true" tabindex="0">bgrep</button>
+					<button type="button" role="tab" id="tab-bfd" aria-controls="panel-bfd" aria-selected="false" tabindex="-1">bfd</button>
+					<button type="button" role="tab" id="tab-bdu" aria-controls="panel-bdu" aria-selected="false" tabindex="-1">bdu</button>
+					<button type="button" role="tab" id="tab-bjq" aria-controls="panel-bjq" aria-selected="false" tabindex="-1">bjq</button>
+					<button type="button" role="tab" id="tab-bawk" aria-controls="panel-bawk" aria-selected="false" tabindex="-1">bawk</button>
+					<button type="button" role="tab" id="tab-scout" aria-controls="panel-scout" aria-selected="false" tabindex="-1">blood_scout</button>
+					<button type="button" role="tab" id="tab-vm" aria-controls="panel-vm" aria-selected="false" tabindex="-1">blood vm</button>
+				</div>
+
+				<div class="bb-panels">
+					<div id="panel-bgrep" class="bb-panel" role="tabpanel" aria-labelledby="tab-bgrep">
+						<div class="bb-panel-meta">
+							<span class="bb-badge">replaces grep</span>
+							<span>Capped at 2,000 lines / 50 KiB &middot; 1 MiB stdin &middot; 1&ndash;60 s timeout</span>
+						</div>
+						<p class="bb-panel-desc">Drop-in Blood text search tool invoked directly through structured <code>{ args, stdin, timeout }</code> calls. Blocks self-update flags and returns <code>{ output, exit_code, truncated }</code>.</p>
+						<pre class="bb-code"><code><span class="source-row"><span class="tk-k">const</span> hits = <span class="tk-k">await</span> tools.<mark>bgrep</mark>({ args: [<span class="tk-s">"-n"</span>, <span class="tk-s">"TODO"</span>, <span class="tk-s">"src"</span>] });<span class="source-note">no shell interpolation</span></span>
+<span class="source-row"><span class="tk-k">if</span> (hits.truncated || hits.exit_code &gt; <span class="tk-n">1</span>) <span class="tk-k">throw</span> Error(<span class="tk-s">"Incomplete search"</span>);</span>
+<span class="source-row"><span class="tk-k">return</span> hits.exit_code === <span class="tk-n">1</span> ? [] : hits.output.trimEnd().split(<span class="tk-s">"\n"</span>).slice(<span class="tk-n">0</span>, <span class="tk-n">5</span>);</span></code></pre>
+					</div>
+
+					<div id="panel-bfd" class="bb-panel" role="tabpanel" aria-labelledby="tab-bfd" hidden>
+						<div class="bb-panel-meta">
+							<span class="bb-badge">replaces find / ls</span>
+							<span>Exec flags blocked &middot; empty env &middot; literal argv</span>
+						</div>
+						<p class="bb-panel-desc">Parallel file and directory discovery in pure Blood. The wrapper blocks <code>bfd</code> execution flags (such as <code>-x</code> / <code>-X</code>) and self-update options before spawning the binary.</p>
+						<pre class="bb-code"><code><span class="source-row"><span class="tk-k">const</span> tsFiles = <span class="tk-k">await</span> tools.<mark>bfd</mark>({ args: [<span class="tk-s">"-e"</span>, <span class="tk-s">"ts"</span>, <span class="tk-s">"packages/agent/src"</span>] });<span class="source-note">exec flags refused</span></span>
+<span class="source-row"><span class="tk-k">if</span> (tsFiles.exit_code !== <span class="tk-n">0</span>) <span class="tk-k">throw</span> Error(tsFiles.output);</span>
+<span class="source-row"><span class="tk-k">return</span> tsFiles.output.trimEnd().split(<span class="tk-s">"\n"</span>);</span></code></pre>
+					</div>
+
+					<div id="panel-bdu" class="bb-panel" role="tabpanel" aria-labelledby="tab-bdu" hidden>
+						<div class="bb-panel-meta">
+							<span class="bb-badge">disk usage</span>
+							<span>Export flags blocked &middot; structured reply</span>
+						</div>
+						<p class="bb-panel-desc">Summarizes directory sizes without shell pipelines. Inside the Blood VM, <code>disk_summary(dir)</code> omits ranked paths so large trees stay within the 64 KiB reply limit.</p>
+						<pre class="bb-code"><code><span class="source-row"><span class="tk-k">fn</span> <span class="tk-f">main</span>() <span class="tk-k">needs</span> { <mark>Tools</mark>, Output } {</span>
+<span class="source-row">    print(disk_summary(<span class="tk-s">"packages/agent/src"</span>))<span class="source-note">totals only, fits 64 KiB</span></span>
+<span class="source-row">}</span></code></pre>
+					</div>
+
+					<div id="panel-bjq" class="bb-panel" role="tabpanel" aria-labelledby="tab-bjq" hidden>
+						<div class="bb-panel-meta">
+							<span class="bb-badge">JSON queries</span>
+							<span>Filters at the file &middot; avoids piping full JSON through VM</span>
+						</div>
+						<p class="bb-panel-desc">Queries JSON manifests and structured output with <code>bjq</code>. The VM helper <code>json_file(path, expr)</code> filters via <code>bjq -r</code> so only the extracted value enters context.</p>
+						<pre class="bb-code"><code><span class="source-row"><span class="tk-k">fn</span> <span class="tk-f">main</span>() <span class="tk-k">needs</span> { <mark>Tools</mark>, Output } {</span>
+<span class="source-row">    print(json_file(<span class="tk-s">"packages/agent/package.json"</span>, <span class="tk-s">".name"</span>))<span class="source-note">runs bjq -r</span></span>
+<span class="source-row">}</span></code></pre>
+					</div>
+
+					<div id="panel-bawk" class="bb-panel" role="tabpanel" aria-labelledby="tab-bawk" hidden>
+						<div class="bb-panel-meta">
+							<span class="bb-badge">forced safe mode</span>
+							<span>Always passes <code>-safe</code> &middot; zero shell escape</span>
+						</div>
+						<p class="bb-panel-desc">Record and field processing over files or stdin. The wrapper always enforces <code>bawk -safe</code> and blocks self-update flags. Not a filesystem sandbox; keep normal permission rules active.</p>
+						<pre class="bb-code"><code><span class="source-row"><span class="tk-k">fn</span> <span class="tk-f">main</span>() <span class="tk-k">needs</span> { <mark>Tools</mark>, Output } {</span>
+<span class="source-row">    print(fields_file(<span class="tk-s">"packages/agent/src/agent.ts"</span>, <span class="tk-s">"END { print NR }"</span>))<span class="source-note">bawk -safe</span></span>
+<span class="source-row">}</span></code></pre>
+					</div>
+
+					<div id="panel-scout" class="bb-panel" role="tabpanel" aria-labelledby="tab-scout" hidden>
+						<div class="bb-panel-meta">
+							<span class="bb-badge">parallel symbol sample</span>
+							<span>Requires both <code>bgrep</code> and <code>bfd</code></span>
+						</div>
+						<p class="bb-panel-desc">Searches code and test paths in parallel, keeping likely non-test declarations (with two lines of context) ahead of test doubles. Falls back to filenames only when neither search hits. Model receives one compact sample (e.g., 921 bytes in verifier).</p>
+						<pre class="bb-code"><code><span class="source-row">{ <span class="tk-s">"symbol"</span>: <span class="tk-s">"runAgentLoop"</span>, <span class="tk-s">"path"</span>: <span class="tk-s">"packages/agent"</span> }<span class="source-note">1 tool call, parallel bgrep + bfd</span></span></code></pre>
+					</div>
+
+					<div id="panel-vm" class="bb-panel" role="tabpanel" aria-labelledby="tab-vm" hidden>
+						<div class="bb-panel-meta">
+							<span class="bb-badge">opt-in --tools +blood</span>
+							<span>32 calls &middot; 64 frames &middot; 1M steps &middot; 64 KiB output &middot; 60 s</span>
+						</div>
+						<p class="bb-panel-desc">Combines multiple tool calls inside one effect-checked Blood program and returns only the final result. <code>allow</code> restricts tool names across all reachable functions before dispatch; Pi independently rechecks every nested call.</p>
+						<pre class="bb-code"><code><span class="source-row"><span class="tk-k">fn</span> <span class="tk-f">main</span>() <span class="tk-k">needs</span> { <mark>Tools</mark>, Output } {</span>
+<span class="source-row">    <span class="tk-k">let</span> dir = <span class="tk-s">"packages/agent/src"</span></span>
+<span class="source-row">    print(json_file(<span class="tk-s">"packages/agent/package.json"</span>, <span class="tk-s">".name"</span>))</span>
+<span class="source-row">    println(line_count(files(<span class="tk-s">"[.]ts$"</span>, dir)))</span>
+<span class="source-row">    println(count_literal(<span class="tk-s">"runAgentLoop"</span>, dir))<span class="source-note">per-file counts stay tiny</span></span>
+<span class="source-row">    print(fields_file(<span class="tk-s">"packages/agent/src/agent.ts"</span>, <span class="tk-s">"END { print NR }"</span>))</span>
+<span class="source-row">    print(disk_summary(dir))</span>
+<span class="source-row">}</span></code></pre>
+					</div>
+				</div>
+			</div>
+		</section>
+
+		<!-- BAND 2: BENCHMARKS -->
+		<section id="benchmarks" class="bb-band">
+			<div class="bb-rail">
+				<h2>benchmarks</h2>
+				<p>Measured against stock Pi &mdash; including where Bloodborne does not win.</p>
+				<p class="bb-rail-note">All figures come directly from <code>HANDOFF.md</code>, <code>verify-hunt.mjs</code>, and <code>artifacts/verify/agent-baseline/README.md</code>.</p>
+			</div>
+
+			<div class="bb-body" data-tabs="benchmarks">
+				<div class="bb-tabs" role="tablist" aria-label="Benchmark suites">
+					<button type="button" role="tab" id="tab-hunt-bench" aria-controls="panel-hunt-bench" aria-selected="true" tabindex="0">Hunt &amp; VM</button>
+					<button type="button" role="tab" id="tab-turn-bench" aria-controls="panel-turn-bench" aria-selected="false" tabindex="-1">Turn Table</button>
+					<button type="button" role="tab" id="tab-cli-bench" aria-controls="panel-cli-bench" aria-selected="false" tabindex="-1">Paired CLI Pilot</button>
+				</div>
+
+				<div class="bb-panels">
+					<!-- Hunt & VM -->
+					<div id="panel-hunt-bench" class="bb-panel" role="tabpanel" aria-labelledby="tab-hunt-bench">
+						<div class="bb-panel-meta">
+							<span class="bb-badge">verify-hunt.mjs</span>
+							<span>Node v22.24.0 &middot; Linux ARM64 &middot; 64 export lines &middot; 30 measured calls</span>
+						</div>
+
+						<div class="bb-bars">
+							<div class="bb-bar-row">
+								<span class="bb-bar-label">hunt <small>(dream_bgrep &gt; dream_bawk)</small></span>
+								<div class="bb-bar-track"><div class="bb-bar-fill bb-fill-red" data-width="10.1%" style="width:10.1%"></div></div>
+								<span class="bb-bar-val">6.27 ms</span>
+								<span class="bb-bar-sub">p95 12.12 ms &middot; 30/30</span>
+							</div>
+							<div class="bb-bar-row">
+								<span class="bb-bar-label">blood <small>(VM, bgrep &gt; bawk)</small></span>
+								<div class="bb-bar-track"><div class="bb-bar-fill bb-fill-brass" data-width="17.0%" style="width:17.0%"></div></div>
+								<span class="bb-bar-val">10.53 ms</span>
+								<span class="bb-bar-sub">p95 15.70 ms &middot; 30/30</span>
+							</div>
+							<div class="bb-bar-row">
+								<span class="bb-bar-label">codemode <small>(JS sandbox)</small></span>
+								<div class="bb-bar-track"><div class="bb-bar-fill bb-fill-muted" data-width="100%" style="width:100%"></div></div>
+								<span class="bb-bar-val">62.03 ms</span>
+								<span class="bb-bar-sub">p95 72.09 ms &middot; 30/30</span>
+							</div>
+						</div>
+
+						<p class="bb-bench-note">
+							Separate tool-call study (168 executions, 2026-12-11): Blood saved ~10 ms/call at median vs matched Code Mode running the same commands, narrowing to <strong>2.18 ms</strong> (file counts) and <strong>1.76 ms</strong> (export counts) when JS counted lines inline. Estimated call+result tokens: <strong>171</strong> (Blood) vs <strong>223</strong> (matched Code Mode) vs <strong>192</strong> (JS inline). Measures offline tool execution, not model latency.
+						</p>
+					</div>
+
+					<!-- Turn Table -->
+					<div id="panel-turn-bench" class="bb-panel" role="tabpanel" aria-labelledby="tab-turn-bench" hidden>
+						<div class="bb-panel-meta">
+							<span class="bb-badge">62-entry turn.table</span>
+							<span>31 conversations &middot; 244 decisions &middot; 3,392 identical observations</span>
+						</div>
+
+						<div class="bb-stat-grid">
+							<div class="bb-stat">
+								<span class="bb-stat-num">8/8</span>
+								<span class="bb-stat-label">Mac workloads within 10% limit</span>
+								<span class="bb-stat-detail">max p95: +5.8% time, +4.5% memory</span>
+							</div>
+							<div class="bb-stat">
+								<span class="bb-stat-num">7/8</span>
+								<span class="bb-stat-label">Linux x64 replication within 10%</span>
+								<span class="bb-stat-detail">text inconclusive: +8.5% (CI +6.9% to +10.1%)</span>
+							</div>
+							<div class="bb-stat bb-stat-warn">
+								<span class="bb-stat-num">+102&ndash;399%</span>
+								<span class="bb-stat-label">Persistent native worker rejected</span>
+								<span class="bb-stat-detail">7.38 &micro;s echo floor; TS loop kept default</span>
+							</div>
+						</div>
+
+						<p class="bb-bench-note">
+							<code>scripts/bloodborne-loop.mjs</code> validates both policy digests and every row before installing the checked tables at startup. Replays reproduce the frozen export digest with zero compiler or worker launches.
+						</p>
+					</div>
+
+					<!-- Paired CLI Pilot -->
+					<div id="panel-cli-bench" class="bb-panel" role="tabpanel" aria-labelledby="tab-cli-bench" hidden>
+						<div class="bb-panel-meta">
+							<span class="bb-badge">no clear overall winner</span>
+							<span>2 rounds &middot; 3 synthetic tasks &middot; deepseek-v4.1-flash (low thinking)</span>
+						</div>
+
+						<table class="bb-table">
+							<thead>
+								<tr>
+									<th>Metric</th>
+									<th>Upstream Pi</th>
+									<th>Bloodborne</th>
+								</tr>
+							</thead>
+							<tbody>
+								<tr><td>Verified solves</td><td>6 / 6</td><td>6 / 6</td></tr>
+								<tr><td>Median CLI wall time</td><td>5.549 s</td><td>5.604 s</td></tr>
+								<tr><td>Total model turns</td><td>20</td><td>17</td></tr>
+								<tr><td>Median first prompt</td><td>1,888 tok</td><td>2,601 tok (+713)</td></tr>
+								<tr><td>Total tokens / solve</td><td>8,194 tok</td><td>8,496 tok</td></tr>
+							</tbody>
+						</table>
+
+						<p class="bb-bench-note">
+							Opt-in <code>BLOODBORNE_COMPACT=1</code> with a runnable count example flipped first-prompt size to <strong>&minus;207 tokens</strong> in all 3 pairs, but scored 2/3 vs Pi's 3/3 on exact trace format &mdash; so compact mode remains opt-in. Two repeats cannot establish a general speed or cost advantage.
+						</p>
+					</div>
+				</div>
+
+				<div class="bb-foot">
+					<span>Source: verified local runs, no live API keys required for offline suites.</span>
+					<a href="https://github.com/sxnzs/bloodborne/blob/blood/HANDOFF.md" target="_blank" rel="noopener noreferrer">full benchmark logs <span aria-hidden="true">&#8599;</span></a>
+				</div>
+			</div>
+		</section>
+
+		<!-- BAND 3: ARCHITECTURE -->
+		<section id="architecture" class="bb-band">
+			<div class="bb-rail">
+				<h2>architecture</h2>
+				<p>Four execution surfaces, each explicitly bounded and verifiable offline.</p>
+			</div>
+
+			<div class="bb-body" data-tabs="architecture">
+				<div class="bb-tabs" role="tablist" aria-label="Execution surfaces">
+					<button type="button" role="tab" id="tab-arch-vm" aria-controls="panel-arch-vm" aria-selected="true" tabindex="0">blood vm</button>
+					<button type="button" role="tab" id="tab-arch-hunt" aria-controls="panel-arch-hunt" aria-selected="false" tabindex="-1">hunt mode</button>
+					<button type="button" role="tab" id="tab-arch-io" aria-controls="panel-arch-io" aria-selected="false" tabindex="-1">native i/o</button>
+					<button type="button" role="tab" id="tab-arch-policy" aria-controls="panel-arch-policy" aria-selected="false" tabindex="-1">policy tables</button>
+				</div>
+
+				<div class="bb-panels">
+					<div id="panel-arch-vm" class="bb-panel" role="tabpanel" aria-labelledby="tab-arch-vm">
+						<div class="bb-arch-card">
+							<div class="bb-arch-art">
+								<img src="./assets/lantern-hunter.png" alt="Lantern Hunter classic variant representing Blood VM" width="220" height="220">
+							</div>
+							<div class="bb-arch-content">
+								<h3>Effect-Checked Blood VM</h3>
+								<p>Runs model-authored Blood programs under <code>--tools +blood</code> inside a bounded bytecode VM. Before execution, <code>bloodc</code> checks effects and verifies <code>allow</code> across every reachable function.</p>
+								<dl class="bb-specs">
+									<div><dt>Call cap</dt><dd>32 tool calls / program</dd></div>
+									<div><dt>Stack &amp; steps</dt><dd>64 frames &middot; 1,000,000 instructions</dd></div>
+									<div><dt>Output &amp; clock</dt><dd>64 KiB output &middot; 60 s deadline</dd></div>
+									<div><dt>Guardrails</dt><dd><code>allow</code> checks names, not paths</dd></div>
+								</dl>
+								<pre class="bb-code"><code><span class="source-row"><span class="tk-k">fn</span> <span class="tk-f">main</span>() <span class="tk-k">needs</span> { <mark>Tools</mark>, Output } {</span>
+<span class="source-row">    println(count_literal(<span class="tk-s">"TODO"</span>, <span class="tk-s">"src"</span>))</span>
+<span class="source-row">}</span></code></pre>
+							</div>
+						</div>
+					</div>
+
+					<div id="panel-arch-hunt" class="bb-panel" role="tabpanel" aria-labelledby="tab-arch-hunt" hidden>
+						<div class="bb-arch-card">
+							<div class="bb-arch-art bb-art-circle">
+								<img src="./assets/lantern-hunter-crimson-duotone.png" alt="Lantern Hunter crimson duotone emblem representing Hunt Mode" width="220" height="220">
+							</div>
+							<div class="bb-arch-content">
+								<h3>Read-Only Hunt Mode</h3>
+								<p>Enabled with <code>--hunt-file NAME --tools hunt</code> as the first option. Replaces <code>codemode</code> and <code>blood</code> with read-only native scripting on a single public UTF-8 file in the current directory. Never compiles model code to a native binary or falls back to JS.</p>
+								<dl class="bb-specs">
+									<div><dt>File limits</dt><dd>UTF-8 &middot; &le;64 KiB &middot; single basename</dd></div>
+									<div><dt>Link policy</dt><dd>Rejects symlinks &amp; hardlinks</dd></div>
+									<div><dt>Plan limit</dt><dd>&le;32 calls &middot; &le;64 KiB output</dd></div>
+									<div><dt>Nested names</dt><dd><code>dream_bgrep</code>, <code>dream_bawk</code></dd></div>
+								</dl>
+								<pre class="bb-code"><code><span class="source-row"><span class="tk-p">$</span> ./bloodborne <mark>--hunt-file README.md</mark> --tools hunt<span class="source-note">public files only</span></span></code></pre>
+							</div>
+						</div>
+					</div>
+
+					<div id="panel-arch-io" class="bb-panel" role="tabpanel" aria-labelledby="tab-arch-io" hidden>
+						<div class="bb-arch-card">
+							<div class="bb-arch-art">
+								<img src="./assets/lantern-hunter-alchemist.png" alt="Lantern Hunter alchemist green variant representing native Blood file I/O" width="220" height="220">
+							</div>
+							<div class="bb-arch-content">
+								<h3>Native Blood File I/O</h3>
+								<p>Trusted compiled Blood handles bounded hot-path reads, edits, and writes without spawning subprocesses for reads or passing destination paths into Blood code.</p>
+								<dl class="bb-specs">
+									<div><dt>bread.node</dt><dd>Regular UTF-8 &le;50 KiB &middot; 32-byte blocks</dd></div>
+									<div><dt>Reader budget</dt><dd>150,000 instructions &middot; no path/fd</dd></div>
+									<div><dt>bwrite / splice</dt><dd>&le;64 KiB &middot; up to 32 disjoint edits</dd></div>
+									<div><dt>Atomicity</dt><dd>Staged bytes verified before rename</dd></div>
+								</dl>
+								<pre class="bb-code"><code><span class="source-row"><span class="tk-p">$</span> node --import ./scripts/bloodborne-reader.mjs scripts/<mark>verify-bread.mjs</mark></span>
+<span class="source-row"><span class="tk-p">$</span> node scripts/verify-bwrite.mjs &amp;&amp; node scripts/verify-splice.mjs</span></code></pre>
+							</div>
+						</div>
+					</div>
+
+					<div id="panel-arch-policy" class="bb-panel" role="tabpanel" aria-labelledby="tab-arch-policy" hidden>
+						<div class="bb-arch-card">
+							<div class="bb-arch-art">
+								<img src="./assets/lantern-hunter-moonlight.png" alt="Lantern Hunter moonlight blue variant representing verified policy tables" width="220" height="220">
+							</div>
+							<div class="bb-arch-content">
+								<h3>Checked Turn &amp; Agent Policy Tables</h3>
+								<p>Two compiled Blood policy tables govern turn scheduling without spawning a worker during turns. TypeScript retains provider streaming, transcript state, permissions, and hook execution.</p>
+								<dl class="bb-specs">
+									<div><dt>turn.blood</dt><dd>62 checked rows (halt/finish/dispatch/queue)</dd></div>
+									<div><dt>agent.blood</dt><dd>20 checked rows (resume/repoll/serial)</dd></div>
+									<div><dt>Startup check</dt><dd>Digests + every row verified on load</dd></div>
+									<div><dt>Fail-closed</dt><dd>Missing or stale table stops startup</dd></div>
+								</dl>
+								<pre class="bb-code"><code><span class="source-row"><span class="tk-p">$</span> node --permission --disallow-code-generation-from-strings \</span>
+<span class="source-row">    --allow-fs-read=./.artifacts/dream/<mark>turn.table</mark> scripts/verify-turn-table.mjs</span></code></pre>
+							</div>
+						</div>
+					</div>
+				</div>
+			</div>
+		</section>
+
+		<!-- BAND 4: NATIVE BLOOD PORT -->
+		<section id="port" class="bb-band">
+			<div class="bb-rail">
+				<h2>native port</h2>
+				<p>In-progress port of Pi to 100% native Blood &mdash; one standalone binary, zero Node.</p>
+				<p class="bb-rail-note"><span class="bb-status-dot" aria-hidden="true"></span> Active WIP &mdash; kept separate until workspace <code>blood test</code> and full fake-server turn pass.</p>
+			</div>
+
+			<div class="bb-body">
+				<div class="bb-dag" aria-label="Native Blood package dependency graph">
+					<div class="bb-dag-row">
+						<div class="bb-dag-node bb-dag-core"><strong>wire</strong><span>shared types &amp; contracts, zero I/O</span></div>
+					</div>
+					<div class="bb-dag-arrow" aria-hidden="true">&#8595;</div>
+					<div class="bb-dag-row bb-dag-mid">
+						<div class="bb-dag-node"><strong>ai</strong><span>47/47 tests &middot; providers &amp; SSE</span></div>
+						<div class="bb-dag-node"><strong>tools</strong><span>83/83 tests &middot; Blood CLI &amp; I/O</span></div>
+						<div class="bb-dag-node"><strong>agent</strong><span>76/76 tests &middot; loop &amp; v3 sessions</span></div>
+						<div class="bb-dag-node"><strong>front</strong><span>65/65 tests &middot; TUI &amp; modes</span></div>
+					</div>
+					<div class="bb-dag-arrow" aria-hidden="true">&#8595;</div>
+					<div class="bb-dag-row">
+						<div class="bb-dag-node bb-dag-app"><strong>app</strong><span>single native binary (~3.3 MB, wiring in progress)</span></div>
+					</div>
+				</div>
+
+				<ul class="bb-commitments">
+					<li><strong>100% native Blood:</strong> No Node sidecar for TypeScript extensions; personal extensions migrate directly into Blood.</li>
+					<li><strong>Shared profile &amp; v3 sessions:</strong> Reads <code>~/.pi/agent</code> settings, credentials, skills, prompts, and v3 JSONL sessions byte-for-byte.</li>
+					<li><strong>Safe HTTPS default:</strong> Routes API requests through <code>/usr/bin/curl</code> with secrets on stdin (never argv); native Blood TLS stays opt-in.</li>
+					<li><strong>Compatible providers:</strong> Full catalog + <code>models.json</code> across Anthropic Messages, OpenAI Completions/Responses, Google Gemini, and custom gateways (Google AI Ultra &amp; Copilot spoofing excluded).</li>
+					<li><strong>Built-in Blood tools:</strong> Drops <code>grep</code>/<code>find</code>/<code>ls</code> in favor of <code>bgrep</code>, <code>bfd</code>, <code>bdu</code>, <code>bjq</code>, <code>bawk -safe</code>, <code>blood_scout</code>, and opt-in <code>--tools +blood</code>.</li>
+				</ul>
+			</div>
+		</section>
+
+		<!-- BAND 5: QUICKSTART -->
+		<section id="quickstart" class="bb-band">
+			<div class="bb-rail">
+				<h2>quickstart</h2>
+				<p>Build and run the full verification suite offline without a live API key.</p>
+			</div>
+
+			<div class="bb-body">
+				<p class="bb-qs-note">Requires Bash, Node 22.19+ (26 recommended in <code>BLOOD.md</code>), npm, Python 3, a Rust 2024 toolchain, and the five external Blood CLI binaries (<code>bgrep</code>, <code>bfd</code>, <code>bdu</code>, <code>bjq</code>, <code>bawk</code>) in <code>~/.local/bin</code> or <code>BLOODBORNE_BIN_DIR</code>.</p>
+				<div class="bb-cmd-block">
+					<button type="button" class="bb-copy bb-copy-corner" data-copy="git clone https://github.com/sxnzs/bloodborne.git
+cd bloodborne
+git checkout blood
+npm ci --ignore-scripts
+npm run build:bloodborne
+npm run verify:bloodborne
+./bloodborne" aria-label="Copy setup commands">copy</button>
+					<pre class="bb-code"><code><span class="source-row"><span class="tk-p">$</span> git clone https://github.com/sxnzs/bloodborne.git</span>
+<span class="source-row"><span class="tk-p">$</span> cd bloodborne &amp;&amp; git checkout blood</span>
+<span class="source-row"><span class="tk-p">$</span> npm ci --ignore-scripts</span>
+<span class="source-row"><span class="tk-p">$</span> npm run build:bloodborne   <span class="source-note">builds bloodc, bread.node, turn/agent tables, Pi</span></span>
+<span class="source-row"><span class="tk-p">$</span> npm run verify:bloodborne  <span class="source-note">offline suite, zero live model calls</span></span>
+<span class="source-row"><span class="tk-p">$</span> ./bloodborne               <span class="source-note">shares ~/.pi/agent profile &amp; sessions</span></span></code></pre>
+				</div>
+				<p class="bb-qs-sub">
+					Already using upstream Pi? Bundle just the Code Mode plugin (<code>blood</code>, <code>blood_scout</code>, <code>/blood-status</code>, and the five Blood CLI tools) with <code>node scripts/build-pi-blood.mjs "$HOME/.local/share/pi-blood"</code>.
+				</p>
+			</div>
+		</section>
+
+		<!-- BAND 6: OPEN SOURCE CREDITS -->
+		<section id="credits" class="bb-band bb-band-credits">
+			<div class="bb-rail">
+				<h2>credits</h2>
+				<p>MIT open source. Built directly on the work of <strong>Pi</strong> and <strong>Blood</strong>.</p>
+			</div>
+
+			<div class="bb-body">
+				<div class="bb-credits-grid">
+					<article class="bb-credit-card">
+						<div class="bb-credit-head">
+							<span class="bb-badge">upstream harness</span>
+							<a href="https://pi.dev" target="_blank" rel="noopener noreferrer">pi.dev <span aria-hidden="true">&#8599;</span></a>
+						</div>
+						<h3>Pi</h3>
+						<p>Bloodborne is an independent MIT-licensed fork of <strong>Pi v1.9.1</strong>, created by Mario Zechner, Earendil Inc., and Pi contributors (<code>Copyright (c) 2026 Earendil Inc.</code>).</p>
+						<p class="bb-credit-caveat">Per upstream fork guidelines, Pi's Google AI Ultra OAuth client (<code>PI_GOOGLE_AI_ULTRA_CLIENT</code>) and upstream <code>.github</code> workflows have been removed from this fork.</p>
+						<div class="bb-credit-links">
+							<a href="https://github.com/earendil-works/pi" target="_blank" rel="noopener noreferrer">earendil-works/pi <span aria-hidden="true">&#8599;</span></a>
+						</div>
+					</article>
+
+					<article class="bb-credit-card">
+						<div class="bb-credit-head">
+							<span class="bb-badge">language &amp; cli</span>
+							<a href="https://blood-lang.org/" target="_blank" rel="noopener noreferrer">blood-lang.org <span aria-hidden="true">&#8599;</span></a>
+						</div>
+						<h3>Blood</h3>
+						<p>Built on the <strong>Blood</strong> programming language and its five native CLI utilities (<code>bgrep</code>, <code>bfd</code>, <code>bdu</code>, <code>bjq</code>, <code>bawk</code>) created by Anomaly / OpenCode and the Blood language team.</p>
+						<p class="bb-credit-caveat">The <code>bloodc</code> compiler included in this repo is an independent experimental subset compiler reconstructed from public sources &mdash; not Anomaly's upstream compiler.</p>
+						<div class="bb-credit-links">
+							<a href="https://github.com/anomalyco/blood" target="_blank" rel="noopener noreferrer">anomalyco/blood <span aria-hidden="true">&#8599;</span></a>
+						</div>
+					</article>
+
+					<article class="bb-credit-card">
+						<div class="bb-credit-head">
+							<span class="bb-badge">this fork</span>
+							<a href="https://github.com/sxnzs/bloodborne" target="_blank" rel="noopener noreferrer">sxnzs/bloodborne <span aria-hidden="true">&#8599;</span></a>
+						</div>
+						<h3>Bloodborne</h3>
+						<p>Fork, experimental <code>bloodc</code> runtime, policy tables, native file I/O adapters, Hunt Mode, Lantern Hunter artwork, and native Blood port maintained by Santiago Sainz (<code>@sxnzs</code>).</p>
+						<p class="bb-credit-caveat">Licensed under the MIT License. See <code>LICENSE</code> in the repository root.</p>
+						<div class="bb-credit-links">
+							<a href="https://x.com/sxnzs" target="_blank" rel="noopener noreferrer">X / @sxnzs <span aria-hidden="true">&#8599;</span></a>
+							<a href="https://youtube.com/@sxnzs" target="_blank" rel="noopener noreferrer">YouTube / @sxnzs <span aria-hidden="true">&#8599;</span></a>
+						</div>
+					</article>
+				</div>
+			</div>
+		</section>
+	</main>
+
+	<footer class="bb-footer">
+		<div class="bb-footer-left">
+			<img src="./assets/favicon.png" alt="" width="18" height="18" aria-hidden="true">
+			<span>BLOODBORNE &middot; MIT LICENSE &middot; CREDITS TO <a href="https://pi.dev" target="_blank" rel="noopener noreferrer">PI</a> &amp; <a href="https://blood-lang.org/" target="_blank" rel="noopener noreferrer">BLOOD</a></span>
+		</div>
+		<div class="bb-footer-right">
+			<a href="https://github.com/sxnzs/bloodborne" target="_blank" rel="noopener noreferrer">GitHub</a>
+			<a href="https://x.com/sxnzs" target="_blank" rel="noopener noreferrer">X</a>
+			<a href="https://youtube.com/@sxnzs" target="_blank" rel="noopener noreferrer">YouTube</a>
+			<a href="https://pi.dev" target="_blank" rel="noopener noreferrer">Pi</a>
+			<a href="https://blood-lang.org/" target="_blank" rel="noopener noreferrer">Blood</a>
+		</div>
+	</footer>
+
+	<script src="./app.js"></script>
+</body>
+</html>
