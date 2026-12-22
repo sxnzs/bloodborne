@@ -85,6 +85,13 @@ fn builtin(b: Builtin) -> String {
         }
         Slice => "b=s.pop();a=s.pop();s.push(slice(s.pop(),a,b));".into(),
         Cast(ty) => format!("s.push({});", checked("s.pop()", ty)),
+        Ones(ty) => {
+            let (min, max) = ty.range().unwrap();
+            format!(
+                "a=s.pop()&{}n;b=0n;while(a){{a&=a-1n;++b}}s.push(b);",
+                max - min
+            )
+        }
         Zeros(ty) => {
             let (min, max) = ty.range().unwrap();
             let width = (max - min).count_ones();

@@ -48,7 +48,19 @@ The explicit tool list also leaves out Pi's `grep`, `find`, `ls` and shell. The 
 
 ## Native text reads
 
-The launcher uses the trusted `bread` program for line selection in nonempty regular UTF-8 files up to 50 KiB. The tool is still named `read`: the host checks access, opens the file and passes a bounded snapshot over stdin, never a filename. Large files and files reporting zero size keep Pi's streaming reader. Images, custom read operations and invalid UTF-8 keep their existing handling.
+The launcher loads the checkout's trusted `bread.node` once on the main thread. For a nonempty regular file up to 50 KiB, `read` checks access and reads directly into a bounded buffer with a 10-byte range header. Compiled [Blood](packages/agent/blood/bread.blood) selects lines in 32-byte blocks without a subprocess or a JavaScript decode of the full input. It receives no path or file handle. Pi still applies transcript limits. Large files and files reporting zero size keep streaming. Images, custom read operations and invalid UTF-8 keep their existing handling.
+
+The [Node-API adapter](scripts/dream/bread-node.rs) runs synchronously with a 150,000-instruction budget. Cancellation is checked around the file reads, not inside that bounded call. The add-on runs inside Node's process, so build it only from a trusted checkout. A load error or Blood trap fails the operation; the launcher never loads a module named by an environment variable. Model-written programs still run in the separate VM. Hosts without the preload can run the standalone `bread` executable instead.
+
+After building, compare both paths against Pi without a model:
+
+```sh
+node scripts/verify-bread.mjs
+node --import ./scripts/bloodborne-reader.mjs scripts/verify-bread.mjs
+node scripts/benchmark-bread.mjs
+```
+
+The benchmark times warmed local `read` calls, alternating Pi with each Blood path and checking the result after timing. It excludes startup and does not measure a complete agent turn.
 
 With `./bloodborne --tools +blood`, use `allow: ["read"]` and pass a 1-based offset and line count as decimal strings:
 

@@ -18,6 +18,7 @@ const HELP: &str = "bloodc 0.1.0 (independent Blood subset)
   bloodc emit-pi FILE            Compile a Blood script for Pi Code Mode
   bloodc emit-plan FILE          Emit a restricted Dream search graph as JSON
   bloodc emit-rust FILE          Show the native backend's Rust source
+  bloodc emit-lib FILE           Emit a Rust library with bounded run(input, steps)
   bloodc build FILE [-o PATH]    Compile an executable with rustc
   bloodc run FILE                Run bounded bytecode with stdin as input
   bloodc vm -                    Read source on stdin, data from BLOOD_INPUT
@@ -107,7 +108,7 @@ fn cli() -> Result<ExitCode, String> {
             return Ok(ExitCode::SUCCESS);
         }
         "check" | "ir" | "emit-js" | "emit-pi" | "emit-rust" | "build" | "run" | "vm" | "batch"
-        | "pi-vm" | "emit-plan" => {}
+        | "pi-vm" | "emit-plan" | "emit-lib" => {}
         _ => return Err(HELP.into()),
     }
     if args.len() != 2 && !(command == "build" && args.len() == 4 && args[2] == "-o") {
@@ -170,6 +171,7 @@ fn cli() -> Result<ExitCode, String> {
                 .map_err(|e| e.to_string())?;
         }
         "emit-rust" => print!("{}", backend::native(&program)),
+        "emit-lib" => print!("{}", backend::library(&program)),
         "build" => {
             let path = match args.get(3) {
                 Some(p) => PathBuf::from(p),

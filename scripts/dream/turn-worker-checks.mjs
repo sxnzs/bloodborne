@@ -9,13 +9,11 @@ import { runBloodLoop } from "./turn-loop.mjs";
 import { packet, withWorker } from "./turn-worker.mjs";
 
 export function buildWorker(root, compiler, source) {
-	const rust = invoke(compiler, ["emit-rust", source], "", { maxBuffer: 262144 });
-	// Retain the generated machine and policy verbatim. Replace only the standalone stdin-to-EOF entry.
-	const entry = rust.indexOf("\nfn main()");
-	assert.ok(entry > 0 && rust.slice(entry).includes("if let Err(e)=f0(&mut m,vec![],0)"));
-	assert.equal(rust.match(/^pub fn f\d+</gm)?.length, 1, "Expected turn.blood's single main");
+	const rust = invoke(compiler, ["emit-lib", source], "", { maxBuffer: 262144 });
+	// Retain the generated machine, policy, and library entrypoint verbatim.
+	assert.ok(rust.includes("pub fn run(input: &str, steps: usize) -> Result<String, &'static str>"));
 	const policy = join(root, "policy.rs");
-	writeFileSync(policy, rust.slice(0, entry));
+	writeFileSync(policy, rust);
 	const binary = join(root, "turn-worker");
 	const wrapper = resolve("scripts/dream/turn-worker.rs");
 	const before = performance.now();

@@ -12,6 +12,10 @@ for program in bread bwrite splice; do
         exit 1
     fi
 done
+if [ ! -f "$native/bread.node" ]; then
+    echo "Missing trusted bread.node. Run npm run build:bloodborne from the Bloodborne checkout." >&2
+    exit 1
+fi
 export BLOODBORNE_BLOODC="${BLOODBORNE_BLOODC:-$root/compiler/target/release/bloodc}"
 case "${1-}" in
     --help|-h) echo "Bloodborne: --hunt-file NAME as the first option selects native read-only Hunt scripting for one public file." ;;
@@ -31,4 +35,4 @@ if [ "${1-}" = "--hunt-file" ]; then
     done
     shift 2
 fi
-exec node --import "$root/scripts/bloodborne-loop.mjs" "$root/packages/coding-agent/dist/cli.js" "$@"
+exec node --import "$root/scripts/bloodborne-loop.mjs" --import "$root/scripts/bloodborne-reader.mjs" "$root/packages/coding-agent/dist/cli.js" "$@"

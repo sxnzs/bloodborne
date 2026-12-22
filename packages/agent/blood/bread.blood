@@ -12,22 +12,50 @@ priv fn field(frame: str, start: u64) -> u64 {
     value
 }
 
+// Only the two blocks containing a range boundary need an individual LF position.
+priv fn nth_lf(mask: u32, rank: u64) -> u64 {
+    let mut bits = mask
+    let mut n = rank
+    while n > 1 {
+        bits &= bits - 1
+        n -= 1
+    }
+    bits.trailing_zeros()
+}
+
 fn main() needs { Output } {
     let frame = input()
     assert(frame.len() >= 10 && frame.len() <= 51210)
     let start = field(frame, 0)
     let limit = field(frame, 5)
     let text = frame.slice(10, frame.len())
-    let mut first = text.len()
-    let mut last = text.len()
+    let len = text.len()
+    let mut first = len
+    let mut last = len
     let mut line: u64 = 0
     let mut i: u64 = 0
     if start == 0 { first = 0 }
-    while i < text.len() {
+    let end = start + limit
+    let lf = std.simd.u8x32.splat(10)
+    while i + 32 <= len && line < end {
+        let mask = (std.simd.u8x32.load(text, i) == lf).bitmask()
+        if mask != 0 {
+            let next = line + mask.count_ones()
+            if line < start && start <= next { first = i + nth_lf(mask, start - line) + 1 }
+            if end <= next { last = i + nth_lf(mask, end - line) }
+            line = next
+        }
+        i += 32
+    }
+    while i + 32 <= len {
+        line += (std.simd.u8x32.load(text, i) == lf).bitmask().count_ones()
+        i += 32
+    }
+    while i < len {
         if text[i] == 10 {
             line += 1
             if line == start { first = i + 1 }
-            if line == start + limit { last = i }
+            if line == end { last = i }
         }
         i += 1
     }

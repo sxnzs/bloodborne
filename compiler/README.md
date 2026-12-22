@@ -20,6 +20,10 @@ printf 'abcfn' | target/find
 
 Both runs print `3`, a UTF-8 byte offset. `find` returns the input length on a miss. To see the generated Rust before native compilation, use `bloodc emit-rust examples/find.blood`. Building executables requires `rustc` and a system linker. The executables do not need `bloodc`.
 
+For trusted programs, `bloodc emit-lib FILE` writes standalone Rust library source. Compile it with `rustc --edition=2024 -Funsafe-code -C overflow-checks=yes -O --crate-type=rlib`. Its `run(input: &str, steps: usize) -> Result<String, &'static str>` starts fresh each time, returns only complete output, and reports a trap instead of exiting. The caller bounds the input and supplies the instruction budget. The 64-frame and 64 KiB output limits still apply. This is a local Rust interface, not the official Blood ABI or a sandbox for generated code.
+
+The local integer method `count_ones()` counts set bits in the receiver's declared width and returns a `u64`. For example, `-8i32.count_ones()` is 29. The [reader](../packages/agent/blood/bread.blood) uses it on a 32-byte comparison mask.
+
 OpenCode's `execute` can call the bounded bytecode VM without giving Blood source access to the shell, filesystem, network or native compiler:
 
 ```js

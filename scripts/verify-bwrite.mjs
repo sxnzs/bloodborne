@@ -45,7 +45,7 @@ try {
 	console.log("PASS native write and edit: empty, 64 KiB, BOM, NUL, Unicode, mixed endings, directories, modes and links");
 
 	for (const frame of ["", "\n", "-1\na", "0\nx", "1\né", "2\nx", "65537\n" + "x".repeat(65537)]) {
-		await assert.rejects(runBloodBinary(writer, [], frame), /bwrite failed/);
+		await assert.rejects(runBloodBinary(writer, [], frame), /Blood bwrite failed: 101/);
 	}
 	const controller = new AbortController();
 	const handle = await open(join(cwd, "cancelled"), "wx+");
@@ -60,7 +60,13 @@ try {
 	console.log("PASS abort after native writer launch");
 	const stage = { binary: writer, input: "3\nnew" };
 	await assert.rejects(writeFileAtomic(file, "new", undefined, { stage: { binary: writer, input: "4\nnew" } }),
-		/bwrite failed/);
+		/Blood bwrite failed: 101/);
+	// Exit without consuming the pending write: EPIPE must not mask the producer's status.
+	const earlyExit = join(cwd, "early-exit");
+	await writeFile(earlyExit, "#!/bin/sh\nexit 23\n", { mode: 0o700 });
+	await assert.rejects(writeFileAtomic(file, "new", undefined, {
+		stage: { binary: earlyExit, input: "x".repeat(1024 * 1024) },
+	}), /Blood early-exit failed: 23/);
 	for (const content of ["", "ne", "newer", "bad"]) {
 		await assert.rejects(writeFileAtomic(file, content, undefined, { stage }), /differs from preview/);
 	}

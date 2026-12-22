@@ -20,14 +20,16 @@ impl<'a> Value<'a> {
             Err("invalid_value")
         }
     }
-    fn string(self) -> Result<&'a str> {
+    #[allow(dead_code)]
+    pub fn string(self) -> Result<&'a str> {
         if let Text(s) = self {
             Ok(s)
         } else {
             Err("invalid_value")
         }
     }
-    fn lanes(self) -> Result<[u8; 32]> {
+    #[allow(dead_code)]
+    pub fn lanes(self) -> Result<[u8; 32]> {
         if let Lanes(v) = self {
             Ok(v)
         } else {
@@ -123,19 +125,18 @@ impl<'a> Machine<'a> {
                 Text(text.get(start..end).ok_or("utf8_boundary")?)
             }
             Cast(ty) => checked(s.pop().unwrap().number()?, ty)?,
+            Ones(ty) => {
+                let n = s.pop().unwrap().number()?;
+                let (lo, hi) = ty.range().unwrap();
+                Num((n & (hi - lo)).count_ones().into())
+            }
             Zeros(ty) => {
                 let n = s.pop().unwrap().number()?;
                 let (lo, hi) = ty.range().unwrap();
                 Num(n.trailing_zeros().min((hi - lo).count_ones()).into())
             }
             Splat => Lanes([s.pop().unwrap().number()? as u8; 32]),
-            Bitmask => Num(s
-                .pop()
-                .unwrap()
-                .lanes()?
-                .into_iter()
-                .enumerate()
-                .fold(0, |a, (i, n)| a | ((n as i128 >> 7) << i))),
+            Bitmask => Num(bitmask(s.pop().unwrap().lanes()?).into()),
             Assert => {
                 if s.pop().unwrap().number()? == 0 {
                     return Err("assertion_failed");
@@ -207,5 +208,123 @@ pub fn binary(s: &mut Vec<Value<'_>>, op: Bin, ty: Ty) -> Result<()> {
         }
     };
     s.push(value);
+    Ok(())
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+pub fn bitmask(v: [u8; 32]) -> u32 {
+    #[inline(always)]
+    fn pack8(s: &[u8]) -> u32 {
+        let w = u64::from_le_bytes(s.try_into().unwrap());
+        ((w & 0x8080_8080_8080_8080).wrapping_mul(0x0002_0408_1020_4081) >> 56) as u32
+    }
+    pack8(&v[0..8])
+        | (pack8(&v[8..16]) << 8)
+        | (pack8(&v[16..24]) << 16)
+        | (pack8(&v[24..32]) << 24)
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+pub fn eq32(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
+    #[inline(always)]
+    fn eq8(x: &[u8], y: &[u8]) -> [u8; 8] {
+        let d =
+            u64::from_le_bytes(x.try_into().unwrap()) ^ u64::from_le_bytes(y.try_into().unwrap());
+        let hi = d.wrapping_sub(0x0101_0101_0101_0101) & !d & 0x8080_8080_8080_8080;
+        let lo = hi.wrapping_sub(hi >> 7) & 0x7f7f_7f7f_7f7f_7f7f;
+        (hi | lo).to_le_bytes()
+    }
+    let mut out = [0u8; 32];
+    out[0..8].copy_from_slice(&eq8(&a[0..8], &b[0..8]));
+    out[8..16].copy_from_slice(&eq8(&a[8..16], &b[8..16]));
+    out[16..24].copy_from_slice(&eq8(&a[16..24], &b[16..24]));
+    out[24..32].copy_from_slice(&eq8(&a[24..32], &b[24..32]));
+    out
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+pub fn and32(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for c in 0..4 {
+        let off = c * 8;
+        let x = u64::from_le_bytes(a[off..off + 8].try_into().unwrap());
+        let y = u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
+        out[off..off + 8].copy_from_slice(&(x & y).to_le_bytes());
+    }
+    out
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+pub fn or32(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for c in 0..4 {
+        let off = c * 8;
+        let x = u64::from_le_bytes(a[off..off + 8].try_into().unwrap());
+        let y = u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
+        out[off..off + 8].copy_from_slice(&(x | y).to_le_bytes());
+    }
+    out
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+pub fn index(text: &str, index: u64) -> Result<u8> {
+    let i = usize::try_from(index).map_err(|_| "bounds_check")?;
+    text.as_bytes().get(i).copied().ok_or("bounds_check")
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+pub fn load32(text: &str, index: u64) -> Result<[u8; 32]> {
+    let i = usize::try_from(index).map_err(|_| "bounds_check")?;
+    let end = i.checked_add(32).ok_or("bounds_check")?;
+    let chunk = text.as_bytes().get(i..end).ok_or("bounds_check")?;
+    Ok(*chunk.first_chunk::<32>().unwrap())
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+pub fn slice(text: &str, start: u64, end: u64) -> Result<&str> {
+    let s = usize::try_from(start).map_err(|_| "bounds_check")?;
+    let e = usize::try_from(end).map_err(|_| "bounds_check")?;
+    if s > e || e > text.len() {
+        return Err("bounds_check");
+    }
+    text.get(s..e).ok_or("utf8_boundary")
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+pub fn write_str(out: &mut String, s: &str, nl: bool) -> Result<()> {
+    out.push_str(s);
+    if nl {
+        out.push('\n');
+    }
+    if out.len() > 65536 {
+        return Err("host_memory_limit");
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+pub fn write_bool(out: &mut String, v: bool, nl: bool) -> Result<()> {
+    write_str(out, if v { "true" } else { "false" }, nl)
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+pub fn write_disp(out: &mut String, v: impl std::fmt::Display, nl: bool) -> Result<()> {
+    let _ = write!(out, "{v}");
+    if nl {
+        out.push('\n');
+    }
+    if out.len() > 65536 {
+        return Err("host_memory_limit");
+    }
     Ok(())
 }

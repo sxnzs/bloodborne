@@ -1,14 +1,12 @@
-import { isUtf8 } from "node:buffer";
-import { buffer } from "node:stream/consumers";
 import type { ImageContent, ModelImageResizeOptions, TextContent } from "@earendil-works/pi-ai";
 import { constants } from "fs";
-import { access as fsAccess, open as fsOpen, readFile as fsReadFile } from "fs/promises";
+import { type FileHandle, access as fsAccess, open as fsOpen, readFile as fsReadFile } from "fs/promises";
 import { type Static, Type } from "typebox";
 import { TextDecoder } from "util";
 import { isBloodborne } from "../../config.ts";
 import { processImage } from "../../utils/image-process.ts";
 import { detectSupportedImageMimeTypeFromFile } from "../../utils/mime.ts";
-import { runBloodBinary } from "../blood-native.ts";
+import { type BloodReader, getBloodReader } from "../blood-native.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { resolveReadPathAsync } from "./path-utils.ts";
 import { readRenderers } from "./renderers/read.ts";
@@ -94,7 +92,8 @@ function toReadOutput(content: (TextContent | ImageContent)[]): ReadToolOutput {
 /** The lines a read shows, with the file's line count; line counts follow `text.split("\n")`. */
 interface SelectedLines {
 	totalFileLines: number;
-	truncation: TruncationResult;
+	content: string;
+	truncation?: TruncationResult;
 	/** Bytes of the first selected line, for the notice when it alone exceeds the byte limit. */
 	firstLineBytes: number;
 }
@@ -131,36 +130,78 @@ async function selectTextLines(
 		// (such as /proc) and special files must stream to EOF, never into a whole-file buffer.
 		const stats = await handle.stat();
 		const end = stats.isFile() && stats.size > 0 ? stats.size - 1 : undefined;
+		if (isBloodborne() && end !== undefined && end < DEFAULT_MAX_BYTES) {
+			const reader = getBloodReader(signal);
+			if (reader) return await selectBloodLines(reader, handle, stats.size, startLine, limit, signal);
+		}
 		// An abort before the iterator attaches must not emit an unhandled stream error (#11956).
 		const stream = handle.createReadStream({ end, autoClose: false });
-		const reader = isBloodborne() ? process.env.BLOODBORNE_BREAD : undefined;
-		if (reader && end !== undefined && end < DEFAULT_MAX_BYTES) {
-			const bytes = await buffer(stream);
-			if (!isUtf8(bytes)) return selectLinesFromBuffer(bytes, startLine, limit);
-			return await selectBloodLines(reader, bytes.toString("utf8"), startLine, limit, signal);
-		}
 		return await selectLinesFromStream(stream, startLine, limit, signal);
 	} finally {
 		await handle.close();
 	}
 }
 
+function writeHeaderField(bytes: Uint8Array, offset: number, value: number): void {
+	let n = value;
+	for (let i = offset + 4; i >= offset; i--) {
+		bytes[i] = 48 + (n % 10);
+		n = Math.floor(n / 10);
+	}
+}
+
+function parseLineCount(frame: string, nl: number, max: number): number {
+	if (nl < 1 || nl > 5) throw new Error("Invalid bread line count");
+	const first = frame.charCodeAt(0);
+	if (first < 49 || first > 57) throw new Error("Invalid bread line count");
+	let count = first - 48;
+	for (let i = 1; i < nl; i++) {
+		const c = frame.charCodeAt(i);
+		if (c < 48 || c > 57) throw new Error("Invalid bread line count");
+		count = count * 10 + (c - 48);
+	}
+	if (count > max) throw new Error("Invalid bread line count");
+	return count;
+}
+
 async function selectBloodLines(
-	reader: string,
-	text: string,
+	reader: BloodReader,
+	handle: FileHandle,
+	size: number,
 	startLine: number,
 	limit: number | undefined,
 	signal?: AbortSignal,
 ): Promise<SelectedLines> {
 	// No snapshot can contain more than one line per byte plus the final empty line.
 	const max = DEFAULT_MAX_BYTES + 1;
-	const field = (n: number) => String(Math.min(n, max)).padStart(5, "0");
-	const frame = await runBloodBinary(reader, [], field(startLine) + field(limit ?? max) + text, signal);
-	const header = /^([1-9]\d{0,4})\n/.exec(frame);
-	if (!header || Number(header[1]) > max) throw new Error("Invalid bread line count");
+	// Read straight into the frame. A concurrent shrink must never turn zero padding into file content.
+	const data = new ArrayBuffer(10 + size);
+	const bytes = Buffer.from(data);
+	writeHeaderField(bytes, 0, Math.min(startLine, max));
+	writeHeaderField(bytes, 5, Math.min(limit ?? max, max));
+	let used = 10;
+	while (used < bytes.length) {
+		signal?.throwIfAborted();
+		const { bytesRead } = await handle.read(bytes, used, bytes.length - used);
+		if (!bytesRead) break;
+		used += bytesRead;
+	}
+	signal?.throwIfAborted();
+	const raw = reader(used === bytes.length ? data : data.slice(0, used));
+	const frame = typeof raw === "string" || raw === null ? raw : await raw;
+	if (frame === null) return selectLinesFromBuffer(bytes.subarray(10, used), startLine, limit);
+	const nl = frame.indexOf("\n");
+	const totalFileLines = parseLineCount(frame, nl, max);
+	const selected = frame.slice(nl + 1);
+	const selectedLines = Math.min(limit ?? totalFileLines, Math.max(0, totalFileLines - startLine));
+	if (selectedLines <= DEFAULT_MAX_LINES) {
+		return { totalFileLines, content: selected, firstLineBytes: 0 };
+	}
+	const truncation = truncateHead(selected);
 	return {
-		totalFileLines: Number(header[1]),
-		truncation: truncateHead(frame.slice(header[0].length)),
+		totalFileLines,
+		content: truncation.content,
+		truncation: truncation.truncated ? truncation : undefined,
 		firstLineBytes: 0, // A bounded snapshot cannot exceed the byte limit.
 	};
 }
@@ -171,7 +212,12 @@ function selectLinesFromBuffer(buffer: Buffer, startLine: number, limit: number 
 	const endLine = limit === undefined ? undefined : Math.min(startLine + limit, allLines.length);
 	const truncation = truncateHead(allLines.slice(startLine, endLine).join("\n"));
 	const firstLineBytes = truncation.firstLineExceedsLimit ? Buffer.byteLength(allLines[startLine], "utf-8") : 0;
-	return { totalFileLines: allLines.length, truncation, firstLineBytes };
+	return {
+		totalFileLines: allLines.length,
+		content: truncation.content,
+		truncation: truncation.truncated ? truncation : undefined,
+		firstLineBytes,
+	};
 }
 
 /**
@@ -262,7 +308,12 @@ async function selectLinesFromStream(
 		totalLines: selectedBytes === 0 ? 0 : selectedLines - (lastLineEmpty ? 1 : 0),
 		totalBytes: selectedBytes,
 	};
-	return { totalFileLines: line + 1, truncation, firstLineBytes };
+	return {
+		totalFileLines: line + 1,
+		content: truncation.content,
+		truncation: truncation.truncated ? truncation : undefined,
+		firstLineBytes,
+	};
 }
 
 export function createReadToolDefinition(
@@ -337,14 +388,12 @@ export function createReadToolDefinition(
 								// Read text content. Convert offset from 1-indexed input to 0-indexed line access.
 								const startLine = offset ? Math.max(0, offset - 1) : 0;
 								const startLineDisplay = startLine + 1;
-								const { totalFileLines, truncation, firstLineBytes } = await selectTextLines(
-									ops,
-									absolutePath,
-									offset,
-									startLine,
-									limit,
-									signal,
-								);
+								const {
+									totalFileLines,
+									content: selectedContent,
+									truncation,
+									firstLineBytes,
+								} = await selectTextLines(ops, absolutePath, offset, startLine, limit, signal);
 								if (aborted) return;
 								// Check if offset is out of bounds.
 								if (startLine >= totalFileLines) {
@@ -354,16 +403,16 @@ export function createReadToolDefinition(
 								const userLimitedLines =
 									limit === undefined ? undefined : Math.min(startLine + limit, totalFileLines) - startLine;
 								let outputText: string;
-								if (truncation.firstLineExceedsLimit) {
+								if (truncation?.firstLineExceedsLimit) {
 									// First line alone exceeds the byte limit. Point the model at a bash fallback.
 									const firstLineSize = formatSize(firstLineBytes);
 									outputText = `[Line ${startLineDisplay} is ${firstLineSize}, exceeds ${formatSize(DEFAULT_MAX_BYTES)} limit. Use bash: sed -n '${startLineDisplay}p' ${path} | head -c ${DEFAULT_MAX_BYTES}]`;
 									details = { truncation };
-								} else if (truncation.truncated) {
+								} else if (truncation?.truncated) {
 									// Truncation occurred. Build an actionable continuation notice.
 									const endLineDisplay = startLineDisplay + truncation.outputLines - 1;
 									const nextOffset = endLineDisplay + 1;
-									outputText = truncation.content;
+									outputText = selectedContent;
 									if (truncation.truncatedBy === "lines") {
 										outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines}. Use offset=${nextOffset} to continue.]`;
 									} else {
@@ -373,13 +422,13 @@ export function createReadToolDefinition(
 								} else if (userLimitedLines !== undefined && startLine + userLimitedLines < totalFileLines) {
 									// User-specified limit stopped early, but the file still has more content.
 									// Keep continuation hints in the transcript, not in Bloodborne pipelines.
-									if (isBloodborne()) rangeText = truncation.content;
+									if (isBloodborne()) rangeText = selectedContent;
 									const remaining = totalFileLines - (startLine + userLimitedLines);
 									const nextOffset = startLine + userLimitedLines + 1;
-									outputText = `${truncation.content}\n\n[${remaining} more lines in file. Use offset=${nextOffset} to continue.]`;
+									outputText = `${selectedContent}\n\n[${remaining} more lines in file. Use offset=${nextOffset} to continue.]`;
 								} else {
 									// No truncation and no remaining user-limited content.
-									outputText = truncation.content;
+									outputText = selectedContent;
 								}
 								content = [{ type: "text", text: outputText }];
 							}

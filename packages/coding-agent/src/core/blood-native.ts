@@ -1,19 +1,38 @@
+import { isUtf8 } from "node:buffer";
 import { execFile, spawn } from "node:child_process";
 import type { FileHandle } from "node:fs/promises";
 import { basename, isAbsolute, join } from "node:path";
 import { buffer } from "node:stream/consumers";
 import type { TextReplacement } from "./tools/edit-diff.ts";
 
+export type BloodReader = (frame: ArrayBuffer) => string | null | Promise<string>;
+let bloodReader: BloodReader | undefined;
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/** Only the checkout preload installs this binding. Never require a module from an environment variable. */
+export function installBloodReader(reader: BloodReader): void {
+	if (bloodReader) throw new Error("Blood reader already installed");
+	bloodReader = reader;
+}
+
+/** The standalone reader remains usable by hosts that do not load native add-ons. */
+export function getBloodReader(signal?: AbortSignal): BloodReader | undefined {
+	if (bloodReader) return bloodReader;
+	const binary = process.env.BLOODBORNE_BREAD;
+	if (!binary) return undefined;
+	return (frame) => (isUtf8(frame) ? runBloodBinary(binary, [], new Uint8Array(frame), signal) : null);
+}
+
 /** Run a trusted executable, never a binary produced from the supplied input. */
 export function runBloodBinary(
 	binary: string,
 	args: string[],
-	input: string,
+	input: string | Uint8Array,
 	signal?: AbortSignal,
 	grep = false,
 ): Promise<string> {
 	signal?.throwIfAborted();
-	if (!isAbsolute(binary)) throw new Error("Dream requires an absolute executable path");
+	if (!isAbsolute(binary)) throw new Error("Blood requires an absolute executable path");
 	return new Promise((accept, reject) => {
 		const child = execFile(
 			binary,
@@ -22,10 +41,12 @@ export function runBloodBinary(
 			(error, stdout, stderr) => {
 				if (error) {
 					if (grep && error.code === 1 && !stdout.length && !stderr.length) return accept("");
-					return reject(new Error(`Dream ${basename(binary)} failed: ${error.code ?? error.name}`));
+					return reject(
+						new Error(`Blood ${basename(binary)} failed: ${error.code ?? error.signal ?? error.name}`),
+					);
 				}
 				try {
-					accept(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(stdout));
+					accept(utf8Decoder.decode(stdout));
 				} catch (cause) {
 					reject(cause);
 				}
@@ -81,7 +102,7 @@ export async function stageBloodFile(
 	signal?: AbortSignal,
 ): Promise<void> {
 	signal?.throwIfAborted();
-	if (!isAbsolute(binary)) throw new Error("Blood writes require an absolute executable path");
+	if (!isAbsolute(binary)) throw new Error("Blood requires an absolute executable path");
 	await new Promise<void>((resolve, reject) => {
 		const child = spawn(binary, [], {
 			env: {},
@@ -91,17 +112,20 @@ export async function stageBloodFile(
 			killSignal: "SIGKILL",
 		});
 		let failure: Error | undefined;
+		let inputFailure: Error | undefined;
 		child.on("error", (error) => {
 			failure = error;
 		});
 		child.once("close", (code, reason) => {
 			if (failure) reject(failure);
 			else if (code !== 0) reject(new Error(`Blood ${basename(binary)} failed: ${reason ?? code}`));
+			else if (inputFailure) reject(inputFailure);
 			else resolve();
 		});
 		child.stdin
 			?.on("error", (error) => {
-				failure ??= error;
+				// Prefer the producer's exit status to EPIPE, but don't publish after a failed send.
+				inputFailure = error;
 			})
 			.end(input);
 	});

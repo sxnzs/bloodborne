@@ -3,6 +3,7 @@
  */
 
 import { Text } from "@earendil-works/pi-tui";
+import type { TSchema } from "typebox";
 import type { ToolDefinition, ToolRenderResultOptions } from "../../core/extensions/types.ts";
 import { getTextOutput, invalidArgText, shortenPath, str } from "../../core/tools/render-utils.ts";
 import { formatSize } from "../../core/tools/truncate.ts";
@@ -50,10 +51,15 @@ function formatResultPreview(
 	return text;
 }
 
+interface BloodToolDetails {
+	truncated?: boolean;
+	exitCode?: number;
+}
+
+type BloodToolRenderers = Pick<ToolDefinition<TSchema, BloodToolDetails | undefined>, "renderCall" | "renderResult">;
+
 /** Create compact TUI call/result renderers for one native Blood CLI tool. */
-export function createBloodCliRenderers(
-	name: BloodCliName,
-): Pick<ToolDefinition<any, any>, "renderCall" | "renderResult"> {
+export function createBloodCliRenderers(name: BloodCliName): BloodToolRenderers {
 	return {
 		renderCall(args, theme, context) {
 			const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
@@ -75,14 +81,14 @@ export function createBloodCliRenderers(
 		},
 		renderResult(result, options, theme, context) {
 			const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-			text.setText(formatResultPreview(result as any, options, theme, context.showImages));
+			text.setText(formatResultPreview(result, options, theme, context.showImages));
 			return text;
 		},
 	};
 }
 
 /** Compact TUI call/result renderers for `blood_scout`. */
-export const bloodScoutRenderers: Pick<ToolDefinition<any, any>, "renderCall" | "renderResult"> = {
+export const bloodScoutRenderers: BloodToolRenderers = {
 	renderCall(args, theme, context) {
 		const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
 		const input = args as { symbol?: unknown; path?: unknown } | undefined;
@@ -99,7 +105,7 @@ export const bloodScoutRenderers: Pick<ToolDefinition<any, any>, "renderCall" | 
 	},
 	renderResult(result, options, theme, context) {
 		const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-		text.setText(formatResultPreview(result as any, options, theme, context.showImages));
+		text.setText(formatResultPreview(result, options, theme, context.showImages));
 		return text;
 	},
 };

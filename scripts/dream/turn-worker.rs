@@ -8,14 +8,7 @@ mod policy {
 pub use policy::ir;
 
 fn decide(input: &str) -> Result<String, &'static str> {
-    let mut machine = policy::machine::Machine {
-        input,
-        output: String::new(),
-        steps: 1_000_000,
-        at: ("main", 0),
-    };
-    policy::f0(&mut machine, vec![], 0)?;
-    Ok(machine.output)
+    policy::run(input, 1_000_000)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

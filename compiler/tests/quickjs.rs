@@ -49,11 +49,13 @@ fn values_are_not_source_code() {
         println(18446744073709551615u64)
         println(0u32.trailing_zeros())
         println(-8i32.trailing_zeros())
+        println(-8i32.count_ones())
+        println(18446744073709551615u64.count_ones())
         println(false && input()[99] == 4)
     }"#;
     assert_eq!(
         run(src, "hello").unwrap(),
-        "λ🌱\0\"; throw 1; //\ntrue\n18446744073709551615\n32\n3\nfalse\n"
+        "λ🌱\0\"; throw 1; //\ntrue\n18446744073709551615\n32\n3\n29\n64\nfalse\n"
     );
 }
 

@@ -1,5 +1,5 @@
   "use strict";
-  let output = "", remaining = 1000000, depth = 0, name = "", line = 0;
+  let output = "", outputBytes = 0, remaining = 1000000, depth = 0, name = "", line = 0;
   function trap(reason, detail = "") {
     throw new Error("blood trap: " + reason + " in " + name + " at line " + line + detail);
   }
@@ -75,10 +75,30 @@
       trap("utf8_boundary", ": slice " + start + ".." + end + " splits a UTF-8 code point");
     return {text: decode(data, from, to), data: data.subarray(from, to)};
   }
+  function utf8Length(s) {
+    let n = 0;
+    for (let i = 0; i < s.length; ++i) {
+      const code = s.charCodeAt(i);
+      if (code < 0x80) n += 1;
+      else if (code < 0x800) n += 2;
+      else if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+        const next = s.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          n += 4;
+          ++i;
+        } else {
+          n += 3;
+        }
+      } else n += 3;
+    }
+    return n;
+  }
   function write(value, newline) {
     const text = value + (newline ? "\n" : "");
-    if (output.length + text.length > 1048576) trap("host_memory_limit");
+    const added = utf8Length(text);
+    if (outputBytes + added > 65536) trap("host_memory_limit");
     output += text;
+    outputBytes += added;
     return 0n;
   }
   function zeros(x, width) {

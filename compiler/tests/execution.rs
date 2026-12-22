@@ -74,6 +74,38 @@ fn native_and_vm_match_on_lane_boundaries() {
 }
 
 #[test]
+fn library_calls_have_independent_budgets_output_and_traps() {
+    let dir = std::env::temp_dir().join(format!("bloodc-library-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("library");
+    let mut emit = Command::new(COMPILER);
+    emit.args(["emit-lib", "-"]);
+    let source = ok(pipe(
+        emit,
+        r#"fn main() needs { Output } {
+        print(input())
+        assert(input().len() > 0)
+    }"#,
+    ));
+    let driver = r#"
+fn main() {
+    assert_eq!(run("test", 1), Err("step_budget_exceeded"));
+    assert_eq!(run("", 100), Err("assertion_failed"));
+    assert_eq!(run(&"x".repeat(65537), 100), Err("host_memory_limit"));
+    assert_eq!(run("a\0λ", 100).unwrap(), "a\0λ");
+    assert_eq!(run("next", 100).unwrap(), "next");
+}"#;
+    let mut rustc = Command::new("rustc");
+    rustc
+        .args(["--edition=2024", "-Funsafe-code", "-Dwarnings", "-o"])
+        .arg(&path)
+        .arg("-");
+    ok(pipe(rustc, &(source + driver)));
+    ok(Command::new(path).output().unwrap());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn native_and_vm_share_control_flow_and_traps() {
     let source = r#"fn rec(n:u64) -> u64 {
         if n == 0 { return 1 }
@@ -93,6 +125,8 @@ fn native_and_vm_share_control_flow_and_traps() {
         println(true || 42 / 0 == 2)
         println(false && input()[999] == 0)
         println(1u64 << 63)
+        println(-8i32.count_ones())
+        println(18446744073709551615u64.count_ones())
         println(-9i32 / 2)
         println(input()[0])
     }"#;
@@ -103,7 +137,7 @@ fn native_and_vm_share_control_flow_and_traps() {
     for result in [vm(source, "λ"), pipe(Command::new(&path), "λ")] {
         assert_eq!(
             ok(result),
-            "13::λ\"\\{}\n720\ntrue\nfalse\n9223372036854775808\n-4\n206\n"
+            "13::λ\"\\{}\n720\ntrue\nfalse\n9223372036854775808\n29\n64\n-4\n206\n"
         );
     }
     for result in [vm(source, ""), pipe(Command::new(&path), "")] {

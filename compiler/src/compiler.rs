@@ -52,6 +52,8 @@ pub(crate) fn lower(source: &str, pi: bool) -> Result<Program> {
                     },
                     params,
                     locals: 0,
+                    local_types: vec![],
+                    result: sig.result,
                     code: vec![],
                 },
                 scopes: vec![HashMap::new()],
@@ -203,19 +205,20 @@ impl<'a> Compiler<'a> {
         }
     }
     fn declare(&mut self, name: &'a str, ty: Ty, mutable: bool) -> Result<usize> {
-        let slot = self.slot()?;
+        let slot = self.slot(ty)?;
         let scope = self.scopes.last_mut().unwrap();
         if scope.insert(name, Local { slot, ty, mutable }).is_some() {
             return Err(self.previous().error(format!("duplicate local `{name}`")));
         }
         Ok(slot)
     }
-    fn slot(&mut self) -> Result<usize> {
+    fn slot(&mut self, ty: Ty) -> Result<usize> {
         let slot = self.function.locals;
         if slot >= 256 {
             return Err(self.previous().error("local variable limit exceeded"));
         }
         self.function.locals += 1;
+        self.function.local_types.push(ty);
         Ok(slot)
     }
     fn local(&self, t: Token<'_>) -> Result<Local> {
@@ -380,7 +383,7 @@ impl<'a> Compiler<'a> {
             // Both bounds see the enclosing scope.
             self.scopes.push(HashMap::new());
             let index = self.declare(name, Ty::U64, false)?;
-            let limit = self.slot()?;
+            let limit = self.slot(Ty::U64)?;
             self.emit(t, Op::Store(limit));
             self.emit(t, Op::Store(index));
             // The first iteration skips the increment; continue lands on it.
@@ -403,10 +406,10 @@ impl<'a> Compiler<'a> {
     fn split_loop(&mut self, t: Token<'a>, name: &'a str) -> Result<Loop> {
         self.scopes.push(HashMap::new());
         let part = self.declare(name, Ty::Str, false)?;
-        let text = self.slot()?;
-        let sep = self.slot()?;
-        let from = self.slot()?;
-        let end = self.slot()?;
+        let text = self.slot(Ty::Str)?;
+        let sep = self.slot(Ty::Str)?;
+        let from = self.slot(Ty::U64)?;
+        let end = self.slot(Ty::U64)?;
         self.emit(t, Op::Builtin(Builtin::UnpackSplit));
         self.emit(t, Op::Store(sep));
         self.emit(t, Op::Store(text));
@@ -531,6 +534,7 @@ impl<'a> Compiler<'a> {
                     (Ty::Str, "len") => (Builtin::Len, Ty::U64),
                     (Ty::Mask, "bitmask") => (Builtin::Bitmask, Ty::U32),
                     (_, "trailing_zeros") if ty.range().is_some() => (Builtin::Zeros(ty), Ty::U64),
+                    (_, "count_ones") if ty.range().is_some() => (Builtin::Ones(ty), Ty::U64),
                     (_, s) if ty.range().is_some() && s.starts_with("to_") => {
                         let target = match s {
                             "to_u64" => Ty::U64,

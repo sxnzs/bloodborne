@@ -58,6 +58,7 @@ pub enum Builtin {
     UnpackSplit,
     Cast(Ty),
     Zeros(Ty),
+    Ones(Ty),
     Splat,
     Load32,
     Bitmask,
@@ -88,6 +89,8 @@ pub struct Function {
     pub name: String,
     pub params: usize,
     pub locals: usize,
+    pub local_types: Vec<Ty>,
+    pub result: Ty,
     pub code: Vec<(usize, Op)>,
 }
 
