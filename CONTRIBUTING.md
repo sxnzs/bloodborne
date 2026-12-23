@@ -20,7 +20,7 @@ Run the checks that cover the area you changed:
 npm run check
 npm run verify:bloodborne
 
-# Native Blood port: everything at once
+# Native Blood port: the check that CI runs
 scripts/verify-native.sh
 
 # Its slower steps on their own, once `blood pkg fetch` has run in blood/
