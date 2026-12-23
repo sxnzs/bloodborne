@@ -254,6 +254,14 @@ describe("Anthropic mid-conversation effort", () => {
 		}
 	});
 
+	it("treats Opus 5.6 and Sonnet 5.6 like the 5.5 models", () => {
+		for (const id of ["claude-opus-5-6", "claude-sonnet-5-6"] as const) {
+			const model = getModel("anthropic", id);
+			expect(model.compat).toEqual(getModel("anthropic", "claude-opus-5-5").compat);
+			expect(model.thinkingLevelMap).toEqual(getModel("anthropic", "claude-opus-5-5").thinkingLevelMap);
+		}
+	});
+
 	it("gates Fable 5.2 like Fable 5.1 and keeps only fallbacks that accept per-message effort", () => {
 		const direct = getModel("anthropic", "claude-fable-5-2");
 		expect(direct.compat?.supportsMidConvoEffort).toBe(true);

@@ -1,7 +1,7 @@
 import type { Api, ClassifierModel, Model, ThinkingLevelMap } from "../../src/types.ts";
 import { addMissing, type ChatModel, defineProvider, mergeCompat, mergeThinking, modelsDevModels } from "../define.ts";
 import {
-	CLAUDE_55_THINKING_LEVELS,
+	CLAUDE_5X_THINKING_LEVELS,
 	enableClaudeMidConvoEffort,
 	supportsClaudeMidConvoChanges,
 	supportsClaudeMidConvoEffort,
@@ -135,7 +135,7 @@ export default defineProvider({
 								source.reasoningOptions?.some((option) => option.type === "effort") ?? false,
 						};
 					}
-					if (model.id === "claude-opus-5.5") mergeThinking(result, CLAUDE_55_THINKING_LEVELS);
+					if (model.id === "claude-opus-5.5") mergeThinking(result, CLAUDE_5X_THINKING_LEVELS);
 					return result;
 				},
 			}),

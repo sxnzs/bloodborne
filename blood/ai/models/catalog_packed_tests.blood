@@ -24,6 +24,26 @@ test "the program carries a dated catalog without the providers it must not offe
     assert !names.contains("google-ai-ultra") && !names.contains("github-copilot")
 }
 
+test "the built-in Claude Opus 5.6 and Sonnet 5.6 are asked for what they accept" {
+    let catalog = provide { std.sys.MemFs } { load_catalog(CatalogFiles {})? }
+    let expected: [(str, f64, f64); 2] = [("claude-opus-5-6", 4.0, 20.0), ("claude-sonnet-5-6", 2.0, 10.0)]
+    for (id, input, output) in expected {
+        let found = catalog.models().filter({ m => m.provider == "anthropic" && m.id == id })
+        assert found.len() == 1
+        let model = found[0].clone()
+        assert model.context_window == 1_000_000 && model.max_tokens == 128_000
+        assert model.price.input == input && model.price.output == output
+        // Thinking cannot be turned off, and edited history is an error unless the request says to drop its thinking.
+        for level in [wire.Thinking.Off, wire.Thinking.High] {
+            let req = wire.Request { model: model.clone(), system: "", messages: [user("hi")], thinking: level, temperature: .Some(0.5) }
+            let body = anthropic_request(req, model, Options { api_key: "k" }).body
+            assert body.contains("\"type\":\"adaptive\"") && body.contains("\"prefix_mismatch_behavior\":\"drop_block\"")
+            assert body.contains("\"effort\":\"high\"")
+            assert !body.contains("disabled") && !body.contains("budget_tokens") && !body.contains("temperature")
+        }
+    }
+}
+
 test "a folder wins over the built-in data, and a missing one is reported" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/d")?

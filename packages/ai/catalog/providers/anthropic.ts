@@ -1,7 +1,7 @@
 import type { Model } from "../../src/types.ts";
 import { addMissing, defineProvider, mergeCompat, mergeThinking, modelsDevModels, withInputLimits } from "../define.ts";
 import {
-	CLAUDE_55_THINKING_LEVELS,
+	CLAUDE_5X_THINKING_LEVELS,
 	enableClaudeMidConvoEffort,
 	supportsClaudeMidConvoChanges,
 	supportsClaudeMidConvoEffort,
@@ -15,7 +15,13 @@ const ALLOWED_FALLBACK_MODELS: Record<string, string[]> = {
 };
 
 const MODELS_WITH_1M_CONTEXT = new Set(["claude-opus-4-6", "claude-sonnet-4-6"]);
-const MODELS_55 = new Set(["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]);
+const MODELS_WITHOUT_MINIMAL_EFFORT = new Set([
+	"claude-opus-5-5",
+	"claude-sonnet-5-5",
+	"claude-haiku-5-5",
+	"claude-opus-5-6",
+	"claude-sonnet-5-6",
+]);
 
 // Released 2026-11-09; models.dev does not list it for Anthropic yet.
 // https://platform.claude.com/docs/en/models/fable-5-2/whats-new-fable-5-2
@@ -42,7 +48,7 @@ export default defineProvider({
 				api: "anthropic-messages",
 				baseUrl: "https://api.anthropic.com",
 				map: (model) => {
-					if (MODELS_55.has(model.id)) mergeThinking(model, CLAUDE_55_THINKING_LEVELS);
+					if (MODELS_WITHOUT_MINIMAL_EFFORT.has(model.id)) mergeThinking(model, CLAUDE_5X_THINKING_LEVELS);
 					if (MODELS_WITH_1M_CONTEXT.has(model.id)) model.contextWindow = 1000000;
 					return model;
 				},
