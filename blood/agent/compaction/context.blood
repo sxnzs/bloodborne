@@ -1,10 +1,15 @@
 // What the model sees of a session: compaction, context edits and settings applied along the branch.
 namespace agent
 
-/// One branch entry and the message it adds, if any. `index` is its position in `Session.entries`.
+/// One branch entry as the context has it. `Session.message_at` builds its message.
+@derive(Copy)
 pub struct Projected {
+    /// Its position in `Session.entries`.
     pub index: u64
-    pub message: Option<wire.Message>
+    /// The position of the context edit that has the last word on it.
+    pub edit: Option<u64> = .None
+    /// Whether it adds a message.
+    pub adds: bool
 }
 
 /// The model and thinking level a branch was last using.
@@ -41,35 +46,42 @@ pub fn Session.context_entries(s: Session, branch: Vec<u64>) -> Vec<u64> {
     out
 }
 
-/// The context entries with the message each one adds after its latest edit.
+/// The context entries, each with its latest edit.
 pub fn Session.project(s: Session) -> Vec<Projected> {
     let entries = s.context_entries(s.branch())
     let edits = Map.new<str, u64>()
     for i in entries {
         if s.entries[i].kind is .ContextEdit { target, .. } { edits.insert(target.clone(), i) }
     }
-    let out: Vec<Projected> = []
+    let out: Vec<Projected> = Vec.with_capacity(entries.len())
     for at in 0..entries.len() {
         let i = entries[at]
-        out.push(Projected { index: i, message: s.projected_message(i, at, edits) })
+        let edit: Option<u64> = if edits.is_empty() { .None } else { edits.lookup(s.entries[i].id) }
+        // Only a compaction that leads the context adds its summary. An older one can sit in the kept range.
+        let adds = if s.entries[i].kind is .Compaction(_) && at > 0 { false } else { s.adds_message(i, edit) }
+        out.push(Projected { index: i, edit, adds })
     }
     out
 }
 
-// Only a compaction that leads the context adds its summary. An older one can sit in the kept range.
-priv fn Session.projected_message(s: Session, i: u64, at: u64, edits: Map<str, u64>) -> Option<wire.Message> {
-    let .Some(e) = s.entries.get_view(i) else { return .None }
-    if e.kind is .Compaction(_) && at > 0 { return .None }
-    let .Some(edit) = edits.lookup(e.id) else { return e.message() }
-    if s.entries[edit].kind is .ContextEdit { content: .Some(c), .. } { return e.edited(c) }
-    .None
+priv fn Session.adds_message(s: Session, i: u64, edit: Option<u64>) -> bool {
+    let .Some(at) = edit else { return s.entries[i].adds_message() }
+    if !(s.entries[at].kind is .ContextEdit { content: .Some(_), .. }) { return false }
+    s.entries[i].adds_message()
+}
+
+/// The message a projected entry adds, after its edit.
+pub fn Session.message_at(s: Session, p: Projected) -> Option<wire.Message> {
+    if !p.adds { return .None }
+    if p.edit is .Some(at) && s.entries[at].kind is .ContextEdit { content: .Some(c), .. } { return s.entries[p.index].edited(c) }
+    s.entries[p.index].message()
 }
 
 /// The messages to send to the model, without system messages.
 pub fn Session.messages(s: Session) -> Vec<wire.Message> {
     let out: Vec<wire.Message> = []
     for p in s.project() {
-        if p.message is .Some(m) { out.push(m.clone()) }
+        if s.message_at(p) is .Some(m) { out.push(m) }
     }
     out
 }
@@ -78,11 +90,10 @@ pub fn Session.messages(s: Session) -> Vec<wire.Message> {
 pub fn Session.shown_messages(s: Session) -> Vec<wire.Message> {
     let out: Vec<wire.Message> = []
     for p in s.project() {
-        let e = s.entries[p.index].clone()
-        if p.message is .Some(m) {
-            out.push(e.shown(m))
-        } else if e.kind is .Shell { run, .. } {
+        if s.entries[p.index].kind is .Shell { run, .. } {
             out.push(.Shell(run.clone()))
+        } else if s.message_at(p) is .Some(m) {
+            out.push(s.entries[p.index].shown(m))
         }
     }
     out

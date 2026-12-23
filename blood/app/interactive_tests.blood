@@ -21,11 +21,13 @@ test "display settings and options reach the screen" {
         put("/a/themes/sea.json", "{}")?
         put("/w/mine.json", "{}")?
         let plain = parse_args(["--theme", "mine.json"])
-        let o = screen_options(plain, test_place(), begin(plain)?, [])
+        let began = begin(plain)?
+        let o = screen_options(plain, test_place(), began.setup, began.settings, [])
         assert o.theme == "sea" && o.regular && !o.show_header && o.details.is_empty() && o.images == "false" && o.image_width == 20
         assert o.double_escape == "fork" && o.theme_files.lookup("sea") == .Some("/a/themes/sea.json") && o.theme_files.lookup("mine") == .Some("/w/mine.json")
         let loud = parse_args(["--verbose", "--no-themes", "--use-theme", "dark", "--tui-mode", "fullscreen", "--models", "one"])
-        let l = screen_options(loud, test_place(), begin(loud)?, [])
+        let louder = begin(loud)?
+        let l = screen_options(loud, test_place(), louder.setup, louder.settings, [])
         assert l.show_header && l.details == ["Model scope: p/one"] && l.theme == "dark" && !l.regular && l.theme_files.is_empty()
     }
 }

@@ -52,7 +52,7 @@ test "context edits tell omission from replacement" {
 test "unknown and broken entries keep their line" {
     let odd = r#"{"type":"from_the_future","id":"z","parentId":"y",  "x": [1, 2]}"#
     assert parsed(odd)?.kind is .Other
-    assert parsed(odd)?.line == odd
+    assert parsed(odd)?.text is .Own(line) && line == odd
     assert parsed(r#"{"type":"message","id":"q","message":{"role":"nobody"}}"#)?.kind is .Other
     assert (try parsed("not json")).is_err()
 }

@@ -14,8 +14,8 @@ test "a fork drops labels, re-chains, and keeps unknown fields" {
         let s = Session.load("/s.jsonl")?
         let f = s.fork_at("c1", .Some("/out"), "new-id")?
         assert f.entries.len() == 4
-        assert f.entries[0].line == F_USER
-        assert f.entries[1].parent == .Some("a1") && f.entries[1].line.contains(r#""odd":{"x":[1,2.50]}"#)
+        assert f.line(0) == F_USER
+        assert f.entries[1].parent == .Some("a1") && f.line(1).contains(r#""odd":{"x":[1,2.50]}"#)
         assert f.entries[2].kind is .Compaction(_)
         if f.entries[2].kind is .Compaction(c) { assert c.first_kept == "o1" }
         assert f.entries[3].kind is .Label { .. }

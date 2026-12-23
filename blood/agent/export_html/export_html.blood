@@ -49,7 +49,7 @@ priv fn page_data(s: Session, state: ExportState) -> str {
     raw_field(mut w, "header", s.header_text())
     w.key("entries")
     w.begin_array()
-    for e in s.entries { w.raw(e.line) ?? w.null() }
+    for i in 0..s.entries.len() { w.raw(s.line(i)) ?? w.null() }
     w.end_array()
     w.key("leafId")
     if s.leaf is .Some(id) { w.str(id) } else { w.null() }

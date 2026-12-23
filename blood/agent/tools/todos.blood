@@ -62,7 +62,7 @@ priv fn stored_todos(session: Session) -> Vec<wire.TodoItem> {
     let at = path.len()
     while at > 0 {
         at -= 1
-        if todos_in_entry(session.entries[path[at]].line) is .Some(items) { return items.clone() }
+        if todos_in_entry(session.line(path[at])) is .Some(items) { return items.clone() }
     }
     []
 }

@@ -36,17 +36,28 @@ pub fn message_tokens(m: wire.Message) -> u64 {
 
 /// The size of what one entry adds. Summaries and shell runs count their own text, not the words around it.
 pub fn Session.projected_tokens(s: Session, p: Projected) -> u64 {
-    let .Some(m) = p.message else { return 0 }
+    if !p.adds { return 0 }
     match s.entries[p.index].kind {
         .Shell { chars, .. } => (chars + 3) / 4,
         .BranchSummary { summary, .. } => (utf16_len(summary) + 3) / 4,
         .Compaction(c) => (utf16_len(c.summary) + 3) / 4,
-        _ => message_tokens(m),
+        .Custom { content, .. } => ((s.edited_chars(p) ?? content_chars(content)) + 3) / 4,
+        .Chat(m) => match m {
+            .User { .. } | .Assistant(_) | .ToolResult(_) => if s.edited_chars(p) is .Some(n) { (n + 3) / 4 } else { message_tokens(m) },
+            _ => message_tokens(m),
+        },
+        _ => 0,
     }
 }
 
+// The size of the content an edit put in place of the entry's own.
+priv fn Session.edited_chars(s: Session, p: Projected) -> Option<u64> {
+    let .Some(at) = p.edit else { return .None }
+    if s.entries[at].kind is .ContextEdit { content: .Some(c), .. } { .Some(content_chars(c)) } else { .None }
+}
+
 /// A context size and whether a provider's count is part of it.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Estimate {
     pub tokens: u64
     /// The assistant entry whose count was used.
@@ -54,13 +65,39 @@ pub struct Estimate {
 }
 
 /// The context size now. A provider's count is used only if no edit or compaction came after it.
-pub fn Session.estimate(s: Session, view_of: Vec<Projected>) -> Estimate {
+pub fn Session.estimate(s: Session) -> Estimate {
+    // Most of the time a counted response is near the end, and nothing before it has to be read.
+    if s.on_path() { if s.counted_near_end() is .Some(found) { return found } }
+    s.estimate_of(s.project())
+}
+
+// Walks back from the leaf to the last counted response, as `estimate_of` would. Gives up at a compaction or an
+// edit, which make the older counts useless, and when an edit named an entry that had not been written yet.
+priv fn Session.counted_near_end(s: Session) -> Option<Estimate> {
+    if s.early_edit { return .None }
+    let trailing: u64 = 0
+    let i = s.path_kept.len()
+    while i > 0 {
+        i -= 1
+        let at = s.path_kept[i]
+        match s.entries[at].kind {
+            .Compaction(_) | .ContextEdit { .. } => return .None,
+            .Chat(.Assistant(a)) if has_count(a) => return .Some(Estimate { tokens: context_tokens(a.usage) + trailing, counted_at: .Some(at) }),
+            _ => {}
+        }
+        trailing += s.projected_tokens(Projected { index: at, adds: s.entries[at].adds_message() })
+    }
+    .None
+}
+
+/// The context size for a projection of the session.
+pub fn Session.estimate_of(s: Session, view_of: Vec<Projected>) -> Estimate {
     let trailing: u64 = 0
     let i = view_of.len()
     while i > 0 {
         i -= 1
-        let p = view_of[i].clone()
-        if p.message is .Some(.Assistant(a)) {
+        let p = view_of[i]
+        if p.adds && s.entries[p.index].kind is .Chat(.Assistant(a)) {
             if has_count(a) {
                 if s.changed_after(p.index) { break }
                 return Estimate { tokens: context_tokens(a.usage) + trailing, counted_at: .Some(p.index) }
@@ -84,8 +121,7 @@ priv fn Session.changed_after(s: Session, index: u64) -> bool {
     while i > 0 {
         i -= 1
         if branch[i] == index { return false }
-        let kind = s.entries[branch[i]].kind.clone()
-        if kind is .ContextEdit { .. } || kind is .Compaction(_) { return true }
+        if s.entries[branch[i]].kind is .ContextEdit { .. } || s.entries[branch[i]].kind is .Compaction(_) { return true }
     }
     true
 }

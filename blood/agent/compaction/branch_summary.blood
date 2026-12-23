@@ -85,7 +85,7 @@ priv fn branch_plan(s: Session, left: Vec<u64>, budget: u64) -> Plan {
     let edits: Map<str, u64> = Map.new()
     for i in left {
         if s.entries[i].kind is .ContextEdit { target, .. } { edits.insert(target.clone(), i) }
-        if s.entries[i].kind is .BranchSummary { .. } { note_nested(mut plan, s.entries[i].line) }
+        if s.entries[i].kind is .BranchSummary { .. } { note_nested(mut plan, s.line(i)) }
     }
     let newest_first: Vec<wire.Message> = []
     let used: u64 = 0

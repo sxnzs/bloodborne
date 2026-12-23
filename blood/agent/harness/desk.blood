@@ -33,13 +33,13 @@ pub layer DeskAbort(desk: std.sync.Shared<std.sync.Mutex<Desk>>): wire.Abort {
 
 /// Sends events to the front end and hands out queued messages.
 pub layer DeskHost(desk: std.sync.Shared<std.sync.Mutex<Desk>>, events: std.sync.Channel<wire.Event>): Host {
-    fn emit(e: wire.Event) {
+    fn emit(move e: wire.Event) {
         std.sync.Shared.with_mutex(desk) { mut d =>
             if e is .RetryStart { .. } { d.phase = .Retry }
             if e is .RetryEnd { .. } || e is .AgentStart { d.phase = .Other }
         }
         // A front end that has left no longer wants events. The work still finishes and is saved.
-        let _ = events.send(e.clone())
+        let _ = events.send(move e)
     }
     fn take_steering() -> Vec<Queued> {
         let taken = std.sync.Shared.with_mutex(desk) { mut d =>

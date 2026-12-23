@@ -77,8 +77,7 @@ pub fn Session.last_reply(s: Session) -> Option<Reply> {
     let i = branch.len()
     while i > 0 {
         i -= 1
-        let e = s.entries[branch[i]].clone()
-        if e.kind is .Chat(.Assistant(a)) { return .Some(Reply { id: e.id.clone(), message: a.clone() }) }
+        if s.entries[branch[i]].kind is .Chat(.Assistant(a)) { return .Some(Reply { id: s.entries[branch[i]].id.clone(), message: a.clone() }) }
     }
     .None
 }
@@ -116,7 +115,7 @@ pub fn make_room(mut core: Core, reply: Reply, even_aborted: bool) -> bool
 /// Compacts when the context has passed the threshold.
 pub fn compact_if_full(mut core: Core) needs { Host, wire.Provider, wire.Abort, Pause, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     if core.model.context_window == 0 { return }
-    let tokens = core.session.estimate(core.session.project()).tokens
+    let tokens = core.session.estimate().tokens
     if core.compaction.wants(tokens, core.model.context_window) { let _ = compact_auto(mut core, .Threshold, false) }
 }
 
@@ -132,9 +131,8 @@ priv fn Session.place_of(s: Session, id: str) -> Place {
     let out = Place {}
     let after = false
     for i in s.branch() {
-        let e = s.entries[i].clone()
         if after {
-            match e.kind {
+            match s.entries[i].kind {
                 .Compaction(_) => { out.compacted_after = true }
                 .ContextEdit { target, content } => {
                     out.edited_after = true
@@ -143,7 +141,7 @@ priv fn Session.place_of(s: Session, id: str) -> Place {
                 _ => {}
             }
         }
-        if e.id == id { after = true }
+        if s.entries[i].id == id { after = true }
     }
     out
 }
@@ -153,12 +151,11 @@ priv fn omit_attempt(mut core: Core, reply: Reply) needs { std.sys.Clock, std.sy
     let targets: Vec<str> = [reply.id.clone()]
     let after = false
     for i in core.session.branch() {
-        let e = core.session.entries[i].clone()
         if after {
-            if e.is_assistant() { break }
-            if e.kind is .Chat(.ToolResult(_)) { targets.push(e.id.clone()) }
+            if core.session.entries[i].is_assistant() { break }
+            if core.session.entries[i].kind is .Chat(.ToolResult(_)) { targets.push(core.session.entries[i].id.clone()) }
         }
-        if e.id == reply.id { after = true }
+        if core.session.entries[i].id == reply.id { after = true }
     }
     for t in targets {
         let _ = core.session.append("context_edit") { mut w =>

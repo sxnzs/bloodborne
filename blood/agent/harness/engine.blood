@@ -60,6 +60,27 @@ pub fn serve(commands: std.sync.Channel<wire.Command>, desk: std.sync.Shared<std
     Host.emit(.Closed)
 }
 
+/// What `serve_handed` serves.
+pub struct Handed {
+    pub setup: Setup
+    pub session: Session
+}
+
+/// A channel that already holds what to serve. Release it after the task that serves has ended.
+pub fn hand_over_session(move setup: Setup, move session: Session) -> std.sync.Channel<Handed> {
+    let handed: std.sync.Channel<Handed> = std.sync.Channel.new(1)
+    let _ = handed.send(Handed { setup, session })
+    handed
+}
+
+/// Serves what `hand_over_session` put in the channel. A forked task can only borrow what is outside of it, so
+/// this is how a session gets into one without being copied.
+pub fn serve_handed(commands: std.sync.Channel<wire.Command>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, handed: std.sync.Channel<Handed>)
+    needs { Host, wire.Provider, wire.Accounts, wire.Toolbox, wire.Abort, Pause, Trash, Sharer, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let Handed { setup, session } = handed.recv() catch { std.sync.ChannelClosed => return }
+    serve(commands, desk, move setup, move session)
+}
+
 // Never waits for the worker, so an abort or a steering message gets through while tools run.
 priv fn read_commands(commands: std.sync.Channel<wire.Command>, work: std.sync.Channel<wire.Command>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { Host } {
     while (try commands.recv()).ok() is .Some(c) {
@@ -487,11 +508,6 @@ priv fn without_exit_note(output: str, code: i64) -> str {
 }
 
 priv fn Engine.report(e: Engine, desk: std.sync.Shared<std.sync.Mutex<Desk>>, busy: bool) needs { Host, std.sys.Fs } {
-    let s = e.core.session.clone()
-    let usage = wire.Usage {}
-    for entry in s.entries {
-        if entry.kind is .Chat(.Assistant(a)) { usage = add_usage(usage, a.usage) }
-    }
     let (steering_all, follow_up_all) = queue_modes(desk)
     Host.emit(.Status(wire.Status {
         cwd: e.setup.cwd.clone(),
@@ -499,11 +515,11 @@ priv fn Engine.report(e: Engine, desk: std.sync.Shared<std.sync.Mutex<Desk>>, bu
         model: if e.has_model { .Some(e.core.model.clone()) } else { .None },
         thinking: e.core.thinking,
         agent_mode: e.agent_mode,
-        session_id: s.header.id.clone(),
-        session_path: s.path.clone(),
-        session_name: s.name(),
-        usage,
-        context_tokens: s.estimate(s.project()).tokens,
+        session_id: e.core.session.header.id.clone(),
+        session_path: e.core.session.path.clone(),
+        session_name: e.core.session.name(),
+        usage: e.core.session.usage,
+        context_tokens: e.core.session.estimate().tokens,
         queued: queued(desk),
         steering_all,
         follow_up_all,

@@ -16,6 +16,6 @@ The `site/` folder is completely self-contained (HTML, CSS, vanilla JS, local PN
 
 In Cloudflare Dashboard -> **Workers & Pages** -> **Create** -> **Pages** -> **Connect to Git** -> `sxnzs/bloodborne`:
 
-- **Production branch:** `blood`
+- **Production branch:** `main`
 - **Build command:** *(leave empty)*
 - **Build output directory:** `site`

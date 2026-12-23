@@ -85,20 +85,20 @@ pub fn RpcSession.end(mut rpc: RpcSession) -> RpcStep {
 }
 
 /// Applies one core event. `now_ms` is a monotonic clock for tool durations.
-pub fn RpcSession.event(mut rpc: RpcSession, event: wire.Event, now_ms: u64) -> RpcStep {
+pub fn RpcSession.event(mut rpc: RpcSession, move event: wire.Event, now_ms: u64) -> RpcStep {
     let step = RpcStep {}
     for record in rpc.records.encode(event, now_ms) { step.out.push(record.clone()) }
-    match event {
+    match move event {
         .Status(status) => {
             rpc.status = status.clone()
         }
         .SlashCommands(commands) => rpc.commands = commands.clone(),
         .Todos(items) => rpc.todos = items.clone(),
         .Reset { messages } => {
-            rpc.messages = messages.clone()
+            rpc.messages = messages
             rpc_replaced(mut rpc, .None, mut step)
         }
-        .MessageEnd(message) => rpc.messages.push(message.clone()),
+        .MessageEnd(message) => rpc.messages.push(message),
         .Models(models) => rpc_models(mut rpc, models, mut step),
         .Notice { text, is_error } => {
             if is_error {
