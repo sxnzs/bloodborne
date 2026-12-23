@@ -1,1 +1,0 @@
-DREAM.md: 31 traces matched on Mac and native Linux x64. Paired limits: Mac 8/8, NUC 7/8, text inconclusive. Keep Pi as default. Next: profile text-only overhead (verify/pi-blood/table/nuc/).

@@ -9,9 +9,6 @@
 # Shell scripts should keep LF
 *.sh text eol=lf
 
-# Archived patch artifacts preserve whitespace exactly
-packages/agent/docs/**/*.diff -whitespace
-
 # Common binary assets
 *.png binary
 *.jpg binary
@@ -25,6 +22,6 @@ packages/agent/docs/**/*.diff -whitespace
 *.woff binary
 *.woff2 binary
 
-# GitHub language stats: leave out the upstream TypeScript fork (Linguist does not know Blood yet)
-packages/** linguist-vendored
-apps/** linguist-vendored
+# GitHub language stats: Linguist does not know Blood, so leave out the site and the shell scripts too
+site/** linguist-vendored
+*.sh linguist-vendored

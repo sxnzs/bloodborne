@@ -1,5 +1,5 @@
 // Writes `ai/models/catalog_data.blood` from a folder of model data. Run in `blood/`:
-//     blood run catalog.main -- ../packages/ai/src/providers/data ai/models/catalog_data.blood
+//     blood run catalog.main -- <pi checkout>/packages/ai/src/providers/data ai/models/catalog_data.blood
 namespace catalog
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {

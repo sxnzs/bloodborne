@@ -1,12 +1,12 @@
 # Working on the native port
 
-These rules are for `blood/`, which is the program. The root `AGENTS.md` still applies for style, Git, issues and dependencies; its TypeScript rules and npm commands are about `packages/` and `apps/`, the reference this port follows.
+These rules are for `blood/`, which is the program. The root `AGENTS.md` still applies for style, Git, issues and releases.
 
 ## Read first
 
 1. `README.md`: the packages, "Layout" (where each kind of change belongs) and "Decisions".
 2. `~/.blood/default/share/skill/SKILL.md` and its `references/`: the language as the installed compiler has it. Blood is pre-alpha, so do not write it from memory. `blood guide <topic>` has the same offline.
-3. The TypeScript file the "Layout" table names, when you port or compare behavior.
+3. The TypeScript file the "Layout" table names, when you port or compare behavior. It is in [Pi v1.9.1](https://github.com/earendil-works/pi/tree/v1.9.1), not in this repository.
 
 ## Commands
 

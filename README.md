@@ -52,7 +52,7 @@ Inside a session, run `/login` to connect a provider. Here are a few common comm
 
 ## Cold Startup vs Stock Pi
 
-Measured on Linux ARM64 (Apple M5, 10 cores) with `node scripts/benchmark-native-blood.mjs --runs 10 --write` against stock Pi 1.11.0 in an empty offline profile. This measures startup only, not model latency, tool speed, or long sessions. Full report in [`artifacts/verify/native-blood-benchmark.md`](artifacts/verify/native-blood-benchmark.md).
+Measured on Linux ARM64 (Apple M5, 10 cores), 10 runs, against stock Pi 1.11.0 in an empty offline profile. This measures startup only, not model latency, tool speed, or long sessions. Full report in [the v0.2.0 benchmark notes](https://github.com/sxnzs/bloodborne/blob/v0.2.0/artifacts/verify/native-blood-benchmark.md).
 
 | Task | `bloodborne` median (p95) | `pi` median (p95) | Speedup |
 | --- | ---: | ---: | ---: |
@@ -69,10 +69,9 @@ Standalone release binary: `8.46 MiB` (`8,865,976` bytes; `8.20 MiB` at the time
 | [`blood/`](blood/README.md) | Native Blood port of Pi across 11 packages: `wire`, `oauth`, `ai`, `catalog`, `vm`, `tools`, `mcp`, `front`, `front/harness`, `agent`, and `app` |
 | [`art/`](art/README.md) | Lantern Hunter mascot variants, icons, and social brand assets |
 | [`site/`](site/README.md) | Static project site ready for Cloudflare Pages |
-| [`compiler/`](compiler/README.md) | Experimental Rust subset compiler and VM (`bloodc`) for the earlier TypeScript fork |
-| `packages/` | Upstream Pi v1.9.1 TypeScript packages and Blood fork adapters |
-| `artifacts/` | Verification notes, design docs, and benchmarks from the earlier TypeScript + `bloodc` fork |
-| `scripts/` | Build, verification, and benchmark scripts |
+| `scripts/` | The native check that CI runs, and release packaging |
+
+Upstream Pi's TypeScript packages and the earlier TypeScript + `bloodc` fork are no longer in this repository. They remain at tag [`v0.2.0`](https://github.com/sxnzs/bloodborne/tree/v0.2.0).
 
 ## Art & Branding
 
@@ -92,20 +91,11 @@ scripts/build-blood-release.sh
 
 Archives are written to `blood/out/release/`. That directory is gitignored.
 
-## Experimental TypeScript + `bloodc` Fork
-
-The repository root still keeps the earlier experiment: Pi's TypeScript harness wired to `bloodc`, a Rust subset compiler and VM. It requires Node and is separate from the native binary.
-
-- [`BLOOD.md`](BLOOD.md): setup, `npm run build:bloodborne`, `npm run verify:bloodborne`, `./bloodborne`, and the `pi-blood` plugin for upstream Pi.
-- [`compiler/README.md`](compiler/README.md): the `bloodc` compiler (`packages/agent/blood` holds the Blood programs it compiles).
-- [`HANDOFF.md`](HANDOFF.md): implementation notes from the TS + `bloodc` phase.
-- Benchmarks: [paired CLI pilot](artifacts/verify/agent-baseline/README.md) and [offline benchmarks](artifacts/DREAM.md). These measure the TypeScript + `bloodc` fork, not the native binary.
-
 ## Open Source, Credits & Contributing
 
 Licensed under the [MIT License](LICENSE). You are welcome to use whatever you find. Bloodborne builds directly on:
 
 - **[Pi](https://pi.dev)** (`v1.9.1`, `Copyright (c) 2026 Earendil Inc.`): [`github.com/earendil-works/pi`](https://github.com/earendil-works/pi). Upstream Pi's Google AI Ultra OAuth client (`PI_GOOGLE_AI_ULTRA_CLIENT`) and `.github/` workflows were removed from this fork.
-- **[Blood](https://blood-lang.org/)**: Anomaly / OpenCode and the Blood language team, [`github.com/anomalyco/blood`](https://github.com/anomalyco/blood). The `bloodc` compiler in `compiler/` is an independent experimental subset compiler, not Anomaly's upstream compiler.
+- **[Blood](https://blood-lang.org/)**: Anomaly / OpenCode and the Blood language team, [`github.com/anomalyco/blood`](https://github.com/anomalyco/blood).
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`SECURITY.md`](SECURITY.md) for guidelines and verification commands.

@@ -1,8 +1,0 @@
-fn main() needs { Tools, Output } {
-    let hits = search("^export ", "fixture.ts")
-    if hits.len() == 0 {
-        println("0")
-    } else {
-        print(fields(hits, "END {print NR}"))
-    }
-}

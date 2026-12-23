@@ -1,5 +1,0 @@
-PASS: empty branch skips aggregation
-PASS: three-node pipeline follows compiler dependencies
-PASS: invalid effects, paths, transformations, alternate branches, loops and oversized input rejected
-PASS: 10 mutated graphs and missing downstream grant rejected before dispatch
-PASS: file and tool revocation, UTF-8 output and argument limits

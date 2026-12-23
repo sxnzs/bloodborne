@@ -1,6 +1,6 @@
 # Bloodborne in Blood
 
-A native port of [Pi](https://pi.dev) v1.9.1 ([`earendil-works/pi`](https://github.com/earendil-works/pi)) written in the [Blood](https://blood-lang.org/) programming language ([`anomalyco/blood`](https://github.com/anomalyco/blood), toolchain v0.0.19). It builds to one standalone executable with no Node at run time. The TypeScript packages at the repository root remain the reference implementation while the port stands alongside them.
+A native port of [Pi](https://pi.dev) v1.9.1 ([`earendil-works/pi`](https://github.com/earendil-works/pi)) written in the [Blood](https://blood-lang.org/) programming language ([`anomalyco/blood`](https://github.com/anomalyco/blood), toolchain v0.0.19). It builds to one standalone executable with no Node at run time. Upstream Pi's TypeScript remains the reference implementation. Paths here that start with `packages/`, `coding-agent/` or `apps/` are in [Pi v1.9.1](https://github.com/earendil-works/pi/tree/v1.9.1); `compiler/` and `blood-*.ts` are the earlier fork, at tag [`v0.2.0`](https://github.com/sxnzs/bloodborne/tree/v0.2.0).
 
 ## Packages
 
@@ -88,11 +88,11 @@ Build the release binary from this directory:
 
     blood build app --release -o out/bloodborne
 
-Package a release archive with `SHA256SUMS` from the repository root with `scripts/build-blood-release.sh`, or benchmark cold startup against stock Pi with `node scripts/benchmark-native-blood.mjs`. Run `bloodborne doctor` to check runtime dependencies without starting a session, or `bloodborne completions <bash|zsh|fish>` to print shell completions.
+Package a release archive with `SHA256SUMS` from the repository root with `scripts/build-blood-release.sh`. Run `bloodborne doctor` to check runtime dependencies without starting a session, or `bloodborne completions <bash|zsh|fish>` to print shell completions.
 
-The model catalog is inside the binary. A folder of model data replaces it: the one in `BLOODBORNE_DATA_DIR`, else `data` beside the binary. After the model data changes, pack it again from this directory:
+The model catalog is inside the binary. A folder of model data replaces it: the one in `BLOODBORNE_DATA_DIR`, else `data` beside the binary. The data folder comes from upstream Pi: its `packages/ai` generates `src/providers/data`. To update the catalog, generate it in a Pi checkout and pack it from this directory:
 
-    blood run catalog.main -- ../packages/ai/src/providers/data ai/models/catalog_data.blood
+    blood run catalog.main -- <pi checkout>/packages/ai/src/providers/data ai/models/catalog_data.blood
 
 It does not need Node, Rust or `bloodc`. `--tools +blood` uses the VM in this directory, not the Rust one.
 
