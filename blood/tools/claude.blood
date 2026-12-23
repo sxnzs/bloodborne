@@ -1,0 +1,84 @@
+// The `claude` tool: hands a task to Anthropic's own `claude` program. Anthropic lets a user sign in to the unmodified
+// program with their plan, and does not let other programs use that sign-in.
+namespace tools
+
+pub const CLAUDE_TOOL_NAME: str = "claude"
+
+/// The program the tool runs.
+pub const CLAUDE_PROGRAM: str = "claude"
+
+priv const CLAUDE_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"task\"],\"properties\":{\"task\":{\"type\":\"string\",\"minLength\":1,\"description\":\"The whole task, with every path and fact it needs: Claude does not see this conversation. Say whether it may change files.\"},\"model\":{\"type\":\"string\",\"description\":\"A Claude model: haiku, sonnet, opus or a full model id. Leave out for the user's default.\"}}}"
+
+priv fn claude_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: CLAUDE_TOOL_NAME,
+        description: "Hand a whole task to Anthropic's Claude agent, which runs on the user's own Claude sign-in. It works in the current directory with its own tools, may edit files, and returns its final answer. The user's Claude settings decide which commands it may run. It can take minutes.",
+        schema: CLAUDE_SCHEMA,
+        read_only: false,
+        // Two agents editing one directory at once would undo each other's work.
+        mode: .Sequential,
+        snippet: "Hand a task to Anthropic's Claude agent",
+        guidelines: ["Use claude only when the user asks for Claude or their Claude plan: it spends that plan's quota."],
+    }
+}
+
+/// Runs one task to its end. `on` gets a line for each step.
+pub fn claude_tool(setup: Setup, program: str, raw: str, on: str -> ()) -> wire.ToolOutcome
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } {
+    let done = try {
+        let args = decode_args(CLAUDE_TOOL_NAME, CLAUDE_SCHEMA, raw)?
+        let task = task_arg(args)?
+        // It may edit files here. Nobody can answer its questions, so it refuses what its settings would ask about.
+        let argv: Vec<str> = ["--print", "--verbose", "--output-format=stream-json", "--permission-mode=acceptEdits"]
+        let model = str_arg(args, "model")
+        if model != "" { argv.push("--model=$model") }
+        argv.push("--")
+        argv.push(task)
+        hand_off(setup, .Claude, program, argv, on)?
+    }
+    match done {
+        .Ok(outcome) => outcome,
+        .Err(refusal) => error_outcome(refusal.message),
+    }
+}
+
+priv fn claude_event(event: std.json.Value, mut seen: Progress, on: str -> ()) {
+    match str_arg(event, "type") {
+        "assistant" => {
+            let .Some(message) = event.get_view("message") else { return }
+            if message.get_view("content") is .Some(content) && content is .List { items } {
+                for i in 0u64..items.len() {
+                    if str_arg(items[i], "type") == "tool_use" { take_step(.Claude, str_arg(items[i], "name"), mut seen, on) }
+                }
+            }
+        }
+        "result" => {
+            // A refused model or sign-in is a "success" with `is_error` set. A run that broke off lists `errors`.
+            let text = str_arg(event, "result")
+            seen.answer = .Some(Answer {
+                ok: str_arg(event, "subtype") == "success" && !bool_arg(event, "is_error"),
+                text: if text != "" { text } else { std.text.join(str_list_arg(event, "errors"), "\n") },
+                conversation: str_arg(event, "session_id"),
+                blocked: blocked_calls(event),
+            })
+        }
+        _ => {}
+    }
+}
+
+// The calls that Claude's permission settings refused, each once.
+priv fn blocked_calls(result: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if result.get_view("permission_denials") is .Some(denials) && denials is .List { items } {
+        for i in 0u64..items.len() {
+            let what = str_arg(items[i], "tool_name")
+            if items[i].get_view("tool_input") is .Some(input) {
+                for key in ["command", "file_path", "url"] {
+                    if opt_str_arg(input, key) is .Some(value) { what = "$what: $value" }
+                }
+            }
+            if !out.contains(what) { out.push(what) }
+        }
+    }
+    out
+}

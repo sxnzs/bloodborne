@@ -1,6 +1,5 @@
-// The `antigravity` tool: hands a whole task to Google's own Antigravity program, `agy`, which the user has
-// installed and signed in to. Google allows an unmodified `agy` to be called as a tool, and forbids using its
-// sign-in anywhere else, so nothing here reads its credentials.
+// The `antigravity` tool: hands a task to Google's own Antigravity program, `agy`. Google allows an unmodified `agy`
+// to be called as a tool, and forbids using its sign-in anywhere else.
 namespace tools
 
 pub const ANTIGRAVITY_TOOL_NAME: str = "antigravity"
@@ -8,30 +7,7 @@ pub const ANTIGRAVITY_TOOL_NAME: str = "antigravity"
 /// The program the tool runs.
 pub const ANTIGRAVITY_PROGRAM: str = "agy"
 
-priv const TASK_LIMIT_NS: u64 = 1800000000000
-priv const WAIT_NS: u64 = 20000000
-priv const SIGTERM: i32 = 15
-/// How long `agy` gets to end by itself, and again after it is asked to.
-priv const GOODBYE_NS: u64 = 3000000000
-// Linux refuses a longer single argument.
-priv const LONGEST_TASK: u64 = 120000
-
 priv const ANTIGRAVITY_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"task\"],\"properties\":{\"task\":{\"type\":\"string\",\"minLength\":1,\"description\":\"The whole task, with every path and fact it needs: Antigravity does not see this conversation. Say whether it may change files.\"},\"model\":{\"type\":\"string\",\"description\":\"An Antigravity model id such as gemini-4-neon-high. Leave out for the user's default.\"}}}"
-
-/// Adds the `antigravity` tool to a toolbox, unless there is no `program` to run. `agy` edits files and runs
-/// commands under its own permission settings, so the tool does not count as read-only.
-pub layer Toolbox.Antigravity(setup: Setup, program: Option<str>): wire.Toolbox
-    needs { wire.Toolbox, std.sys.Process, std.sys.Clock, wire.Abort } {
-    fn specs() -> Vec<wire.ToolSpec> {
-        let out = wire.Toolbox.specs()
-        if program.is_some() { out.push(antigravity_spec()) }
-        out
-    }
-    fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome {
-        if call.name == ANTIGRAVITY_TOOL_NAME && program is .Some(path) { return antigravity_tool(setup, path, call.args, on) }
-        wire.Toolbox.run(call, context, on)
-    }
-}
 
 priv fn antigravity_spec() -> wire.ToolSpec {
     wire.ToolSpec {
@@ -51,9 +27,13 @@ pub fn antigravity_tool(setup: Setup, program: str, raw: str, on: str -> ()) -> 
     needs { std.sys.Process, std.sys.Clock, wire.Abort } {
     let done = try {
         let args = decode_args(ANTIGRAVITY_TOOL_NAME, ANTIGRAVITY_SCHEMA, raw)?
-        let task = str_arg(args, "task")
-        if task.len() > LONGEST_TASK { fail Refusal { message: "The task is too long: at most $LONGEST_TASK bytes. Put the details in a file and name it." } }
-        run_task(start_agy(setup, program, task, str_arg(args, "model"))?, on)?
+        let task = task_arg(args)?
+        // With a shared server, stopping this process would leave the task running.
+        let argv: Vec<str> = ["--no-server", "--disable-slash-commands", "--output-format=stream-json"]
+        let model = str_arg(args, "model")
+        if model != "" { argv.push("--model=$model") }
+        argv.push("--print=$task")
+        hand_off(setup, .Antigravity, program, argv, on)?
     }
     match done {
         .Ok(outcome) => outcome,
@@ -61,123 +41,17 @@ pub fn antigravity_tool(setup: Setup, program: str, raw: str, on: str -> ()) -> 
     }
 }
 
-priv fn start_agy(setup: Setup, program: str, task: str, model: str) -> std.sys.IoChild
-    needs { std.sys.Process } fails { Refusal } {
-    let cmd = std.sys.command(program)
-    // With a shared server, stopping this process would leave the task running.
-    for arg in ["--no-server", "--disable-slash-commands", "--output-format=stream-json"] { std.sys.arg(mut cmd, arg) }
-    if model != "" { std.sys.arg(mut cmd, "--model=$model") }
-    std.sys.arg(mut cmd, "--print=$task")
-    std.sys.in_dir(mut cmd, setup.cwd)
-    if setup.shell_env.len() > 0 { cmd.env = .Some(setup.shell_env.clone()) }
-    let options = std.sys.SpawnOptions.piped()
-    options.stdin = .Null
-    options.stdout = .Capture
-    options.stderr = .Capture
-    options.own_group = true
-    options.reset_sigpipe = true
-    let spawned = try std.sys.spawn_io(cmd, options)
-    match move spawned {
-        .Ok(child) => child,
-        .Err(error) => fail Refusal { message: fs_message(error.kind, "spawn", program) },
-    }
-}
-
-// What the event stream has said so far.
-priv struct Progress {
-    steps: u64 = 0
-    /// The `result` event, null until it arrives.
-    result: std.json.Value = .Null
-}
-
-priv fn run_task(move child: std.sys.IoChild, on: str -> ()) -> wire.ToolOutcome
-    needs { std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
-    let pipes = Pipes {}
-    let seen = Progress {}
-    let deadline = std.sys.Clock.now() + TASK_LIMIT_NS
-    let stopped = ""
-    on("Antigravity is starting")
-    while (pipes.out_open || pipes.err_open) && seen.result.is_null() {
-        if wire.Abort.requested() {
-            stopped = "Antigravity was stopped. Files it had already changed stay changed."
-            break
-        }
-        if std.sys.Clock.now() >= deadline {
-            stopped = "Antigravity was stopped after 30 minutes. Files it had already changed stay changed."
-            break
-        }
-        drain(mut child, mut pipes, WAIT_NS)
-        take_events(mut pipes, mut seen, on)
-    }
-    end_agy(move child, stopped != "")
-    if stopped != "" { fail Refusal { message: stopped } }
-    report_task(seen, std.text.from_utf8_lossy(pipes.err.view_of()))?
-}
-
-// `agy` runs its commands in sessions of their own, which outlive a killed `agy`. Asked to end, it ends them too.
-priv fn end_agy(move child: std.sys.IoChild, now: bool) needs { std.sys.Process } {
-    let ended = false
-    if !now { ended = has_ended(mut child) }
-    if !ended {
-        // It fails only when `agy` is already gone.
-        let _ = try std.sys.Process.kill(child.pid().to_u64(), SIGTERM)
-        let _ = has_ended(mut child)
-    }
-    std.sys.IoChild.abort(move child)
-}
-
-priv fn has_ended(mut child: std.sys.IoChild) -> bool {
-    let waited = try child.wait_within(GOODBYE_NS)
-    match waited {
-        .Ok(exit) => exit.is_some(),
-        .Err(_) => true,
-    }
-}
-
-// Takes the complete lines out of the output, and the last one once the output has ended.
-priv fn take_events(mut pipes: Pipes, mut seen: Progress, on: str -> ()) {
-    let data = pipes.out.view_of()
-    let from: u64 = 0
-    for i in 0u64..data.len() {
-        if data[i] != '\n' { continue }
-        take_event(std.text.from_utf8_lossy(data[from..i]), mut seen, on)
-        from = i + 1
-    }
-    if !pipes.out_open && from < data.len() {
-        take_event(std.text.from_utf8_lossy(data[from..data.len()]), mut seen, on)
-        from = data.len()
-    }
-    if from == 0 { return }
-    let rest = std.bytes.Bytes.new()
-    rest.push_bytes(data[from..data.len()])
-    pipes.out = rest
-}
-
-priv fn take_event(line: str, mut seen: Progress, on: str -> ()) {
-    let event = std.json.Value.parse(line) catch { std.json.Bad { .. } => return }
+priv fn antigravity_event(event: std.json.Value, mut seen: Progress, on: str -> ()) {
     if event.get_view("result") is .Some(result) {
-        seen.result = result.to_owned()
+        let ok = str_arg(result, "status") == "SUCCESS"
+        seen.answer = .Some(Answer {
+            ok,
+            text: str_arg(result, if ok { "response" } else { "error" }),
+            conversation: str_arg(result, "conversation_id"),
+        })
         return
     }
     let .Some(step) = event.get_view("step_update") else { return }
     if str_arg(step, "step_type") != "tool" || str_arg(step, "state") != "ACTIVE" { return }
-    seen.steps += 1
-    on("Antigravity, step ${seen.steps}: ${str_arg(step, "tool_name")}")
-}
-
-priv fn report_task(seen: Progress, stderr: str) -> wire.ToolOutcome fails { Refusal } {
-    let answer = str_arg(seen.result, "response").trim()
-    if str_arg(seen.result, "status") == "SUCCESS" {
-        let cut = truncate_tail(answer, MAX_LINES, MAX_BYTES)
-        let w = std.json.Writer.new()
-        w.object() { mut w =>
-            w.field_str("conversation", str_arg(seen.result, "conversation_id"))
-            w.field_u64("steps", seen.steps)
-        }
-        return detailed_outcome(if answer.is_empty() { "(Antigravity returned no text)" } else { cut.content }, w.finish())
-    }
-    let why = str_arg(seen.result, "error").trim()
-    if why.is_empty() { why = truncate_tail(stderr.trim(), 20, 4000).content }
-    if why.is_empty() { why = "it ended without an answer" }
-    fail Refusal { message: "Antigravity failed: $why\nIf it is not signed in, the user can run `agy login`." }
+    take_step(.Antigravity, str_arg(step, "tool_name"), mut seen, on)
 }

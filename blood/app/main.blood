@@ -80,20 +80,21 @@ pub fn main() -> u8 needs {
     let mcp_tmp = setup.tmp_dir.clone()
     // Curl carries HTTPS unless the environment opts in to Blood's own TLS.
     let native = ai.wants_native_transport(config.env)
-    let agy = antigravity_program(a)
+    let agy = agent_program(a, tools.ANTIGRAVITY_TOOL_NAME, tools.ANTIGRAVITY_PROGRAM)
+    let claude = agent_program(a, tools.CLAUDE_TOOL_NAME, tools.CLAUDE_PROGRAM)
     provide { std.tasks.PoolTasks, agent.DeskAbort(desk), agent.DeskHost(desk, events) } {
         if native {
             provide {
                 NativeByAddress, ai.Provider.Live(config), ai.Accounts.Live(config), tools.Toolbox.Live(setup, run.active),
                 ai.Toolbox.Web(web_fetch_enabled(a), web_search_enabled(a)),
-                tools.Toolbox.Antigravity(setup, agy),
+                tools.Toolbox.HandOff(setup, agy, claude),
                 agent.Pause.Live, agent.Trash.Live, agent.Sharer.Live, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
             } { run_with_mcp(use_mcp, a, place, mut run, all, desk, commands, events, mcp_cwd, mcp_trusted, mcp_env, mcp_allow, mcp_exclude, mcp_tmp, inherited_env) }
         } else {
             provide {
                 ai.Transport.Curl, ai.Provider.Live(config), ai.Accounts.Live(config), tools.Toolbox.Live(setup, run.active),
                 ai.Toolbox.Web(web_fetch_enabled(a), web_search_enabled(a)),
-                tools.Toolbox.Antigravity(setup, agy),
+                tools.Toolbox.HandOff(setup, agy, claude),
                 agent.Pause.Live, agent.Trash.Live, agent.Sharer.Live, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
             } { run_with_mcp(use_mcp, a, place, mut run, all, desk, commands, events, mcp_cwd, mcp_trusted, mcp_env, mcp_allow, mcp_exclude, mcp_tmp, inherited_env) }
         }

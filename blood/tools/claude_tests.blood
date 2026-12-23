@@ -1,0 +1,70 @@
+// The `claude` tool against a shell script that plays `claude`. Its events are cut down from a real run.
+namespace tools
+
+// Records its arguments, then does what the task's first word says.
+const FAKE_CLAUDE: str = """
+#!/bin/sh
+for a in "$$@"; do echo "$$a" >> args; task=$$a; done
+call() { echo '{"type":"assistant","message":{"content":[{"type":"text","text":"now"},{"type":"tool_use","name":"'"$$1"'"}]}}'; }
+end() { echo '{"type":"result","session_id":"s-1",'"$$1"'}'; }
+case "$$task" in
+answer*) echo '{"type":"system","subtype":"init"}'; call Read; call Edit; end '"subtype":"success","is_error":false,"result":"4417"';;
+blocked*) call Bash; end '"subtype":"success","is_error":false,"result":"It was blocked.","permission_denials":[{"tool_name":"Bash","tool_input":{"command":"git init x"}},{"tool_name":"Bash","tool_input":{"command":"git init x"}},{"tool_name":"WebSearch","tool_input":{"query":"q"}}]';;
+model*) end '"subtype":"success","is_error":true,"result":"no such model"'; exit 1;;
+broke*) end '"subtype":"error_during_execution","is_error":true,"errors":["lost the connection"]'; exit 1;;
+crash*) echo 'cannot start' >&2; exit 1;;
+esac
+"""
+
+priv fn ask_claude(dir: str, json: str, mut heard: Vec<str>) -> wire.ToolOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } fails { std.sys.IoError } {
+    put("$dir/claude", FAKE_CLAUDE)?
+    let _ = bash_says(setup_in(dir), "chmod +x claude")
+    claude_tool(setup_in(dir), "$dir/claude", json, |line| heard.push(line.clone()))
+}
+
+test "claude runs a task to its answer and shows its steps" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-claude")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let heard: Vec<str> = []
+        let got = ask_claude(temp.path(), r#"{"task":"answer --version","model":"haiku"}"#, mut heard)?
+        assert said(got) == "4417" && !got.is_error
+        assert str_arg(details_of(got), "conversation") == "s-1"
+        assert heard == ["Claude is starting", "Claude, step 1: Read", "Claude, step 2: Edit"]
+        assert contents("${temp.path()}/args")
+            == "--print\n--verbose\n--output-format=stream-json\n--permission-mode=acceptEdits\n--model=haiku\n--\nanswer --version\n"
+    }
+}
+
+test "what claude's own settings blocked is named once" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-claude-blocked")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let heard: Vec<str> = []
+        let got = ask_claude(temp.path(), r#"{"task":"blocked"}"#, mut heard)?
+        assert !got.is_error
+        assert said(got) == "It was blocked.\n\nThe user's own Claude settings blocked:\n- Bash: git init x\n- WebSearch"
+    }
+}
+
+test "claude's failures say why" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-claude-bad")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let heard: Vec<str> = []
+        for (task, why) in [("model", "no such model"), ("broke", "lost the connection"), ("crash", "cannot start"), ("silent", "it ended without an answer")] {
+            let got = ask_claude(temp.path(), "{\"task\":\"$task\"}", mut heard)?
+            assert got.is_error && said(got).starts_with("Claude failed: $why\n") && said(got).contains("`claude auth login`")
+        }
+    }
+}
+
+test "claude is offered only with a program, and never as read-only" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        provide { Toolbox.Live(setup_in("/tmp"), ["read"]), Toolbox.HandOff(setup_in("/tmp"), .Some("/nowhere/agy"), .Some("/nowhere/claude")) } {
+            assert offered() == "read antigravity claude" && !wire.Toolbox.specs()[2].read_only
+            assert ask("claude", r#"{"task":"x"}"#).is_error
+        }
+    }
+}

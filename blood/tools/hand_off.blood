@@ -1,0 +1,192 @@
+// Hands a whole task to another agent program, which the user has installed and signed in to, and waits for its
+// answer. The program runs unmodified, with its own sign-in and permission settings. Nothing here reads that sign-in.
+namespace tools
+
+/// Adds the `antigravity` and `claude` tools to a toolbox, each one only if there is a program to run. Both programs
+/// can change files, so neither tool counts as read-only.
+pub layer Toolbox.HandOff(setup: Setup, agy: Option<str>, claude: Option<str>): wire.Toolbox
+    needs { wire.Toolbox, std.sys.Process, std.sys.Clock, wire.Abort } {
+    fn specs() -> Vec<wire.ToolSpec> {
+        let out = wire.Toolbox.specs()
+        if agy.is_some() { out.push(antigravity_spec()) }
+        if claude.is_some() { out.push(claude_spec()) }
+        out
+    }
+    fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome {
+        if call.name == ANTIGRAVITY_TOOL_NAME && agy is .Some(path) { return antigravity_tool(setup, path, call.args, on) }
+        if call.name == CLAUDE_TOOL_NAME && claude is .Some(path) { return claude_tool(setup, path, call.args, on) }
+        wire.Toolbox.run(call, context, on)
+    }
+}
+
+// A program that takes whole tasks. It writes one JSON event a line.
+priv enum Agent { Antigravity, Claude }
+
+// What the events have said so far.
+priv struct Progress {
+    steps: u64 = 0
+    answer: Option<Answer> = .None
+}
+
+// An agent's last word.
+priv struct Answer {
+    ok: bool
+    /// The answer, or what went wrong.
+    text: str
+    conversation: str
+    /// What the agent's own permission settings stopped it from doing.
+    blocked: Vec<str> = []
+}
+
+// Linux refuses a longer single argument.
+priv const LONGEST_TASK: u64 = 120000
+
+// The `task` argument, if it fits on a command line.
+priv fn task_arg(args: std.json.Value) -> str fails { Refusal } {
+    let task = str_arg(args, "task")
+    if task.len() > LONGEST_TASK { fail Refusal { message: "The task is too long: at most $LONGEST_TASK bytes. Put the details in a file and name it." } }
+    task
+}
+
+priv const TASK_LIMIT_NS: u64 = 1800000000000
+priv const WAIT_NS: u64 = 20000000
+
+// Runs `program` until it answers. `on` gets a line for each step.
+priv fn hand_off(setup: Setup, agent: Agent, program: str, args: Vec<str>, on: str -> ()) -> wire.ToolOutcome
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
+    let name = agent_name(agent)
+    let child = start_agent(setup, program, args)?
+    let pipes = Pipes {}
+    let seen = Progress {}
+    let deadline = std.sys.Clock.now() + TASK_LIMIT_NS
+    let stopped = ""
+    on("$name is starting")
+    while (pipes.out_open || pipes.err_open) && seen.answer.is_none() {
+        if wire.Abort.requested() {
+            stopped = "$name was stopped. Files it had already changed stay changed."
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            stopped = "$name was stopped after 30 minutes. Files it had already changed stay changed."
+            break
+        }
+        drain(mut child, mut pipes, WAIT_NS)
+        take_events(agent, mut pipes, mut seen, on)
+    }
+    end_agent(move child, stopped != "")
+    if stopped != "" { fail Refusal { message: stopped } }
+    report_answer(agent, seen, std.text.from_utf8_lossy(pipes.err.view_of()))?
+}
+
+priv fn agent_name(agent: Agent) -> str {
+    match agent {
+        .Antigravity => "Antigravity",
+        .Claude => "Claude",
+    }
+}
+
+priv fn start_agent(setup: Setup, program: str, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { Refusal } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.in_dir(mut cmd, setup.cwd)
+    if setup.shell_env.len() > 0 { cmd.env = .Some(setup.shell_env.clone()) }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Capture
+    options.stderr = .Capture
+    options.own_group = true
+    options.reset_sigpipe = true
+    let spawned = try std.sys.spawn_io(cmd, options)
+    match move spawned {
+        .Ok(child) => child,
+        .Err(error) => fail Refusal { message: fs_message(error.kind, "spawn", program) },
+    }
+}
+
+// Takes the complete lines out of the output, and the last one once the output has ended.
+priv fn take_events(agent: Agent, mut pipes: Pipes, mut seen: Progress, on: str -> ()) {
+    let data = pipes.out.view_of()
+    let from: u64 = 0
+    for i in 0u64..data.len() {
+        if data[i] != '\n' { continue }
+        take_event(agent, std.text.from_utf8_lossy(data[from..i]), mut seen, on)
+        from = i + 1
+    }
+    if !pipes.out_open && from < data.len() {
+        take_event(agent, std.text.from_utf8_lossy(data[from..data.len()]), mut seen, on)
+        from = data.len()
+    }
+    if from == 0 { return }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(data[from..data.len()])
+    pipes.out = rest
+}
+
+priv fn take_event(agent: Agent, line: str, mut seen: Progress, on: str -> ()) {
+    let event = std.json.Value.parse(line) catch { std.json.Bad { .. } => return }
+    match agent {
+        .Antigravity => antigravity_event(event, mut seen, on),
+        .Claude => claude_event(event, mut seen, on),
+    }
+}
+
+// Counts a step and shows it.
+priv fn take_step(agent: Agent, tool: str, mut seen: Progress, on: str -> ()) {
+    seen.steps += 1
+    on("${agent_name(agent)}, step ${seen.steps}: $tool")
+}
+
+priv const SIGTERM: i32 = 15
+/// How long an agent gets to end by itself, and again after it is asked to.
+priv const GOODBYE_NS: u64 = 3000000000
+
+// Both programs run their commands in sessions of their own, which outlive a killed agent. Asked to end, it ends
+// them too.
+priv fn end_agent(move child: std.sys.IoChild, now: bool) needs { std.sys.Process } {
+    let ended = false
+    if !now { ended = has_ended(mut child) }
+    if !ended {
+        // It fails only when the agent is already gone.
+        let _ = try std.sys.Process.kill(child.pid().to_u64(), SIGTERM)
+        let _ = has_ended(mut child)
+    }
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn has_ended(mut child: std.sys.IoChild) -> bool {
+    let waited = try child.wait_within(GOODBYE_NS)
+    match waited {
+        .Ok(exit) => exit.is_some(),
+        .Err(_) => true,
+    }
+}
+
+priv fn report_answer(agent: Agent, seen: Progress, stderr: str) -> wire.ToolOutcome fails { Refusal } {
+    let name = agent_name(agent)
+    let why = ""
+    if seen.answer is .Some(answer) {
+        if answer.ok { return answer_outcome(name, answer, seen.steps) }
+        why = answer.text.trim()
+    }
+    if why.is_empty() { why = truncate_tail(stderr.trim(), 20, 4000).content }
+    if why.is_empty() { why = "it ended without an answer" }
+    let sign_in = match agent {
+        .Antigravity => "agy login",
+        .Claude => "claude auth login",
+    }
+    fail Refusal { message: "$name failed: $why\nIf it is not signed in, the user can run `$sign_in`." }
+}
+
+priv fn answer_outcome(name: str, answer: Answer, steps: u64) -> wire.ToolOutcome {
+    let text = truncate_tail(answer.text.trim(), MAX_LINES, MAX_BYTES).content
+    if text.is_empty() { text = "($name returned no text)" }
+    if answer.blocked.len() > 0 {
+        text = "$text\n\nThe user's own $name settings blocked:\n- ${std.text.join(answer.blocked, "\n- ")}"
+    }
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("conversation", answer.conversation)
+        w.field_u64("steps", steps)
+    }
+    detailed_outcome(text, w.finish())
+}

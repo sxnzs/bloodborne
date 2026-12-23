@@ -123,10 +123,10 @@ pub fn web_fetch_enabled(a: Args) -> bool { !a.offline && tool_enabled(a, ai.WEB
 /// Whether the model may search the web.
 pub fn web_search_enabled(a: Args) -> bool { !a.offline && tool_enabled(a, ai.WEBSEARCH_TOOL_NAME) }
 
-/// Where Google's `agy` is, if it is installed and the command line lets tasks be handed to it.
-pub fn antigravity_program(a: Args) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if a.offline || !tool_enabled(a, tools.ANTIGRAVITY_TOOL_NAME) { return .None }
-    std.sys.which(tools.ANTIGRAVITY_PROGRAM, .BinaryOnly)
+/// Where another agent's `program` is, if it is installed and the command line leaves on the `tool` that runs it.
+pub fn agent_program(a: Args, tool: str, program: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if a.offline || !tool_enabled(a, tool) { return .None }
+    std.sys.which(program, .BinaryOnly)
 }
 
 /// Whether the command line leaves on `name`, a tool that does not come from `tools`. Unlike in `tools.select_tools`,
