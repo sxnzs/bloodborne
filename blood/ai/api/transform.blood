@@ -181,6 +181,8 @@ pub fn gemini_major(model_id: str) -> u64 {
     let found: Option<u64> = try id.find("gemini-")
     let .Some(at) = found else { return 0 }
     let from = at + 7
+    // Helium dropped the number from its id; it succeeds gemini-4-hydrogen.
+    if id[from..].starts_with("helium") { return 4 }
     if id[from..].starts_with("live-") { from += 5 }
     let major = 0u64
     while from < id.len() && id.byte(from) >= '0' && id.byte(from) <= '9' && major < 1000 {

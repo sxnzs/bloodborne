@@ -62,6 +62,10 @@ test "which model ids take a thinking level" {
     assert !uses_thinking_level("gemini-2.5-pro") && !uses_thinking_level("gemini-3.1-nano")
 }
 
+test "gemini-helium counts as Gemini 4 though its id has no version" {
+    assert uses_thinking_level("gemini-helium") && google_takes_ids("gemini-helium")
+}
+
 priv fn gem(json: str) -> str {
     "data: $json\r\n\r\n"
 }
