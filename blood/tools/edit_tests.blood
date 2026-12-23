@@ -245,3 +245,28 @@ test "a missing oldText lists the lines bgrep found with its longest line" {
         assert contents("$dir/f.txt") == "alpha\nbeta gamma\n"
     }
 }
+
+test "the longest word of a missing oldText finds its line when the whole line does not" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-edit-word")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put("$dir/f.txt", "alpha\nbeta gamma\n")?
+        let bin = "$dir/bin"
+        std.sys.Fs.create_dir(bin)?
+        put("$bin/bgrep", "#!/bin/sh\nfor a in \"$$@\"; do [ \"x$$a\" = \"xgamma\" ] && { printf '2:beta gamma\\n'; exit 0; }; done; exit 1\n")?
+        chmod("755", "$bin/bgrep")?
+        let setup = setup_in(dir)
+        setup.bin_dir = bin.clone()
+        let turns = std.sync.Mutex.new(Turns {})
+        let raw = edit_json("f.txt", [("beta gamma  extra", "x")])
+        let result = try {
+            let args = decode_args("edit", EDIT_SCHEMA, prepare_edit_args(raw))?
+            edit_tool(setup, turns, args)?
+        }
+        let _ = std.sync.Mutex.into_inner(move turns)
+        let got = settled(result)
+        assert got == "Could not find the exact text in f.txt. The old text must match exactly including all whitespace and newlines.\n\nbgrep found lines containing \"gamma\":\n2:beta gamma"
+        assert contents("$dir/f.txt") == "alpha\nbeta gamma\n"
+    }
+}

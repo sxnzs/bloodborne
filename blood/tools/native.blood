@@ -7,6 +7,8 @@ pub struct Route {
     /// `bgrep`, `bfd`, `bdu`, `bjq` or `bawk`.
     pub tool: str
     pub args: Vec<str> = []
+    /// Operands that must be directories for the route to hold; `ls FILE` prints something else.
+    pub check_dirs: Vec<str> = []
 }
 
 /// The path of the Blood tool `name` when its binary is installed, else `.None`.
@@ -305,8 +307,8 @@ priv fn find_route(rest: Vec<str>) -> Option<Route> {
     .Some(Route { tool: "bfd", args })
 }
 
-/// `ls` of the working directory as `bfd`. Any other operand could be a file, and `ls FILE` and
-/// `ls DIR` print different things.
+/// `ls` as `bfd -d 1`. Operands are checked by the caller: `ls FILE` prints the file's name, while
+/// `bfd` lists only directories.
 priv fn ls_route(rest: Vec<str>) -> Option<Route> {
     let hidden = false
     let paths: Vec<str> = []
@@ -333,12 +335,18 @@ priv fn ls_route(rest: Vec<str>) -> Option<Route> {
             paths.push(word.clone())
         }
     }
-    for path in paths {
-        if path != "." { return .None }
-    }
     let args: Vec<str> = ["-d", "1", "-I"]
     if hidden { args.push("-H") }
-    .Some(Route { tool: "bfd", args })
+    // `ls` and `ls .` list the working directory itself.
+    let here = true
+    for path in paths {
+        if path != "." { here = false }
+    }
+    if here { return .Some(Route { tool: "bfd", args }) }
+    args.push("--")
+    args.push("")
+    for path in paths { args.push(path.clone()) }
+    .Some(Route { tool: "bfd", args, check_dirs: paths })
 }
 
 /// `du -s` as `bdu -s`. Only the summarized form, which is what bdu prints by default.

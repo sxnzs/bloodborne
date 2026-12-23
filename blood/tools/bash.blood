@@ -61,6 +61,11 @@ pub fn bash_tool(setup: Setup, args: std.json.Value, on: str -> ()) -> wire.Tool
 priv fn native_route(setup: Setup, command: str, timeout: Option<f64>, on: str -> ())
     -> Option<wire.ToolOutcome> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } {
     let .Some(route) = route_command(command) else { return .None }
+    // Operands a route needs to be directories are checked here, where the file system is.
+    for dir in route.check_dirs {
+        let path = resolve_path(dir, setup.cwd, setup.home)
+        if !is_directory(path) { return .None }
+    }
     let seconds = match timeout {
         .Some(wanted) => {
             // run_blood_cli counts whole seconds from one to sixty.

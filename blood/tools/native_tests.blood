@@ -62,9 +62,12 @@ test "ls of the working directory becomes bfd" {
     assert route_of("ls") == "bfd: -d 1 -I"
     assert route_of("ls -a") == "bfd: -d 1 -I -H"
     assert route_of("ls -1") == "bfd: -d 1 -I"
+    assert route_of("ls -a .") == "bfd: -d 1 -I -H"
     assert route_of("ls --color=never") == "bfd: -d 1 -I"
-    // A named operand could be a file, and long format is ls's own.
-    assert route_of("ls src") == "shell"
+    // Named operands are checked against the file system before `bfd` is used.
+    assert route_of("ls src") == "bfd: -d 1 -I --  src"
+    assert route_of("ls -a src sub") == "bfd: -d 1 -I -H --  src sub"
+    // Long format is ls's own.
     assert route_of("ls -l") == "shell"
     assert route_of("ls -la .") == "shell"
     assert route_of("ls -lh src") == "shell"

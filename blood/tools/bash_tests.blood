@@ -227,8 +227,10 @@ test "a plain search or listing runs as its Blood CLI tool, not the shell" {
         }
         assert str_arg(details_of(outcome), "routedThrough") == "bgrep"
         assert outcome.exit_code == .Some(0)
+        std.sys.Fs.create_dir("$dir/src")?
         let listing = native_bin_setup(dir, "bfd", "printf 'a.txt\\nsrc/\\n'")?
         assert settled(runoff(listing, "ls -a")) == "accepted: a.txt\nsrc/\n"
+        assert settled(runoff(listing, "ls src")) == "accepted: a.txt\nsrc/\n"
         let failed = native_bin_setup(dir, "bgrep", "exit 1")?
         assert settled(runoff(failed, "grep -rn TODO src")) == "accepted: (no output)\n\nCommand exited with code 1"
     }
@@ -249,6 +251,9 @@ test "shell syntax, a refused command line and a missing binary stay with the sh
         let got = runoff(refused, "grep needle needle.txt")?
         assert said(got) == "needle\n" && !got.is_error
         assert str_arg(details_of(got), "routedThrough") == ""
+        // A file operand is not a directory: ls prints the name itself.
+        let listing = native_bin_setup(dir, "bfd", "printf 'wrong\\n'")?
+        assert settled(runoff(listing, "ls needle.txt")) == "accepted: needle.txt\n"
         // Without the binary, ls is the shell's.
         assert settled(runoff(setup_in(dir), "ls src")) == "accepted: a.ts\n"
     }

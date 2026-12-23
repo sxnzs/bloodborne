@@ -157,33 +157,50 @@ priv fn check_editable(path: str, shown: str) needs { std.sys.Fs } fails { Refus
     }
 }
 
-// A missing oldText refusal, plus the lines `bgrep` found that hold its longest line. Narrowing to
-// one line is what a model can act on; the whole oldText cannot be found by a line searcher.
+// A missing oldText refusal, plus the lines `bgrep` found holding its longest line. A line
+// searcher cannot look for a whole block, and a retyped line often differs in a space, so the
+// longest line is tried first and then its longest word.
 priv fn with_near_matches(setup: Setup, path: str, pairs: Vec<EditPair>, refusal: Refusal) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } {
     let message = refusal.message.clone()
     if !message.starts_with("Could not find") { return message }
-    let .Some(needle) = near_needle(pairs) else { return message }
-    let args: Vec<str> = ["-n", "-F", "-m", "3", "--"]
-    args.push(needle.clone())
-    args.push(path.clone())
-    let .Some(hits) = native_text(setup, "bgrep", args, "", 10) else { return message }
-    let text = hits.trim_end()
-    if text == "" { return message }
-    "$message\n\nbgrep found lines containing \"$needle\":\n$text"
+    for needle in near_needles(pairs) {
+        let args: Vec<str> = ["-n", "-F", "-m", "3", "--"]
+        args.push(needle.clone())
+        args.push(path.clone())
+        let .Some(hits) = native_text(setup, "bgrep", args, "", 10) else { continue }
+        let text = hits.trim_end()
+        if text != "" { return "$message\n\nbgrep found lines containing \"$needle\":\n$text" }
+    }
+    message
 }
 
-priv fn near_needle(pairs: Vec<EditPair>) -> Option<str> {
-    let best = ""
+priv fn near_needles(pairs: Vec<EditPair>) -> Vec<str> {
+    let line = ""
+    let word = ""
     for pair in pairs {
-        for line in pair.old.split("\n") {
-            let trimmed = line.trim()
-            if trimmed.len > best.len { best = trimmed.clone() }
+        for part in pair.old.split("\n") {
+            let trimmed = part.trim()
+            if trimmed.len > line.len { line = trimmed.clone() }
+            for chunk in trimmed.split(" ") {
+                for token in chunk.split("\t") {
+                    if token.len > word.len { word = token.clone() }
+                }
+            }
         }
     }
-    if best.len < 3 { return .None }
-    let limit = if best.len > 120 { best.floor_char_boundary(120) } else { best.len }
-    .Some(best[0u64..limit].clone())
+    let out: Vec<str> = []
+    add_needle(mut out, line)
+    if word.len < line.len { add_needle(mut out, word) }
+    out
+}
+
+priv fn add_needle(mut out: Vec<str>, raw: str) {
+    let text = raw.clone()
+    if text.len < 3 { return }
+    let limit = if text.len > 120 { text.floor_char_boundary(120) } else { text.len }
+    let needle = text[0u64..limit].clone()
+    if !out.contains(needle.clone()) { out.push(needle) }
 }
 
 priv fn edit_refused(shown: str, kind: std.sys.IoKind) -> Refusal {
