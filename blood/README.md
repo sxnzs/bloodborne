@@ -47,6 +47,8 @@ Build the release binary from this directory:
 
     blood build app --release -o out/bloodborne
 
+Package a release archive with `SHA256SUMS` from the repository root with `scripts/build-blood-release.sh`, or benchmark cold startup against stock Pi with `node scripts/benchmark-native-blood.mjs`. Run `bloodborne doctor` to check runtime dependencies without starting a session.
+
 The model catalog is inside the binary. A folder of model data replaces it: the one in `BLOODBORNE_DATA_DIR`, else `data` beside the binary. After the model data changes, pack it again from this directory:
 
     blood run catalog.main -- ../packages/ai/src/providers/data ai/catalog_data.blood
@@ -67,7 +69,10 @@ It does not need Node, Rust or `bloodc`. `--tools +blood` uses the VM in this di
    - Slice 3B (done): a todo list per session and web tools. All four tools only read, so Plan mode keeps them, and `--tools` and `--exclude-tools` switch each one.
      - `todowrite` and `todoread`: the list shows above the editor, as `todos_updated` in JSON and RPC mode, and as `todos` in `get_state`. It is saved after each prompt as a `custom` session entry with `customType` `todos`, which other versions of Pi keep and skip. Subagents have no access to it.
      - `webfetch`: one http(s) page as plain text, up to 64 KiB. Redirects are reported, not followed. `websearch`: DuckDuckGo's HTML page, which sometimes answers with a bot check instead of results. `--offline` takes both away.
-   - Next: `bloodborne serve` / `attach` multi-client server.
+   - Slice 3C (done): `bloodborne serve`, `bloodborne attach`, and `bloodborne doctor`.
+     - `serve [--host 127.0.0.1] [--port 4096] [--token <secret>]`: serves the live engine over HTTP + SSE (`/health`, `/state`, `/events`, `/command`) with a self-contained dark web UI at `/`. Uses `BLOODBORNE_SERVER_TOKEN` when `--token` is omitted, enforces same-site `Host`/`Origin` checks without a token, and prints the bound URL to stdout (`--port 0` picks a free port).
+     - `attach <url> [--token <secret>]`: connects interactive TUI, print, JSON, or RPC clients to a running `serve` without owning or stopping the server on local quit.
+     - `doctor`: checks version, HTTPS transport, the five Blood CLI tools, shell, `gh`, agent directory, settings, available models, and configured MCP servers without starting an engine.
 
 ## Not ported
 
