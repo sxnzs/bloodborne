@@ -32,7 +32,7 @@ Dependencies go one way: `app` uses everything, and every other package uses onl
 - **Requests say who sent them.** The port identifies itself as `bloodborne` in `User-Agent` and in gateway attribution, and never as another product. The Codex login will reuse the public client ID of OpenAI's Codex CLI, with `bloodborne` as the originator. OpenAI could stop accepting that. GitHub Copilot is left out, because it only answers editors. Anthropic subscription tokens are refused, because they need Claude Code's identity; use an API key.
 - **Blood CLI tools replace `grep`, `find` and `ls`.** They run directly with an empty environment. `bawk` always gets `-safe`. Self-update, `bfd` execution and `bdu` export are refused.
 - **No Google AI Ultra login.** Upstream Pi's OAuth client for it stays out of this directory, and Google limits that login to a list of apps this one is not on. The `antigravity` tool runs Google's own `agy` instead, unmodified and with its own sign-in, which Google allows. It never reads that sign-in.
-- **No Claude plan login.** Anthropic does not let other programs use plan sign-ins. The `claude` tool runs Anthropic's own `claude` instead, unmodified and with its own sign-in, and never reads that sign-in. Claude may edit files. Its own permission settings decide which commands it may run, and the answer names what they blocked.
+- **No Claude plan login.** Anthropic does not let other programs use plan sign-ins. Bloodborne runs Anthropic's own `claude` instead, unmodified and with its own sign-in, and never reads that sign-in. Without an Anthropic API key, `/model` offers Claude models that `claude` answers for: each message goes to it, and it keeps the conversation and uses its own tools, not Bloodborne's. Other models can hand it one task with the `claude` tool. Claude may edit files in Build mode and can only read in Plan mode. Its own permission settings decide which commands it may run.
 
 ## What the binary needs at run time
 
@@ -44,7 +44,7 @@ Dependencies go one way: `app` uses everything, and every other package uses onl
 | `/bin/sh` | Settings values written as `!command` | Those values are not resolved |
 | `gh` | `/share` (secret GitHub gist) | Command returns an error notice |
 | `agy` on `PATH`, signed in | The `antigravity` tool | The tool is not offered |
-| `claude` on `PATH`, signed in | The `claude` tool | The tool is not offered |
+| `claude` on `PATH`, signed in | Claude models without an API key, and the `claude` tool | Neither is offered |
 
 Build the release binary from this directory:
 
@@ -70,7 +70,7 @@ Sign in with `/login` in a session, or from a shell with `bloodborne auth login 
 | Meta Muse | `auth login meta` |
 | OpenCode Go, Z.AI, Qwen, Xiaomi | The plan's API key: `opencode-go`, `zai`, `qwen-token-plan`, `xiaomi-token-plan-*` |
 | Google AI | Install `agy`, run `agy login`, and ask for Antigravity in Build mode. It is an agent that takes whole tasks, not a model for `/model`. |
-| Claude | Install `claude`, run `claude auth login`, and ask for Claude in Build mode. It is an agent that takes whole tasks, not a model for `/model`, which needs `ANTHROPIC_API_KEY`. If that key is set, `claude` uses it instead of the plan. |
+| Claude | Install `claude` and run `claude auth login`. Then pick a Claude model with `/model` or `--model anthropic/claude-opus-5-6`, or ask another model to hand Claude a task. If `ANTHROPIC_API_KEY` is set, Bloodborne calls the API with it instead. |
 | GitHub Copilot | Not supported. |
 
 ## Order of work

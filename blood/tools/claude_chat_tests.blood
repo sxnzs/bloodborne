@@ -1,0 +1,146 @@
+// Conversations through a shell script that plays `claude`. Its events are cut down from real runs.
+namespace tools
+
+// Records its arguments, one a line, then does what the first word of the prompt says.
+const FAKE_CHAT: str = """
+#!/bin/sh
+: > args; resumed=; for a in "$$@"; do printf '%s\\n' "$$a" >> args; case "$$a" in --resume=*) resumed=$${a#--resume=};; esac; prompt=$$a; done
+piece() { echo '{"type":"stream_event","parent_tool_use_id":null,"event":'"$$1"'}'; }
+text() { piece '{"type":"content_block_start","content_block":{"type":"text","text":""}}'; piece '{"type":"content_block_delta","delta":{"type":"text_delta","text":"'"$$1"'"}}'; }
+end() { echo '{"type":"result","session_id":"s-2",'"$$1"'}'; }
+if [ "$$resumed" = gone ]; then end '"subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: gone"]'; exit 1; fi
+case "$$prompt" in
+work*) text 'Looking.'; echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"'"$$PWD"'/note.txt"}}]}}'
+  echo '{"type":"assistant","parent_tool_use_id":"t-1","message":{"content":[{"type":"tool_use","name":"Grep","input":{}}]}}'
+  piece '{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":""}}'
+  text 'It says '; piece '{"type":"content_block_delta","delta":{"type":"text_delta","text":"4417."}}'; text 'Done.'
+  piece '{"type":"message_delta","usage":{"input_tokens":2,"output_tokens":5,"cache_read_input_tokens":100,"cache_creation_input_tokens":10}}'
+  end '"subtype":"success","is_error":false,"result":"Done."';;
+limit*) end '"subtype":"success","is_error":true,"result":"You have hit your limit, overloaded"'; exit 1;;
+wait*) text 'Hm'; trap 'echo asked > ended; exit 0' TERM; sleep 0.3; echo ready > ready; while :; do sleep 0.05; done;;
+*) end '"subtype":"success","is_error":false,"result":"fine"';;
+esac
+"""
+
+priv fn chat_model() -> wire.Model { claude_model("claude-opus-5-6", "Claude Opus 5.6") }
+
+priv fn user_says(text: str) -> wire.Message { .User { content: [.Text { text: text.clone() }], at_ms: 0 } }
+
+priv fn spec_of(name: str, read_only: bool) -> wire.ToolSpec { wire.ToolSpec { name: name.clone(), description: "", schema: "{}", read_only } }
+
+priv fn chat_request(messages: Vec<wire.Message>) -> wire.Request {
+    wire.Request { model: chat_model(), system: "be brief", messages: messages.clone(), tools: [spec_of("read", true), spec_of("edit", false)], thinking: .High }
+}
+
+// Asks the script in `dir`, and writes down the deltas.
+priv fn converse(dir: str, req: wire.Request, mut heard: Vec<str>) -> wire.AssistantMessage
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } fails { std.sys.IoError } {
+    put("$dir/claude", FAKE_CHAT)?
+    let _ = bash_says(setup_in(dir), "chmod +x claude")
+    claude_chat(setup_in(dir), "$dir/claude", req) { d =>
+        match d {
+            .Start => heard.push("start"),
+            .Text { index, text } => heard.push("$index text $text"),
+            .Thinking { index, text } => heard.push("$index step ${text.trim()}"),
+            .BlockEnd { index } => heard.push("$index end"),
+            _ => heard.push("unexpected"),
+        }
+    }
+}
+
+test "a message is answered in text and steps, and names the conversation" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-chat")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let heard: Vec<str> = []
+        let got = converse(temp.path(), chat_request([user_says("work on it")]), mut heard)?
+        assert heard == [
+            "start", "0 text Looking.", "0 end", "1 step Read note.txt", "1 end", "2 text It says ", "2 text 4417.", "2 end",
+            "3 text Done.", "3 end",
+        ]
+        assert got.content.len() == 4 && got.stop == .Stop && got.response_id == .Some("s-2")
+        assert got.usage.total == 117 && got.usage.cost.total == 0.0
+        assert got.provider == "anthropic" && got.model == "claude-opus-5-6"
+        assert contents("${temp.path()}/args") == "--print\n--verbose\n--output-format=stream-json\n--include-partial-messages\n--model=claude-opus-5-6\n--effort=high\n--permission-mode=acceptEdits\n--\nwork on it\n"
+        // An answer that was not streamed is shown too.
+        heard.clear()
+        assert block_text(converse(temp.path(), chat_request([user_says("hi")]), mut heard)?.content) == "fine"
+        assert heard == ["start", "0 text fine", "0 end"]
+    }
+}
+
+test "the next message continues a copy of the conversation, with only what claude has not seen" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-chat-next")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let heard: Vec<str> = []
+        let answered = wire.AssistantMessage { content: [.Text { text: "one" }], api: wire.PROGRAM_API, provider: "anthropic", model: "m", response_id: .Some("s-1") }
+        let _ = converse(temp.path(), chat_request([user_says("first"), .Assistant(answered.clone()), user_says("second")]), mut heard)?
+        assert contents("${temp.path()}/args").ends_with("--permission-mode=acceptEdits\n--resume=s-1\n--fork-session\n--\nsecond\n")
+
+        // Another model answered in between.
+        let other = wire.AssistantMessage { content: [.Text { text: "two" }], api: "x", provider: "p", model: "m", response_id: .Some("r") }
+        let result = wire.ToolResult { call_id: "c", tool: "read", content: [.Text { text: "a file" }] }
+        let _ = converse(temp.path(), chat_request([.Assistant(answered.clone()), user_says("second"), .Assistant(other), .ToolResult(result), user_says("third")]), mut heard)?
+        let sent = contents("${temp.path()}/args")
+        assert sent.contains("--resume=s-1\n") && !sent.contains("one\n")
+        assert sent.ends_with("--\n<conversation_so_far>\nUser:\nsecond\n\nAssistant:\ntwo\n\nResult of read:\na file\n</conversation_so_far>\n\nthird\n")
+
+        // Claude no longer has the conversation.
+        answered.response_id = .Some("gone")
+        let got = converse(temp.path(), chat_request([user_says("first"), .Assistant(answered), user_says("second")]), mut heard)?
+        assert got.stop == .Stop && !contents("${temp.path()}/args").contains("--resume")
+        assert contents("${temp.path()}/args").contains("User:\nfirst\n\nAssistant:\none\n")
+    }
+}
+
+test "plan mode gives claude only tools that read, and a summary none" {
+    let req = chat_request([user_says("x")])
+    req.tools = [spec_of("read", true)]
+    let plan = std.text.join(chat_args(req, .None), " ")
+    assert plan.ends_with("--tools=Read,Grep,Glob --strict-mcp-config") && !plan.contains("acceptEdits")
+    req.tools = []
+    let summary = std.text.join(chat_args(req, .Some(Turn { at: 0, conversation: "s-1" })), " ")
+    assert summary.ends_with("--tools= --strict-mcp-config --no-session-persistence --system-prompt=be brief")
+}
+
+test "a failed or stopped answer says so, and the next message does not continue it" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("tools-chat-bad")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let heard: Vec<str> = []
+        provide { wire.Abort.Never } {
+            let refused = converse(dir, chat_request([user_says("limit")]), mut heard)?
+            assert refused.stop == .Error && refused.error is .Some(why) && why.starts_with("claude: You have hit your limit") && why.contains("claude auth login")
+            assert last_turn([.Assistant(refused)]) is .None
+            let long = converse(dir, chat_request([user_says(std.text.repeat("x", LONGEST_TASK + 1))]), mut heard)?
+            assert long.error is .Some(why) && why.contains("too long for claude")
+            assert claude_chat(setup_in(dir), "/nowhere/claude", chat_request([user_says("x")]), { _ => {} }).stop == .Error
+        }
+        provide { StopOnce("$dir/ready") } {
+            let stopped = converse(dir, chat_request([user_says("wait")]), mut heard)?
+            assert stopped.stop == .Aborted && stopped.response_id is .None && block_text(stopped.content) == "Hm"
+        }
+        assert contents("$dir/ended") == "asked\n"
+    }
+}
+
+priv layer Keys(provider: str): wire.Provider {
+    fn stream(req: wire.Request, on: wire.Delta -> ()) -> wire.AssistantMessage { wire.AssistantMessage { api: "key", provider: "", model: "" } }
+    fn models() -> Vec<wire.Model> { [wire.Model { id: "m", name: "M", api: "key", provider: provider.clone(), base_url: "" }] }
+}
+
+test "claude answers for Anthropic's models only without an API key for them" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        provide { Keys("p"), tools.Provider.Claude(setup_in("/tmp"), .Some("/nowhere/claude")) } {
+            assert wire.Provider.models().len() == 1 + CLAUDE_MODELS.len()
+            assert wire.Provider.stream(chat_request([user_says("x")])) { _ => {} }.api == wire.PROGRAM_API
+            let other = chat_request([user_says("x")])
+            other.model.api = "key"
+            assert wire.Provider.stream(other) { _ => {} }.api == "key"
+        }
+        provide { Keys("p"), tools.Provider.Claude(setup_in("/tmp"), .None) } { assert wire.Provider.models().len() == 1 }
+        provide { Keys("anthropic"), tools.Provider.Claude(setup_in("/tmp"), .Some("/nowhere/claude")) } { assert wire.Provider.models().len() == 1 }
+    }
+}

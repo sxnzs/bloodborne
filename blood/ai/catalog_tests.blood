@@ -128,5 +128,6 @@ test "scope patterns take globs and warn about misses" {
     assert scope.models.len() == 1 && scope.models[0].model.id == "claude-test-4"
     assert scope.models[0].thinking is .Some(t) && t == .Low
     assert scope.warnings.len() == 1 && scope.warnings[0] == "No models match pattern \"nothing\""
+    assert resolve_scope(["nothing", "a/none*"], c.models()).warnings == ["No models match these patterns: nothing, a/none*"]
     assert glob_matches("*sonnet*", "claude-sonnet-5") && !glob_matches("*sonnet*", "a/sonnet") && glob_matches("a/[s]*", "a/sonnet")
 }

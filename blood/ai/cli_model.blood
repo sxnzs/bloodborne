@@ -93,6 +93,8 @@ pub struct Scoped {
 pub struct Scope {
     pub models: Vec<Scoped> = [],
     pub warnings: Vec<str> = [],
+    /// Patterns that match nothing.
+    pub missing: Vec<str> = [],
 }
 
 /// Resolves `--models` and `enabledModels` patterns against the models with credentials.
@@ -106,7 +108,7 @@ pub fn resolve_scope(patterns: Vec<str>, models: Vec<wire.Model>) -> Scope {
             continue
         }
         match resolve_reference(models, pattern, "", .Lenient, true, every) {
-            .Missing => out.warnings.push("No models match pattern \"$pattern\""),
+            .Missing => out.missing.push(pattern.clone()),
             .Found { at, thinking, warning } => {
                 if !warning.is_empty() { out.warnings.push(warning.clone()) }
                 add_scoped(mut out, models[at], thinking)
@@ -118,6 +120,8 @@ pub fn resolve_scope(patterns: Vec<str>, models: Vec<wire.Model>) -> Scope {
             }
         }
     }
+    if out.missing.len() == 1 { out.warnings.push("No models match pattern \"${out.missing[0]}\"") }
+    if out.missing.len() > 1 { out.warnings.push("No models match these patterns: ${std.text.join(out.missing, ", ")}") }
     out
 }
 
@@ -141,7 +145,7 @@ priv fn scope_glob(mut out: Scope, pattern: str, models: Vec<wire.Model>, every:
             }
         }
     }
-    if matched.is_empty() { out.warnings.push("No models match pattern \"$pattern\"") }
+    if matched.is_empty() { out.missing.push(pattern.clone()) }
     for i in matched { add_scoped(mut out, models[i], thinking) }
 }
 

@@ -162,3 +162,31 @@ test "a new session says why the saved model is not used" {
         assert !std.text.join(begin(parse_args([]))?.setup.notices, "\n").contains("saved model")
     }
 }
+
+// What `tools.Provider.Claude` adds to a provider without a key for Anthropic.
+priv layer WithClaude: wire.Provider needs { wire.Provider } {
+    fn stream(req: wire.Request, on: wire.Delta -> ()) -> wire.AssistantMessage { wire.Provider.stream(req, on) }
+    fn models() -> Vec<wire.Model> {
+        let opus = model_of("anthropic", "opus", "Opus")
+        opus.api = wire.PROGRAM_API
+        let out: Vec<wire.Model> = [opus]
+        for m in wire.Provider.models() { out.push(m.clone()) }
+        out
+    }
+}
+
+test "a saved Claude model runs through claude, which nobody gets unasked" {
+    provide { std.sys.Stdio.Null, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, TestProvider, WithClaude } {
+        std.sys.Fs.make_dir_all("/w")?
+        assert begin(parse_args(["--no-session"]))?.setup.model is .Some(m) && m.provider == "p"
+        put("/a/settings.json", "{\"defaultProvider\":\"anthropic\",\"defaultModel\":\"opus\"}")?
+        let r = begin(parse_args(["--no-session"]))?
+        assert r.setup.model is .Some(m) && m.api == wire.PROGRAM_API && r.setup.notices.is_empty()
+        // An id that is not in the list is passed on.
+        let typed = begin(parse_args(["--no-session", "--model", "anthropic/new"]))?
+        assert typed.setup.model is .Some(m) && m.id == "new" && m.api == wire.PROGRAM_API
+        // The catalog's entry for the same provider needs an API key.
+        let keyed = model_of("anthropic", "old", "Old")
+        assert known_models([keyed, model_of("p", "one", "One")], wire.Provider.models()).len() == 2
+    }
+}

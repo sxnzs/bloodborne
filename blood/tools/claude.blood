@@ -44,25 +44,33 @@ pub fn claude_tool(setup: Setup, program: str, raw: str, on: str -> ()) -> wire.
 
 priv fn claude_event(event: std.json.Value, mut seen: Progress, on: str -> ()) {
     match str_arg(event, "type") {
-        "assistant" => {
-            let .Some(message) = event.get_view("message") else { return }
-            if message.get_view("content") is .Some(content) && content is .List { items } {
-                for i in 0u64..items.len() {
-                    if str_arg(items[i], "type") == "tool_use" { take_step(.Claude, str_arg(items[i], "name"), mut seen, on) }
-                }
-            }
-        }
-        "result" => {
-            // A refused model or sign-in is a "success" with `is_error` set. A run that broke off lists `errors`.
-            let text = str_arg(event, "result")
-            seen.answer = .Some(Answer {
-                ok: str_arg(event, "subtype") == "success" && !bool_arg(event, "is_error"),
-                text: if text != "" { text } else { std.text.join(str_list_arg(event, "errors"), "\n") },
-                conversation: str_arg(event, "session_id"),
-                blocked: blocked_calls(event),
-            })
-        }
+        "assistant" => { for call in tool_uses(event) { take_step(.Claude, str_arg(call, "name"), mut seen, on) } }
+        "result" => { seen.answer = .Some(answer_of(event)) }
         _ => {}
+    }
+}
+
+// The tool calls in an `assistant` event.
+priv fn tool_uses(event: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(message) = event.get_view("message") else { return out }
+    if message.get_view("content") is .Some(content) && content is .List { items } {
+        for i in 0u64..items.len() {
+            if str_arg(items[i], "type") == "tool_use" { out.push(items[i].clone()) }
+        }
+    }
+    out
+}
+
+// What a `result` event says. A refused model or sign-in is a "success" with `is_error` set. A run that broke off
+// lists `errors`.
+priv fn answer_of(event: std.json.Value) -> Answer {
+    let text = str_arg(event, "result")
+    Answer {
+        ok: str_arg(event, "subtype") == "success" && !bool_arg(event, "is_error"),
+        text: if text != "" { text } else { std.text.join(str_list_arg(event, "errors"), "\n") },
+        conversation: str_arg(event, "session_id"),
+        blocked: blocked_calls(event),
     }
 }
 

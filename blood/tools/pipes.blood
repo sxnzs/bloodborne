@@ -64,6 +64,27 @@ pub fn drain(mut child: std.sys.IoChild, mut pipes: Pipes, wait_ns: u64) needs {
     if !waited { std.sys.Clock.sleep(std.time.millis(1)) }
 }
 
+/// Takes the complete lines out of the output, and the last one once the output has ended.
+pub fn take_lines(mut pipes: Pipes) -> Vec<str> {
+    let out: Vec<str> = []
+    let data = pipes.out.view_of()
+    let from: u64 = 0
+    for i in 0u64..data.len() {
+        if data[i] != '\n' { continue }
+        out.push(std.text.from_utf8_lossy(data[from..i]))
+        from = i + 1
+    }
+    if !pipes.out_open && from < data.len() {
+        out.push(std.text.from_utf8_lossy(data[from..data.len()]))
+        from = data.len()
+    }
+    if from == 0 { return out }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(data[from..data.len()])
+    pipes.out = rest
+    out
+}
+
 /// Starts `program` with exactly `args`, an empty environment and every stream piped. No shell.
 pub fn spawn_bare(program: str, args: Vec<str>, cwd: str) -> std.sys.IoChild
     needs { std.sys.Process } fails { std.sys.IoError } {

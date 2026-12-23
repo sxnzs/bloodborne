@@ -1,0 +1,300 @@
+// Lets a conversation run on the user's Claude plan. Each message goes to Anthropic's own `claude` program, which runs
+// unmodified, with its own sign-in, tools and permission settings. Nothing here reads that sign-in.
+namespace tools
+
+/// Adds Anthropic's models to a provider that has no API key for them, if there is a `program` to answer for them.
+pub layer tools.Provider.Claude(setup: Setup, program: Option<str>): wire.Provider
+    needs { wire.Provider, std.sys.Process, std.sys.Clock, wire.Abort } {
+    fn stream(req: wire.Request, on: wire.Delta -> ()) -> wire.AssistantMessage {
+        if req.model.api == wire.PROGRAM_API && program is .Some(path) { return claude_chat(setup, path, req, on) }
+        wire.Provider.stream(req, on)
+    }
+    fn models() -> Vec<wire.Model> {
+        let out = wire.Provider.models()
+        if program is .None { return out }
+        for m in out { if m.provider == ANTHROPIC { return out } }
+        for (id, name) in CLAUDE_MODELS { out.push(claude_model(id, name)) }
+        out
+    }
+}
+
+priv const ANTHROPIC: str = "anthropic"
+
+// Other ids work too: `--model anthropic/<id>` passes them on as typed.
+priv const CLAUDE_MODELS: [(str, str); 5] = [
+    ("claude-opus-5-6", "Claude Opus 5.6"), ("claude-opus-5-5", "Claude Opus 5.5"), ("claude-fable-5-2", "Claude Fable 5.2"),
+    ("claude-sonnet-5-6", "Claude Sonnet 5.6"), ("claude-haiku-5-5", "Claude Haiku 5.5"),
+]
+
+priv fn claude_model(id: str, name: str) -> wire.Model {
+    wire.Model {
+        id: id.clone(),
+        name: "$name (through claude)",
+        api: wire.PROGRAM_API,
+        provider: ANTHROPIC,
+        base_url: "",
+        reasoning: true,
+        context_window: 1000000,
+        max_tokens: 128000,
+        thinking_map: r#"{"off":null,"minimal":null,"xhigh":"xhigh","max":"max"}"#,
+    }
+}
+
+/// Answers one request. Claude keeps the conversation, so only what it has not seen yet is sent.
+pub fn claude_chat(setup: Setup, program: str, req: wire.Request, on: wire.Delta -> ()) -> wire.AssistantMessage
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } {
+    on(.Start)
+    let known = last_turn(req.messages)
+    let reply = ask_program(setup, program, req, known, on)
+    // Claude deletes old conversations, and has none from another computer. The whole conversation is sent then.
+    if known is .Some(_) && reply.parts.is_empty() && reply.error.contains(NO_CONVERSATION) {
+        reply = ask_program(setup, program, req, .None, on)
+    }
+    reply.message(req.model, (std.sys.Clock.wall().ns / 1000000).to_u64())
+}
+
+priv const NO_CONVERSATION: str = "No conversation found"
+
+// The last answer that `claude` gave.
+priv struct Turn {
+    at: u64
+    conversation: str
+}
+
+priv fn last_turn(messages: Vec<wire.Message>) -> Option<Turn> {
+    let found: Option<Turn> = .None
+    for i in 0u64..messages.len() {
+        if messages[i] is .Assistant(m) && m.api == wire.PROGRAM_API && m.stop == .Stop && m.response_id is .Some(id) {
+            found = .Some(Turn { at: i, conversation: id.clone() })
+        }
+    }
+    found
+}
+
+priv fn ask_program(setup: Setup, program: str, req: wire.Request, known: Option<Turn>, on: wire.Delta -> ()) -> ChatReply
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } {
+    let reply = ChatReply {}
+    let from: u64 = if known is .Some(turn) { turn.at + 1 } else { 0 }
+    let prompt = chat_prompt(req.messages, from)
+    if prompt.len() > LONGEST_TASK {
+        reply.error = "The message is too long for claude: at most $LONGEST_TASK bytes. Put the details in a file and name it."
+        return reply
+    }
+    let args = chat_args(req, known)
+    args.push("--")
+    args.push(prompt)
+    let started = try start_agent(setup, program, args)
+    match move started {
+        .Ok(child) => read_reply(move child, setup.cwd, mut reply, on),
+        .Err(refusal) => { reply.error = refusal.message.clone() }
+    }
+    reply
+}
+
+priv fn chat_args(req: wire.Request, known: Option<Turn>) -> Vec<str> {
+    let args: Vec<str> = [
+        "--print", "--verbose", "--output-format=stream-json", "--include-partial-messages", "--model=${req.model.id}",
+        "--effort=${req.model.nearest_level(req.thinking).name()}",
+    ]
+    if req.tools.is_empty() {
+        // A summary, or a run with --no-tools: a plain answer that leaves no conversation behind.
+        args.append_move(["--tools=", "--strict-mcp-config", "--no-session-persistence", "--system-prompt=${req.system}"])
+        return args
+    }
+    if req.tools.any(|t| !t.read_only) {
+        // It may edit files. Nobody can answer its questions, so it refuses what its settings would ask about.
+        args.push("--permission-mode=acceptEdits")
+    } else {
+        // Plan mode: the tools that could change something do not exist.
+        args.append_move(["--tools=Read,Grep,Glob", "--strict-mcp-config"])
+    }
+    // Every turn is a conversation of its own that starts as a copy, so going back in the session tree works.
+    if known is .Some(turn) { args.append_move(["--resume=${turn.conversation}", "--fork-session"]) }
+    args
+}
+
+// The messages from `from` on: only the user's text if that is all there is, else a transcript before it.
+priv fn chat_prompt(messages: Vec<wire.Message>, from: u64) -> str {
+    let last = "Continue."
+    let end = messages.len()
+    if end > from && messages[end - 1] is .User { content, .. } {
+        last = block_text(content)
+        end -= 1
+    }
+    let earlier: Vec<str> = []
+    for i in from..end {
+        match messages[i] {
+            .User { content, .. } => earlier.push("User:\n${block_text(content)}"),
+            .Assistant(m) => {
+                let said = block_text(m.content)
+                if !said.is_empty() { earlier.push("Assistant:\n$said") }
+            }
+            .ToolResult(r) => earlier.push("Result of ${r.tool}:\n${truncate_head(block_text(r.content), 200, 8000).content}"),
+            _ => {}
+        }
+    }
+    if earlier.is_empty() { return last }
+    // The newest part matters most when not everything fits.
+    let room = if last.len() + 2000 < LONGEST_TASK { LONGEST_TASK - last.len() - 2000 } else { 0 }
+    let shown = truncate_tail(std.text.join(earlier, "\n\n"), 1000000, room).content
+    "<conversation_so_far>\n$shown\n</conversation_so_far>\n\n$last"
+}
+
+priv fn block_text(content: Vec<wire.Block>) -> str {
+    let out: Vec<str> = []
+    for block in content {
+        match block {
+            .Text { text, .. } => out.push(text.clone()),
+            .Image { .. } => out.push("[an image, which is not passed on]"),
+            .Call(call) => out.push("[called ${call.name} ${call.args}]"),
+            .Thinking { .. } => {}
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+// What has arrived of one answer.
+priv struct ChatReply {
+    parts: Vec<Part> = []
+    conversation: str = ""
+    usage: wire.Usage = wire.Usage {}
+    ended: bool = false
+    aborted: bool = false
+    error: str = ""
+}
+
+// A piece of the answer: text, or the steps Claude took, which are shown as thinking.
+priv struct Part {
+    steps: bool
+    text: str
+}
+
+priv fn read_reply(move child: std.sys.IoChild, cwd: str, mut reply: ChatReply, on: wire.Delta -> ())
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } {
+    let pipes = Pipes {}
+    while (pipes.out_open || pipes.err_open) && !reply.ended {
+        if wire.Abort.requested() {
+            reply.aborted = true
+            break
+        }
+        drain(mut child, mut pipes, WAIT_NS)
+        for line in take_lines(mut pipes) { chat_event(line, cwd, mut reply, on) }
+    }
+    if !reply.parts.is_empty() { on(.BlockEnd { index: reply.parts.len() - 1 }) }
+    end_agent(move child, reply.aborted)
+    if reply.ended || reply.aborted { return }
+    reply.error = truncate_tail(std.text.from_utf8_lossy(pipes.err.view_of()).trim(), 20, 4000).content
+    if reply.error.is_empty() { reply.error = "it ended without an answer" }
+}
+
+priv fn chat_event(line: str, cwd: str, mut reply: ChatReply, on: wire.Delta -> ()) {
+    let event = std.json.Value.parse(line) catch { std.json.Bad { .. } => return }
+    // What Claude's own subagents say goes to Claude.
+    if str_arg(event, "parent_tool_use_id") != "" { return }
+    match str_arg(event, "type") {
+        "stream_event" => { if event.get_view("event") is .Some(inner) { stream_piece(inner, mut reply, on) } }
+        "assistant" => {
+            for call in tool_uses(event) { add_part(true, "${step_line(call, cwd)}\n", mut reply, on) }
+        }
+        "result" => end_reply(event, mut reply, on),
+        _ => {}
+    }
+}
+
+priv fn stream_piece(event: std.json.Value, mut reply: ChatReply, on: wire.Delta -> ()) {
+    match str_arg(event, "type") {
+        "content_block_start" => {
+            // Text on both sides of a hidden step must not run together.
+            if event.get_view("content_block") is .Some(block) && str_arg(block, "type") == "text" { reply.close_text(on) }
+        }
+        "content_block_delta" => {
+            let .Some(delta) = event.get_view("delta") else { return }
+            let text = str_arg(delta, "text")
+            let thought = str_arg(delta, "thinking")
+            if text != "" { add_part(false, text, mut reply, on) }
+            if thought != "" { add_part(true, thought, mut reply, on) }
+        }
+        // The last model call's size is the size of the conversation.
+        "message_delta" => { if event.get_view("usage") is .Some(usage) { reply.usage = usage_of(usage) } }
+        _ => {}
+    }
+}
+
+priv fn ChatReply.close_text(mut reply: ChatReply, on: wire.Delta -> ()) {
+    if reply.parts.is_empty() || reply.parts[reply.parts.len() - 1].steps { return }
+    on(.BlockEnd { index: reply.parts.len() - 1 })
+    reply.parts.push(Part { steps: false, text: "" })
+}
+
+// Adds to the last part, or begins a new one of the other kind.
+priv fn add_part(steps: bool, text: str, mut reply: ChatReply, on: wire.Delta -> ()) {
+    let count = reply.parts.len()
+    if count == 0 || reply.parts[count - 1].steps != steps {
+        if count > 0 { on(.BlockEnd { index: count - 1 }) }
+        reply.parts.push(Part { steps, text: "" })
+    }
+    let index = reply.parts.len() - 1
+    reply.parts[index].text.push(text)
+    on(if steps { wire.Delta.Thinking { index, text: text.clone() } } else { wire.Delta.Text { index, text: text.clone() } })
+}
+
+// One line for a tool call: its name and what it works on.
+priv fn step_line(call: std.json.Value, cwd: str) -> str {
+    let name = str_arg(call, "name")
+    let .Some(input) = call.get_view("input") else { return name }
+    for key in ["command", "file_path", "path", "pattern", "url", "query", "description"] {
+        if opt_str_arg(input, key) is .Some(value) {
+            let shown = std.text.replace(value.trim(), "$cwd/", "")
+            let first: str = shown.split("\n").get_cloned(0) ?? ""
+            return "$name ${truncate_line(first)}"
+        }
+    }
+    name
+}
+
+priv fn truncate_line(text: str) -> str { if text.len() > 160 { "${truncate_head(text, 1, 160).content}..." } else { text.clone() } }
+
+priv fn end_reply(event: std.json.Value, mut reply: ChatReply, on: wire.Delta -> ()) {
+    reply.ended = true
+    let answer = answer_of(event)
+    if !answer.ok {
+        reply.error = if answer.text.is_empty() { "it ended without an answer" } else { answer.text }
+        return
+    }
+    reply.conversation = answer.conversation
+    if !reply.parts.any(|p| !p.steps) && !answer.text.is_empty() { add_part(false, answer.text, mut reply, on) }
+}
+
+priv fn usage_of(usage: std.json.Value) -> wire.Usage {
+    let out = wire.Usage {
+        input: token_count(usage, "input_tokens"),
+        output: token_count(usage, "output_tokens"),
+        cache_read: token_count(usage, "cache_read_input_tokens"),
+        cache_write: token_count(usage, "cache_creation_input_tokens"),
+    }
+    out.total = out.input + out.output + out.cache_read + out.cache_write
+    out
+}
+
+priv fn token_count(usage: std.json.Value, key: str) -> u64 { (num_arg(usage, key) ?? 0.0).to_u64() }
+
+priv fn ChatReply.message(reply: ChatReply, model: wire.Model, at_ms: u64) -> wire.AssistantMessage {
+    let content: Vec<wire.Block> = []
+    for part in reply.parts {
+        if part.text.is_empty() { continue }
+        content.push(if part.steps { wire.Block.Thinking { text: part.text.clone() } } else { wire.Block.Text { text: part.text.clone() } })
+    }
+    let out = wire.AssistantMessage {
+        content, api: model.api.clone(), provider: model.provider.clone(), model: model.id.clone(), usage: reply.usage, at_ms,
+    }
+    if reply.aborted {
+        out.stop = .Aborted
+        out.error = .Some("Request was aborted")
+    } else if !reply.error.is_empty() {
+        out.stop = .Error
+        out.error = .Some("claude: ${reply.error}\nIf it is not signed in, run `claude auth login`.")
+    } else {
+        out.response_id = .Some(reply.conversation.clone())
+    }
+    out
+}

@@ -200,7 +200,7 @@ priv fn initial_model(a: Args, settings: agent.Settings, session: agent.Session,
     if a.model is .Some(pattern) {
         let usable: Set<str> = Set.new()
         for m in models { usable.insert(m.provider.clone()) }
-        match ai.resolve_cli_model(all, a.provider.clone() ?? "", pattern, a.thinking, usable, a.api_key is .Some(_)) {
+        match ai.resolve_cli_model(known_models(all, models), a.provider.clone() ?? "", pattern, a.thinking, usable, a.api_key is .Some(_)) {
             .Chosen { model, thinking, warning } => {
                 out.model = .Some(model.clone())
                 if thinking is .Some(t) { out.thinking = t }
@@ -220,11 +220,22 @@ priv fn initial_model(a: Args, settings: agent.Settings, session: agent.Session,
         if used.model is .Some(id) { notices.push("Could not restore model ${used.provider ?? ""}/$id") }
         out.model = exact(models, settings.provider, settings.model)
     }
+    // Nobody asked for `claude`, which may be installed without a sign-in, so other models go first.
+    if out.model is .None { out.model = ai.default_model(models.filter(|m| m.api != wire.PROGRAM_API)) }
     if out.model is .None { out.model = ai.default_model(models) }
     if a.thinking is .Some(t) { out.thinking = t }
     if a.model is .None && !session.has_conversation() && out.model is .Some(m) {
         if passed_over(settings, models, all) is .Some(why) { notices.push("$why Using ${m.provider}/${m.id}.") }
     }
+    out
+}
+
+// The catalog as this run can use it: what `claude` answers for replaces the entries that need an API key.
+priv fn known_models(all: Vec<wire.Model>, models: Vec<wire.Model>) -> Vec<wire.Model> {
+    let out = models.filter(|m| m.api == wire.PROGRAM_API)
+    if out.is_empty() { return all.clone() }
+    let provider = out[0].provider.clone()
+    for m in all { if m.provider != provider { out.push(m.clone()) } }
     out
 }
 
@@ -238,7 +249,7 @@ priv fn passed_over(settings: agent.Settings, models: Vec<wire.Model>, all: Vec<
     } else if has_provider(models, provider) {
         "this build does not know that model"
     } else if provider == "anthropic" {
-        "it needs ANTHROPIC_API_KEY, because Claude plans only work in Anthropic's own programs"
+        "it needs Anthropic's `claude` program, installed and signed in, or ANTHROPIC_API_KEY"
     } else {
         "there is no credential for $provider (bloodborne auth login $provider)"
     }

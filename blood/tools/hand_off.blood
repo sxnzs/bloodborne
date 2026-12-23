@@ -103,23 +103,8 @@ priv fn start_agent(setup: Setup, program: str, args: Vec<str>) -> std.sys.IoChi
     }
 }
 
-// Takes the complete lines out of the output, and the last one once the output has ended.
 priv fn take_events(agent: Agent, mut pipes: Pipes, mut seen: Progress, on: str -> ()) {
-    let data = pipes.out.view_of()
-    let from: u64 = 0
-    for i in 0u64..data.len() {
-        if data[i] != '\n' { continue }
-        take_event(agent, std.text.from_utf8_lossy(data[from..i]), mut seen, on)
-        from = i + 1
-    }
-    if !pipes.out_open && from < data.len() {
-        take_event(agent, std.text.from_utf8_lossy(data[from..data.len()]), mut seen, on)
-        from = data.len()
-    }
-    if from == 0 { return }
-    let rest = std.bytes.Bytes.new()
-    rest.push_bytes(data[from..data.len()])
-    pipes.out = rest
+    for line in take_lines(mut pipes) { take_event(agent, line, mut seen, on) }
 }
 
 priv fn take_event(agent: Agent, line: str, mut seen: Progress, on: str -> ()) {

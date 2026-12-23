@@ -52,6 +52,10 @@ test "retryable texts" {
     let no: Vec<str> = ["429 insufficient_quota", "id a503b", "Invalid API key", "{\"code\":\"1308\"} 429", "",
         "You have hit your ChatGPT usage limit (plus plan). It resets in about 4 days. Pick another model with /model or --model until then."]
     for t in no { assert !is_retryable(failed(t)) }
+    // An agent program may already have changed files.
+    let program = failed("overloaded_error")
+    program.api = wire.PROGRAM_API
+    assert !is_retryable(program)
 }
 
 test "retry waits double up to the cap" {

@@ -168,7 +168,8 @@ pub fn is_recoverable_length(m: wire.AssistantMessage, max_output: u64) -> bool 
 
 /// Whether a failed response is worth another try.
 pub fn is_retryable(m: wire.AssistantMessage) -> bool {
-    if !(m.stop is .Error) { return false }
+    // An agent program retries by itself. Another run would repeat the work it had already done.
+    if !(m.stop is .Error) || m.api == wire.PROGRAM_API { return false }
     let .Some(text) = m.error else { return false }
     !any_match(LASTING, text) && any_match(PASSING, text)
 }
