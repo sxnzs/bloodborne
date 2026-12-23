@@ -20,6 +20,9 @@ pub struct Setup {
     pub session_dir: Option<str> = .None
     pub model: Option<wire.Model> = .None
     pub thinking: wire.Thinking = .Medium
+    pub agent_mode: wire.AgentMode = .Build
+    /// Whether the model may delegate to `task` subagents.
+    pub task_enabled: bool = true
     /// Problems to show once the front end listens.
     pub notices: Vec<str> = []
 }
@@ -30,6 +33,7 @@ priv struct Engine {
     has_model: bool
     /// The level the user chose. The core runs at the nearest one the model offers.
     wanted: wire.Thinking
+    agent_mode: wire.AgentMode = .Build
     scoped: Vec<str> = []
     /// What the user chose for this run, over the settings of every model.
     auto_compaction: Option<bool> = .None
@@ -127,8 +131,9 @@ priv fn engine_for(move setup: Setup, move session: Session) -> Engine {
     }
     core.compaction = setup.settings.compaction_for(core.model.provider, core.model.id)
     let wanted = setup.thinking
+    let agent_mode = setup.agent_mode
     let scoped = setup.scoped.clone()
-    Engine { setup, core, has_model, wanted, scoped }
+    Engine { setup, core, has_model, wanted, agent_mode, scoped }
 }
 
 priv fn Engine.greet(mut e: Engine, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { Host, std.sys.Fs } {
@@ -148,9 +153,23 @@ priv fn Engine.handle(mut e: Engine, c: wire.Command, desk: std.sync.Shared<std.
             e.report(desk, true)
             let content: Vec<wire.Block> = [.Text { text: e.expanded(text) }]
             for i in images { content.push(i.clone()) }
-            e.core.prompt = .Some(e.setup.prompt.clone())
-            e.core.declare_prompt()?
-            drive(mut e.core, [.User { content, at_ms: now_ms() }])?
+            e.setup.prompt.agent_mode = e.agent_mode
+            let cfg = SubagentConfig {
+                cwd: e.setup.cwd.clone(),
+                model: e.core.model.clone(),
+                thinking: e.core.thinking,
+                retry: e.core.retry,
+                compaction: e.core.compaction,
+                sequential_tools: e.core.sequential_tools,
+                files: e.setup.prompt.files.clone(),
+                parent_mode: e.agent_mode,
+                task_enabled: e.setup.task_enabled,
+            }
+            provide { AgentToolbox(e.agent_mode, cfg) } {
+                e.core.prompt = .Some(e.setup.prompt.clone())
+                e.core.declare_prompt()?
+                drive(mut e.core, [.User { content, at_ms: now_ms() }])?
+            }
         }
         .Compact { instructions } => {
             if !e.has_model { return complain(NO_MODEL) }
@@ -165,6 +184,16 @@ priv fn Engine.handle(mut e: Engine, c: wire.Command, desk: std.sync.Shared<std.
         }
         .SetModel { provider, id } => e.set_model(provider, id)?,
         .SetThinking(level) => e.set_thinking(level)?,
+        .SetAgentMode(mode) => {
+            e.agent_mode = mode
+            e.setup.prompt.agent_mode = mode
+            let msg: str = match mode {
+                .Plan => "Switched to plan mode (read-only tools)",
+                .Build => "Switched to build mode (all active tools)",
+            }
+            Host.emit(.Notice { text: msg, is_error: false })
+            e.report(desk, false)
+        }
         .NewSession => {
             e.core.session = Session.start(e.setup.cwd, e.setup.session_dir, new_session_id(), .None)
             e.show_session()
@@ -449,6 +478,7 @@ priv fn Engine.report(e: Engine, desk: std.sync.Shared<std.sync.Mutex<Desk>>, bu
         git_branch: git_branch(e.setup.cwd),
         model: if e.has_model { .Some(e.core.model.clone()) } else { .None },
         thinking: e.core.thinking,
+        agent_mode: e.agent_mode,
         session_id: s.header.id.clone(),
         session_path: s.path.clone(),
         session_name: s.name(),

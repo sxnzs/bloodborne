@@ -48,6 +48,7 @@ priv fn kinds(commands: Vec<wire.Command>) -> Vec<str> {
             .Resume { path } => "resume $path",
             .SetModel { id, .. } => "model $id",
             .SetThinking(level) => "thinking ${level.name()}",
+            .SetAgentMode(mode) => "mode ${mode.name()}",
             .ListModels => "list_models",
             .Shell { line, hidden } => "shell $line $hidden",
             .Compact { instructions } => "compact $instructions",
@@ -261,4 +262,13 @@ test "a core that stops fails what was waiting" {
     let closed = rpc.event(.Closed, 0)
     assert string_at(one(closed)?, "error") == "The agent stopped"
     assert string_at(one(rpc.line("{\"type\":\"get_state\"}"))?, "error") == "The agent stopped"
+}
+
+test "set_agent_mode validates mode and reflects in get_state" {
+    let rpc = rpc_started()
+    assert string_at(one(rpc.line("{\"type\":\"get_state\"}"))?, "data.agentMode") == "build"
+    assert string_at(one(rpc.line("{\"type\":\"set_agent_mode\",\"mode\":\"bogus\"}"))?, "error") == "Unknown agent mode: bogus"
+    let ok = rpc.line("{\"type\":\"set_agent_mode\",\"mode\":\"plan\"}")
+    assert kinds(ok.send) == ["mode plan"]
+    assert string_at(one(rpc.line("{\"type\":\"get_state\"}"))?, "data.agentMode") == "plan"
 }

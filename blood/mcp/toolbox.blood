@@ -158,6 +158,8 @@ pub layer Toolbox.Mcp(manager: std.sync.Shared<std.sync.Mutex<Manager>>): wire.T
     }
 
     fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome {
+        // Other tools stay off the manager's lock, so parallel calls and subagents do not wait for each other.
+        if !is_mcp_call(call.name) { return wire.Toolbox.run(call, context, on) }
         std.sync.Shared.with_mutex(manager) { mut mgr =>
             if call.name == TOOL_SEARCH_NAME {
                 return run_tool_search(deferred_tools(mgr), mut mgr.loaded, call.args)
@@ -165,10 +167,14 @@ pub layer Toolbox.Mcp(manager: std.sync.Shared<std.sync.Mutex<Manager>>): wire.T
             if call.name == LIST_RESOURCES_TOOL { return run_list_resources(mut mgr, call.args) }
             if call.name == LIST_RESOURCE_TEMPLATES_TOOL { return run_list_templates(mut mgr, call.args) }
             if call.name == READ_RESOURCE_TOOL { return run_read_resource(mut mgr, call.args) }
-            if call.name.starts_with("mcp__") { return run_mcp_tool(mut mgr, call) }
-            wire.Toolbox.run(call, context, on)
+            run_mcp_tool(mut mgr, call)
         }
     }
+}
+
+priv fn is_mcp_call(name: str) -> bool {
+    name == TOOL_SEARCH_NAME || name == LIST_RESOURCES_TOOL || name == LIST_RESOURCE_TEMPLATES_TOOL
+        || name == READ_RESOURCE_TOOL || name.starts_with("mcp__")
 }
 
 priv fn declared_mcp_specs(mgr: Manager) -> Vec<wire.ToolSpec> {

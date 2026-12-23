@@ -103,11 +103,28 @@ pub fn start(a: Args, place: Place, move p: Prepared, all: Vec<wire.Model>) -> R
         session_dir: p.session_dir.clone(),
         model: choice.model.clone(),
         thinking: choice.thinking,
+        agent_mode: a.agent_mode,
+        task_enabled: task_enabled(a),
     }
     if found.extension_notice() is .Some(text) { notices.push(text.clone()) }
     setup.notices = notices
     if a.name is .Some(n) { name_session(mut session, n.trim())? }
     Ready { setup, session, settings }
+}
+
+/// Whether the command line leaves the `task` subagent tool on. Unlike in `tools.select_tools`, `--no-tools` and
+/// `--no-builtin-tools` win over `--tools`.
+pub fn task_enabled(a: Args) -> bool {
+    if a.no_tools || a.no_builtin_tools || tools.matches_any(a.exclude_tools, agent.TASK_TOOL_NAME) { return false }
+    let .Some(entries) = a.tools else { return true }
+    let modifiers = false
+    let on = true
+    for entry in entries {
+        if entry.starts_with("+") || entry.starts_with("-") { modifiers = true }
+        if entry == "+${agent.TASK_TOOL_NAME}" { on = true }
+        if entry == "-${agent.TASK_TOOL_NAME}" { on = false }
+    }
+    if modifiers { on } else { tools.matches_any(entries, agent.TASK_TOOL_NAME) }
 }
 
 priv fn name_session(mut s: agent.Session, name: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {

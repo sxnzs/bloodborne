@@ -54,3 +54,11 @@ test "model scope, theme and startup options are read" {
     assert parse_args(["--tui-mode", "big"]).errors.len() == 1 && parse_args(["--use-theme", "-x"]).errors.len() == 1
     assert parse_args(["--api-key", "k", "--models", "p/one"]).errors.is_empty()
 }
+
+test "plan and agent mode options are parsed and validated" {
+    assert parse_args([]).agent_mode == .Build
+    assert parse_args(["--plan"]).agent_mode == .Plan
+    assert parse_args(["--agent", "plan"]).agent_mode == .Plan
+    assert parse_args(["--agent", "build"]).agent_mode == .Build
+    assert parse_args(["--agent", "bogus"]).errors[0] == "Invalid agent mode \"bogus\". Valid values: build, plan"
+}

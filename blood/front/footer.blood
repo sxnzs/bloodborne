@@ -82,7 +82,11 @@ pub fn footer_rows(view: View, branch: Option<str>, home: str, width: u64) -> Ve
         }
     }
     let bottom = Line {}
-    bottom.add(clip(left, width), .Dim)
+    if status.agent_mode == .Plan {
+        bottom.add("[PLAN]", .Warning)
+        if bottom.width() < width { bottom.add(" ", .Plain) }
+    }
+    bottom.add(clip(left, width.saturating_sub(bottom.width())), .Dim)
     if !context.is_empty() {
         if !left.is_empty() && bottom.width() < width { bottom.add(" ", .Dim) }
         bottom.add(clip(context, width.saturating_sub(bottom.width())), color)

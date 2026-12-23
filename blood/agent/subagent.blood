@@ -1,0 +1,238 @@
+// Plan/Build tool gating and the bounded `task` subagent tool, both as `wire.Toolbox` layers.
+namespace agent
+
+/// Name of the subagent delegation tool.
+pub const TASK_TOOL_NAME: str = "task"
+
+/// Maximum model turns allowed for a single subagent run.
+pub const MAX_SUBAGENT_TURNS: u64 = 15
+
+const TASK_SCHEMA: str = r#"{"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string","description":"Clear task description and what to return."},"agent":{"type":"string","enum":["explore","general"],"description":"Subagent type: \"explore\" (default, read-only search/research) or \"general\" (all active tools in Build mode; read-only in Plan mode)."},"description":{"type":"string","description":"Optional short 3-6 word label for live progress display."}}}"#
+
+const TASK_DESCRIPTION: str = "Delegate a focused task to a bounded subagent with its own context window (up to 15 turns). Use agent=\"explore\" (default) for read-only codebase research, or agent=\"general\" for self-contained subtasks."
+
+const EXPLORE_PREAMBLE: str = "You are a read-only Explore subagent inside bloodborne. Inspect the codebase using the available read-only tools and return a concise, accurate summary with exact file paths and relevant line details. Do not attempt to modify files or run shell commands."
+
+const GENERAL_BUILD_PREAMBLE: str = "You are a focused subagent inside bloodborne working on one delegated subtask. Complete the task using the available tools and return a concise summary of what you did, changed, or verified."
+
+const GENERAL_PLAN_PREAMBLE: str = "You are a read-only subagent inside bloodborne (parent is in Plan mode). Inspect the codebase and return a concise summary with exact file paths. Do not modify files or run shell commands."
+
+/// Configuration captured from the parent engine when spawning subagents.
+pub struct SubagentConfig {
+    pub cwd: str
+    pub model: wire.Model
+    pub thinking: wire.Thinking = .Off
+    pub retry: RetryPolicy = RetryPolicy {}
+    pub compaction: CompactionPolicy = CompactionPolicy {}
+    pub sequential_tools: bool = false
+    pub files: Vec<ContextFile> = []
+    pub parent_mode: wire.AgentMode = .Build
+    /// Off when the command line leaves `task` out.
+    pub task_enabled: bool = true
+}
+
+/// Tool declaration for `task`. Marked `read_only` when the parent is in Plan mode.
+pub fn task_spec(read_only: bool) -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: TASK_TOOL_NAME,
+        description: TASK_DESCRIPTION,
+        schema: TASK_SCHEMA,
+        read_only,
+        mode: .Parallel,
+        snippet: "Delegate a focused task to a bounded subagent (explore or general)",
+        guidelines: ["Use task with agent=\"explore\" for broad read-only codebase searches, or agent=\"general\" for self-contained subtasks."],
+    }
+}
+
+priv struct SubagentState {
+    turns: u64 = 0
+    tool_calls: u64 = 0
+    last_tool: str = ""
+}
+
+priv layer SubagentHost(
+    call_id: str,
+    agent_kind: str,
+    label: str,
+    state: std.sync.Shared<std.sync.Mutex<SubagentState>>,
+): Host needs { Host } {
+    fn emit(e: wire.Event) {
+        match e {
+            .TurnStart => {
+                std.sync.Shared.with_mutex(state) { mut s => s.turns += 1 }
+            }
+            .ToolStart(c) => {
+                let status = std.sync.Shared.with_mutex(state) { mut s =>
+                    s.tool_calls += 1
+                    s.last_tool = c.name.clone()
+                    "[$agent_kind] $label — turn ${s.turns}, running ${c.name}"
+                }
+                Host.emit(.ToolUpdate { call_id: call_id.clone(), tool: TASK_TOOL_NAME, output: status })
+            }
+            _ => {}
+        }
+    }
+    fn take_steering() -> Vec<Queued> { [] }
+    fn take_follow_up() -> Vec<Queued> { [] }
+}
+
+priv layer SubagentToolbox(read_only_only: bool): wire.Toolbox needs { wire.Toolbox } {
+    fn specs() -> Vec<wire.ToolSpec> {
+        let out: Vec<wire.ToolSpec> = []
+        for t in wire.Toolbox.specs() {
+            if t.name == TASK_TOOL_NAME { continue }
+            if read_only_only && !t.read_only { continue }
+            out.push(t.clone())
+        }
+        out
+    }
+    fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome {
+        if call.name == TASK_TOOL_NAME {
+            return subagent_error("Nested subagent calls are not allowed")
+        }
+        if read_only_only && !is_read_only_tool(wire.Toolbox.specs(), call.name) {
+            return subagent_error("Tool \"${call.name}\" is disabled in read-only subagent mode")
+        }
+        wire.Toolbox.run(call, context, on)
+    }
+}
+
+/// Wraps the session toolbox to enforce Plan-mode read-only gating and expose the `task` subagent tool.
+pub layer AgentToolbox(mode: wire.AgentMode, cfg: SubagentConfig): wire.Toolbox
+    needs { wire.Toolbox, Host, wire.Provider, wire.Abort, Pause, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    fn specs() -> Vec<wire.ToolSpec> {
+        let base = wire.Toolbox.specs()
+        if base.is_empty() { return [] }
+        let out: Vec<wire.ToolSpec> = []
+        for t in base {
+            if mode == .Plan && !t.read_only { continue }
+            out.push(t.clone())
+        }
+        if cfg.task_enabled { out.push(task_spec(mode == .Plan)) }
+        out
+    }
+    fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome {
+        // The specs are asked for only when needed: listing them waits for a running MCP call.
+        if call.name == TASK_TOOL_NAME {
+            if !cfg.task_enabled || wire.Toolbox.specs().is_empty() { return subagent_error("Tool task not found") }
+            return run_subagent(call, cfg)
+        }
+        if mode == .Plan && !is_read_only_tool(wire.Toolbox.specs(), call.name) {
+            return subagent_error("Tool \"${call.name}\" is disabled in plan mode. Switch to build mode (/build or Tab) to edit files or run shell commands.")
+        }
+        wire.Toolbox.run(call, context, on)
+    }
+}
+
+priv fn is_read_only_tool(specs: Vec<wire.ToolSpec>, name: str) -> bool {
+    for t in specs {
+        if t.name == name { return t.read_only }
+    }
+    false
+}
+
+priv fn subagent_error(message: str) -> wire.ToolOutcome {
+    wire.ToolOutcome { content: [.Text { text: message.clone() }], details: "null", is_error: true }
+}
+
+priv fn subagent_preamble(agent_kind: str, read_only: bool) -> str {
+    if agent_kind == "explore" { return EXPLORE_PREAMBLE }
+    if read_only { GENERAL_PLAN_PREAMBLE } else { GENERAL_BUILD_PREAMBLE }
+}
+
+priv struct TaskArgs {
+    prompt: str
+    agent_kind: str
+    label: str
+}
+
+priv fn parse_task_args(raw: str) -> std.Result<TaskArgs, str> {
+    let parsed = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return .Err("task requires a valid JSON arguments object")
+    }
+    if !parsed.is_object() { return .Err("task requires a JSON object") }
+    let prompt_raw: str = match parsed.get("prompt") ?? .Null {
+        v => v.as_str() ?? "",
+    }
+    let prompt = prompt_raw.trim()
+    if prompt.is_empty() { return .Err("task requires a non-empty \"prompt\" string") }
+    let agent_kind: str = match parsed.get("agent") ?? .Null {
+        .Null => "explore",
+        v => {
+            let s = v.as_str() ?? return .Err("task \"agent\" must be \"explore\" or \"general\"")
+            std.text.lower(s.trim())
+        }
+    }
+    if agent_kind != "explore" && agent_kind != "general" {
+        return .Err("Invalid subagent \"$agent_kind\". Valid values: explore, general")
+    }
+    let desc_raw: str = match parsed.get("description") ?? .Null {
+        v => v.as_str() ?? "",
+    }
+    let desc = desc_raw.trim()
+    let label: str = if desc.is_empty() { "subagent" } else { desc }
+    .Ok(TaskArgs { prompt, agent_kind, label })
+}
+
+priv fn run_subagent(call: wire.ToolCall, cfg: SubagentConfig) -> wire.ToolOutcome
+    needs { wire.Toolbox, Host, wire.Provider, wire.Abort, Pause, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let args = match parse_task_args(call.args) {
+        .Ok(parsed) => parsed,
+        .Err(why) => return subagent_error(why),
+    }
+    let read_only = args.agent_kind == "explore" || cfg.parent_mode == .Plan
+    let state = std.sync.Shared.new_mutex(SubagentState {})
+    defer std.sync.Shared.release_mutex(move state)
+    let session = Session.start(cfg.cwd, .None, new_session_id(), .None)
+    let child_core = Core {
+        session,
+        model: cfg.model.clone(),
+        thinking: cfg.thinking,
+        retry: cfg.retry,
+        compaction: cfg.compaction,
+        sequential_tools: cfg.sequential_tools,
+        max_turns: MAX_SUBAGENT_TURNS,
+        prompt: .Some(PromptInputs {
+            cwd: cfg.cwd.clone(),
+            custom: .Some(subagent_preamble(args.agent_kind, read_only)),
+            files: cfg.files.clone(),
+            agent_mode: if read_only { .Plan } else { .Build },
+        }),
+    }
+    let ran = try {
+        provide { SubagentHost(call.id.clone(), args.agent_kind.clone(), args.label.clone(), state), SubagentToolbox(read_only) } {
+            child_core.declare_prompt()?
+            run_agent(mut child_core, [.User { content: [.Text { text: args.prompt.clone() }], at_ms: now_ms() }], false)?
+        }
+    }
+    let (turns, tool_calls) = std.sync.Shared.with_mutex(state) { mut s => (s.turns, s.tool_calls) }
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("agent", args.agent_kind)
+        w.field_bool("readOnly", read_only)
+        w.field_u64("turns", turns)
+        w.field_u64("toolCalls", tool_calls)
+    }
+    let details = w.finish()
+    let end = match ran {
+        .Ok(done) => done,
+        .Err(err) => return wire.ToolOutcome { content: [.Text { text: "Subagent failed: ${err.text()}" }], details, is_error: true },
+    }
+    let text = ""
+    let is_error = wire.Abort.requested()
+    if end.last is .Some(last) {
+        text = content_text(last.content, "\n")
+        if last.stop is .Error {
+            is_error = true
+            let err = last.error.clone() ?? "Subagent request failed"
+            if text.is_empty() { text = err } else { text.push("\n\nError: $err") }
+        } else if last.stop is .Aborted {
+            is_error = true
+            if text.is_empty() { text = "Subagent aborted" }
+        }
+    } else if is_error {
+        text = "Subagent aborted"
+    }
+    if text.is_empty() { text = "(subagent returned no text)" }
+    wire.ToolOutcome { content: [.Text { text }], details, is_error }
+}

@@ -227,6 +227,16 @@ priv fn rpc_command(mut rpc: RpcSession, id: Option<str>, kind: str, request: st
             step.send.push(.SetThinking(level))
             step.out.push(rpc_success(id, kind, ""))
         }
+        "set_agent_mode" => {
+            let raw: str = rpc_text(request, "mode") ?? ""
+            let .Some(mode) = wire.agent_mode_from(raw) else {
+                step.out.push(rpc_failure(id, kind, "Unknown agent mode: $raw"))
+                return
+            }
+            rpc.status.agent_mode = mode
+            step.send.push(.SetAgentMode(mode))
+            step.out.push(rpc_success(id, kind, ""))
+        }
         "cycle_thinking_level" => rpc_cycle_thinking(mut rpc, id, mut step),
         "get_available_thinking_levels" => {
             let w = std.json.Writer.new()
@@ -657,6 +667,7 @@ priv fn rpc_state(rpc: RpcSession) -> str {
             write_model(mut w, model)
         }
         w.field_str("thinkingLevel", status.thinking.name())
+        w.field_str("agentMode", status.agent_mode.name())
         w.field_bool("isStreaming", rpc_running(rpc) || status.busy)
         w.field_bool("isCompacting", rpc.compacting)
         if status.session_path is .Some(path) { w.field_str("sessionFile", path) }

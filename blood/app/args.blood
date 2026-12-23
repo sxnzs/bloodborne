@@ -14,6 +14,7 @@ pub struct Args {
     pub provider: Option<str> = .None
     pub model: Option<str> = .None
     pub thinking: Option<wire.Thinking> = .None
+    pub agent_mode: wire.AgentMode = .Build
     /// A key for this run only, for the provider of `model`.
     pub api_key: Option<str> = .None
     /// Patterns for the models to cycle through, over the `enabledModels` setting.
@@ -149,16 +150,17 @@ priv fn Args.flag(mut a: Args, word: str) -> bool {
         "--approve" | "-a" => { a.trust = .Some(true) }
         "--no-approve" | "-na" => { a.trust = .Some(false) }
         "--no-mcp" => { a.no_mcp = true }
+        "--plan" => { a.agent_mode = .Plan }
         "--no-extensions" | "-ne" => {}
         _ => return false,
     }
     true
 }
 
-const WITH_VALUE: [str; 25] = [
+const WITH_VALUE: [str; 26] = [
     "--models", "--theme", "--use-theme", "--tui-mode",
     "--api-key", "--export",
-    "--mode", "--provider", "--model", "--thinking", "--session", "--session-id", "--fork", "--session-dir",
+    "--mode", "--provider", "--model", "--thinking", "--agent", "--session", "--session-id", "--fork", "--session-dir",
     "--agent-dir", "--name", "-n", "--tools", "-t", "--exclude-tools", "-xt", "--system-prompt",
     "--append-system-prompt", "--skill", "--prompt-template",
 ]
@@ -185,6 +187,12 @@ priv fn Args.set(mut a: Args, word: str, value: str) {
         "--thinking" => {
             a.thinking = wire.thinking_from(value)
             if a.thinking is .None { a.warnings.push("Invalid thinking level \"$value\". Valid values: off, minimal, low, medium, high, xhigh, max") }
+        }
+        "--agent" => {
+            match wire.agent_mode_from(value) {
+                .Some(mode) => { a.agent_mode = mode }
+                .None => a.errors.push("Invalid agent mode \"$value\". Valid values: build, plan"),
+            }
         }
         "--session" => { a.session = .Some(value.clone()) }
         "--session-id" => { a.session_id = .Some(value.clone()) }
@@ -253,6 +261,8 @@ Usage: bloodborne [options] [--] [@files...] [messages...]
   --models <list>                Models to cycle through: ids, names or globs, separated by commas
   --api-key <key>                Use this key for the provider of --model, without saving it
   --thinking <level>             off, minimal, low, medium, high, xhigh or max
+  --agent <build|plan>           Start in Build mode (all tools) or Plan mode (read-only)
+  --plan                         Start in read-only Plan mode (same as --agent plan)
   --list-models [search]         List the models you can use
   -c, --continue                 Continue the latest session of this directory
   -r, --resume                   Pick a session to resume

@@ -79,6 +79,24 @@ test "tools come from the settings and the command line" {
     assert (try tool_names(parse_args(["-t", "+a,b"]), changed)).is_err()
 }
 
+test "the task tool follows the tool options" {
+    assert task_enabled(parse_args([]))
+    assert !task_enabled(parse_args(["--exclude-tools", "task"])) && !task_enabled(parse_args(["-xt", "t*"]))
+    assert !task_enabled(parse_args(["--tools", "read"]))
+    assert task_enabled(parse_args(["--tools", "read,task"])) && task_enabled(parse_args(["--tools", "*"]))
+    assert !task_enabled(parse_args(["--tools", "-task"])) && task_enabled(parse_args(["--tools", "-bash"]))
+    assert task_enabled(parse_args(["--tools", "-task,+task"])) && !task_enabled(parse_args(["--tools", "+task,-task"]))
+    assert !task_enabled(parse_args(["--no-tools"])) && !task_enabled(parse_args(["--no-builtin-tools"]))
+}
+
+test "the engine setup carries the task choice" {
+    provide { std.sys.Stdio.Null, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, TestProvider } {
+        std.sys.Fs.make_dir_all("/w")?
+        assert begin(parse_args(["--no-session"]))?.setup.task_enabled
+        assert !begin(parse_args(["--no-session", "--tools", "read"]))?.setup.task_enabled
+    }
+}
+
 test "bash never gets an outer agent's session variables" {
     provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PI_SESSION_ID", "outer"), ("PI_MODEL", "m"), ("KEEP", "1"), ("PATH", "/usr/bin")])?) } {
         let env = tool_setup(test_place(), "/w", agent.settings_from("{}", "{}")).shell_env

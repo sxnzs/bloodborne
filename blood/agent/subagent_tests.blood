@@ -1,0 +1,191 @@
+// Plan/Build agent mode tool gating and the bounded `task` subagent tool.
+namespace agent
+
+priv fn mixed_specs() -> Vec<wire.ToolSpec> {
+    [
+        wire.ToolSpec { name: "read", description: "Read", schema: "{}", read_only: true },
+        wire.ToolSpec { name: "bgrep", description: "Search", schema: "{}", read_only: true },
+        wire.ToolSpec { name: "write", description: "Write", schema: "{}", read_only: false },
+        wire.ToolSpec { name: "bash", description: "Bash", schema: "{}", read_only: false },
+    ]
+}
+
+priv fn spec_names(specs: Vec<wire.ToolSpec>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in specs { out.push(t.name.clone()) }
+    out
+}
+
+priv fn call_tool(id: str, name: str, args: str) -> wire.AssistantMessage {
+    let m = reply("")
+    m.content = [.Call(wire.ToolCall { id: id.clone(), name: name.clone(), args: args.clone() })]
+    m.stop = .ToolUse
+    m
+}
+
+test "plan mode filters mutating tools, adds agent_mode prompt, and refuses mutating calls" {
+    let setup = test_setup()
+    setup.agent_mode = .Plan
+    let stage = Stage {
+        specs: mixed_specs(),
+        replies: [
+            call_tool("c1", "bash", "{\"command\":\"rm -rf /\"}"),
+            reply("Here is the plan."),
+        ],
+    }
+    let s = served(stage, setup, [.Prompt { text: "plan this", images: [] }])
+    assert s.stage.requests.len() == 2
+    let offered = spec_names(s.stage.requests[0].tools)
+    assert offered == ["read", "bgrep", "task"]
+    assert s.stage.requests[0].system.contains("<agent_mode>")
+    assert s.stage.ran.is_empty()
+    let saw_refused = false
+    for m in s.stage.requests[1].messages {
+        if m is .ToolResult(r) && r.call_id == "c1" && r.is_error {
+            saw_refused = content_text(r.content, "\n").contains("disabled in plan mode")
+        }
+    }
+    assert saw_refused
+    assert last_status(s).agent_mode == .Plan
+}
+
+test "switching from plan to build restores full tools and updates status" {
+    let setup = test_setup()
+    setup.agent_mode = .Plan
+    let s = served(Stage { specs: mixed_specs(), replies: [reply("plan ok"), reply("build ok")] }, setup, [
+        .Prompt { text: "one", images: [] },
+        .SetAgentMode(.Build),
+        .Prompt { text: "two", images: [] },
+    ])
+    assert s.stage.requests.len() == 2
+    assert spec_names(s.stage.requests[0].tools) == ["read", "bgrep", "task"]
+    assert spec_names(s.stage.requests[1].tools) == ["read", "bgrep", "write", "bash", "task"]
+    assert !s.stage.requests[1].system.contains("<agent_mode>")
+    assert last_status(s).agent_mode == .Build
+    assert notices(s).contains("Switched to build mode")
+}
+
+test "task explore runs read-only without recursion, emits progress, and isolates transcript" {
+    let stage = Stage {
+        specs: mixed_specs(),
+        replies: [
+            call_tool("t1", "task", "{\"prompt\":\"find foo\",\"agent\":\"explore\",\"description\":\"find foo\"}"),
+            call_tool("sub1", "bgrep", "{\"args\":[\"foo\"]}"),
+            reply("Found foo in src/a.blood"),
+            reply("Parent summary"),
+        ],
+    }
+    let s = served(stage, test_setup(), [.Prompt { text: "locate foo", images: [] }])
+    // Parent turn 1 -> child turn 1 (bgrep) -> child turn 2 (final) -> parent turn 2 (final)
+    assert s.stage.requests.len() == 4
+    let child_tools = spec_names(s.stage.requests[1].tools)
+    assert child_tools == ["read", "bgrep"]
+    assert s.stage.ran == ["bgrep"]
+    let saw_update = false
+    for e in s.events {
+        if e is .ToolUpdate { call_id, tool, output } && call_id == "t1" && tool == "task" && output.contains("[explore]") && output.contains("bgrep") {
+            saw_update = true
+        }
+    }
+    assert saw_update
+    let parent_result = ""
+    let parent_details = ""
+    for m in s.stage.requests[3].messages {
+        if m is .ToolResult(r) && r.call_id == "t1" {
+            assert !r.is_error
+            parent_result = content_text(r.content, "\n")
+            parent_details = r.details.clone()
+        }
+    }
+    assert parent_result == "Found foo in src/a.blood"
+    assert parent_details.contains("\"agent\":\"explore\"") && parent_details.contains("\"readOnly\":true")
+    assert parent_details.contains("\"turns\":2") && parent_details.contains("\"toolCalls\":1")
+    // Child bgrep tool result must not leak into parent session JSONL
+    assert !s.session.contains("sub1")
+}
+
+test "task general allows mutating tools in build mode and restricts them in plan mode" {
+    let build_stage = Stage {
+        specs: mixed_specs(),
+        replies: [
+            call_tool("t1", "task", "{\"prompt\":\"write a file\",\"agent\":\"general\"}"),
+            call_tool("sub1", "write", "{\"path\":\"a\"}"),
+            reply("wrote it"),
+            reply("done"),
+        ],
+    }
+    let sb = served(build_stage, test_setup(), [.Prompt { text: "do it", images: [] }])
+    assert spec_names(sb.stage.requests[1].tools) == ["read", "bgrep", "write", "bash"]
+    assert sb.stage.ran == ["write"]
+
+    let plan_setup = test_setup()
+    plan_setup.agent_mode = .Plan
+    let plan_stage = Stage {
+        specs: mixed_specs(),
+        replies: [
+            call_tool("t1", "task", "{\"prompt\":\"inspect\",\"agent\":\"general\"}"),
+            call_tool("sub1", "write", "{\"path\":\"a\"}"),
+            reply("blocked"),
+            reply("done"),
+        ],
+    }
+    let sp = served(plan_stage, plan_setup, [.Prompt { text: "plan", images: [] }])
+    assert spec_names(sp.stage.requests[1].tools) == ["read", "bgrep"]
+    assert sp.stage.ran.is_empty()
+}
+
+test "task stops at MAX_SUBAGENT_TURNS" {
+    let replies: Vec<wire.AssistantMessage> = [
+        call_tool("t1", "task", "{\"prompt\":\"loop forever\",\"agent\":\"explore\"}"),
+    ]
+    for i in 0..20 { replies.push(call_tool("r$i", "read", "{}")) }
+    replies.push(reply("parent done"))
+    let s = served(Stage { specs: mixed_specs(), replies }, test_setup(), [.Prompt { text: "go", images: [] }])
+    // The child stops after MAX_SUBAGENT_TURNS turns even though 20 replies were queued.
+    let task_details = ""
+    for m in s.stage.requests[s.stage.requests.len() - 1].messages {
+        if m is .ToolResult(r) && r.call_id == "t1" { task_details = r.details.clone() }
+    }
+    assert task_details.contains("\"turns\":15") && task_details.contains("\"toolCalls\":15")
+    // Verify the parent resumed and consumed the remaining 5 queued read replies (r15..r19).
+    assert s.stage.ran.len() == 20
+}
+
+test "parallel task calls in one turn both complete" {
+    let parent_calls = reply("")
+    parent_calls.stop = .ToolUse
+    parent_calls.content = [
+        .Call(wire.ToolCall { id: "t1", name: "task", args: "{\"prompt\":\"one\"}" }),
+        .Call(wire.ToolCall { id: "t2", name: "task", args: "{\"prompt\":\"two\"}" }),
+    ]
+    let stage = Stage {
+        specs: mixed_specs(),
+        replies: [
+            parent_calls,
+            reply("answer one"),
+            reply("answer two"),
+            reply("combined"),
+        ],
+    }
+    let s = served(stage, test_setup(), [.Prompt { text: "both", images: [] }])
+    let seen: Vec<str> = []
+    for m in s.stage.requests[s.stage.requests.len() - 1].messages {
+        if m is .ToolResult(r) { seen.push(r.call_id.clone()) }
+    }
+    assert seen == ["t1", "t2"]
+}
+
+test "a disabled task tool is neither offered nor run" {
+    let setup = test_setup()
+    setup.task_enabled = false
+    let stage = Stage { specs: mixed_specs(), replies: [call_tool("t1", "task", "{\"prompt\":\"find foo\"}"), reply("ok")] }
+    let s = served(stage, setup, [.Prompt { text: "go", images: [] }])
+    // No request in between: the call started no subagent.
+    assert s.stage.requests.len() == 2 && s.stage.ran.is_empty()
+    assert spec_names(s.stage.requests[0].tools) == ["read", "bgrep", "write", "bash"]
+    let answer = ""
+    for m in s.stage.requests[1].messages {
+        if m is .ToolResult(r) && r.call_id == "t1" && r.is_error { answer = content_text(r.content, "\n") }
+    }
+    assert answer == "Tool task not found"
+}

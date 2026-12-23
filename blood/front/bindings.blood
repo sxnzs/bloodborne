@@ -2,7 +2,7 @@
 namespace front
 
 // Action id, default chords separated by spaces, and what `/hotkeys` says it does.
-priv const ACTIONS: [(str, str, str); 90] = [
+priv const ACTIONS: [(str, str, str); 91] = [
     ("tui.editor.cursorUp", "up", "Move cursor up"),
     ("tui.editor.cursorDown", "down", "Move cursor down"),
     ("tui.editor.historyPrevious", "", "Previous prompt"),
@@ -67,6 +67,7 @@ priv const ACTIONS: [(str, str, str); 90] = [
     ("app.model.cycleForward", "ctrl+p", "Next model"),
     ("app.model.cycleBackward", "shift+ctrl+p", "Previous model"),
     ("app.thinking.cycle", "shift+tab", "Cycle thinking level"),
+    ("app.agent.cycle", "tab", "Switch Build / Plan agent mode"),
     ("app.thinking.save", "ctrl+s", "Save thinking level"),
     ("app.thinking.toggle", "ctrl+t", "Show or hide thinking"),
     ("app.tools.expand", "ctrl+o", "Expand or collapse tool output"),

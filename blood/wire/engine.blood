@@ -15,6 +15,24 @@ pub struct ExportTheme {
     pub info_bg: Option<str> = .None
 }
 
+/// The active agent mode: Build allows all active tools; Plan restricts the model to read-only tools.
+@derive(Copy, Eq)
+pub enum AgentMode { Build, Plan }
+
+/// Canonical lowercase name of an agent mode.
+pub fn AgentMode.name(m: AgentMode) -> str {
+    match m { .Build => "build", .Plan => "plan" }
+}
+
+/// Parses "build" or "plan" (case-insensitive).
+pub fn agent_mode_from(s: str) -> Option<AgentMode> {
+    match std.text.lower(s.trim()) {
+        "build" => .Some(.Build),
+        "plan" => .Some(.Plan),
+        _ => .None,
+    }
+}
+
 /// One request from a front end to the core. The core answers a command it cannot serve with `Event.Notice`.
 pub enum Command {
     Prompt { text: str, images: Vec<Block> }
@@ -37,6 +55,7 @@ pub enum Command {
     SetAutoRetry(bool)
     SetModel { provider: str, id: str }
     SetThinking(Thinking)
+    SetAgentMode(AgentMode)
     /// The models to cycle through, as "provider/id"; empty for all. `persist` saves them as the default.
     SetScopedModels { ids: Vec<str>, persist: bool }
     /// Answered by `Event.Models`.
@@ -96,6 +115,7 @@ pub struct Status {
     pub git_branch: Option<str> = .None
     pub model: Option<Model> = .None
     pub thinking: Thinking = .Off
+    pub agent_mode: AgentMode = .Build
     /// The models to cycle through, as "provider/id"; empty for all.
     pub scoped: Vec<str> = []
     /// Whether the model is paid for by a subscription, so costs are not real.

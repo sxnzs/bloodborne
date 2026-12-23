@@ -6,10 +6,13 @@ priv struct Builtin {
     description: str
 }
 
-priv const BUILTINS: [(str, str); 25] = [
+priv const BUILTINS: [(str, str); 28] = [
     ("model", "Select model"),
     ("scoped-models", "Select models to cycle through"),
     ("thinking", "Set thinking level"),
+    ("plan", "Switch to read-only Plan mode"),
+    ("build", "Switch to Build mode (all tools)"),
+    ("mode", "Toggle or set Build / Plan agent mode"),
     ("theme", "Change the color theme"),
     ("settings", "Change settings"),
     ("tree", "Browse and navigate the session tree"),
@@ -94,6 +97,8 @@ pub fn command_picker(commands: Vec<wire.SlashCommand>, query: str) -> Picker {
             if !names[i].label.starts_with(query) && matcher.match_indices(query, names[i].label) is .Some(_) { shown.push(i) }
         }
         picker.shown = shown
+        // A whole name is chosen over a longer one listed before it: `/mode` is not `/model`.
+        picker.select_value(query)
     }
     picker
 }

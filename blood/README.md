@@ -62,7 +62,9 @@ It does not need Node, Rust or `bloodc`. `--tools +blood` uses the VM in this di
    - MCP: stdio and Streamable HTTP client, user and trusted project `mcp.json`, exposure rules, `tool_search`, MCP resources, `--no-mcp`, and `bloodborne mcp <list|add|remove>`.
    - Interface: `/tree` session tree, `/fork`, `/clone`, `/resume`, `/share` (via `gh gist`), `/trust`, `/login` (interactive prompt screen), `/logout`, `/model`, `/scoped-models`, `/thinking`, `/settings`, `/theme`, `/reload`, `/changelog`, `/bug`, keybindings, print, JSON, and full RPC mode.
    - Skills, prompt templates, compaction and recovery.
-3. **OpenCode features** that Pi does not have, next.
+3. **OpenCode features** (lean, pure Blood):
+   - Slice 3A (done): Plan/Build agent modes (`--plan`, `--agent`, `/plan`, `/build`, `/mode`, `Tab`, `[PLAN]` badge, RPC `set_agent_mode`) and bounded `task` subagent tool (`explore` read-only / `general`, parallel-safe, 15-turn cap, no recursion).
+   - Next: `webfetch` + session todo list, then `bloodborne serve` / `attach` multi-client server.
 
 ## Not ported
 

@@ -129,7 +129,8 @@ priv fn is_tool_name(name: str) -> bool {
     false
 }
 
-priv fn matches_any(patterns: Vec<str>, name: str) -> bool {
+/// Whether a name or `*` pattern in `patterns` matches `name`.
+pub fn matches_any(patterns: Vec<str>, name: str) -> bool {
     for pattern in patterns {
         if matches_name(pattern, name) { return true }
     }

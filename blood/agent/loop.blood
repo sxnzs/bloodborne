@@ -22,6 +22,7 @@ pub fn run_agent(mut core: Core, prompts: Vec<wire.Message>, poll_first: bool) -
     let turn: u64 = 0
     let more = true
     while more || !pending.is_empty() {
+        if core.max_turns > 0 && turn >= core.max_turns { break }
         if turn > 0 {
             compact_if_full(mut core)
             // The queue was read after the last turn. Look again only if it was empty then.

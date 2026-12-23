@@ -13,9 +13,11 @@ pub struct PromptInputs {
     pub skills: Vec<Skill> = []
     /// The folder with the harness docs. Without it the docs section is left out.
     pub docs: Option<str> = .None
+    pub agent_mode: wire.AgentMode = .Build
 }
 
 const OPENING: str = "You are a coding assistant running inside bloodborne, a coding agent harness. Help users inspect files, run commands, and modify code."
+const PLAN_MODE_TEXT: str = "You are in Plan mode (read-only). Inspect the codebase and produce a concrete plan without modifying files or running shell commands. Tell the user they can switch to Build mode (/build or Tab) when ready to implement."
 
 /// The sections in order. Every one but the first is wrapped in a tag of its name.
 pub fn prompt_sections(p: PromptInputs) -> Vec<Named> {
@@ -29,6 +31,7 @@ pub fn prompt_sections(p: PromptInputs) -> Vec<Named> {
         if p.docs is .Some(dir) { add(mut out, "docs", docs_text(dir)) }
     }
     add(mut out, "addendum", p.append)
+    if p.agent_mode == .Plan { add(mut out, "agent_mode", PLAN_MODE_TEXT) }
     add(mut out, "project_context", files_text(p.files))
     let reader = if offers(p.tools, "read") { "read" } else if offers(p.tools, "bash") { "bash" } else { "" }
     if !reader.is_empty() { add(mut out, "skills", skills_text(p.skills, reader)) }

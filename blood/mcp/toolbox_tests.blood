@@ -10,6 +10,15 @@ priv layer BaseTools: wire.Toolbox {
     }
 }
 
+/// Answers "free" when the MCP manager can be locked while a built-in tool runs, else "held". Never waits.
+priv layer LockProbe(manager: std.sync.Shared<std.sync.Mutex<Manager>>): wire.Toolbox {
+    fn specs() -> Vec<wire.ToolSpec> { [] }
+    fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome {
+        let free = std.sync.Shared.try_with_mutex(manager) { mut _mgr => true } ?? false
+        wire.ToolOutcome { content: [.Text { text: if free { "free" } else { "held" } }] }
+    }
+}
+
 priv struct BoxHttp {
     replies: Vec<str> = [],
 }
@@ -82,6 +91,26 @@ test "Toolbox.Mcp exposes tool_search, loads deferred tools, and dispatches call
                 |_s| {},
             )
             assert base.content[0] is .Text { text: "base:read" }
+        }
+        std.sync.Shared.release_mutex_with(move shared) { move m => m.close() }
+    }
+}
+
+test "a built-in tool runs without the MCP manager's lock" {
+    let http = std.sync.Shared.new_mutex(BoxHttp {})
+    defer std.sync.Shared.release_mutex(move http)
+    provide { BoxTransport(http), BoxNoAbort, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        let shared = std.sync.Shared.new_mutex(Manager {})
+        provide { LockProbe(shared) } {
+            provide { Toolbox.Mcp(shared) } {
+                for name in ["read", "task"] {
+                    let ran = wire.Toolbox.run(wire.ToolCall { id: "c1", name: name.clone(), args: "{}" }, wire.ToolContext {}, |_s| {})
+                    assert ran.content[0] is .Text { text: "free" }
+                }
+                // MCP names never reach the inner toolbox.
+                let missing = wire.Toolbox.run(wire.ToolCall { id: "c2", name: "mcp__a__b", args: "{}" }, wire.ToolContext {}, |_s| {})
+                assert missing.is_error && missing.content[0] is .Text { text: "MCP tool mcp__a__b not found" }
+            }
         }
         std.sync.Shared.release_mutex_with(move shared) { move m => m.close() }
     }

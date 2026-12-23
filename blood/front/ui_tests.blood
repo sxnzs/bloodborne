@@ -63,6 +63,7 @@ priv fn command_name(command: wire.Command) -> str {
         .Quit => "quit",
         .SetModel { id, .. } => "model $id",
         .SetThinking(level) => "thinking ${level.name()}",
+        .SetAgentMode(mode) => "mode ${mode.name()}",
         .ListModels => "list_models",
         .ListSessions { all_dirs } => "list_sessions $all_dirs",
         .Resume { path } => "resume $path",
@@ -157,6 +158,17 @@ test "the slash menu narrows as you type and tab completes it" {
     let _ = keys_in(mut ui, "em")
     assert press(mut ui, code_key(terminal.KEY_TAB, 0), 0).is_empty()
     assert ui.editor.text == "/theme "
+}
+
+test "the slash menu offers /mode beside /model, and the whole name runs it" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "/mo")
+    let _ = press(mut ui, code_key(terminal.KEY_DOWN, 0), 0)
+    assert press(mut ui, code_key(terminal.KEY_TAB, 0), 0).is_empty()
+    assert ui.editor.text == "/mode "
+    ui.editor.clear()
+    let _ = keys_in(mut ui, "/mode")
+    assert sent(press(mut ui, enter(), 0)) == ["mode plan"]
 }
 
 test "slash theme opens a list with the current one marked" {
@@ -404,4 +416,30 @@ test "the wheel scrolls three rows a notch and ignores clicks" {
     let _ = press(mut ui, .Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 1, row: 1, mods: 0 }, 0)
     let _ = press(mut ui, .Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 1, row: 1, mods: 0 }, 0)
     assert ui.scroll == 3
+}
+
+test "plan, build, mode and tab switch agent mode without breaking completion" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "/plan")
+    assert sent(press(mut ui, enter(), 0)) == ["mode plan"]
+    let _ = ui.event(.Status(wire.Status { cwd: "/home/u/p", model: .Some(model_of("alpha", true)), thinking: .Medium, agent_mode: .Plan }))
+    let plan_rows = footer_rows(ui.view, .None, "/home/u", 80)
+    let plan_text = ""
+    for row in plan_rows { plan_text.push("${row.plain()}\n") }
+    assert plan_text.contains("[PLAN]")
+    assert sent(press(mut ui, code_key(terminal.KEY_TAB, 0), 0)) == ["mode build"]
+    let _ = ui.event(.Status(wire.Status { cwd: "/home/u/p", model: .Some(model_of("alpha", true)), thinking: .Medium, agent_mode: .Build }))
+    let build_rows = footer_rows(ui.view, .None, "/home/u", 80)
+    let build_text = ""
+    for row in build_rows { build_text.push("${row.plain()}\n") }
+    assert !build_text.contains("[PLAN]")
+    let _ = keys_in(mut ui, "/mode plan")
+    assert sent(press(mut ui, enter(), 0)) == ["mode plan"]
+    let _ = keys_in(mut ui, "/build")
+    assert sent(press(mut ui, enter(), 0)) == ["mode build"]
+    // With completion open, Tab completes the command instead of switching agent mode.
+    let _ = keys_in(mut ui, "/pl")
+    assert ui.completion is .Some(_)
+    assert sent(press(mut ui, code_key(terminal.KEY_TAB, 0), 0)).is_empty()
+    assert ui.editor.text == "/plan "
 }

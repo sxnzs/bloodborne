@@ -418,6 +418,9 @@ priv fn app_key(mut ui: Ui, event: terminal.Event, room: Room, now_ms: u64, mut 
         cycle_model(mut ui, false, mut effects)
     } else if keys.is(event, "app.thinking.cycle") {
         cycle_thinking(mut ui, mut effects)
+    } else if keys.is(event, "app.agent.cycle") {
+        let next: wire.AgentMode = if ui.view.status.agent_mode == .Plan { .Build } else { .Plan }
+        effects.push(.Send(.SetAgentMode(next)))
     } else if keys.is(event, "app.thinking.toggle") {
         ui.show_thinking = !ui.show_thinking
     } else if keys.is(event, "app.tools.expand") {

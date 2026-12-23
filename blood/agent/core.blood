@@ -10,6 +10,8 @@ pub struct Core {
     /// What the prompt is built from. Without it `system` stays as it is.
     pub prompt: Option<PromptInputs> = .None
     pub sequential_tools: bool = false
+    /// Maximum turns to execute (0 = unlimited).
+    pub max_turns: u64 = 0
     pub retry: RetryPolicy = RetryPolicy {}
     pub compaction: CompactionPolicy = CompactionPolicy {}
     /// Failed attempts since the last good response.
