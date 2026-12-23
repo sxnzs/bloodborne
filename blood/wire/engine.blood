@@ -171,12 +171,36 @@ pub struct SlashCommand {
     pub path: Option<str> = .None
 }
 
+/// Where a provider's credential comes from.
+@derive(Copy, Eq)
+pub enum Credential {
+    Missing
+    /// A stored account sign-in.
+    Account
+    /// A stored API key.
+    Key
+    Environment
+    /// A sign-in another program stored, which this one does not use.
+    Foreign
+}
+
+/// The credential in words, "" when there is none.
+pub fn Credential.text(c: Credential) -> str {
+    match c {
+        .Missing => "",
+        .Account => "signed in",
+        .Key => "API key saved",
+        .Environment => "from the environment",
+        .Foreign => "signed in with another program, not used here",
+    }
+}
+
 /// A provider to log in to. `methods` are the values `Command.Login` takes.
 pub struct ProviderInfo {
     pub id: str
     pub name: str
     pub methods: Vec<str>
-    pub status: str = ""
+    pub credential: Credential = .Missing
     /// What is good to know before signing in.
     pub note: str = ""
 }

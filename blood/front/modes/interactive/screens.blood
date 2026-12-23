@@ -117,6 +117,6 @@ pub fn screen_panel(ui: Ui, screen: Screen, width: u64, height: u64) -> Panel {
         .Tree(tree) => tree.panel(ui, width, height),
         .Settings(settings) => settings.panel(ui, width, height),
         .ScopedModels(scoped) => scoped.panel(ui, width, height),
-        .Login(login) => login.panel(ui, width),
+        .Login(login) => login.panel(ui, width, height),
     }
 }

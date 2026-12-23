@@ -6,7 +6,7 @@ test "every note is about a provider that exists, and every sign-in has somethin
         let catalog = load_catalog(CatalogFiles {})?
         let ids: Vec<str> = []
         for info in account_list(ProviderConfig { catalog, env: Map.new(), auth_path: "/auth.json" }) {
-            assert !info.note.is_empty()
+            assert !info.note.is_empty() && info.name != info.id
             ids.push(info.id.clone())
         }
         for (id, _) in PROVIDER_NOTES { assert ids.contains(id) }

@@ -6,6 +6,11 @@ pub struct PickItem {
     pub label: str
     pub detail: str = ""
     pub value: str
+    /// Shown right after the label, in its own color.
+    pub state: str = ""
+    pub state_color: Tok = .Muted
+    /// Found by typing, but not shown.
+    pub terms: str = ""
     /// Shown below the list while this choice is selected.
     pub note: str = ""
 }
@@ -51,7 +56,7 @@ priv fn Picker.filter(mut picker: Picker) {
     for i in 0..picker.items.len() {
         let label = picker.items[i].label.clone()
         let detail = picker.items[i].detail.clone()
-        let hay = "$label $detail"
+        let hay = "$label $detail ${picker.items[i].terms}"
         let score: i64 = 0
         let matched = true
         // Every word of the query has to match, in any order.
@@ -120,6 +125,9 @@ pub fn Picker.rows(picker: Picker, width: u64, max: u64) -> Vec<Line> {
         let label = clip(safe_one(item.label), width.saturating_sub(2))
         let used = cells(label)
         row.add(label, if chosen { .Accent } else { .Text })
+        if !item.state.is_empty() {
+            row.add(clip(" ${safe_one(item.state)}", width.saturating_sub(used + 2)), item.state_color)
+        }
         let room = width.saturating_sub(4 + label_room)
         if !item.detail.is_empty() && room > 6 {
             row.add(" ".repeat(label_room.saturating_sub(used) + 2), .Plain)

@@ -15,6 +15,32 @@ pub fn Panel.titled(width: u64, title: str) -> Panel {
     panel
 }
 
+/// An empty row, left out where the screen is too low for it.
+pub fn Panel.space(mut panel: Panel, airy: bool) {
+    if airy { panel.rows.push(blank()) }
+}
+
+/// What keys do, as (keys, what) with the keys in a lighter color. Actions without keys are left out.
+pub fn Panel.keys(mut panel: Panel, width: u64, hints: Vec<(str, str)>) {
+    let row = Line {}
+    let used: u64 = 0
+    for (keys, what) in hints {
+        if keys.is_empty() { continue }
+        let size = cells(keys) + cells(what) + 1
+        if used > 0 && used + 2 + size > width {
+            panel.rows.push(row.clone())
+            row = Line {}
+            used = 0
+        }
+        let gap: u64 = if used == 0 { 1 } else { 2 }
+        row.add(" ".repeat(gap), .Plain)
+        row.add(clip(keys, width.saturating_sub(used + gap)), .Dim)
+        row.add(clip(" $what", width.saturating_sub(used + gap + cells(keys))), .Muted)
+        used += gap + size
+    }
+    if used > 0 { panel.rows.push(row) }
+}
+
 /// One row of `text`, cut to the width.
 pub fn Panel.note(mut panel: Panel, width: u64, text: str, color: Tok) {
     panel.rows.push(line(clip(" ${safe_one(text)}", width), color))

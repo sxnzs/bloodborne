@@ -125,7 +125,9 @@ pub fn Ui.event(mut ui: Ui, move event: wire.Event) -> Vec<Effect> {
     let seen = event.clone()
     ui.view.apply(move event)
     if ui.view.models.count != models { models_arrived(mut ui, mut effects) }
-    if ui.view.providers.count != providers && ui.overlay is .Some(o) && o.kind == .Providers { refresh_overlay(mut ui) }
+    if ui.view.providers.count != providers && ui.overlay is .Some(o) && (o.kind == .AccountLogins || o.kind == .KeyLogins) {
+        refresh_overlay(mut ui)
+    }
     if ui.view.tree.count != trees && ui.overlay is .Some(o) && o.kind == .Fork { refresh_overlay(mut ui) }
     ui.screen_event(seen, mut effects)
     effects

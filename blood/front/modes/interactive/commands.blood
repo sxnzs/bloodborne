@@ -49,7 +49,7 @@ pub fn slash_command(mut ui: Ui, text: str, mut effects: Vec<Effect>) -> bool {
         "clone" => effects.push(.Send(.Clone)),
         "login" => {
             if argument.is_empty() {
-                open_providers(mut ui, mut effects)
+                open_login(mut ui, mut effects)
             } else {
                 let parts: Vec<str> = []
                 for w in std.text.split_whitespace(argument) { parts.push(w.clone()) }

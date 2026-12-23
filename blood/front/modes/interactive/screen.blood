@@ -321,23 +321,46 @@ priv fn editor_panel(ui: Ui, width: u64, height: u64) -> Panel {
     panel
 }
 
+// A short selector: title, what is typed, the choices, the selected one's note and the keys, with empty
+// rows between them when the screen is high enough.
 priv fn overlay_panel(ui: Ui, overlay: Overlay, width: u64, height: u64) -> Panel {
-    let panel = Panel.titled(width, overlay.picker.title)
-    let query = safe_one(overlay.picker.query)
-    let column = cells(query) + 3
-    panel.cursor = .Some((if column < width { column } else { width.saturating_sub(1) }, panel.rows.len()))
-    panel.rows.push(line(clip(" > $query", width), .Text))
+    let picker = overlay.picker.clone()
+    let notes: Vec<Line> = if overlay.loading { [] } else { note_rows(picker, width) }
+    let count = picker.items.len()
+    let listed = if overlay.loading || count > OVERLAY_ROWS { OVERLAY_ROWS } else { count }
+    // Borders, title, query, position and keys, then up to six empty rows. Three rows stay for the rest.
+    let airy = height >= 6 + 6 + notes.len() + listed + 3
+    let panel = Panel {}
+    panel.rows.push(border(width, .Border, ""))
+    panel.space(airy)
+    panel.wrapped(width, picker.title, .Accent, BOLD)
+    panel.space(airy)
+    if overlay.kind.searches() {
+        let query = safe_one(picker.query)
+        let column = cells(query) + 3
+        panel.cursor = .Some((if column < width { column } else { width.saturating_sub(1) }, panel.rows.len()))
+        panel.rows.push(line(clip(" > $query", width), .Text))
+        panel.space(airy)
+    }
     if overlay.loading {
-        panel.rows.push(line("  Loading...", .Muted))
+        panel.note(width, "  Loading...", .Muted)
     } else {
-        let notes = note_rows(overlay.picker, width)
-        // The frame, title, query, position and key hints are the other rows.
         let room = if notes.is_empty() { OVERLAY_ROWS } else { list_room(height, notes.len() + 6, OVERLAY_ROWS) }
-        for row in overlay.picker.rows(width, room) { panel.rows.push(row.clone()) }
+        for row in picker.rows(width.saturating_sub(1), room) {
+            // In line with the title, and marked by the arrow and color alone.
+            let shifted = Line { spans: [Span { text: " " }] }
+            for span in row.spans { shifted.spans.push(span.clone()) }
+            panel.rows.push(move shifted)
+        }
+        if !notes.is_empty() { panel.space(airy) }
         for row in notes { panel.rows.push(row.clone()) }
     }
-    panel.segments(width, [key_hint(ui.keys, "tui.select.confirm", "to select"), key_hint(ui.keys, "tui.select.cancel", "to cancel")], .Dim)
-    panel.close(width)
+    panel.space(airy)
+    panel.keys(width, [
+        ("↑↓", "navigate"), (ui.keys.label("tui.select.confirm"), "select"), (ui.keys.label("tui.select.cancel"), "cancel"),
+    ])
+    panel.space(airy)
+    panel.rows.push(border(width, .Border, ""))
     panel
 }
 

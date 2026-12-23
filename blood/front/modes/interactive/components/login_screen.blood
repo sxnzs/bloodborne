@@ -38,12 +38,21 @@ pub fn LoginScreen.event(event: wire.Event) -> bool {
     !(event is .LoginDone { .. })
 }
 
-/// Renders the login prompt panel.
-pub fn LoginScreen.panel(s: LoginScreen, ui: Ui, width: u64) -> Panel {
-    let panel = Panel.titled(width, "Sign In")
-    panel.wrapped(width, s.message, .Text)
-    if s.url is .Some(link) { panel.wrapped(width, "Open: $link", .Accent) }
-    if s.code is .Some(pin) { panel.wrapped(width, "Code: $pin", .Warning) }
+/// Renders the login prompt panel, with empty rows between its parts when the screen is high enough.
+pub fn LoginScreen.panel(s: LoginScreen, ui: Ui, width: u64, height: u64) -> Panel {
+    let told = Panel {}
+    told.wrapped(width, s.message, .Text)
+    if s.url is .Some(link) { told.wrapped(width, "Open: $link", .Accent) }
+    if s.code is .Some(pin) { told.wrapped(width, "Code: $pin", .Warning) }
+    // Borders, title, input and keys, then up to six empty rows. Three rows stay for the rest.
+    let airy = height >= 5 + 6 + told.rows.len() + 3
+    let panel = Panel {}
+    panel.rows.push(border(width, .Border, ""))
+    panel.space(airy)
+    panel.wrapped(width, "Sign in", .Accent, BOLD)
+    panel.space(airy)
+    for row in told.rows { panel.rows.push(row.clone()) }
+    panel.space(airy)
     if s.waiting {
         panel.note(width, "Waiting for provider...", .Muted)
     } else if s.secret {
@@ -51,7 +60,9 @@ pub fn LoginScreen.panel(s: LoginScreen, ui: Ui, width: u64) -> Panel {
     } else {
         panel.input(width, "> ", s.input)
     }
-    panel.segments(width, [key_hint(ui.keys, "tui.select.confirm", "to submit"), key_hint(ui.keys, "tui.select.cancel", "to cancel")], .Dim)
-    panel.close(width)
+    panel.space(airy)
+    panel.keys(width, [(ui.keys.label("tui.select.confirm"), "submit"), (ui.keys.label("tui.select.cancel"), "cancel")])
+    panel.space(airy)
+    panel.rows.push(border(width, .Border, ""))
     panel
 }

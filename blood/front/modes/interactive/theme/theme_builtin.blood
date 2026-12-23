@@ -28,7 +28,7 @@ const YHARNAM_THEME: str = r##"
  "colors": {
   "pageBg": "obsidian",
   "accent": "brass",
-  "border": "line",
+  "border": "smoke",
   "borderAccent": "crimson",
   "borderMuted": "line",
   "success": "moss",
@@ -116,7 +116,7 @@ const CLOCKTOWER_THEME: str = r##"
  "colors": {
   "pageBg": "slate",
   "accent": "moonlight",
-  "border": "line",
+  "border": "rain",
   "borderAccent": "gold",
   "borderMuted": "line",
   "success": "verdigris",
@@ -205,7 +205,7 @@ const HUNTERS_DREAM_THEME: str = r##"
  "colors": {
   "pageBg": "night",
   "accent": "candle",
-  "border": "line",
+  "border": "smoke",
   "borderAccent": "ember",
   "borderMuted": "line",
   "success": "sage",

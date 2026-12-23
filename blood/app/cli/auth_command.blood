@@ -50,7 +50,7 @@ priv fn auth_list() -> u8 needs { wire.Accounts, std.sys.Stdio } {
             let way = if m == "api_key" { "API key" } else { "account" }
             if !ways.contains(way) { ways.push(way.clone()) }
         }
-        let state = if info.status.is_empty() { "-" } else { info.status }
+        let state = if info.credential == .Missing { "-" } else { info.credential.text() }
         say("${info.id}  $state  (${std.text.join(ways, ", ")})\n")
         if !info.note.is_empty() { say("    ${info.note}\n") }
     }

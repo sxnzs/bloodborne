@@ -5,11 +5,50 @@ const BROWSER: str = "browser"
 const DEVICE_CODE: str = "device_code"
 const API_KEY: str = "api_key"
 
-const PROVIDER_NAMES: [(str, str); 6] = [
-    ("openai-codex", "OpenAI Codex (ChatGPT Plus/Pro)"), ("openai", "OpenAI"), ("openrouter", "OpenRouter"),
-    ("xai", "xAI (Grok/X subscription)"), ("kimi-coding", "Kimi Code (subscription)"),
-    ("meta", "Meta (Muse subscription)"),
+const PROVIDER_NAMES: [(str, str); 39] = [
+    ("openai-codex", "OpenAI Codex (ChatGPT plan)"),
+    ("openai", "OpenAI"),
+    ("openrouter", "OpenRouter"),
+    ("xai", "xAI (Grok)"),
+    ("kimi-coding", "Kimi Code"),
+    ("meta", "Meta (Muse)"),
+    ("anthropic", "Anthropic"),
+    ("azure", "Azure"),
+    ("google", "Google Gemini"),
+    ("google-vertex", "Google Vertex AI"),
+    ("nvidia", "NVIDIA"),
+    ("deepseek", "DeepSeek"),
+    ("groq", "Groq"),
+    ("cerebras", "Cerebras"),
+    ("vercel-ai-gateway", "Vercel AI Gateway"),
+    ("zai", "Z.AI"),
+    ("zai-coding-cn", "Z.AI (China)"),
+    ("mistral", "Mistral"),
+    ("minimax", "MiniMax"),
+    ("minimax-cn", "MiniMax (China)"),
+    ("moonshotai", "Moonshot AI"),
+    ("moonshotai-cn", "Moonshot AI (China)"),
+    ("huggingface", "Hugging Face"),
+    ("fireworks", "Fireworks"),
+    ("together", "Together"),
+    ("baseten", "Baseten"),
+    ("opencode", "OpenCode Zen"),
+    ("opencode-go", "OpenCode Go"),
+    ("cloudflare-workers-ai", "Cloudflare Workers AI"),
+    ("cloudflare-ai-gateway", "Cloudflare AI Gateway"),
+    ("xiaomi", "Xiaomi"),
+    ("xiaomi-token-plan-cn", "Xiaomi Token Plan (China)"),
+    ("xiaomi-token-plan-ams", "Xiaomi Token Plan (Europe)"),
+    ("xiaomi-token-plan-sgp", "Xiaomi Token Plan (Singapore)"),
+    ("ant-ling", "Ant Ling"),
+    ("qwen-token-plan", "Qwen Token Plan (Team)"),
+    ("qwen-token-plan-cn", "Qwen Token Plan (Team, China)"),
+    ("qwen-token-plan-individual", "Qwen Token Plan (Personal)"),
+    ("qwen-token-plan-individual-cn", "Qwen Token Plan (Personal, China)"),
 ]
+
+// Offered even when the catalog has no model for them, in this order and before the others.
+const ACCOUNT_PROVIDERS: [str; 6] = ["openai-codex", "openai", "openrouter", "xai", "kimi-coding", "meta"]
 
 /// Signs in and out with the `Transport` in scope, storing credentials in `config.auth_path`.
 pub layer ai.Accounts.Live(config: ProviderConfig): wire.Accounts
@@ -64,7 +103,7 @@ priv fn account_list(config: ProviderConfig) -> Vec<wire.ProviderInfo> needs { s
         .Err(_) => std.json.Value.Null,
     }
     let ids: Vec<str> = []
-    for (id, _) in PROVIDER_NAMES { ids.push(id.clone()) }
+    for id in ACCOUNT_PROVIDERS { ids.push(id.clone()) }
     for (id, _) in ENV_KEYS {
         if !ids.contains(id) && takes_api_key(config, id) { ids.push(id.clone()) }
     }
@@ -72,20 +111,18 @@ priv fn account_list(config: ProviderConfig) -> Vec<wire.ProviderInfo> needs { s
     let out: Vec<wire.ProviderInfo> = []
     for id in ids {
         let kind = word(child(stored, id), "type", "")
-        let status = if kind == "oauth" && !has_oauth(id) {
+        let credential: wire.Credential = if kind == "oauth" {
             // Pi shares this file, and may have signed in where this build does not.
-            "signed in with another program, not used here"
-        } else if kind == "oauth" {
-            "signed in"
+            if has_oauth(id) { .Account } else { .Foreign }
         } else if kind == "api_key" {
-            "API key saved"
+            .Key
         } else if !env_api_key(id, config.env).is_empty() {
-            "from the environment"
+            .Environment
         } else {
-            ""
+            .Missing
         }
         let methods = methods_of(id, takes_api_key(config, id))
-        out.push(wire.ProviderInfo { id: id.clone(), name: provider_name(id), methods, status, note: provider_note(id, models) })
+        out.push(wire.ProviderInfo { id: id.clone(), name: provider_name(id), methods, credential, note: provider_note(id, models) })
     }
     out
 }

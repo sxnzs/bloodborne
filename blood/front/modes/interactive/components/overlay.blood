@@ -1,9 +1,19 @@
 // The short selectors that replace the editor: models, thinking levels and themes.
 namespace front
 
+// The sign-in method that asks for a key; the others are ways to sign in to an account.
+const API_KEY_METHOD: str = "api_key"
+
 /// Which list is open.
 @derive(Copy, Eq)
-pub enum OverlayKind { Models, Thinking, Themes, Import, Fork, Trust, Providers }
+pub enum OverlayKind {
+    Models, Thinking, Themes, Import, Fork, Trust
+    /// How to sign in, then the providers that take an account, or the ones that take an API key.
+    LoginWays, AccountLogins, KeyLogins
+}
+
+/// Whether typing narrows the list.
+pub fn OverlayKind.searches(kind: OverlayKind) -> bool { kind != .LoginWays }
 
 /// An open selector.
 pub struct Overlay {
@@ -78,12 +88,21 @@ pub fn open_trust(mut ui: Ui, cwd: str) {
     ui.completion = .None
 }
 
-/// Opens the provider login picker.
-pub fn open_providers(mut ui: Ui, mut effects: Vec<Effect>) {
-    let picker = Picker.new("Sign in to provider", provider_items(ui.view))
-    ui.overlay = .Some(Overlay { kind: .Providers, picker, loading: ui.view.providers.count == 0 })
+/// Asks how to sign in, and the core for the providers that come next.
+pub fn open_login(mut ui: Ui, mut effects: Vec<Effect>) {
+    let items: Vec<PickItem> = [
+        PickItem { label: "Sign in with an account", value: "account" },
+        PickItem { label: "Sign in with an API key", value: API_KEY_METHOD },
+    ]
+    ui.overlay = .Some(Overlay { kind: .LoginWays, picker: Picker.new("Select authentication method:", items) })
     ui.completion = .None
     effects.push(.Send(.ListProviders))
+}
+
+// Opens the providers for one way to sign in.
+priv fn open_logins(mut ui: Ui, kind: OverlayKind) {
+    let picker = Picker.new("Select provider to configure:", login_items(ui.view, kind))
+    ui.overlay = .Some(Overlay { kind, picker, loading: ui.view.providers.count == 0 })
 }
 
 priv fn fork_items(view: View) -> Vec<PickItem> {
@@ -96,14 +115,30 @@ priv fn fork_items(view: View) -> Vec<PickItem> {
     items
 }
 
-priv fn provider_items(view: View) -> Vec<PickItem> {
+priv fn login_items(view: View, kind: OverlayKind) -> Vec<PickItem> {
+    let by_key = kind == .KeyLogins
     let items: Vec<PickItem> = []
     for p in view.providers.items {
-        let state = if p.status.is_empty() { "not signed in" } else { p.status.clone() }
-        let method = if p.methods.is_empty() { "" } else { p.methods[0].clone() }
-        items.push(PickItem { label: "${p.id} (${p.name})", detail: state, value: "${p.id}|$method", note: p.note.clone() })
+        // The first method of a kind is the provider's default one.
+        let fitting = p.methods.filter({ m => (m == API_KEY_METHOD) == by_key })
+        if fitting.is_empty() { continue }
+        let (state, state_color) = login_state(p.credential, by_key)
+        items.push(PickItem {
+            label: p.name.clone(), value: "${p.id}|${fitting[0]}", state, state_color, terms: p.id.clone(), note: p.note.clone(),
+        })
     }
     items
+}
+
+// How a provider is set up already, seen from one way to sign in.
+priv fn login_state(credential: wire.Credential, by_key: bool) -> (str, Tok) {
+    match credential {
+        .Missing => ("• not configured", .Muted),
+        .Foreign => ("• ${credential.text()}", .Muted),
+        .Account => if by_key { ("• account configured", .Warning) } else { ("✓ configured", .Success) },
+        .Key => if by_key { ("✓ configured", .Success) } else { ("• API key configured", .Warning) },
+        .Environment => if by_key { ("✓ ${credential.text()}", .Success) } else { ("• API key ${credential.text()}", .Warning) },
+    }
 }
 
 priv fn model_items(view: View) -> Vec<PickItem> {
@@ -129,8 +164,8 @@ pub fn refresh_overlay(mut ui: Ui) {
     match overlay.kind {
         .Models => overlay.picker.set_items(model_items(ui.view)),
         .Fork => overlay.picker.set_items(fork_items(ui.view)),
-        .Providers => overlay.picker.set_items(provider_items(ui.view)),
-        .Thinking | .Themes | .Import | .Trust => {},
+        .AccountLogins | .KeyLogins => overlay.picker.set_items(login_items(ui.view, overlay.kind)),
+        .Thinking | .Themes | .Import | .Trust | .LoginWays => {},
     }
     if !chosen.is_empty() {
         overlay.picker.select_value(chosen)
@@ -152,6 +187,7 @@ pub fn models_arrived(mut ui: Ui, mut effects: Vec<Effect>) {
 /// Narrows the open list by more typed text.
 pub fn overlay_type(mut ui: Ui, text: str, mut effects: Vec<Effect>) {
     let .Some(open) = ui.overlay.clone() else { return }
+    if !open.kind.searches() { return }
     let overlay = open.clone()
     let before = if overlay.picker.current() is .Some(item) { item.value.clone() } else { "" }
     let query = overlay.picker.query.clone()
@@ -171,12 +207,15 @@ pub fn overlay_key(mut ui: Ui, event: terminal.Event, mut effects: Vec<Effect>) 
             effects.push(.PreviewTheme(overlay.saved_theme.clone()))
         }
         ui.overlay = .None
+        // The provider list is the second step: back to the first.
+        if overlay.kind == .AccountLogins || overlay.kind == .KeyLogins { open_login(mut ui, mut effects) }
         return
     }
     if keys.is(event, "tui.select.confirm") {
         if overlay.picker.current() is .Some(item) {
-            choose(mut ui, overlay.kind, item.value, mut effects)
+            // Closed first, since a choice can open the next step.
             ui.overlay = .None
+            choose(mut ui, overlay.kind, item.value, mut effects)
         }
         return
     }
@@ -197,7 +236,7 @@ pub fn overlay_key(mut ui: Ui, event: terminal.Event, mut effects: Vec<Effect>) 
             let at = std.text.prev_grapheme(query, query.len())
             overlay.picker.set_query(query[..at].clone())
         }
-    } else if typed_text(event) is .Some(text) {
+    } else if overlay.kind.searches() && typed_text(event) is .Some(text) {
         let query = overlay.picker.query.clone()
         query.push(text)
         overlay.picker.set_query(query)
@@ -243,7 +282,8 @@ priv fn choose(mut ui: Ui, kind: OverlayKind, value: str, mut effects: Vec<Effec
             }
             effects.push(.Send(.Trust { trusted, remember }))
         }
-        .Providers => {
+        .LoginWays => open_logins(mut ui, if value == API_KEY_METHOD { .KeyLogins } else { .AccountLogins }),
+        .AccountLogins | .KeyLogins => {
             let at = std.text.find(value, "|") catch { std.NotFound { .. } => value.len() }
             let provider = value[..at].clone()
             let method = if at + 1 < value.len() { value[at + 1..].clone() } else { "" }

@@ -320,7 +320,7 @@ priv fn account_row(config: ProviderConfig, provider: str) -> str
     provide { ai.Accounts.Live(config) } {
         let found = ""
         for info in wire.Accounts.providers() {
-            if info.id == provider { found = "${std.text.join(info.methods, ",")}|${info.status}" }
+            if info.id == provider { found = "${std.text.join(info.methods, ",")}|${info.credential.text()}" }
         }
         found
     }

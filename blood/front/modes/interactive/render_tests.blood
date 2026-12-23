@@ -322,22 +322,64 @@ priv fn row_of(rows: Vec<str>, text: str) -> Option<u64> {
     .None
 }
 
-test "the sign-in list explains the selected provider and keeps its place" {
+priv fn login_ui() -> Ui {
     let ui = ready_ui()
-    let cache = Transcript {}
-    let effects: Vec<Effect> = []
-    open_providers(mut ui, mut effects)
+    let _ = keys_in(mut ui, "/login")
+    assert sent(press(mut ui, enter(), 0)) == ["list_providers"]
     let _ = ui.event(.Providers([
-        wire.ProviderInfo { id: "one", name: "One", methods: ["api_key"], note: "Good to know. ${"word ".repeat(30)}end" },
-        wire.ProviderInfo { id: "two", name: "Two", methods: ["api_key"], note: "Short." },
+        wire.ProviderInfo {
+            id: "one", name: "First", methods: ["browser", "api_key"], credential: .Account,
+            note: "Good to know. ${"word ".repeat(30)}end",
+        },
+        wire.ProviderInfo { id: "two", name: "Second", methods: ["api_key"], note: "Short." },
     ]))
+    ui
+}
+
+test "sign-in first asks how, with room around the choices" {
+    let ui = login_ui()
+    let cache = Transcript {}
+    let frame = compose(mut ui, mut cache, 60, 30, 0)
+    let shown = joined(frame.rows)
+    let rule: str = "─".repeat(60)
+    assert shown.contains("$rule\n\n Select authentication method:\n\n → Sign in with an account\n   Sign in with an API key\n\n ↑↓ navigate  enter select  escape/ctrl+c cancel\n\n$rule")
+    // There is nothing to type here, and typing changes nothing.
+    assert frame.cursor is .None
+    let _ = keys_in(mut ui, "key")
+    assert joined(compose(mut ui, mut cache, 60, 30, 0).rows) == shown
+}
+
+test "the second sign-in step lists the providers for the chosen way and goes back" {
+    let ui = login_ui()
+    let cache = Transcript {}
+    let _ = press(mut ui, enter(), 0)
+    let accounts = joined(compose(mut ui, mut cache, 60, 30, 0).rows)
+    assert accounts.contains(" Select provider to configure:") && accounts.contains(" → First ✓ configured") && !accounts.contains("Second")
+    assert sent(press(mut ui, escape(), 0)) == ["list_providers"]
+    assert ui.overlay is .Some(back) && back.kind == .LoginWays
+    let _ = press(mut ui, code_key(terminal.KEY_DOWN, 0), 0)
+    let _ = press(mut ui, enter(), 0)
+    let keyed = joined(compose(mut ui, mut cache, 60, 30, 0).rows)
+    assert keyed.contains(" → First • account configured") && keyed.contains("   Second • not configured")
+    // The id finds a provider too.
+    let _ = keys_in(mut ui, "two")
+    assert ui.overlay is .Some(found) && found.picker.current() is .Some(item) && item.value == "two|api_key"
+    assert press(mut ui, enter(), 0)[0] is .Send(.Login { provider, method }) && provider == "two" && method == "api_key"
+    assert ui.overlay is .None
+}
+
+test "the sign-in list explains the selected provider and keeps its place" {
+    let ui = login_ui()
+    let cache = Transcript {}
+    let _ = press(mut ui, code_key(terminal.KEY_DOWN, 0), 0)
+    let _ = press(mut ui, enter(), 0)
     let first = plain(compose(mut ui, mut cache, 60, 24, 0).rows)
     assert std.text.join(first, "\n").contains("Good to know.") && !std.text.join(first, "\n").contains("Short.")
     let _ = press(mut ui, code_key(terminal.KEY_DOWN, 0), 0)
     let second = plain(compose(mut ui, mut cache, 60, 24, 0).rows)
     assert std.text.join(second, "\n").contains("Short.") && !std.text.join(second, "\n").contains("Good to know.")
-    assert row_of(first, "two (Two)") is .Some(before) && row_of(second, "two (Two)") == .Some(before)
-    // On a low screen the list shrinks and the title stays.
+    assert row_of(first, "Second") is .Some(before) && row_of(second, "Second") == .Some(before)
+    // On a low screen the empty rows go first, and the title stays.
     let low = std.text.join(plain(compose(mut ui, mut cache, 60, 14, 0).rows), "\n")
-    assert low.contains("Sign in to provider") && low.contains("Short.")
+    assert low.contains("Select provider to configure:") && low.contains("Short.")
 }

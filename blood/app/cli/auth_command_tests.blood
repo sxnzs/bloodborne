@@ -5,7 +5,7 @@ priv layer TestAccounts: wire.Accounts {
     fn providers() -> Vec<wire.ProviderInfo> {
         [
             wire.ProviderInfo { id: "both", name: "Both", methods: ["browser", "device_code", "api_key"] },
-            wire.ProviderInfo { id: "keyed", name: "Keyed", methods: ["api_key"], status: "API key saved" },
+            wire.ProviderInfo { id: "keyed", name: "Keyed", methods: ["api_key"], credential: .Key },
         ]
     }
     fn login(provider: str, method: str, show: wire.LoginStep -> (), reply: () -> wire.LoginReply) -> Option<str> {

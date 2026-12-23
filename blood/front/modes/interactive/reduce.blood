@@ -395,7 +395,7 @@ priv fn providers_notice(list: Vec<wire.ProviderInfo>) -> str {
     if list.is_empty() { return "No providers available" }
     let out: str = "Providers:"
     for p in list {
-        let state = if p.status.is_empty() { "not signed in" } else { p.status.clone() }
+        let state = if p.credential == .Missing { "not signed in" } else { p.credential.text() }
         let methods = std.text.join(p.methods, ", ")
         out.push("\n  ${p.id} (${p.name}) — $state [$methods]")
     }

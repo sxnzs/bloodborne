@@ -67,6 +67,7 @@ priv fn command_name(command: wire.Command) -> str {
         .SetAgentMode(mode) => "mode ${mode.name()}",
         .SetSetting { key, value, .. } => "setting $key=$value",
         .ListModels => "list_models",
+        .ListProviders => "list_providers",
         .ListSessions { all_dirs } => "list_sessions $all_dirs",
         .Resume { path } => "resume $path",
         .Shell { line, hidden } => "shell $line $hidden",

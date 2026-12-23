@@ -161,7 +161,7 @@ test "providers list, login input, login cancel and logout flow through Accounts
     assert poll_login_reply(desk) is .Waiting
 
     let stage = Stage {
-        providers: [wire.ProviderInfo { id: "p", name: "Provider P", methods: ["api_key"], status: "" }],
+        providers: [wire.ProviderInfo { id: "p", name: "Provider P", methods: ["api_key"] }],
         models: [test_model()],
         ask_login_input: true,
     }
