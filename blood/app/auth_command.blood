@@ -1,0 +1,139 @@
+// `bloodborne auth <list|login|logout>`: provider sign-ins without starting a session.
+namespace app
+
+const AUTH_USAGE: str = """
+Usage: bloodborne auth <command>
+
+Commands:
+  list                                 Show the providers and which ones have a credential
+  login <provider> [--browser]         Sign in with an account. Shows a link and a code to enter there, or
+                                       with --browser a link that comes back to this machine
+  login <provider> --api-key           Save the API key given on stdin
+  logout <provider>                    Remove the stored credential
+"""
+
+const SECRET_ON_TERMINAL: str = "Give the key on stdin, like: bloodborne auth login <provider> --api-key < key.txt. To type it hidden, use /login in a session."
+
+/// Runs the `auth` subcommand and returns the process exit code.
+pub fn run_auth_command(args: Vec<str>) -> u8 needs { wire.Accounts, std.sys.Stdio, std.sys.Poll } {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        say("$AUTH_USAGE\n")
+        return 0
+    }
+    let words: Vec<str> = []
+    let flag = ""
+    for w in args[1..args.len()] {
+        if w == "--browser" || w == "--api-key" {
+            if !flag.is_empty() && flag != w { return auth_err("--browser and --api-key cannot be combined") }
+            flag = w.clone()
+        } else if w.starts_with("-") {
+            return auth_err("Unknown option: $w")
+        } else {
+            words.push(w.clone())
+        }
+    }
+    match args[0] {
+        "list" if words.is_empty() && flag.is_empty() => auth_list(),
+        "login" if words.len() == 1 => auth_login(words[0], flag),
+        "logout" if words.len() == 1 && flag.is_empty() => auth_logout(words[0]),
+        _ => {
+            std.sys.Stdio.eprintln(AUTH_USAGE)
+            1
+        }
+    }
+}
+
+priv fn auth_list() -> u8 needs { wire.Accounts, std.sys.Stdio } {
+    for info in wire.Accounts.providers() {
+        let ways: Vec<str> = []
+        for m in info.methods {
+            let way = if m == "api_key" { "API key" } else { "account" }
+            if !ways.contains(way) { ways.push(way.clone()) }
+        }
+        let state = if info.status.is_empty() { "-" } else { info.status }
+        say("${info.id}  $state  (${std.text.join(ways, ", ")})\n")
+    }
+    0
+}
+
+/// The sign-in method for `flag` among `methods`: a device code unless a browser is asked for or is the only
+/// way, since the browser may be on another machine. `.None` when the provider has no such method.
+pub fn auth_method(methods: Vec<str>, flag: str) -> Option<str> {
+    let wanted: [str] = match flag {
+        "--api-key" => ["api_key"],
+        "--browser" => ["browser"],
+        _ => ["device_code", "browser"],
+    }
+    for w in wanted { if methods.contains(w) { return .Some(w.clone()) } }
+    .None
+}
+
+priv fn auth_login(provider: str, flag: str) -> u8 needs { wire.Accounts, std.sys.Stdio, std.sys.Poll } {
+    if provider == "anthropic" && flag != "--api-key" { return auth_err(ai.SUBSCRIPTION_REFUSED) }
+    let .Some(info) = known_provider(provider) else {
+        return auth_err("Unknown provider \"$provider\". See: bloodborne auth list")
+    }
+    let .Some(method) = auth_method(info.methods, flag) else {
+        return auth_err(if info.methods == ["api_key"] {
+            "${info.name} takes an API key: bloodborne auth login $provider --api-key < key.txt"
+        } else {
+            "${info.name} has no such sign-in. It takes: ${std.text.join(info.methods, ", ")}"
+        })
+    }
+    if method == "api_key" && std.sys.Stdio.is_tty(0) { return auth_err(SECRET_ON_TERMINAL) }
+    let failure = wire.Accounts.login(provider, method, |step| say(step_text(step)), || typed_reply())
+    if failure is .Some(why) { return auth_err("Could not sign in to ${info.name}: $why") }
+    say("${if method == "api_key" { "Saved the API key for" } else { "Signed in to" }} ${info.name}\n")
+    0
+}
+
+priv fn auth_logout(provider: str) -> u8 needs { wire.Accounts, std.sys.Stdio } {
+    if wire.Accounts.logout(provider) is .Some(why) { return auth_err(why) }
+    say("Signed out of $provider\n")
+    0
+}
+
+priv fn known_provider(id: str) -> Option<wire.ProviderInfo> needs { wire.Accounts } {
+    for info in wire.Accounts.providers() { if info.id == id { return .Some(info.clone()) } }
+    .None
+}
+
+/// What one step of a sign-in prints.
+pub fn step_text(step: wire.LoginStep) -> str {
+    let out = "${step.message}\n"
+    if step.url is .Some(url) { out.push("  $url\n") }
+    if step.code is .Some(code) { out.push("  Code: $code\n") }
+    out
+}
+
+// The next line of stdin, without waiting for one. Closed stdin only cancels a sign-in that asks for input,
+// which then reads an empty line.
+priv fn typed_reply() -> wire.LoginReply needs { std.sys.Stdio, std.sys.Poll } {
+    if !stdin_ready() { return .Waiting }
+    let bytes = std.bytes.Bytes.new()
+    let read = try std.sys.Stdio.read_in(mut bytes)
+    match read {
+        .Ok(count) => .Input { value: std.text.from_utf8_lossy(bytes.view_of()) },
+        .Err(_) => .Cancelled,
+    }
+}
+
+priv fn stdin_ready() -> bool needs { std.sys.Poll } {
+    let ready = try {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.wait(mut poller, mut events, .Some(0))? > 0
+    }
+    // Epoll refuses regular files, which never make a reader wait.
+    match ready {
+        .Ok(yes) => yes,
+        .Err(_) => true,
+    }
+}
+
+priv fn auth_err(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Error: $message")
+    1
+}

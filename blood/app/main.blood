@@ -2,7 +2,7 @@
 namespace app
 
 const VERSION: str = "0.1.0"
-const NO_MODELS: str = "No models available. Set a provider's API key in the environment, or add it to auth.json or models.json in the agent directory."
+const NO_MODELS: str = "No models available. Sign in with `bloodborne auth login <provider>`, set a provider's API key in the environment, or add it to auth.json or models.json in the agent directory."
 const STDIN_LIMIT: u64 = 64_000_000
 
 pub fn main() -> u8 needs {
@@ -23,7 +23,7 @@ pub fn main() -> u8 needs {
         return 1
     }
     let place = here(a)
-    if a.mcp_args is .Some(_) || a.doctor || a.attach_url is .Some(_) {
+    if a.mcp_args is .Some(_) || a.auth_args is .Some(_) || a.doctor || a.attach_url is .Some(_) {
         let env: Map<str, str> = Map.new()
         for (k, v) in std.sys.Env.vars() { env.insert(k.clone(), v.clone()) }
         if ai.wants_native_transport(env) {
@@ -80,17 +80,20 @@ pub fn main() -> u8 needs {
     let mcp_tmp = setup.tmp_dir.clone()
     // Curl carries HTTPS unless the environment opts in to Blood's own TLS.
     let native = ai.wants_native_transport(config.env)
+    let agy = antigravity_program(a)
     provide { std.tasks.PoolTasks, agent.DeskAbort(desk), agent.DeskHost(desk, events) } {
         if native {
             provide {
                 NativeByAddress, ai.Provider.Live(config), ai.Accounts.Live(config), tools.Toolbox.Live(setup, run.active),
                 ai.Toolbox.Web(web_fetch_enabled(a), web_search_enabled(a)),
+                tools.Toolbox.Antigravity(setup, agy),
                 agent.Pause.Live, agent.Trash.Live, agent.Sharer.Live, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
             } { run_with_mcp(use_mcp, a, place, mut run, all, desk, commands, events, mcp_cwd, mcp_trusted, mcp_env, mcp_allow, mcp_exclude, mcp_tmp, inherited_env) }
         } else {
             provide {
                 ai.Transport.Curl, ai.Provider.Live(config), ai.Accounts.Live(config), tools.Toolbox.Live(setup, run.active),
                 ai.Toolbox.Web(web_fetch_enabled(a), web_search_enabled(a)),
+                tools.Toolbox.Antigravity(setup, agy),
                 agent.Pause.Live, agent.Trash.Live, agent.Sharer.Live, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
             } { run_with_mcp(use_mcp, a, place, mut run, all, desk, commands, events, mcp_cwd, mcp_trusted, mcp_env, mcp_allow, mcp_exclude, mcp_tmp, inherited_env) }
         }
@@ -100,10 +103,21 @@ pub fn main() -> u8 needs {
 // The commands that start no engine of their own.
 priv fn run_beside(a: Args, place: Place) -> u8
     needs {
-        ai.Transport, wire.Abort, Detach, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random,
+        ai.Transport, wire.Abort, Detach, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll,
         terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
     if a.doctor { return run_doctor(a, place) }
+    if a.auth_args is .Some(sub) {
+        let notices: Vec<str> = []
+        let configured = try provider_config(a, place, agent.settings_from("{}", "{}"), mut notices)
+        return match configured {
+            .Ok(config) => provide { ai.Accounts.Live(config) } { run_auth_command(sub) },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("Error: ${e.reason}")
+                1
+            }
+        }
+    }
     if a.mcp_args is .Some(sub) {
         let notices: Vec<str> = []
         let loaded = try load_settings(sources_of(a, place), place.cwd, mut notices)

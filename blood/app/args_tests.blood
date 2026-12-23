@@ -20,6 +20,8 @@ test "what the port lacks is refused by name" {
     assert no_mcp.errors.is_empty() && no_mcp.no_mcp
     let mcp_cmd = parse_args(["mcp", "list", "--local"])
     assert mcp_cmd.errors.is_empty() && mcp_cmd.mcp_args == .Some(["list", "--local"])
+    let auth_cmd = parse_args(["auth", "login", "xai"])
+    assert auth_cmd.errors.is_empty() && auth_cmd.auth_args == .Some(["login", "xai"]) && auth_cmd.mcp_args.is_none()
 }
 
 test "options that cannot go together" {

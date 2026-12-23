@@ -31,7 +31,7 @@ Dependencies go one way: `app` uses everything, and every other package uses onl
 - **`curl` carries HTTPS by default.** Blood documents its own TLS as unaudited and not for production, and these requests carry API keys. Secrets go to `curl` on stdin, never in arguments. `BLOODBORNE_TRANSPORT=native` opts in to Blood's TLS.
 - **Requests say who sent them.** The port identifies itself as `bloodborne` in `User-Agent` and in gateway attribution, and never as another product. The Codex login will reuse the public client ID of OpenAI's Codex CLI, with `bloodborne` as the originator. OpenAI could stop accepting that. GitHub Copilot is left out, because it only answers editors. Anthropic subscription tokens are refused, because they need Claude Code's identity; use an API key.
 - **Blood CLI tools replace `grep`, `find` and `ls`.** They run directly with an empty environment. `bawk` always gets `-safe`. Self-update, `bfd` execution and `bdu` export are refused.
-- **No Google AI Ultra login.** Upstream Pi's OAuth client for it stays out of this directory.
+- **No Google AI Ultra login.** Upstream Pi's OAuth client for it stays out of this directory, and Google limits that login to a list of apps this one is not on. The `antigravity` tool runs Google's own `agy` instead, unmodified and with its own sign-in, which Google allows. It never reads that sign-in.
 
 ## What the binary needs at run time
 
@@ -42,6 +42,7 @@ Dependencies go one way: `app` uses everything, and every other package uses onl
 | `bash`, or the shell in the `shellPath` setting | The `bash` tool and `!` commands | The tool returns an error |
 | `/bin/sh` | Settings values written as `!command` | Those values are not resolved |
 | `gh` | `/share` (secret GitHub gist) | Command returns an error notice |
+| `agy` on `PATH`, signed in | The `antigravity` tool | The tool is not offered |
 
 Build the release binary from this directory:
 
@@ -54,6 +55,21 @@ The model catalog is inside the binary. A folder of model data replaces it: the 
     blood run catalog.main -- ../packages/ai/src/providers/data ai/catalog_data.blood
 
 It does not need Node, Rust or `bloodc`. `--tools +blood` uses the VM in this directory, not the Rust one.
+
+## Using a subscription
+
+Sign in with `/login` in a session, or from a shell with `bloodborne auth login <provider>`. The shell command shows a link and a code, so the browser can be on another device. `--browser` uses a link that returns to this machine, and `--api-key` reads a key from stdin. `bloodborne auth list` shows what is stored, and `bloodborne auth logout <provider>` removes it. Credentials are shared with Pi in `auth.json`.
+
+| Plan | How |
+| --- | --- |
+| ChatGPT | `auth login openai-codex`, or `auth login openai` |
+| SuperGrok, X Premium | `auth login xai` |
+| Kimi Code | `auth login kimi-coding`, or its API key |
+| Meta Muse | `auth login meta` |
+| OpenCode Go, Z.AI, Qwen, Xiaomi | The plan's API key: `opencode-go`, `zai`, `qwen-token-plan`, `xiaomi-token-plan-*` |
+| Google AI | Install `agy`, run `agy login`, and ask for Antigravity in Build mode. It is an agent that takes whole tasks, not a model for `/model`. |
+| Claude | Not supported. Anthropic does not let other programs use plan sign-ins; use `ANTHROPIC_API_KEY`. |
+| GitHub Copilot | Not supported. |
 
 ## Order of work
 

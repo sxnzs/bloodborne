@@ -1,0 +1,103 @@
+// The `antigravity` tool against a shell script that plays `agy`.
+namespace tools
+
+// Records its arguments, then does what the task's first word says.
+const FAKE_AGY: str = """
+#!/bin/sh
+for a in "$$@"; do echo "$$a" >> args; case "$$a" in --print=*) task=$${a#--print=};; esac; done
+step() { printf '{"event":"step_update","step_update":{"step_type":"tool","state":"%s","tool_name":"%s"}}\\n' "$$1" "$$2"; }
+case "$$task" in
+answer*) echo 'not json'; step ACTIVE read_file; step DONE read_file; step ACTIVE run_command
+  printf '%s' '{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","response":"4417\\n"}}';;
+refuse*) echo '{"event":"result","result":{"status":"ERROR","response":"","error":"no such model"}}'; exit 1;;
+crash*) echo 'please sign in' >&2; exit 1;;
+linger*) echo '{"event":"result","result":{"status":"SUCCESS","response":"done"}}'; sleep 0.3; echo saved > saved;;
+work*) setsid sh -c 'echo $$$$ > pid; sleep 2; echo no > survived' & 
+  trap 'kill $$(cat pid); echo asked > ended; exit 0' TERM; while :; do sleep 0.05; done;;
+esac
+"""
+
+priv fn fake_agy(dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } fails { std.sys.IoError } {
+    let path = "$dir/agy"
+    put(path, FAKE_AGY)?
+    let _ = bash_says(setup_in(dir), "chmod +x agy")
+    path
+}
+
+priv fn hand_over(dir: str, json: str, mut heard: Vec<str>) -> wire.ToolOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } fails { std.sys.IoError } {
+    antigravity_tool(setup_in(dir), fake_agy(dir)?, json, |line| heard.push(line.clone()))
+}
+
+test "a task runs to its answer and shows its steps" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-agy")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let heard: Vec<str> = []
+        let got = hand_over(temp.path(), r#"{"task":"answer --model=x","model":"gemini-4-neon-high"}"#, mut heard)?
+        assert said(got) == "4417" && !got.is_error
+        assert str_arg(details_of(got), "conversation") == "c-1"
+        assert heard == ["Antigravity is starting", "Antigravity, step 1: read_file", "Antigravity, step 2: run_command"]
+        assert contents("${temp.path()}/args")
+            == "--no-server\n--disable-slash-commands\n--output-format=stream-json\n--model=gemini-4-neon-high\n--print=answer --model=x\n"
+    }
+}
+
+test "failures say why" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-agy-bad")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let heard: Vec<str> = []
+        let refused = hand_over(temp.path(), r#"{"task":"refuse"}"#, mut heard)?
+        assert refused.is_error && said(refused).starts_with("Antigravity failed: no such model\n")
+        let crashed = hand_over(temp.path(), r#"{"task":"crash"}"#, mut heard)?
+        assert crashed.is_error && said(crashed).starts_with("Antigravity failed: please sign in\n") && said(crashed).contains("agy login")
+        assert hand_over(temp.path(), "{}", mut heard)?.is_error
+        let long = std.text.repeat("x", LONGEST_TASK + 1)
+        assert said(hand_over(temp.path(), "{\"task\":\"$long\"}", mut heard)?).starts_with("The task is too long")
+        assert antigravity_tool(setup_in(temp.path()), "/nowhere/agy", r#"{"task":"answer"}"#, { _ => {} }).is_error
+    }
+}
+
+test "agy may finish saving after its answer" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-agy-save")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let heard: Vec<str> = []
+        assert said(hand_over(temp.path(), r#"{"task":"linger"}"#, mut heard)?) == "done"
+        assert contents("${temp.path()}/saved") == "saved\n"
+    }
+}
+
+// Stops the work as soon as `path` exists.
+priv layer StopOnce(path: str): wire.Abort needs { std.sys.Fs } {
+    fn requested() -> bool { std.sys.Fs.exists(path) ?? false }
+}
+
+test "an abort asks agy to end, so commands in sessions of their own end too" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("tools-agy-stop")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        provide { StopOnce("$dir/pid") } {
+            let heard: Vec<str> = []
+            let got = hand_over(dir, r#"{"task":"work"}"#, mut heard)?
+            assert got.is_error && said(got).starts_with("Antigravity was stopped.")
+        }
+        assert contents("$dir/ended") == "asked\n"
+        std.sys.Clock.sleep(std.time.millis(2500))
+        assert contents("$dir/survived") == "<missing>"
+    }
+}
+
+test "the tool is offered only with a program, and never as read-only" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        provide { Toolbox.Live(setup_in("/tmp"), ["read"]), Toolbox.Antigravity(setup_in("/tmp"), .None) } {
+            assert offered() == "read" && said(ask("antigravity", r#"{"task":"x"}"#)) == "Tool antigravity not found"
+        }
+        provide { Toolbox.Live(setup_in("/tmp"), ["read"]), Toolbox.Antigravity(setup_in("/tmp"), .Some("/nowhere/agy")) } {
+            assert offered() == "read antigravity" && !wire.Toolbox.specs()[1].read_only
+            assert ask("antigravity", r#"{"task":"x"}"#).is_error
+        }
+    }
+}

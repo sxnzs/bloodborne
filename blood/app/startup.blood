@@ -123,6 +123,12 @@ pub fn web_fetch_enabled(a: Args) -> bool { !a.offline && tool_enabled(a, ai.WEB
 /// Whether the model may search the web.
 pub fn web_search_enabled(a: Args) -> bool { !a.offline && tool_enabled(a, ai.WEBSEARCH_TOOL_NAME) }
 
+/// Where Google's `agy` is, if it is installed and the command line lets tasks be handed to it.
+pub fn antigravity_program(a: Args) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if a.offline || !tool_enabled(a, tools.ANTIGRAVITY_TOOL_NAME) { return .None }
+    std.sys.which(tools.ANTIGRAVITY_PROGRAM, .BinaryOnly)
+}
+
 /// Whether the command line leaves on `name`, a tool that does not come from `tools`. Unlike in `tools.select_tools`,
 /// `--no-tools` and `--no-builtin-tools` win over `--tools`.
 pub fn tool_enabled(a: Args, name: str) -> bool {
@@ -216,7 +222,32 @@ priv fn initial_model(a: Args, settings: agent.Settings, session: agent.Session,
     }
     if out.model is .None { out.model = ai.default_model(models) }
     if a.thinking is .Some(t) { out.thinking = t }
+    if a.model is .None && !session.has_conversation() && out.model is .Some(m) {
+        if passed_over(settings, models, all) is .Some(why) { notices.push("$why Using ${m.provider}/${m.id}.") }
+    }
     out
+}
+
+// Why the saved model is not the one a new session starts with, if it cannot be used.
+priv fn passed_over(settings: agent.Settings, models: Vec<wire.Model>, all: Vec<wire.Model>) -> Option<str> {
+    let .Some(provider) = settings.provider else { return .None }
+    let .Some(id) = settings.model else { return .None }
+    if exact(models, settings.provider, settings.model) is .Some(_) { return .None }
+    let why: str = if !has_provider(all, provider) {
+        "this build does not have that provider"
+    } else if has_provider(models, provider) {
+        "this build does not know that model"
+    } else if provider == "anthropic" {
+        "it needs ANTHROPIC_API_KEY, because Claude plans only work in Anthropic's own programs"
+    } else {
+        "there is no credential for $provider (bloodborne auth login $provider)"
+    }
+    .Some("Your saved model $provider/$id cannot be used: $why.")
+}
+
+priv fn has_provider(models: Vec<wire.Model>, provider: str) -> bool {
+    for m in models { if m.provider == provider { return true } }
+    false
 }
 
 priv fn exact(models: Vec<wire.Model>, provider: Option<str>, id: Option<str>) -> Option<wire.Model> {

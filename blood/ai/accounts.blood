@@ -71,7 +71,10 @@ priv fn account_list(config: ProviderConfig) -> Vec<wire.ProviderInfo> needs { s
     let out: Vec<wire.ProviderInfo> = []
     for id in ids {
         let kind = word(child(stored, id), "type", "")
-        let status = if kind == "oauth" {
+        let status = if kind == "oauth" && !has_oauth(id) {
+            // Pi shares this file, and may have signed in where this build does not.
+            "signed in with another program, not used here"
+        } else if kind == "oauth" {
             "signed in"
         } else if kind == "api_key" {
             "API key saved"

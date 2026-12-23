@@ -1,0 +1,43 @@
+// The `auth` subcommand with made-up accounts.
+namespace app
+
+priv layer TestAccounts: wire.Accounts {
+    fn providers() -> Vec<wire.ProviderInfo> {
+        [
+            wire.ProviderInfo { id: "both", name: "Both", methods: ["browser", "device_code", "api_key"] },
+            wire.ProviderInfo { id: "keyed", name: "Keyed", methods: ["api_key"], status: "API key saved" },
+        ]
+    }
+    fn login(provider: str, method: str, show: wire.LoginStep -> (), reply: () -> wire.LoginReply) -> Option<str> {
+        if method == "device_code" { .None } else { .Some("refused $method") }
+    }
+    fn logout(provider: str) -> Option<str> { if provider == "keyed" { .None } else { .Some("nothing stored") } }
+}
+
+test "a device code is preferred, since the browser may be elsewhere" {
+    assert auth_method(["browser", "device_code", "api_key"], "") == .Some("device_code")
+    assert auth_method(["browser", "device_code"], "--browser") == .Some("browser")
+    assert auth_method(["browser"], "") == .Some("browser")
+    assert auth_method(["device_code", "api_key"], "--api-key") == .Some("api_key")
+    assert auth_method(["api_key"], "").is_none() && auth_method(["device_code"], "--browser").is_none()
+}
+
+test "a sign-in step shows its link and code" {
+    let step = wire.LoginStep { message: "Open this link and enter the code", url: .Some("https://x.example/device"), code: .Some("XY-12") }
+    assert step_text(step) == "Open this link and enter the code\n  https://x.example/device\n  Code: XY-12\n"
+    assert step_text(wire.LoginStep { message: "Wait" }) == "Wait\n"
+}
+
+test "auth commands give an exit code" {
+    provide { std.sys.Host, TestAccounts } {
+        assert run_auth_command(["list"]) == 0
+        assert run_auth_command(["login", "both"]) == 0
+        assert run_auth_command(["login", "both", "--browser"]) == 1
+        assert run_auth_command(["login", "keyed"]) == 1
+        assert run_auth_command(["login", "anthropic"]) == 1
+        assert run_auth_command(["login", "nobody"]) == 1
+        assert run_auth_command(["login", "both", "--browser", "--api-key"]) == 1
+        assert run_auth_command(["login"]) == 1 && run_auth_command(["list", "x"]) == 1
+        assert run_auth_command(["logout", "keyed"]) == 0 && run_auth_command(["logout", "both"]) == 1
+    }
+}

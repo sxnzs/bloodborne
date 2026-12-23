@@ -347,6 +347,10 @@ test "providers list their methods and status, take an API key and sign out" {
         assert account_row(config, "xai") == "device_code,api_key|"
         assert account_row(config, "anthropic") == "api_key|from the environment"
         assert account_row(config, "github-copilot") == ""
+        // A sign-in that Pi stored for a provider this build only takes keys for.
+        std.sys.write_text(config.auth_path, r#"{"anthropic":{"type":"oauth","access":"a","refresh":"r","expires":1}}"#)?
+        assert account_row(config, "anthropic") == "api_key|signed in with another program, not used here"
+        std.sys.Fs.remove(config.auth_path)?
 
         User.type_in(.Input { value: "  xai-made-up  " })
         assert signed_in(config, "xai", "api_key") == ""

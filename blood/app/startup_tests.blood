@@ -143,3 +143,22 @@ test "a model without a key is found and named, and an unknown one is not" {
         assert r.setup.notices.is_empty()
     }
 }
+
+test "a new session says why the saved model is not used" {
+    provide { std.sys.Stdio.Null, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, TestProvider } {
+        std.sys.Fs.make_dir_all("/w")?
+        put("/a/settings.json", "{\"defaultProvider\":\"locked\",\"defaultModel\":\"three\"}")?
+        let told = begin(parse_args([]))?
+        assert told.setup.model is .Some(m) && m.id == "one"
+        assert std.text.join(told.setup.notices, "\n").contains("Your saved model locked/three cannot be used: there is no credential for locked (bloodborne auth login locked). Using p/one.")
+        // A model picked for this run needs no explanation.
+        assert !std.text.join(begin(parse_args(["--model", "two"]))?.setup.notices, "\n").contains("saved model")
+
+        put("/a/settings.json", "{\"defaultProvider\":\"p\",\"defaultModel\":\"gone\"}")?
+        assert std.text.join(begin(parse_args([]))?.setup.notices, "\n").contains("p/gone cannot be used: this build does not know that model.")
+        put("/a/settings.json", "{\"defaultProvider\":\"acp\",\"defaultModel\":\"kiro\"}")?
+        assert std.text.join(begin(parse_args([]))?.setup.notices, "\n").contains("acp/kiro cannot be used: this build does not have that provider.")
+        put("/a/settings.json", "{\"defaultProvider\":\"p\",\"defaultModel\":\"two\"}")?
+        assert !std.text.join(begin(parse_args([]))?.setup.notices, "\n").contains("saved model")
+    }
+}
