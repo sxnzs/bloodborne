@@ -54,6 +54,8 @@ pub struct Args {
     pub auth_args: Option<Vec<str>> = .None
     /// The words after `claude-go`, all of them for `claude`.
     pub claude_go_args: Option<Vec<str>> = .None
+    /// The words after `completions`.
+    pub completions_args: Option<Vec<str>> = .None
     /// Check what the program needs to run, and exit.
     pub doctor: bool = false
     /// Serve the agent over HTTP instead of talking to a person.
@@ -97,13 +99,14 @@ const ATTACH_OPTIONS: [str; 13] = [
 /// Parses the words after the program name.
 pub fn parse_args(words: Vec<str>) -> Args {
     let a = Args {}
-    if !words.is_empty() && (words[0] == "mcp" || words[0] == "auth" || words[0] == "claude-go") {
+    if !words.is_empty() && (words[0] == "mcp" || words[0] == "auth" || words[0] == "claude-go" || words[0] == "completions") {
         let rest: Vec<str> = []
         for w in words[1..words.len()] { rest.push(w.clone()) }
         match words[0] {
             "mcp" => { a.mcp_args = .Some(rest) }
             "auth" => { a.auth_args = .Some(rest) }
-            _ => { a.claude_go_args = .Some(rest) }
+            "claude-go" => { a.claude_go_args = .Some(rest) }
+            _ => { a.completions_args = .Some(rest) }
         }
         return a
     }
@@ -340,6 +343,7 @@ Usage: bloodborne [options] [--] [@files...] [messages...]
        bloodborne attach <url> [--token <secret>] [-p] [messages...]
        bloodborne auth <list|login|logout> [provider]
        bloodborne claude-go [claude options]
+       bloodborne completions <bash|zsh|fish>
        bloodborne doctor
 
   -p, --print                    Answer the prompts, print the last reply and exit
@@ -390,6 +394,7 @@ Usage: bloodborne [options] [--] [@files...] [messages...]
                                  --port 0 picks a free port; --token (or BLOODBORNE_SERVER_TOKEN)
                                  is asked of every client
   attach <url>                   Talk to a running serve from this terminal
+  completions <bash|zsh|fish>    Print a shell completion script to stdout
   doctor                         Check what bloodborne needs to run
   -h, --help
   -v, --version

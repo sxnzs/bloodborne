@@ -129,6 +129,23 @@ test "blood_scout names its symbol and place, and blood shows its program" {
     assert text.contains("blood read, bash") && text.contains("fn main() {}") && text.contains("done")
 }
 
+test "task, web, todo and hand-off tools format readable card headers" {
+    let sub = done_tool("task", "{\"agent\":\"explore\",\"description\":\"Find footer layout\"}", "found", "null")
+    assert joined(tool_card(sub, style(false))).contains("task explore · Find footer layout")
+    let fetch = done_tool("webfetch", "{\"url\":\"https://example.com/docs\"}", "body", "null")
+    assert joined(tool_card(fetch, style(false))).contains("webfetch https://example.com/docs")
+    let search = done_tool("websearch", "{\"query\":\"blood language\"}", "hits", "null")
+    assert joined(tool_card(search, style(false))).contains("websearch \"blood language\"")
+    let write_todo = done_tool("todowrite", "{\"todos\":[{\"id\":\"1\",\"content\":\"a\",\"status\":\"pending\"},{\"id\":\"2\",\"content\":\"b\",\"status\":\"completed\"}]}", "ok", "null")
+    assert joined(tool_card(write_todo, style(false))).contains("todowrite (2 items)")
+    let read_todo = done_tool("todoread", "{}", "ok", "null")
+    let read_head = tool_card(read_todo, style(false))[0].plain()
+    assert read_head.starts_with("  ◆ todoread") && !read_head.contains("{}")
+    let claude = done_tool("claude", "{\"task\":\"Refactor parser\\nMore detail\",\"model\":\"opus\",\"conversation\":\"c1\"}", "done", "null")
+    let claude_head = joined(tool_card(claude, style(false)))
+    assert claude_head.contains("claude (opus) · Refactor parser [continue]") && !claude_head.contains("More detail")
+}
+
 test "arguments still streaming do not break the header" {
     let text = joined(tool_card(done_tool("bash", "{\"command\":\"ec", "", "null"), style(false)))
     assert text.contains("$ ...")
@@ -246,7 +263,8 @@ test "the footer shows branch, cache share, plan and the provider among several"
     let rows = footer_rows(view, .Some("main"), "/home/u", 90)
     assert rows.len() == 2 && rows[0].width() == 90 && rows[1].width() == 90
     assert rows[0].bg == .ToolPendingBg && rows[1].bg == .Plain
-    assert rows[0].plain().starts_with(" ◈ BUILD │ one/m ") && rows[0].plain().ends_with(" ──────── 0.5%/200k auto ")
+    assert rows[0].plain().starts_with(" ◈ BUILD │ one/m ") && rows[0].plain().ends_with(" 0.5%/200k auto ")
+    assert !rows[0].plain().contains("─") && !rows[0].plain().contains("━")
     assert rows[1].plain().starts_with("  ~/p  ⎇ main ") && rows[1].plain().ends_with(" ↑10 · R30 75.0% · (sub) ")
 }
 
@@ -272,15 +290,15 @@ test "the context line fills in half cells and changes color at 70% and 90%" {
     assert full.spans[0].color == .Error
 }
 
-test "the context gauge fills and changes color as the window does" {
-    let calm = context_gauge(footer_view(24800).status, 8)
-    assert calm.plain() == "━─────── 12.4%/200k auto " && calm.spans[0].color == .Accent && calm.spans[2].color == .Text
-    let high = context_gauge(footer_view(150000).status, 8)
-    assert high.plain().starts_with("━━━━━━── 75.0%") && high.spans[0].color == .Warning && high.spans[2].color == .Warning
-    let full = context_gauge(footer_view(190000).status, 8)
-    assert full.plain().starts_with("━━━━━━━━ 95.0%") && full.spans[0].color == .Error && full.spans[1].color == .Error
-    // More than fits, which a smaller model after a switch can have, does not overflow the bar.
-    assert context_gauge(footer_view(500000).status, 8).plain().starts_with("━━━━━━━━ 250.0%")
+test "the context readout changes color as the window fills" {
+    let calm = context_readout(footer_view(24800).status)
+    assert calm.plain() == " 12.4%/200k auto " && calm.spans[0].color == .Text
+    let high = context_readout(footer_view(150000).status)
+    assert high.plain().starts_with(" 75.0%") && high.spans[0].color == .Warning
+    let full = context_readout(footer_view(190000).status)
+    assert full.plain().starts_with(" 95.0%") && full.spans[0].color == .Error
+    // More than fits, which a smaller model after a switch can have, still formats cleanly.
+    assert context_readout(footer_view(500000).status).plain().starts_with(" 250.0%")
 }
 
 test "the footer names the session and its cost, and gives way without overflowing" {
@@ -288,7 +306,7 @@ test "the footer names the session and its cost, and gives way without overflowi
     let rows = footer_rows(view, .Some("main"), "/home/u", 100)
     assert rows[0].plain().starts_with(" ◈ BUILD │ claude-opus · high ")
     assert rows[1].plain().starts_with("  ~/p  ⎇ main  ·  work ") && rows[1].plain().ends_with(" ↑48k ↓3.2k · $$0.412 ")
-    // The bar of the gauge goes before the share, and the tokens before the cost.
+    // The readout stays right-aligned on medium widths, and tokens drop before cost on tight widths.
     let narrow = footer_rows(view, .Some("main"), "/home/u", 48)
     assert !narrow[0].plain().contains("─") && narrow[0].plain().ends_with(" 12.4%/200k auto ")
     let tight = footer_rows(view, .Some("main"), "/home/u", 36)

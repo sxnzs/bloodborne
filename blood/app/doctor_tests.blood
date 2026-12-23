@@ -97,6 +97,25 @@ test "agent tools report which optional coding-plan CLIs are on PATH" {
     }
 }
 
+test "claude-go check reports ready, missing claude, or optional states" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "/usr/bin")])?) } {
+            let empty_cfg = ai.ProviderConfig { catalog: ai.Catalog {}, env: Map.new(), auth_path: "/a/auth.json" }
+            assert claude_go_check(empty_cfg.clone()).state == .Ok && claude_go_check(empty_cfg.clone()).text.contains("optional")
+            let env_key: Map<str, str> = Map.new()
+            env_key.insert("OPENCODE_API_KEY", "test-go-key")
+            let keyed_cfg = ai.ProviderConfig { catalog: ai.Catalog {}, env: env_key, auth_path: "/a/auth.json" }
+            let warn = claude_go_check(keyed_cfg.clone())
+            assert warn.state == .Warn && warn.text.contains("claude is not on PATH")
+            put("/usr/bin/claude", "")?
+            let ready = claude_go_check(keyed_cfg)
+            assert ready.state == .Ok && ready.text == "claude-go: ready (claude + opencode-go key)"
+            let opt = claude_go_check(empty_cfg)
+            assert opt.state == .Ok && opt.text.contains("claude found")
+        }
+    }
+}
+
 test "the report has one marked line for each check" {
     let checks: Vec<Check> = [Check { state: .Ok, text: "a" }, Check { state: .Warn, text: "b" }, Check { state: .Missing, text: "c" }]
     assert report_text(checks) == "[ok] a\n[warn] b\n[missing] c" && exit_code(checks) == 0

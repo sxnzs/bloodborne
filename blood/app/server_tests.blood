@@ -161,6 +161,9 @@ test "health, page and state are answered and a command changes the state" {
             wrong.unless(health.ends_with("\r\n\r\n{\"ok\":true,\"version\":\"$VERSION\"}"), health)
             let page = answer_to(port, get("/"))
             wrong.unless(page.starts_with("HTTP/1.1 200 ") && page.contains("Content-Type: text/html") && page.ends_with("</html>\n"), page)
+            for ui_part in ["--ground: #090909", "id=\"model-select\"", "id=\"thinking-select\"", "id=\"ctx-fill\"", "diff-add"] {
+                wrong.unless(page.contains(ui_part), "$ui_part in page")
+            }
             let state = answer_to(port, get("/state"))
             for part in ["\"agentMode\":\"build\"", "\"thinkingLevel\":", "\"model\":{\"id\":\"one\"", "\"sessionId\":\"", "\"busy\":false", "\"todos\":[]"] {
                 wrong.unless(state.contains(part), "$part in $state")

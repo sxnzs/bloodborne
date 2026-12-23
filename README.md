@@ -4,7 +4,7 @@
   <img alt="Bloodborne" src="art/mascot/bloodborne-banner.png" width="100%">
 </p>
 
-Bloodborne is an MIT-licensed fork of [Pi](https://pi.dev) v1.9.1, ported to 100% native [Blood](https://blood-lang.org/). The port in [`blood/`](blood/README.md) builds to one standalone 8.4 MB release binary, requires no Node at run time, passes 793 workspace tests across 11 packages, and reads the same `~/.pi/agent` profile and v3 JSONL sessions as Pi.
+Bloodborne is an MIT-licensed fork of [Pi](https://pi.dev) v1.9.1, ported to 100% native [Blood](https://blood-lang.org/). The port in [`blood/`](blood/README.md) builds to one standalone 8.5 MB release binary, requires no Node at run time, passes 803 workspace tests across 11 packages plus a 14-scenario live PTY harness, and reads the same `~/.pi/agent` profile and v3 JSONL sessions as Pi.
 
 ## Quickstart
 
@@ -22,12 +22,14 @@ Requires the [Blood toolchain](https://blood-lang.org/) (built with v0.0.19). At
 Inside a session, `/login` connects a provider. Common invocations:
 
 ```bash
-./out/bloodborne doctor                        # check curl, Blood tools, shell, models, and MCP
+./out/bloodborne doctor                        # check curl, Blood tools, shell, models, claude-go, and MCP
 ./out/bloodborne --plan                        # read-only Plan mode
 ./out/bloodborne -p "Summarize this repo"      # print the reply and exit
 ./out/bloodborne --mode json "List the TODOs"  # one JSON event per line
 ./out/bloodborne mcp list                      # configured MCP servers
-./out/bloodborne serve --token "$SECRET"       # HTTP + SSE server with built-in web UI
+./out/bloodborne claude-go                     # run Claude Code on your OpenCode Go plan
+./out/bloodborne completions zsh               # print bash, zsh, or fish completions
+./out/bloodborne serve --token "$SECRET"       # HTTP + SSE server with Yharnam web UI
 ./out/bloodborne attach http://127.0.0.1:4096 --token "$SECRET"
 ```
 
@@ -37,12 +39,12 @@ Inside a session, `/login` connects a provider. Common invocations:
 - **HTTPS:** `/usr/bin/curl` by default, with secrets on stdin and never in argv. Blood documents its own TLS as unaudited, so native TLS is opt-in via `BLOODBORNE_TRANSPORT=native`.
 - **Tools:** `read`, `write`, `edit`, and `bash`, plus the five native Blood CLI tools (`bgrep`, `bfd`, `bdu`, `bjq`, `bawk -safe`) replacing `grep`, `find`, and `ls`. `blood_scout` samples definitions, references, and tests in one call. `--tools +blood` enables **Hunt Mode**, a bounded pure-Blood VM that runs multiple tool calls in one program and returns only the result.
 - **Web tools & session todos:** read-only `webfetch` (one http/https page up to 64 KiB, redirects reported rather than followed) and `websearch` (DuckDuckGo HTML; disabled with `--offline`), plus `todowrite`/`todoread` rendered as a strip above the editor and persisted as Pi-compatible `custom` session entries.
-- **Subscriptions:** `/login` or `bloodborne auth login <provider>` signs in with a ChatGPT, SuperGrok or X Premium, Kimi Code, or Meta Muse plan. Plan API keys work for OpenCode Go, Z.AI, Qwen Token Plan, and Xiaomi MiMo Token Plan. With Anthropic's `claude` installed and signed in, `/model` offers Claude models that run through it on your Claude plan. Delegated CLI tools (`claude`, `antigravity`, `copilot`, `gemini`, `codex`) hand whole tasks to those unmodified first-party CLIs when installed and signed in (Build mode only; each uses its own login and permission settings). [Which plans work](blood/README.md#using-a-subscription).
+- **Subscriptions:** `/login` or `bloodborne auth login <provider>` signs in with a ChatGPT, SuperGrok or X Premium, Kimi Code, or Meta Muse plan. Plan API keys work for OpenCode Go, Z.AI, Qwen Token Plan, and Xiaomi MiMo Token Plan, and `bloodborne claude-go` runs unmodified `claude` on your OpenCode Go plan without altering Claude Code settings. With Anthropic's `claude` installed and signed in, `/model` offers Claude models that run through it on your Claude plan. Delegated CLI tools (`claude`, `antigravity`, `copilot`, `gemini`, `codex`) hand whole tasks to those unmodified first-party CLIs when installed and signed in (Build mode only; each uses its own login and permission settings). [Which plans work](blood/README.md#using-a-subscription).
 - **MCP client:** stdio and Streamable HTTP servers, `tool_search`, resources, `--no-mcp`, and `bloodborne mcp <list|add|remove>`.
 - **Plan and Build modes:** Plan mode restricts calls to read-only tools; Build mode exposes all active tools. Start with `--plan` or `--agent <build|plan>`, and switch with `/plan`, `/build`, `/mode [build|plan]`, or `Tab`.
 - **Subagents:** the `task` tool delegates work to a bounded subagent (up to 15 turns, no recursion). `explore` is read-only; `general` inherits the current mode's tool permissions. `--tools` and `--exclude-tools` apply to `task`.
-- **Multi-client server & diagnostics:** `bloodborne serve` exposes a live session over HTTP + SSE (`/health`, `/state`, `/events`, `/command`) with a self-contained dark web UI at `/`, optional bearer token (`--token` or `BLOODBORNE_SERVER_TOKEN`), and same-site origin/host checks when unauthenticated. `bloodborne attach <url>` connects a terminal, print, JSON, or RPC client without owning the session. `bloodborne doctor` checks runtime dependencies without starting an engine.
-- **Interfaces & themes:** gothic Yharnam Broadsheet terminal UI (1-row masthead, left-railed prompts & tool cards, elevated editor, 2-row status dock with context gauge, and built-in `yharnam`, `clocktower`, `hunters-dream`, `dark`, and `light` themes), plus print, JSON, and RPC modes, `/tree`, `/fork`, `/clone`, `/resume`, `/settings`, `/scoped-models`, `/login`, `/logout`, `/trust`, and `/share` (secret gist via `gh`).
+- **Multi-client server, completions & diagnostics:** `bloodborne serve` exposes a live session over HTTP + SSE (`/health`, `/state`, `/events`, `/command`) with a self-contained Yharnam web UI at `/` (model/thinking selectors, context gauge, colorized edit diffs), optional bearer token (`--token` or `BLOODBORNE_SERVER_TOKEN`), and same-site origin/host checks when unauthenticated. `bloodborne attach <url>` connects a terminal, print, JSON, or RPC client without owning the session. `bloodborne completions <bash|zsh|fish>` prints shell completions, and `bloodborne doctor` checks runtime dependencies including `claude-go` readiness without starting an engine.
+- **Interfaces & themes:** gothic Yharnam Broadsheet terminal UI (1-row masthead, left-railed prompts & formatted tool cards, elevated editor with full-width half-cell context bar, 2-row status dock, dynamic terminal title, live-preview & persisted `/theme`, inline argument completion for `/theme`/`/thinking`/`/mode`/`/trust`/`/model`, and built-in `yharnam`, `clocktower`, `hunters-dream`, `dark`, and `light` themes), plus print, JSON, and RPC modes, `/tree`, `/fork`, `/clone`, `/resume`, `/settings`, `/scoped-models`, `/login`, `/logout`, `/trust`, and `/share` (secret gist via `gh`).
 - **Pi compatibility:** reads `~/.pi/agent` settings, credentials, skills, prompt templates, and v3 JSONL sessions. TypeScript extensions do not run in the native port.
 - **Honest attribution:** identifies itself as `bloodborne` (including Codex login). Leaves out Google AI Ultra OAuth and GitHub Copilot OAuth, and refuses Anthropic subscription tokens (`sk-ant-oat*`); those plans work through their unmodified first-party CLIs (`agy`/`gemini`, `copilot`, `claude`).
 
@@ -56,7 +58,7 @@ Measured on Linux ARM64 (Apple M5, 10 cores) with `node scripts/benchmark-native
 | `--help` | 0.64 ms (2.08 ms) | 145.45 ms (176.75 ms) | 227.3x |
 | `--list-models` | 21.90 ms (27.25 ms) | 147.29 ms (164.33 ms) | 6.7x |
 
-Standalone release binary: `8.41 MiB` (`8,820,352` bytes; `8.20 MiB` at the time of the v0.1.0 benchmark above). Verify the port with `scripts/verify-native.sh` and package a tarball with `SHA256SUMS` via `scripts/build-blood-release.sh`.
+Standalone release binary: `8.46 MiB` (`8,865,976` bytes; `8.20 MiB` at the time of the v0.1.0 benchmark above). Verify the port with `scripts/verify-native.sh` (type check, 803 unit tests, release build, smoke checks, and 14-scenario live PTY harness) and package a tarball with `SHA256SUMS` via `scripts/build-blood-release.sh`.
 
 ## Repository Layout
 

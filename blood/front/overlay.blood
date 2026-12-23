@@ -11,6 +11,8 @@ pub struct Overlay {
     pub picker: Picker
     /// Whether the core was asked for the list and has not answered.
     pub loading: bool = false
+    /// Theme active when `/theme` opened, restored if the user cancels.
+    pub saved_theme: str = ""
 }
 
 /// Opens the model list, filtered by `query`, and asks the core for the current one.
@@ -52,7 +54,7 @@ pub fn open_themes(mut ui: Ui) {
     }
     let picker = Picker.new("Select theme", items)
     picker.select_value(ui.theme_name)
-    ui.overlay = .Some(Overlay { kind: .Themes, picker })
+    ui.overlay = .Some(Overlay { kind: .Themes, picker, saved_theme: ui.theme_name.clone() })
     ui.completion = .None
 }
 
@@ -148,12 +150,14 @@ pub fn models_arrived(mut ui: Ui, mut effects: Vec<Effect>) {
 }
 
 /// Narrows the open list by more typed text.
-pub fn overlay_type(mut ui: Ui, text: str) {
+pub fn overlay_type(mut ui: Ui, text: str, mut effects: Vec<Effect>) {
     let .Some(open) = ui.overlay.clone() else { return }
     let overlay = open.clone()
+    let before = if overlay.picker.current() is .Some(item) { item.value.clone() } else { "" }
     let query = overlay.picker.query.clone()
     query.push(text)
     overlay.picker.set_query(query)
+    preview_theme_change(overlay, before, mut effects)
     ui.overlay = .Some(overlay)
 }
 
@@ -163,6 +167,9 @@ pub fn overlay_key(mut ui: Ui, event: terminal.Event, mut effects: Vec<Effect>) 
     let overlay = open.clone()
     let keys = ui.keys.clone()
     if keys.is(event, "tui.select.cancel") {
+        if overlay.kind == .Themes && !overlay.saved_theme.is_empty() {
+            effects.push(.PreviewTheme(overlay.saved_theme.clone()))
+        }
         ui.overlay = .None
         return
     }
@@ -173,6 +180,7 @@ pub fn overlay_key(mut ui: Ui, event: terminal.Event, mut effects: Vec<Effect>) 
         }
         return
     }
+    let before = if overlay.picker.current() is .Some(item) { item.value.clone() } else { "" }
     if keys.is(event, "tui.select.up") {
         overlay.picker.step(0, 1)
     } else if keys.is(event, "tui.select.down") {
@@ -194,7 +202,15 @@ pub fn overlay_key(mut ui: Ui, event: terminal.Event, mut effects: Vec<Effect>) 
         query.push(text)
         overlay.picker.set_query(query)
     }
+    preview_theme_change(overlay, before, mut effects)
     ui.overlay = .Some(overlay)
+}
+
+priv fn preview_theme_change(overlay: Overlay, before: str, mut effects: Vec<Effect>) {
+    if overlay.kind != .Themes { return }
+    if overlay.picker.current() is .Some(item) && item.value != before {
+        effects.push(.PreviewTheme(item.value.clone()))
+    }
 }
 
 priv fn choose(mut ui: Ui, kind: OverlayKind, value: str, mut effects: Vec<Effect>) {
@@ -203,7 +219,10 @@ priv fn choose(mut ui: Ui, kind: OverlayKind, value: str, mut effects: Vec<Effec
             let at = std.text.find(value, "/") catch { std.NotFound { .. } => return }
             effects.push(.Send(.SetModel { provider: value[..at].clone(), id: value[at + 1..].clone() }))
         }
-        .Themes => effects.push(.LoadTheme(value.clone())),
+        .Themes => {
+            effects.push(.LoadTheme(value.clone()))
+            effects.push(.Send(.SetSetting { key: "theme", value: json_str(value), project: false }))
+        }
         .Import => {
             if value.is_empty() {
                 ui.view.note("Import cancelled", false)

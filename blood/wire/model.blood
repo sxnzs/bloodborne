@@ -1,6 +1,9 @@
 // Model descriptions and the request/stream contract between the agent core and providers.
 namespace wire
 
+/// The release version shared by the CLI, server health endpoint, and front end.
+pub const VERSION: str = "0.2.0"
+
 /// How much a model should reason before answering.
 @derive(Copy, Eq)
 pub enum Thinking { Off, Minimal, Low, Medium, High, XHigh, Max }

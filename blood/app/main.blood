@@ -1,7 +1,7 @@
 // The program: reads the command line, starts the engine and runs one of the front ends beside it.
 namespace app
 
-const VERSION: str = "0.2.0"
+const VERSION: str = wire.VERSION
 const NO_MODELS: str = "No models available. Sign in with `bloodborne auth login <provider>`, set a provider's API key in the environment, or add it to auth.json or models.json in the agent directory."
 const STDIN_LIMIT: u64 = 64_000_000
 
@@ -22,6 +22,7 @@ pub fn main() -> u8 needs {
         for e in a.errors { std.sys.Stdio.eprintln("Error: $e") }
         return 1
     }
+    if a.completions_args is .Some(words) { return run_completions(words) }
     let place = here(a)
     if a.mcp_args is .Some(_) || a.auth_args is .Some(_) || a.claude_go_args is .Some(_) || a.doctor || a.attach_url is .Some(_) {
         let env: Map<str, str> = Map.new()

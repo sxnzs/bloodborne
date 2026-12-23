@@ -39,7 +39,7 @@ priv const BUILTINS: [(str, str); 28] = [
 
 /// What is being completed.
 @derive(Copy, Eq)
-pub enum CompletionKind { Command, File, Theme }
+pub enum CompletionKind { Command, File, Theme, Thinking, Mode, Trust, Model }
 
 /// The menu for the word that starts at byte `start` and ends at the cursor.
 pub struct Completion {
@@ -48,7 +48,13 @@ pub struct Completion {
     pub picker: Picker
 }
 
-priv const THEME_PREFIX: str = "/theme "
+priv const ARG_PREFIXES: [(str, CompletionKind); 5] = [
+    ("/theme ", .Theme),
+    ("/thinking ", .Thinking),
+    ("/mode ", .Mode),
+    ("/trust ", .Trust),
+    ("/model ", .Model),
+]
 
 /// The word to complete at the cursor, as its kind, start and typed query.
 pub fn completion_at(editor: Editor) -> Option<(CompletionKind, u64, str)> {
@@ -56,11 +62,15 @@ pub fn completion_at(editor: Editor) -> Option<(CompletionKind, u64, str)> {
     if before.starts_with("/") && !before.contains(" ") && !before.contains("\n") {
         return .Some((.Command, 0, before[1..].clone()))
     }
-    // The argument of `/theme` completes once something of it is typed.
-    if before.starts_with(THEME_PREFIX) && !before.contains("\n") {
-        let typed = before[THEME_PREFIX.len()..].clone()
-        if typed.is_empty() { return .None }
-        return .Some((.Theme, THEME_PREFIX.len(), typed))
+    // Slash-command arguments complete once something of them is typed.
+    if !before.contains("\n") {
+        for (prefix, kind) in ARG_PREFIXES {
+            if before.starts_with(prefix) {
+                let typed = before[prefix.len()..].clone()
+                if typed.is_empty() { return .None }
+                return .Some((kind, prefix.len(), typed))
+            }
+        }
     }
     let start = editor.line_start_at()
     let line_text = before[start..].clone()
@@ -104,13 +114,51 @@ pub fn command_picker(commands: Vec<wire.SlashCommand>, query: str) -> Picker {
 }
 
 /// Theme names matching what follows `/theme`, ignoring case: prefixes first.
-pub fn theme_picker(themes: Vec<str>, query: str) -> Picker {
+pub fn theme_picker(themes: Vec<str>, query: str) -> Picker { word_picker(themes, query) }
+
+/// Thinking levels of the current model matching what follows `/thinking`.
+pub fn thinking_picker(model: Option<wire.Model>, query: str) -> Picker {
+    let names: Vec<str> = []
+    for level in thinking_levels(model) { names.push(level.name()) }
+    word_picker(names, query)
+}
+
+/// Agent modes matching what follows `/mode`.
+pub fn mode_picker(query: str) -> Picker { word_picker(["build", "plan"], query) }
+
+/// Trust actions matching what follows `/trust`.
+pub fn trust_picker(query: str) -> Picker { word_picker(["once", "always", "no", "never"], query) }
+
+/// Models matching what follows `/model`, prefix matches first then fuzzy.
+pub fn model_arg_picker(models: Vec<wire.Model>, query: str) -> Picker {
+    let needle = std.text.lower(query)
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let items: Vec<PickItem> = []
+    for model in models {
+        let full = "${model.provider}/${model.id}"
+        if std.text.lower(model.id).starts_with(needle) || std.text.lower(full).starts_with(needle) {
+            items.push(PickItem { label: model.id.clone(), detail: model.provider.clone(), value: full })
+        }
+    }
+    for model in models {
+        let full = "${model.provider}/${model.id}"
+        if std.text.lower(model.id).starts_with(needle) || std.text.lower(full).starts_with(needle) { continue }
+        if matcher.match_indices(query, full) is .Some(_) {
+            items.push(PickItem { label: model.id.clone(), detail: model.provider.clone(), value: full })
+        }
+    }
+    let picker = Picker { items }
+    for i in 0..picker.items.len() { picker.shown.push(i) }
+    picker
+}
+
+priv fn word_picker(words: Vec<str>, query: str) -> Picker {
     let needle = std.text.lower(query)
     let items: Vec<PickItem> = []
-    for name in themes {
+    for name in words {
         if std.text.lower(name).starts_with(needle) { items.push(PickItem { label: name.clone(), value: name.clone() }) }
     }
-    for name in themes {
+    for name in words {
         let folded = std.text.lower(name)
         if !folded.starts_with(needle) && folded.contains(needle) { items.push(PickItem { label: name.clone(), value: name.clone() }) }
     }
@@ -162,7 +210,7 @@ pub fn apply_completion(mut editor: Editor, completion: Completion) {
     let value = item.value.clone()
     let piece: str = match completion.kind {
         .Command => "/$value ",
-        .Theme => value.clone(),
+        .Theme | .Thinking | .Mode | .Trust | .Model => value.clone(),
         // A directory stays open so that its contents can be completed next.
         .File => {
             let name: str = if value.contains(" ") { "@\"$value\"" } else { "@$value" }

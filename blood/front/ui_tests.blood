@@ -42,6 +42,7 @@ priv fn sent(effects: Vec<Effect>) -> Vec<str> {
         match effect.clone() {
             .Send(command) => out.push(command_name(command)),
             .LoadTheme(name) => out.push("theme $name"),
+            .PreviewTheme(name) => out.push("preview $name"),
             .Copy(text) => out.push("copy $text"),
             .ListFiles => out.push("files"),
             .EditExternally(content) => out.push("edit $content"),
@@ -64,6 +65,7 @@ priv fn command_name(command: wire.Command) -> str {
         .SetModel { id, .. } => "model $id",
         .SetThinking(level) => "thinking ${level.name()}",
         .SetAgentMode(mode) => "mode ${mode.name()}",
+        .SetSetting { key, value, .. } => "setting $key=$value",
         .ListModels => "list_models",
         .ListSessions { all_dirs } => "list_sessions $all_dirs",
         .Resume { path } => "resume $path",
@@ -171,30 +173,65 @@ test "the slash menu offers /mode beside /model, and the whole name runs it" {
     assert sent(press(mut ui, enter(), 0)) == ["mode plan"]
 }
 
-test "slash theme opens a list with the current one marked" {
+test "slash theme opens a list, previews on move, restores on cancel and persists on enter" {
     let ui = ready_ui()
     let _ = keys_in(mut ui, "/theme")
     assert press(mut ui, enter(), 0).is_empty()
     let open = ui.overlay.clone()
     assert open is .Some(overlay) && overlay.kind == .Themes
     assert open is .Some(overlay2) && overlay2.picker.current() is .Some(item) && item.value == "dark" && item.detail == "✓ current"
-    let _ = press(mut ui, code_key(terminal.KEY_DOWN, 0), 0)
-    assert sent(press(mut ui, enter(), 0)) == ["theme light"] && ui.overlay is .None
+    assert sent(press(mut ui, code_key(terminal.KEY_DOWN, 0), 0)) == ["preview light"]
+    assert sent(press(mut ui, escape(), 0)) == ["preview dark"] && ui.overlay is .None
+    let _ = keys_in(mut ui, "/theme")
+    assert press(mut ui, enter(), 0).is_empty()
+    assert sent(press(mut ui, code_key(terminal.KEY_DOWN, 0), 0)) == ["preview light"]
+    assert sent(press(mut ui, enter(), 0)) == ["theme light", "setting theme=\"light\""] && ui.overlay is .None
 }
 
-test "slash theme with a name switches, matching without case" {
+test "slash theme with a name switches, matching without case, and persists" {
     let ui = ready_ui()
     let _ = keys_in(mut ui, "/theme gruvBOX")
-    // Enter takes the completed name and runs it.
-    assert sent(press(mut ui, enter(), 0)) == ["theme Gruvbox"]
+    // Enter takes the completed name, switches and persists it.
+    assert sent(press(mut ui, enter(), 0)) == ["theme Gruvbox", "setting theme=\"Gruvbox\""]
 }
 
-test "theme names complete while typing" {
+test "theme, thinking, mode, trust and model arguments complete while typing" {
     let ui = ready_ui()
+    let _ = ui.event(.Models([model_of("alpha", true), model_of("beta-large", false)]))
     let _ = keys_in(mut ui, "/theme gr")
     assert ui.completion is .Some(menu) && menu.kind == .Theme && menu.picker.current() is .Some(item) && item.value == "Gruvbox"
     let _ = press(mut ui, code_key(terminal.KEY_TAB, 0), 0)
     assert ui.editor.text == "/theme Gruvbox"
+
+    ui.editor.clear()
+    let _ = keys_in(mut ui, "/thinking hi")
+    assert ui.completion is .Some(tmenu) && tmenu.kind == .Thinking && tmenu.picker.current() is .Some(titem) && titem.value == "high"
+    let _ = press(mut ui, code_key(terminal.KEY_TAB, 0), 0)
+    assert ui.editor.text == "/thinking high"
+
+    ui.editor.clear()
+    let _ = keys_in(mut ui, "/mode p")
+    assert ui.completion is .Some(mmenu) && mmenu.kind == .Mode && mmenu.picker.current() is .Some(mitem) && mitem.value == "plan"
+    assert sent(press(mut ui, enter(), 0)) == ["mode plan"]
+
+    let _ = keys_in(mut ui, "/trust al")
+    assert ui.completion is .Some(trmenu) && trmenu.kind == .Trust && trmenu.picker.current() is .Some(tritem) && tritem.value == "always"
+    let _ = press(mut ui, code_key(terminal.KEY_TAB, 0), 0)
+    assert ui.editor.text == "/trust always"
+
+    ui.editor.clear()
+    let _ = keys_in(mut ui, "/model btl")
+    assert ui.completion is .Some(modmenu) && modmenu.kind == .Model && modmenu.picker.current() is .Some(moditem) && moditem.value == "p/beta-large"
+    assert sent(press(mut ui, enter(), 0)) == ["model beta-large"]
+}
+
+test "window title tracks folder, session name and busy state without escapes" {
+    let ui = ready_ui()
+    assert window_title(ui) == "p - bloodborne"
+    let _ = ui.event(.AgentStart)
+    assert window_title(ui) == "Working: p - bloodborne"
+    let _ = ui.event(.Status(wire.Status { cwd: "/home/u/p", session_name: .Some("hunt\x1b]0;bad\x07"), busy: true }))
+    assert window_title(ui) == "Working: hunt - bloodborne"
 }
 
 test "an unknown theme warns and points to the list" {

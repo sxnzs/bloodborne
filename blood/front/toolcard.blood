@@ -174,6 +174,41 @@ priv fn header(tool: ToolView, args: std.json.Value, style: CardStyle) -> Line {
             let allow = strings_arg(args, "allow")
             if !allow.is_empty() { head.add(" ${safe_one(std.text.join(allow, ", "))}", .Muted) }
         }
+        "task" => {
+            head.add("task", .ToolTitle, BOLD)
+            let agent = safe_one(text_arg(args, "agent"))
+            if !agent.is_empty() { head.add(" $agent", .Accent) }
+            let detail = first_line(text_arg(args, "description"))
+            if detail.is_empty() { detail = first_line(text_arg(args, "prompt")) }
+            if !detail.is_empty() { head.add(" · ${clip(detail, 120)}", .ToolOutput) }
+        }
+        "webfetch" => {
+            head.add("webfetch ", .ToolTitle, BOLD)
+            let url = safe_one(text_arg(args, "url"))
+            head.add(if url.is_empty() { "..." } else { clip(url, 140) }, .Accent)
+        }
+        "websearch" => {
+            head.add("websearch ", .ToolTitle, BOLD)
+            let query = safe_one(text_arg(args, "query"))
+            head.add(if query.is_empty() { "..." } else { "\"${clip(query, 120)}\"" }, .Accent)
+        }
+        "todowrite" => {
+            head.add("todowrite", .ToolTitle, BOLD)
+            let items = args.get("todos") ?? std.json.Value.Null
+            if items.is_array() {
+                let count = items.len()
+                head.add(" (${if count == 1 { "1 item" } else { "$count items" }})", .Muted)
+            }
+        }
+        "todoread" => head.add("todoread", .ToolTitle, BOLD),
+        "antigravity" | "claude" | "copilot" | "gemini" | "codex" => {
+            head.add(name, .ToolTitle, BOLD)
+            let model = safe_one(text_arg(args, "model"))
+            if !model.is_empty() { head.add(" ($model)", .Muted) }
+            let task = first_line(text_arg(args, "task"))
+            if !task.is_empty() { head.add(" · ${clip(task, 120)}", .Accent) }
+            if !text_arg(args, "conversation").is_empty() { head.add(" [continue]", .Muted) }
+        }
         _ => {
             head.add(name, .ToolTitle, BOLD)
             let flat = safe_one(tool.args)
@@ -181,6 +216,12 @@ priv fn header(tool: ToolView, args: std.json.Value, style: CardStyle) -> Line {
         }
     }
     head
+}
+
+priv fn first_line(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return "" }
+    safe_one(trimmed.split("\n").get_cloned(0) ?? "")
 }
 
 priv fn strings_arg(args: std.json.Value, name: str) -> Vec<str> {

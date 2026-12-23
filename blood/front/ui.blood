@@ -12,6 +12,8 @@ pub enum Effect {
     Copy(str)
     /// Load the theme of this name and draw with it.
     LoadTheme(str)
+    /// Preview the theme of this name while the `/theme` selector is open, without a notice.
+    PreviewTheme(str)
     /// Export the session to this path, "" for the default name, in the colors of the theme.
     Export(str)
     /// Collect the files under the working directory and pass them to `set_files`.
@@ -170,7 +172,7 @@ pub fn Ui.paste(mut ui: Ui, text: str) -> Vec<Effect> {
     }
     if ui.overlay is .Some(_) {
         let typed = safe_one(text)
-        overlay_type(mut ui, typed)
+        overlay_type(mut ui, typed, mut effects)
         return effects
     }
     if ui.search is .Some(_) {
@@ -356,17 +358,21 @@ priv fn complete(mut ui: Ui, mut effects: Vec<Effect>) {
         ui.completion = .None
         return
     }
-    let picker = if kind == .Command {
-        command_picker(ui.view.commands, query)
-    } else if kind == .Theme {
-        theme_picker(ui.themes, query)
-    } else if ui.files is .Some(files) {
-        file_picker(files, query)
-    } else {
-        // Ask once; the menu opens when the list arrives.
-        ui.files = .Some([])
-        effects.push(.ListFiles)
-        Picker {}
+    let picker = match kind {
+        .Command => command_picker(ui.view.commands, query),
+        .Theme => theme_picker(ui.themes, query),
+        .Thinking => thinking_picker(ui.view.status.model, query),
+        .Mode => mode_picker(query),
+        .Trust => trust_picker(query),
+        .Model => model_arg_picker(ui.view.models.items, query),
+        .File => if ui.files is .Some(files) {
+            file_picker(files, query)
+        } else {
+            // Ask once; the menu opens when the list arrives.
+            ui.files = .Some([])
+            effects.push(.ListFiles)
+            Picker {}
+        },
     }
     if picker.shown.is_empty() {
         ui.completion = .None

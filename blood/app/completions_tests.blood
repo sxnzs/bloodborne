@@ -1,0 +1,16 @@
+// Shell completion script generation for bash, zsh, and fish.
+namespace app
+
+test "completions emits valid scripts for bash, zsh and fish and rejects unknown shells" {
+    assert completion_script("bash") is .Some(b) && b.contains("complete -F _bloodborne bloodborne") && b.contains("claude-go")
+    assert completion_script("zsh") is .Some(z) && z.contains("#compdef bloodborne") && z.contains("yharnam")
+    assert completion_script("fish") is .Some(f) && f.contains("complete -c bloodborne") && f.contains("completions")
+    assert completion_script("powershell") is .None && completion_script("") is .None
+}
+
+test "parse_args routes completions subcommand words untouched" {
+    let a = parse_args(["completions", "zsh"])
+    assert a.errors.is_empty() && a.completions_args == .Some(["zsh"])
+    let help = parse_args(["completions", "--help"])
+    assert help.errors.is_empty() && help.completions_args == .Some(["--help"])
+}

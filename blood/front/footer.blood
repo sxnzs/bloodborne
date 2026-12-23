@@ -56,21 +56,17 @@ pub fn footer_rows(view: View, branch: Option<str>, home: str, width: u64) -> Ve
     [status_bar(view, width), session_row(view, branch, home, width)]
 }
 
-/// Cells of the context gauge.
-priv const GAUGE_CELLS: u64 = 8
-
-// On a narrow screen the provider goes first, then the bar of the gauge, then all of the context.
+// On a narrow screen the provider goes first, then the context readout.
 priv fn status_bar(view: View, width: u64) -> Line {
     let status = view.status.clone()
-    let gauge = context_gauge(status, GAUGE_CELLS)
+    let readout = context_readout(status)
     if status.model is .Some(model) && provider_count(view.models.items) > 1 {
         let provider = safe_one(model.provider)
         let named = mode_and_model(status, "$provider/")
-        if named.flush_right(gauge, width) { return named }
+        if named.flush_right(readout, width) { return named }
     }
     let bar = mode_and_model(status, "")
-    if bar.flush_right(gauge, width) { return bar }
-    if bar.flush_right(context_gauge(status, 0), width) { return bar }
+    if bar.flush_right(readout, width) { return bar }
     bar.clip_to(width)
     bar
 }
@@ -97,17 +93,14 @@ priv fn mode_and_model(status: wire.Status, prefix: str) -> Line {
     row
 }
 
-// How full the context window is: a bar of `size` cells, the share and the size of the window.
+// How full the context window is, as text; the full-width `context_line` right above carries the bar.
 // Empty while the window is not known.
-priv fn context_gauge(status: wire.Status, size: u64) -> Line {
+priv fn context_readout(status: wire.Status) -> Line {
     let out = Line {}
     let window = if status.model is .Some(model) { model.context_window } else { 0 }
     if window == 0 { return out }
     let tenths = status.context_tokens.saturating_mul(1000) / window
     let level: Tok = if tenths > 900 { .Error } else if tenths > 700 { .Warning } else { .Accent }
-    let filled = (std.num.min<u64>(tenths, 1000) * size + 500) / 1000
-    out.add("━".repeat(filled), level)
-    out.add("─".repeat(size - filled), .BorderMuted)
     out.add(" ${tenths / 10}.${tenths % 10}%", if level == .Accent { .Text } else { level })
     out.add("/${format_tokens(window)}", .Dim)
     if status.auto_compaction { out.add(" auto", .Dim) }

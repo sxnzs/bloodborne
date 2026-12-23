@@ -12,103 +12,156 @@ const SERVER_PAGE: str = r#"<!doctype html>
 <link rel="icon" href="data:,">
 <style>
 :root {
-  --ground: #0b0c12; --raised: #141620; --line: #292c3a; --ink: #e3e1dd; --quiet: #a09c94;
-  --crimson: #e5383b; --brass: #c89b54;
+  --ground: #090909; --raised: #141313; --line: #35322d; --ink: #ebe7e0; --quiet: #9c978f; --dim: #857f77;
+  --crimson: #dc2626; --ember: #ff7a6b; --brass: #c89b54; --gilt: #d9b474; --moss: #8fae7a; --lamp: #e0b040;
+  --user-bg: #181012; --ok-bg: #10110f; --err-bg: #1c1010;
   --mode: var(--crimson);
   --prose: "Iowan Old Style", "Palatino Linotype", Palatino, "URW Palladio L", "P052", Georgia, serif;
   --code: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
 }
 /* Brass while the agent only plans, crimson while it may change files. */
-:root[data-mode=plan] { --mode: var(--brass); }
+:root[data-mode=plan] { --mode: var(--lamp); }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
 body {
   display: grid; grid-template-rows: auto 1fr auto; height: 100dvh;
-  background: var(--ground); color: var(--ink); font: 17px/1.55 var(--prose);
+  background: var(--ground); color: var(--ink); font: 16.5px/1.55 var(--prose);
 }
-button, textarea { font: inherit; color: inherit; }
-button { background: none; border: 1px solid var(--line); border-radius: 4px; padding: .3rem .9rem; cursor: pointer; }
-button:hover:enabled { border-color: var(--quiet); }
-button:disabled { color: var(--quiet); opacity: .55; cursor: default; }
+button, textarea, select { font: inherit; color: inherit; }
+button, select {
+  background: var(--raised); border: 1px solid var(--line); border-radius: 3px;
+  padding: .25rem .7rem; cursor: pointer; font-family: var(--code); font-size: .8rem;
+}
+button:hover:enabled, select:hover:enabled { border-color: var(--brass); }
+button:disabled, select:disabled { color: var(--dim); opacity: .55; cursor: default; }
+select { max-width: 15rem; text-overflow: ellipsis; }
 :focus-visible { outline: 2px solid var(--brass); outline-offset: 2px; }
-.column { width: 100%; max-width: 46rem; margin: 0 auto; padding: 0 1.25rem; }
+.column { width: 100%; max-width: 50rem; margin: 0 auto; padding: 0 1.25rem; }
 
-header { border-bottom: 1px solid var(--line); }
-header .column { display: flex; flex-wrap: wrap; align-items: baseline; gap: .1rem 1.1rem; padding-block: .7rem; }
-h1 { margin: 0; font-size: 1.15rem; font-weight: 600; }
-.fact { color: var(--quiet); font-size: .88rem; }
-.link { margin-left: auto; }
-.link.bad { color: var(--crimson); }
+header { border-bottom: 1px solid var(--line); background: var(--ground); }
+header .column { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .85rem; padding-block: .6rem; }
+.brand { display: inline-flex; align-items: center; gap: .45rem; }
+.emblem { color: var(--crimson); font-size: .95rem; line-height: 1; }
+h1 { margin: 0; font-size: 1rem; font-weight: 700; letter-spacing: .04em; font-family: var(--code); }
+.fact { color: var(--quiet); font: .8rem var(--code); }
+.fact.branch { color: var(--brass); }
+.controls { display: inline-flex; align-items: center; gap: .4rem; margin-left: auto; }
+.link { font: .8rem var(--code); color: var(--quiet); }
+.link.bad { color: var(--ember); }
 
 main { overflow-y: auto; }
-.log { padding-block: 1.5rem 2rem; }
-.log > * { margin: 0 0 1.15rem; overflow-wrap: anywhere; }
-.empty { color: var(--quiet); max-width: 34rem; margin-top: 18vh; }
-.user { border-left: 3px solid var(--brass); padding: .1rem 0 .1rem 1rem; white-space: pre-wrap; }
-.user img { display: block; max-width: 100%; max-height: 18rem; margin-top: .5rem; border-radius: 4px; }
+.log { padding-block: 1.4rem 2rem; }
+.log > * { margin: 0 0 1.1rem; overflow-wrap: anywhere; }
+.empty { color: var(--quiet); max-width: 36rem; margin-top: 16vh; }
+.user {
+  border-left: 3px solid var(--crimson); background: var(--user-bg);
+  padding: .55rem .95rem; white-space: pre-wrap;
+}
+.user img { display: block; max-width: 100%; max-height: 18rem; margin-top: .5rem; border-radius: 3px; }
 .text { white-space: pre-wrap; }
 .text pre, .tool pre, .thinking div { white-space: pre-wrap; margin: 0; }
-.text pre { background: var(--raised); border-radius: 4px; padding: .7rem .9rem; margin: .5rem 0; font: 13.5px/1.5 var(--code); }
-.text code { font: .84em var(--code); color: var(--brass); }
+.text pre {
+  background: var(--raised); border: 1px solid var(--line); border-radius: 3px;
+  padding: .7rem .9rem; margin: .5rem 0; font: 13.5px/1.5 var(--code);
+}
+.text code { font: .84em var(--code); color: var(--gilt); }
 .thinking { color: var(--quiet); font-style: italic; }
 summary { cursor: pointer; }
-.tool { font: 13.5px/1.5 var(--code); border: 1px solid var(--line); border-radius: 4px; }
-.tool summary { display: flex; gap: .8rem; padding: .45rem .8rem; list-style: none; }
+.tool {
+  font: 13px/1.5 var(--code); background: var(--raised);
+  border: 1px solid var(--line); border-left: 3px solid var(--brass); border-radius: 3px;
+}
+.tool.done { background: var(--ok-bg); border-left-color: var(--line); }
+.tool.failed { background: var(--err-bg); border-left-color: var(--ember); }
+.tool summary { display: flex; align-items: baseline; gap: .7rem; padding: .42rem .75rem; list-style: none; }
 .tool summary::-webkit-details-marker { display: none; }
-.tool b { font-weight: 600; color: var(--brass); }
-.tool .what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tool .state { color: var(--quiet); }
-.tool.failed .state { color: var(--crimson); }
-.tool pre { max-height: 24rem; overflow: auto; padding: .6rem .8rem; border-top: 1px solid var(--line); color: var(--quiet); font: inherit; }
-.notice { color: var(--quiet); font-size: .92rem; white-space: pre-wrap; }
-.notice.bad { color: var(--crimson); }
+.tool .glyph { color: var(--brass); }
+.tool.done .glyph { color: var(--moss); }
+.tool.failed .glyph { color: var(--ember); }
+.tool b { font-weight: 600; color: var(--ink); }
+.tool .what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--brass); }
+.tool .state { color: var(--quiet); white-space: nowrap; }
+.tool.failed .state { color: var(--ember); }
+.tool pre {
+  max-height: 24rem; overflow: auto; padding: .6rem .8rem;
+  border-top: 1px solid var(--line); color: var(--quiet); font: inherit;
+}
+.diff-add { display: block; color: var(--moss); }
+.diff-del { display: block; color: var(--ember); }
+.diff-ctx { display: block; color: var(--dim); }
+.notice { color: var(--quiet); font-size: .9rem; white-space: pre-wrap; }
+.notice.bad { color: var(--ember); }
 
 footer { border-top: 1px solid var(--line); background: var(--raised); }
-footer .column { padding-block: .8rem 1rem; }
-.todos { list-style: none; margin: 0 0 .8rem; padding: 0; font-size: .92rem; max-height: 9.5rem; overflow-y: auto; }
-.todos li { display: flex; gap: .6rem; }
-.todos .mark { font: .84em/1.85 var(--code); color: var(--quiet); }
-.todos .in_progress .mark { color: var(--mode); }
-.todos .completed, .todos .cancelled { color: var(--quiet); }
+footer .column { padding-block: .7rem .8rem; }
+.todos { list-style: none; margin: 0 0 .7rem; padding: 0; font: .85rem/1.6 var(--code); max-height: 9rem; overflow-y: auto; }
+.todos li { display: flex; gap: .55rem; }
+.todos .mark { color: var(--dim); }
+.todos .in_progress .mark { color: var(--brass); }
+.todos .completed, .todos .cancelled { color: var(--dim); }
 .todos .cancelled .what { text-decoration: line-through; }
-.write { border-left: 3px solid var(--mode); background: var(--ground); transition: border-color .25s; }
+.write { border-left: 3px solid var(--mode); background: var(--ground); transition: border-color .2s; }
 textarea {
-  display: block; width: 100%; min-height: 3.4rem; max-height: 40vh; resize: none; border: 0;
-  background: none; padding: .7rem .9rem; caret-color: var(--mode);
+  display: block; width: 100%; min-height: 3.1rem; max-height: 40vh; resize: none; border: 0;
+  background: none; padding: .65rem .9rem; caret-color: var(--mode);
 }
-textarea::placeholder { color: var(--quiet); opacity: 1; }
-.actions { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin-top: .7rem; }
+textarea::placeholder { color: var(--dim); opacity: 1; }
+.ctx-track { height: 2px; background: var(--line); overflow: hidden; }
+.ctx-fill { height: 100%; width: 0%; background: var(--brass); transition: width .2s, background-color .2s; }
+.ctx-fill.warn { background: var(--lamp); }
+.ctx-fill.high { background: var(--ember); }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; margin-top: .6rem; }
 .modes { display: flex; }
-.modes button:first-child { border-radius: 4px 0 0 4px; }
-.modes button:last-child { border-radius: 0 4px 4px 0; border-left: 0; }
-.modes [aria-pressed=true] { background: var(--mode); border-color: var(--mode); color: var(--ground); font-weight: 600; }
-.hint { flex: 1; min-width: 8rem; color: var(--quiet); font-size: .88rem; }
-.hint.bad { color: var(--crimson); }
+.modes button:first-child { border-radius: 3px 0 0 3px; }
+.modes button:last-child { border-radius: 0 3px 3px 0; border-left: 0; }
+.modes [aria-pressed=true] { background: var(--mode); border-color: var(--mode); color: var(--ground); font-weight: 700; }
+.hint { flex: 1; min-width: 7rem; color: var(--quiet); font: .8rem var(--code); }
+.hint.bad { color: var(--ember); }
 .send:enabled { border-color: var(--mode); }
-@media (max-width: 34rem) { .hint { order: 1; flex-basis: 100%; } .modes { margin-right: auto; } }
+.dock {
+  display: flex; flex-wrap: wrap; justify-content: space-between; gap: .4rem 1rem;
+  margin-top: .5rem; padding-top: .45rem; border-top: 1px solid var(--line);
+  font: .78rem var(--code); color: var(--dim);
+}
+.dock .ctx-text { color: var(--quiet); }
+.dock .ctx-text.warn { color: var(--lamp); }
+.dock .ctx-text.high { color: var(--ember); }
+@media (max-width: 40rem) {
+  .controls { margin-left: 0; flex-basis: 100%; }
+  .hint { order: 1; flex-basis: 100%; }
+  .modes { margin-right: auto; }
+}
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
 <body>
 <header><div class="column">
-  <h1 id="project">Bloodborne</h1>
-  <span class="fact" id="branch"></span>
-  <span class="fact" id="model"></span>
-  <span class="fact link" id="link" role="status">Connecting</span>
+  <span class="brand"><span class="emblem" aria-hidden="true">&#9672;</span><h1 id="project">BLOODBORNE</h1></span>
+  <span class="fact branch" id="branch"></span>
+  <div class="controls">
+    <select id="model-select" aria-label="Model" disabled><option value="">No model</option></select>
+    <select id="thinking-select" aria-label="Thinking level" disabled><option value="off">off</option></select>
+    <span class="link" id="link" role="status">Connecting</span>
+  </div>
 </div></header>
 <main id="main" tabindex="-1"><div class="column log" id="log" aria-live="polite"></div></main>
 <footer><div class="column">
   <ul class="todos" id="todos" aria-label="Todo list" hidden></ul>
   <form id="form">
     <div class="write"><textarea id="prompt" rows="2" aria-label="Message to the agent" placeholder="What should change?" autofocus></textarea></div>
+    <div class="ctx-track" aria-hidden="true"><div class="ctx-fill" id="ctx-fill"></div></div>
     <div class="actions">
       <div class="modes" role="group" aria-label="Agent mode">
-        <button type="button" id="plan" aria-pressed="false">Plan</button>
-        <button type="button" id="build" aria-pressed="false">Build</button>
+        <button type="button" id="plan" aria-pressed="false">PLAN</button>
+        <button type="button" id="build" aria-pressed="false">BUILD</button>
       </div>
       <span class="hint" id="hint" role="status"></span>
       <button type="button" id="abort" disabled>Abort</button>
       <button type="submit" class="send" id="send">Send</button>
+    </div>
+    <div class="dock">
+      <span id="usage-text"></span>
+      <span class="ctx-text" id="ctx-text"></span>
     </div>
   </form>
 </div></footer>
@@ -124,10 +177,21 @@ const make = (tag, name, text) => {
 const token = new URLSearchParams(location.search).get('token');
 const path = name => token ? name + '?token=' + encodeURIComponent(token) : name;
 const main = at('main'), log = at('log'), prompt = at('prompt');
+const modelSelect = at('model-select'), thinkingSelect = at('thinking-select');
 const EMPTY = 'No messages yet. Describe a change below. In Plan mode the agent reads the project and proposes; in Build mode it edits files and runs commands.';
 let busy = false, ended = false, waiting = 0;
 let reply = null;
 let tools = new Map();
+let knownModels = [], currentModel = null, currentThinking = 'off';
+
+function formatTokens(n) {
+  if (!n) return '0';
+  if (n < 1000) return String(n);
+  if (n < 10000) return (n / 1000).toFixed(1) + 'k';
+  if (n < 1000000) return Math.round(n / 1000) + 'k';
+  if (n < 10000000) return (n / 1000000).toFixed(1) + 'M';
+  return Math.round(n / 1000000) + 'M';
+}
 
 // New lines stay in view unless the reader scrolled up.
 function add(node) {
@@ -142,7 +206,7 @@ function add(node) {
 }
 const say = (text, bad) => add(make('p', bad ? 'notice bad' : 'notice', text));
 function hint(text, bad) { at('hint').textContent = text; at('hint').className = bad ? 'hint bad' : 'hint'; }
-function link(text, bad) { at('link').textContent = text; at('link').className = bad ? 'fact link bad' : 'fact link'; }
+function link(text, bad) { at('link').textContent = text; at('link').className = bad ? 'link bad' : 'link'; }
 
 // Code fences, inline code, bold and headings. Everything else reads well as it is written.
 function prose(text) {
@@ -189,28 +253,52 @@ function extend(index, kind, text) {
 }
 
 const textOf = content => (content || []).filter(b => b.type === 'text').map(b => b.text).join('\n');
-function describe(args) {
+function describe(name, args) {
   if (!args || typeof args !== 'object') return '';
-  const main = args.command || args.path || args.pattern || args.query || args.url || args.description;
+  if (name === 'task') {
+    const label = args.description || (args.prompt ? String(args.prompt).split('\n')[0] : '');
+    return [args.agent, label].filter(Boolean).join(' \u00b7 ');
+  }
+  if (name === 'todowrite' && Array.isArray(args.todos)) return args.todos.length + (args.todos.length === 1 ? ' item' : ' items');
+  if (name === 'todoread') return '';
+  const main = args.command || args.path || args.file_path || args.pattern || args.query || args.url || args.description || (args.task ? String(args.task).split('\n')[0] : '');
   return typeof main === 'string' ? main : Object.keys(args).length ? JSON.stringify(args) : '';
 }
 function tool(id, name, args) {
   let t = tools.get(id);
   if (!t) {
     const node = make('details', 'tool'), line = make('summary');
-    t = { node, what: make('span', 'what'), state: make('span', 'state', 'running'), output: make('pre') };
-    line.append(make('b', '', name), t.what, t.state);
+    t = { node, glyph: make('span', 'glyph', '\u25c7'), name, what: make('span', 'what'), state: make('span', 'state', 'running'), output: make('pre') };
+    line.append(t.glyph, make('b', '', name), t.what, t.state);
     node.append(line, t.output);
     tools.set(id, t);
     add(node);
   }
-  if (args) t.what.textContent = describe(args);
+  if (args) t.what.textContent = describe(name, args);
   return t;
 }
-function finish(t, output, failed, state) {
-  t.output.textContent = output || 'No output';
-  t.state.textContent = state || (failed ? 'failed' : 'done');
-  t.node.classList.toggle('failed', failed);
+function renderDiff(pre, diff) {
+  const nodes = [];
+  let added = 0, removed = 0;
+  for (const row of diff.split('\n')) {
+    const cls = row.startsWith('+') ? (added++, 'diff-add') : row.startsWith('-') ? (removed++, 'diff-del') : 'diff-ctx';
+    nodes.push(make('span', cls, row));
+  }
+  pre.replaceChildren(...nodes);
+  return (added || removed) ? '+' + added + ' -' + removed : '';
+}
+function finish(t, output, failed, state, details) {
+  let note = state || (failed ? 'failed' : 'done');
+  if (!failed && details && typeof details.diff === 'string' && details.diff) {
+    const counts = renderDiff(t.output, details.diff);
+    if (counts && !state) note = counts;
+  } else {
+    t.output.textContent = output || 'No output';
+  }
+  t.state.textContent = note;
+  t.glyph.textContent = failed ? '\u2715' : '\u25c6';
+  t.node.classList.toggle('failed', !!failed);
+  t.node.classList.toggle('done', !failed);
   add();
 }
 
@@ -236,7 +324,7 @@ function show(m) {
     if (m.stopReason === 'aborted') say('Aborted');
     else if (m.errorMessage) say(m.errorMessage, true);
   } else if (m.role === 'toolResult') {
-    finish(tool(m.toolCallId, m.toolName), textOf(m.content), m.isError);
+    finish(tool(m.toolCallId, m.toolName), textOf(m.content), m.isError, null, m.details);
   } else if (m.role === 'bashExecution') {
     const running = [...tools].filter(([id, t]) => id.startsWith('shell-') && t.state.textContent === 'running').pop();
     const failed = m.cancelled || (m.exitCode || 0) !== 0;
@@ -256,27 +344,98 @@ function rebuild(messages) {
   main.scrollTop = main.scrollHeight;
 }
 
+function thinkingOptions(model) {
+  if (!model || !model.reasoning) return ['off'];
+  const map = model.thinkingLevelMap && typeof model.thinkingLevelMap === 'object' ? model.thinkingLevelMap : {};
+  const all = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+  const allowed = all.filter(level => {
+    if (Object.prototype.hasOwnProperty.call(map, level)) return map[level] !== null;
+    return level !== 'xhigh' && level !== 'max';
+  });
+  return allowed.length ? allowed : ['off'];
+}
+
+function syncSelectors() {
+  const list = knownModels.slice();
+  if (currentModel && !list.some(m => m.provider === currentModel.provider && m.id === currentModel.id)) list.unshift(currentModel);
+  const multiProvider = new Set(list.map(m => m.provider)).size > 1;
+  modelSelect.replaceChildren();
+  if (!list.length) {
+    modelSelect.append(make('option', '', 'No model'));
+    modelSelect.disabled = true;
+  } else {
+    for (const m of list) {
+      const opt = make('option', '', (multiProvider ? m.provider + '/' : '') + m.id);
+      opt.value = m.provider + '/' + m.id;
+      modelSelect.append(opt);
+    }
+    if (currentModel) modelSelect.value = currentModel.provider + '/' + currentModel.id;
+    modelSelect.disabled = ended || list.length < 2;
+  }
+  const levels = thinkingOptions(currentModel);
+  thinkingSelect.replaceChildren();
+  for (const level of levels) {
+    const opt = make('option', '', level);
+    opt.value = level;
+    thinkingSelect.append(opt);
+  }
+  thinkingSelect.value = levels.includes(currentThinking) ? currentThinking : levels[0];
+  thinkingSelect.disabled = ended || levels.length < 2;
+}
+
 function setStatus(s) {
   busy = s.busy;
+  currentModel = s.model || null;
+  currentThinking = s.thinkingLevel || 'off';
   const folder = s.cwd.split('/').filter(Boolean).pop() || s.cwd;
   at('project').textContent = s.sessionName || folder;
   at('project').title = s.cwd;
-  at('branch').textContent = s.gitBranch ? 'on ' + s.gitBranch : '';
-  at('model').textContent = s.model ? (s.model.name || s.model.id) + (s.thinkingLevel === 'off' ? '' : ', ' + s.thinkingLevel + ' thinking') : 'No model available';
+  at('branch').textContent = s.gitBranch ? '\u2387 ' + s.gitBranch : '';
   document.title = (busy ? 'Working: ' : '') + folder + ' - Bloodborne';
   document.documentElement.dataset.mode = s.agentMode;
   for (const mode of ['plan', 'build']) at(mode).setAttribute('aria-pressed', String(s.agentMode === mode));
   at('abort').disabled = !busy;
   prompt.placeholder = busy ? 'Add something for the running agent' : 'What should change?';
   link(busy ? 'Working' : 'Ready');
+  syncSelectors();
+
+  const win = s.model && s.model.contextWindow ? s.model.contextWindow : 0;
+  const ctx = s.contextTokens || 0;
+  const fill = at('ctx-fill'), ctxText = at('ctx-text');
+  if (win > 0) {
+    const pct = (ctx * 100) / win;
+    fill.style.width = Math.min(100, pct).toFixed(1) + '%';
+    const cls = pct > 90 ? ' high' : pct > 70 ? ' warn' : '';
+    fill.className = 'ctx-fill' + cls;
+    ctxText.className = 'ctx-text' + cls;
+    ctxText.textContent = pct.toFixed(1) + '%/' + formatTokens(win) + (s.autoCompaction ? ' auto' : '');
+  } else {
+    fill.style.width = '0%';
+    fill.className = 'ctx-fill';
+    ctxText.textContent = '';
+  }
+
+  const u = s.usage || {};
+  const parts = [];
+  const io = [];
+  if (u.input > 0) io.push('\u2191' + formatTokens(u.input));
+  if (u.output > 0) io.push('\u2193' + formatTokens(u.output));
+  if (io.length) parts.push(io.join(' '));
+  const cache = [];
+  if (u.cacheRead > 0) cache.push('R' + formatTokens(u.cacheRead));
+  if (u.cacheWrite > 0) cache.push('W' + formatTokens(u.cacheWrite));
+  if (cache.length) parts.push(cache.join(' '));
+  if (s.subscription) parts.push('(sub)');
+  else if (u.cost && u.cost.total > 0) parts.push('$' + Number(u.cost.total).toFixed(3));
+  at('usage-text').textContent = parts.join(' \u00b7 ');
 }
 
-const MARKS = { completed: '[x]', in_progress: '[*]', cancelled: '[-]' };
+const MARKS = { completed: '\u25a0', in_progress: '\u25c8', cancelled: '\u2715' };
 function setTodos(items) {
   at('todos').hidden = items.length === 0;
   at('todos').replaceChildren(...items.map(item => {
     const line = make('li', item.status);
-    line.append(make('span', 'mark', MARKS[item.status] || '[ ]'), make('span', 'what', item.content));
+    line.append(make('span', 'mark', MARKS[item.status] || '\u25c7'), make('span', 'what', item.content));
     return line;
   }));
 }
@@ -284,6 +443,7 @@ function setTodos(items) {
 function receive(e) {
   switch (e.type) {
     case 'status': setStatus(e); break;
+    case 'models': knownModels = Array.isArray(e.models) ? e.models : []; syncSelectors(); break;
     case 'todos_updated': setTodos(e.todos); break;
     case 'reset': rebuild(e.messages); break;
     case 'message_start': if (e.message.role === 'assistant') startReply(); break;
@@ -296,7 +456,7 @@ function receive(e) {
     case 'message_end': show(e.message); break;
     case 'tool_execution_start': tool(e.toolCallId, e.toolName, e.args); break;
     case 'tool_execution_update': tool(e.toolCallId, e.toolName).output.textContent = textOf(e.partialResult.content); break;
-    case 'tool_execution_end': finish(tool(e.toolCallId, e.toolName), textOf(e.result.content), e.isError); break;
+    case 'tool_execution_end': finish(tool(e.toolCallId, e.toolName), textOf(e.result.content), e.isError, null, e.result.details); break;
     case 'shell_result': show(e.run); break;
     case 'queue_update': {
       waiting = e.steering.length + e.followUp.length;
@@ -310,12 +470,13 @@ function receive(e) {
       else if (e.errorMessage) say(e.errorMessage, true);
       break;
     case 'notice': say(e.text, e.isError); break;
-    case 'closed': ended = true; at('abort').disabled = at('send').disabled = true; link('The session has ended', true); break;
+    case 'closed': ended = true; at('abort').disabled = at('send').disabled = modelSelect.disabled = thinkingSelect.disabled = true; link('The session has ended', true); break;
   }
 }
 
 function connect() {
   const source = new EventSource(path('/events'));
+  source.onopen = () => { command({ type: 'list_models' }); };
   source.onmessage = m => {
     receive(JSON.parse(m.data));
     if (ended) source.close();
@@ -363,6 +524,14 @@ at('form').addEventListener('submit', async e => {
 at('abort').addEventListener('click', () => command({ type: 'abort' }));
 for (const mode of ['plan', 'build']) at(mode).addEventListener('click', async () => {
   if (await command({ type: 'set_agent_mode', mode }) && busy) hint('The mode changes when the agent is done.');
+});
+modelSelect.addEventListener('change', () => {
+  const val = modelSelect.value;
+  const slash = val.indexOf('/');
+  if (slash > 0) command({ type: 'set_model', provider: val.slice(0, slash), modelId: val.slice(slash + 1) });
+});
+thinkingSelect.addEventListener('change', () => {
+  command({ type: 'set_thinking', level: thinkingSelect.value });
 });
 connect();
 </script>

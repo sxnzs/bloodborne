@@ -1,0 +1,276 @@
+// `bloodborne completions <bash|zsh|fish>`: prints a shell completion script to stdout.
+namespace app
+
+const COMPLETIONS_USAGE: str = "Usage: bloodborne completions <bash|zsh|fish>"
+
+/// Prints the completion script for the named shell. Returns 0 on success, 1 on bad usage.
+pub fn run_completions(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("Error: $COMPLETIONS_USAGE")
+        return 1
+    }
+    if args[0] == "-h" || args[0] == "--help" {
+        say("$COMPLETIONS_USAGE\n")
+        return 0
+    }
+    if args.len() > 1 {
+        std.sys.Stdio.eprintln("Error: Unexpected argument \"${args[1]}\". $COMPLETIONS_USAGE")
+        return 1
+    }
+    match completion_script(args[0]) {
+        .Some(script) => {
+            say(script)
+            0
+        }
+        .None => {
+            std.sys.Stdio.eprintln("Error: Unknown shell \"${args[0]}\". $COMPLETIONS_USAGE")
+            1
+        }
+    }
+}
+
+/// The completion script for `bash`, `zsh`, or `fish`.
+pub fn completion_script(shell: str) -> Option<str> {
+    match shell {
+        "bash" => .Some(BASH_COMPLETIONS),
+        "zsh" => .Some(ZSH_COMPLETIONS),
+        "fish" => .Some(FISH_COMPLETIONS),
+        _ => .None,
+    }
+}
+
+const BASH_COMPLETIONS: str = r#"# bash completion for bloodborne
+_bloodborne() {
+    local cur prev cword
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    cword=$COMP_CWORD
+
+    local subcommands="serve attach auth claude-go mcp doctor completions"
+    local opts="-p --print --mode --model --provider --models --api-key --thinking --agent --plan --list-models -c --continue -r --resume --session --export --session-id --fork --session-dir --no-session -n --name -t --tools -xt --exclude-tools -nt --no-tools -nbt --no-builtin-tools --system-prompt --append-system-prompt --skill -ns --no-skills --prompt-template -np --no-prompt-templates --theme --use-theme --no-themes --tui-mode --verbose --offline -nc --no-context-files -a --approve -na --no-approve --no-mcp --agent-dir -h --help -v --version"
+
+    if [[ $cword -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "$subcommands $opts" -- "$cur") )
+        return 0
+    fi
+
+    case "${COMP_WORDS[1]}" in
+        auth)
+            if [[ $cword -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "list login logout" -- "$cur") )
+                return 0
+            fi
+            ;;
+        mcp)
+            if [[ $cword -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "list add remove" -- "$cur") )
+                return 0
+            fi
+            ;;
+        completions)
+            if [[ $cword -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
+                return 0
+            fi
+            return 0
+            ;;
+        serve)
+            opts="$opts --host --port --token"
+            ;;
+        attach)
+            opts="--token -p --print --mode --verbose --use-theme --tui-mode --agent-dir --offline -h --help -v --version"
+            ;;
+    esac
+
+    case "$prev" in
+        --mode)
+            COMPREPLY=( $(compgen -W "text json rpc" -- "$cur") )
+            return 0
+            ;;
+        --thinking)
+            COMPREPLY=( $(compgen -W "off minimal low medium high xhigh max" -- "$cur") )
+            return 0
+            ;;
+        --agent)
+            COMPREPLY=( $(compgen -W "build plan" -- "$cur") )
+            return 0
+            ;;
+        --tui-mode)
+            COMPREPLY=( $(compgen -W "regular fullscreen" -- "$cur") )
+            return 0
+            ;;
+        --use-theme)
+            COMPREPLY=( $(compgen -W "yharnam clocktower hunters-dream dark light" -- "$cur") )
+            return 0
+            ;;
+        --session|--export|--fork|--system-prompt|--append-system-prompt|--skill|--prompt-template|--theme)
+            COMPREPLY=( $(compgen -f -- "$cur") )
+            return 0
+            ;;
+        --session-dir|--agent-dir)
+            COMPREPLY=( $(compgen -d -- "$cur") )
+            return 0
+            ;;
+    esac
+
+    if [[ "$cur" == -* ]]; then
+        COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
+    else
+        COMPREPLY=( $(compgen -f -- "$cur") )
+    fi
+}
+complete -F _bloodborne bloodborne
+"#
+
+const ZSH_COMPLETIONS: str = r#"#compdef bloodborne
+
+_bloodborne() {
+    local -a subcommands
+    subcommands=(
+        'serve:Serve the agent over HTTP with a built-in web UI'
+        'attach:Attach a client to a running serve instance'
+        'auth:Sign in or manage provider credentials'
+        'claude-go:Run Claude Code on an OpenCode Go plan'
+        'mcp:Inspect or edit configured MCP servers'
+        'doctor:Check runtime dependencies and configuration'
+        'completions:Print shell completion script'
+    )
+
+    if (( CURRENT == 2 )); then
+        _describe 'command' subcommands
+    fi
+
+    case "${words[2]}" in
+        auth)
+            if (( CURRENT == 3 )); then
+                compadd list login logout
+                return
+            fi
+            ;;
+        mcp)
+            if (( CURRENT == 3 )); then
+                compadd list add remove
+                return
+            fi
+            ;;
+        completions)
+            if (( CURRENT == 3 )); then
+                compadd bash zsh fish
+            fi
+            return
+            ;;
+    esac
+
+    _arguments -s \
+        '(-p --print)'{-p,--print}'[Answer prompts, print last reply and exit]' \
+        '--mode[Output mode]:mode:(text json rpc)' \
+        '--model[Model id or pattern]:model:' \
+        '--provider[Restrict --model to one provider]:provider:' \
+        '--models[Models to cycle through]:list:' \
+        '--api-key[API key for this run]:key:' \
+        '--thinking[Thinking level]:level:(off minimal low medium high xhigh max)' \
+        '--agent[Agent mode]:agent:(build plan)' \
+        '--plan[Start in read-only Plan mode]' \
+        '--list-models[List available models]' \
+        '(-c --continue)'{-c,--continue}'[Continue the latest session]' \
+        '(-r --resume)'{-r,--resume}'[Pick a session to resume]' \
+        '--session[Open a session]:file:_files' \
+        '--export[Export a session to HTML]:file:_files' \
+        '--session-id[Open or create session with id]:id:' \
+        '--fork[Fork a session]:file:_files' \
+        '--session-dir[Session directory]:dir:_files -/' \
+        '--no-session[Do not save session]' \
+        '(-n --name)'{-n,--name}'[Session display name]:name:' \
+        '(-t --tools)'{-t,--tools}'[Tool list]:tools:' \
+        '(-xt --exclude-tools)'{-xt,--exclude-tools}'[Exclude tools]:tools:' \
+        '(-nt --no-tools)'{-nt,--no-tools}'[Use no tools]' \
+        '(-nbt --no-builtin-tools)'{-nbt,--no-builtin-tools}'[Start without built-in tools]' \
+        '--system-prompt[Replace system prompt]:text:_files' \
+        '--append-system-prompt[Append to system prompt]:text:_files' \
+        '--skill[Load skill file or directory]:path:_files' \
+        '(-ns --no-skills)'{-ns,--no-skills}'[Disable skills]' \
+        '--prompt-template[Load prompt template]:path:_files' \
+        '(-np --no-prompt-templates)'{-np,--no-prompt-templates}'[Disable prompt templates]' \
+        '--theme[Load theme file or directory]:path:_files' \
+        '--use-theme[Use theme for this run]:theme:(yharnam clocktower hunters-dream dark light)' \
+        '--no-themes[Disable external themes]' \
+        '--tui-mode[TUI rendering mode]:mode:(regular fullscreen)' \
+        '--verbose[Verbose startup output]' \
+        '--offline[Disable network at startup and web tools]' \
+        '(-nc --no-context-files)'{-nc,--no-context-files}'[Skip AGENTS.md and CLAUDE.md]' \
+        '(-a --approve)'{-a,--approve}'[Trust project settings for this run]' \
+        '(-na --no-approve)'{-na,--no-approve}'[Ignore project settings for this run]' \
+        '--no-mcp[Disable MCP servers]' \
+        '--agent-dir[Agent directory]:dir:_files -/' \
+        '--host[Server bind host]:host:' \
+        '--port[Server listen port]:port:' \
+        '--token[Server auth token]:token:' \
+        '(-h --help)'{-h,--help}'[Show help]' \
+        '(-v --version)'{-v,--version}'[Show version]' \
+        '*:files:_files'
+}
+
+_bloodborne "$@"
+"#
+
+const FISH_COMPLETIONS: str = r#"# fish completion for bloodborne
+set -l subcommands serve attach auth claude-go mcp doctor completions
+
+complete -c bloodborne -n "not __fish_seen_subcommand_from $subcommands" -a serve -d "Serve the agent over HTTP with a built-in web UI"
+complete -c bloodborne -n "not __fish_seen_subcommand_from $subcommands" -a attach -d "Attach a client to a running serve instance"
+complete -c bloodborne -n "not __fish_seen_subcommand_from $subcommands" -a auth -d "Sign in or manage provider credentials"
+complete -c bloodborne -n "not __fish_seen_subcommand_from $subcommands" -a claude-go -d "Run Claude Code on an OpenCode Go plan"
+complete -c bloodborne -n "not __fish_seen_subcommand_from $subcommands" -a mcp -d "Inspect or edit configured MCP servers"
+complete -c bloodborne -n "not __fish_seen_subcommand_from $subcommands" -a doctor -d "Check runtime dependencies and configuration"
+complete -c bloodborne -n "not __fish_seen_subcommand_from $subcommands" -a completions -d "Print shell completion script"
+
+complete -c bloodborne -n "__fish_seen_subcommand_from auth" -a "list login logout"
+complete -c bloodborne -n "__fish_seen_subcommand_from mcp" -a "list add remove"
+complete -c bloodborne -n "__fish_seen_subcommand_from completions" -a "bash zsh fish"
+
+complete -c bloodborne -s p -l print -d "Answer prompts, print last reply and exit"
+complete -c bloodborne -l mode -x -a "text json rpc" -d "Output mode"
+complete -c bloodborne -l model -x -d "Model id or pattern"
+complete -c bloodborne -l provider -x -d "Restrict --model to one provider"
+complete -c bloodborne -l models -x -d "Models to cycle through"
+complete -c bloodborne -l api-key -x -d "API key for this run"
+complete -c bloodborne -l thinking -x -a "off minimal low medium high xhigh max" -d "Thinking level"
+complete -c bloodborne -l agent -x -a "build plan" -d "Agent mode"
+complete -c bloodborne -l plan -d "Start in read-only Plan mode"
+complete -c bloodborne -l list-models -d "List available models"
+complete -c bloodborne -s c -l continue -d "Continue latest session"
+complete -c bloodborne -s r -l resume -d "Pick a session to resume"
+complete -c bloodborne -l session -r -d "Open a session"
+complete -c bloodborne -l export -r -d "Export session to HTML"
+complete -c bloodborne -l session-id -x -d "Open or create session with id"
+complete -c bloodborne -l fork -r -d "Fork a session"
+complete -c bloodborne -l session-dir -r -a "(__fish_complete_directories)" -d "Session directory"
+complete -c bloodborne -l no-session -d "Do not save session"
+complete -c bloodborne -s n -l name -x -d "Session display name"
+complete -c bloodborne -s t -l tools -x -d "Tool list"
+complete -c bloodborne -l exclude-tools -x -d "Exclude tools"
+complete -c bloodborne -l no-tools -d "Use no tools"
+complete -c bloodborne -l no-builtin-tools -d "Start without built-in tools"
+complete -c bloodborne -l system-prompt -r -d "Replace system prompt"
+complete -c bloodborne -l append-system-prompt -r -d "Append to system prompt"
+complete -c bloodborne -l skill -r -d "Load skill file or directory"
+complete -c bloodborne -l no-skills -d "Disable skills"
+complete -c bloodborne -l prompt-template -r -d "Load prompt template"
+complete -c bloodborne -l no-prompt-templates -d "Disable prompt templates"
+complete -c bloodborne -l theme -r -d "Load theme file or directory"
+complete -c bloodborne -l use-theme -x -a "yharnam clocktower hunters-dream dark light" -d "Use theme for this run"
+complete -c bloodborne -l no-themes -d "Disable external themes"
+complete -c bloodborne -l tui-mode -x -a "regular fullscreen" -d "TUI mode"
+complete -c bloodborne -l verbose -d "Verbose startup output"
+complete -c bloodborne -l offline -d "Disable network at startup and web tools"
+complete -c bloodborne -l no-context-files -d "Skip AGENTS.md and CLAUDE.md"
+complete -c bloodborne -s a -l approve -d "Trust project settings for this run"
+complete -c bloodborne -l no-approve -d "Ignore project settings for this run"
+complete -c bloodborne -l no-mcp -d "Disable MCP servers"
+complete -c bloodborne -l agent-dir -r -a "(__fish_complete_directories)" -d "Agent directory"
+complete -c bloodborne -n "__fish_seen_subcommand_from serve" -l host -x -d "Bind host"
+complete -c bloodborne -n "__fish_seen_subcommand_from serve" -l port -x -d "Listen port"
+complete -c bloodborne -n "__fish_seen_subcommand_from serve attach" -l token -x -d "Bearer token"
+complete -c bloodborne -s h -l help -d "Show help"
+complete -c bloodborne -s v -l version -d "Show version"
+"#

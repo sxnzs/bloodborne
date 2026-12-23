@@ -66,6 +66,8 @@ priv struct Session {
     leave: Option<Leave>
     /// Leave as soon as no selector is open.
     picking: bool = false
+    /// The last window title sent over OSC 0.
+    last_title: str = ""
 }
 
 priv fn session_for(move ui: Ui, move theme: Theme, options: InteractiveOptions, light: bool) -> Session {
@@ -172,6 +174,7 @@ priv fn serve_terminal(mut session: Session, commands: std.sync.Channel<wire.Com
         session.pictures.forget_places()
         session.cols = 0
         session.rows = 0
+        session.last_title = ""
         session.dirty = true
     }
 }
@@ -184,6 +187,7 @@ priv fn perform(mut session: Session, commands: std.sync.Channel<wire.Command>, 
             }
             .Copy(text) => session.copies.push(text.clone()),
             .LoadTheme(name) => change_theme(mut session, name),
+            .PreviewTheme(name) => preview_theme(mut session, name),
             .Export(path) => {
                 let format: str = if path.ends_with(".jsonl") { "jsonl" } else { "html" }
                 commands.send(.Export { path: path.clone(), format, theme: export_theme(session.theme) })
@@ -210,6 +214,27 @@ priv fn change_theme(mut session: Session, name: str) needs { std.sys.Fs } {
     session.wanted_theme = name.clone()
     session.ui.theme_name = name.clone()
     session.ui.view.note("Theme: $name", false)
+}
+
+// Draws in `name` while the theme picker is open, leaving the saved choice alone until Enter.
+priv fn preview_theme(mut session: Session, name: str) needs { std.sys.Fs } {
+    let (theme, problem) = load_theme(session.theme_files, name, session.light)
+    if problem is .None { session.theme = theme.clone() }
+}
+
+/// The terminal window title: session name or project folder, prefixed while working.
+pub fn window_title(ui: Ui) -> str {
+    let label: str = if ui.view.status.session_name is .Some(name) && !name.trim().is_empty() {
+        safe_one(name.trim())
+    } else {
+        let cwd = safe_one(ui.view.status.cwd)
+        while cwd.len() > 1 && cwd.ends_with("/") { cwd = cwd[..cwd.len() - 1].clone() }
+        let parts = std.text.split(cwd, "/")
+        let folder = if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+        if folder.is_empty() || folder == "/" { "bloodborne" } else { folder }
+    }
+    let prefix: str = if ui.view.busy() { "Working: " } else { "" }
+    if label == "bloodborne" { "${prefix}bloodborne" } else { "${prefix}$label - bloodborne" }
 }
 
 // The terminal said what its background is: a theme that follows it changes with it.
@@ -262,6 +287,14 @@ priv fn drive(mut session: Session, commands: std.sync.Channel<wire.Command>, in
                 failed = true
                 break
             }
+        }
+        let title = window_title(session.ui)
+        if title != session.last_title {
+            if !host.write(std.bytes.of_str("\x1b]0;$title\x07")) {
+                failed = true
+                break
+            }
+            session.last_title = title
         }
         for text in session.copies {
             if !host.write(std.bytes.of_str(terminal.clip_seq(text))) { failed = true }

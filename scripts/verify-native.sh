@@ -47,5 +47,17 @@ version="$(env -i HOME="$home" PATH=/usr/bin:/bin ./out/bloodborne --version)"
 grep -qxF "    version: \"$version\"" app/package.blood || die "the binary reports version '$version', which is not the one in blood/app/package.blood"
 help="$(env -i HOME="$home" PATH=/usr/bin:/bin ./out/bloodborne --help)"
 [[ "$help" == *"Usage: bloodborne "* ]] || die "bloodborne --help prints no usage"
+doctor="$(env -i HOME="$home" PATH=/usr/bin:/bin ./out/bloodborne doctor)"
+[[ "$doctor" == *"[ok] bloodborne $version"* && "$doctor" == *"claude-go:"* ]] || die "bloodborne doctor output looks wrong"
+bash_comp="$(env -i HOME="$home" PATH=/usr/bin:/bin ./out/bloodborne completions bash)"
+[[ "$bash_comp" == *"complete -F _bloodborne bloodborne"* ]] || die "bloodborne completions bash failed"
+zsh_comp="$(env -i HOME="$home" PATH=/usr/bin:/bin ./out/bloodborne completions zsh)"
+[[ "$zsh_comp" == *"#compdef bloodborne"* ]] || die "bloodborne completions zsh failed"
+fish_comp="$(env -i HOME="$home" PATH=/usr/bin:/bin ./out/bloodborne completions fish)"
+[[ "$fish_comp" == *"complete -c bloodborne"* ]] || die "bloodborne completions fish failed"
+
+# Live PTY harness: checks alt-screen, scrollback, resize, search, themes, images, and terminal teardown.
+blood build front_harness.main -o "$tmp/front-harness"
+"$tmp/front-harness" drive
 
 echo "verify-native: ok (bloodborne $version, $(wc -c <out/bloodborne | tr -d '[:space:]') bytes)"
