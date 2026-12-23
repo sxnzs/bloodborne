@@ -2,7 +2,7 @@
 namespace wire
 
 /// The release version shared by the CLI, server health endpoint, and front end.
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 
 /// How much a model should reason before answering.
 @derive(Copy, Eq)

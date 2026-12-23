@@ -6,7 +6,7 @@
 
 A monstrously fast fork of [Pi](https://pi.dev) v1.9.1, written in the [Blood](https://blood-lang.org/) programming language. On this night of the hunt, let us rewrite the web in Blood.
 
-The native port in [`blood/`](blood/README.md) builds to a single 8.5 MB binary with no Node at run time. It passes 803 workspace tests across 11 packages plus a 14-scenario live PTY harness, and reads your existing `~/.pi/agent` profile and v3 JSONL sessions.
+The native port in [`blood/`](blood/README.md) builds to a single 8.6 MiB binary with no Node at run time. It passes 846 workspace tests across 11 packages plus a 14-scenario live PTY harness, and reads your existing `~/.pi/agent` profile and v3 JSONL sessions.
 
 ## Quickstart
 
@@ -60,7 +60,7 @@ Measured on Linux ARM64 (Apple M5, 10 cores), 10 runs, against stock Pi 1.11.0 i
 | `--help` | 0.64 ms (2.08 ms) | 145.45 ms (176.75 ms) | 227.3x |
 | `--list-models` | 21.90 ms (27.25 ms) | 147.29 ms (164.33 ms) | 6.7x |
 
-Standalone release binary: `8.46 MiB` (`8,865,976` bytes; `8.20 MiB` at the time of the v0.1.0 benchmark above). Verify the port with `scripts/verify-native.sh` (type check, 803 unit tests, release build, smoke checks, and 14-scenario live PTY harness) and package a tarball with `SHA256SUMS` via `scripts/build-blood-release.sh`.
+Standalone release binary: `8.64 MiB` (`9,061,488` bytes; `8.20 MiB` at the time of the v0.1.0 benchmark above). Verify the port with `scripts/verify-native.sh` (type check, 846 unit tests, release build, smoke checks, and 14-scenario live PTY harness) and package a tarball with `SHA256SUMS` via `scripts/build-blood-release.sh`.
 
 ## Repository Layout
 

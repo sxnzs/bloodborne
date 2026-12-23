@@ -249,8 +249,8 @@
 		<section id="port" class="bb-band">
 			<div class="bb-rail">
 				<h2>native port</h2>
-				<p>Pi, ported to 100% native Blood: one standalone 8.5 MB binary, zero Node.</p>
-				<p class="bb-rail-note"><span class="bb-status-dot" aria-hidden="true"></span> Pi parity, built-in TUI themes, Plan/Build, web tools, todos, <code>serve</code>/<code>attach</code>, <code>claude-go</code>, shell completions, and coding-plan CLI delegation are complete. All 803/803 workspace tests plus 14 live PTY scenarios pass across 11 packages.</p>
+				<p>Pi, ported to 100% native Blood: one standalone 8.6 MiB binary, zero Node.</p>
+				<p class="bb-rail-note"><span class="bb-status-dot" aria-hidden="true"></span> Pi parity, built-in TUI themes, Plan/Build, web tools, todos, <code>serve</code>/<code>attach</code>, <code>claude-go</code>, shell completions, and coding-plan CLI delegation are complete. All 846/846 workspace tests plus 14 live PTY scenarios pass across 11 packages.</p>
 			</div>
 
 			<div class="bb-body">
@@ -267,7 +267,7 @@
 					</div>
 					<div class="bb-dag-arrow" aria-hidden="true">&#8595;</div>
 					<div class="bb-dag-row">
-						<div class="bb-dag-node bb-dag-app"><strong>app</strong><span>single native binary + HTTP/SSE server (8.5 MB release build &middot; 803/803 tests + PTY harness pass)</span></div>
+						<div class="bb-dag-node bb-dag-app"><strong>app</strong><span>single native binary + HTTP/SSE server (8.6 MiB release build &middot; 846/846 tests + PTY harness pass)</span></div>
 					</div>
 				</div>
 
@@ -303,7 +303,7 @@ blood build app --release -o out/bloodborne
 ./out/bloodborne" aria-label="Copy setup commands">copy</button>
 					<pre class="bb-code"><code><span class="source-row"><span class="tk-p">$</span> git clone https://github.com/sxnzs/bloodborne.git</span>
 <span class="source-row"><span class="tk-p">$</span> cd bloodborne/blood</span>
-<span class="source-row"><span class="tk-p">$</span> blood test                 <span class="source-note">803 tests, 11 packages</span></span>
+<span class="source-row"><span class="tk-p">$</span> blood test                 <span class="source-note">846 tests, 11 packages</span></span>
 <span class="source-row"><span class="tk-p">$</span> blood build app --release -o out/bloodborne</span>
 <span class="source-row"><span class="tk-p">$</span> ./out/bloodborne           <span class="source-note">shares ~/.pi/agent profile &amp; sessions</span></span></code></pre>
 				</div>
