@@ -415,8 +415,8 @@
 		<section id="port" class="bb-band">
 			<div class="bb-rail">
 				<h2>native port</h2>
-				<p>In-progress port of Pi to 100% native Blood &mdash; one standalone binary, zero Node.</p>
-				<p class="bb-rail-note"><span class="bb-status-dot" aria-hidden="true"></span> Active WIP &mdash; kept separate until workspace <code>blood test</code> and full fake-server turn pass.</p>
+				<p>Port of Pi to 100% native Blood &mdash; one standalone 7.3 MB binary, zero Node.</p>
+				<p class="bb-rail-note"><span class="bb-status-dot" aria-hidden="true"></span> Active port &mdash; 654/654 workspace tests pass across 11 packages; end-to-end parity wiring continues.</p>
 			</div>
 
 			<div class="bb-body">
@@ -426,23 +426,23 @@
 					</div>
 					<div class="bb-dag-arrow" aria-hidden="true">&#8595;</div>
 					<div class="bb-dag-row bb-dag-mid">
-						<div class="bb-dag-node"><strong>ai</strong><span>47/47 tests &middot; providers &amp; SSE</span></div>
-						<div class="bb-dag-node"><strong>tools</strong><span>83/83 tests &middot; Blood CLI &amp; I/O</span></div>
-						<div class="bb-dag-node"><strong>agent</strong><span>76/76 tests &middot; loop &amp; v3 sessions</span></div>
-						<div class="bb-dag-node"><strong>front</strong><span>65/65 tests &middot; TUI &amp; modes</span></div>
+						<div class="bb-dag-node"><strong>ai &middot; oauth &middot; catalog</strong><span>9 wire APIs, SSE &amp; logins</span></div>
+						<div class="bb-dag-node"><strong>tools &middot; vm &middot; mcp</strong><span>Blood CLI, bounded VM &amp; MCP</span></div>
+						<div class="bb-dag-node"><strong>agent</strong><span>loop, Accounts &amp; v3 sessions</span></div>
+						<div class="bb-dag-node"><strong>front &middot; harness</strong><span>TUI, print, JSON &amp; RPC</span></div>
 					</div>
 					<div class="bb-dag-arrow" aria-hidden="true">&#8595;</div>
 					<div class="bb-dag-row">
-						<div class="bb-dag-node bb-dag-app"><strong>app</strong><span>single native binary (~3.3 MB, wiring in progress)</span></div>
+						<div class="bb-dag-node bb-dag-app"><strong>app</strong><span>single native binary (7.3 MB release build &middot; 654/654 tests pass)</span></div>
 					</div>
 				</div>
 
 				<ul class="bb-commitments">
 					<li><strong>100% native Blood:</strong> No Node sidecar for TypeScript extensions; personal extensions migrate directly into Blood.</li>
-					<li><strong>Shared profile &amp; v3 sessions:</strong> Reads <code>~/.pi/agent</code> settings, credentials, skills, prompts, and v3 JSONL sessions byte-for-byte.</li>
+					<li><strong>Shared profile &amp; v3 sessions:</strong> Reads <code>~/.pi/agent</code> settings, credentials, skills (with <code>.gitignore</code>/<code>.ignore</code>/<code>.fdignore</code>), prompts, and v3 JSONL sessions byte-for-byte.</li>
 					<li><strong>Safe HTTPS default:</strong> Routes API requests through <code>/usr/bin/curl</code> with secrets on stdin (never argv); native Blood TLS stays opt-in.</li>
-					<li><strong>Compatible providers:</strong> Full catalog + <code>models.json</code> across Anthropic Messages, OpenAI Completions/Responses, Google Gemini, and custom gateways (Google AI Ultra &amp; Copilot spoofing excluded).</li>
-					<li><strong>Built-in Blood tools:</strong> Drops <code>grep</code>/<code>find</code>/<code>ls</code> in favor of <code>bgrep</code>, <code>bfd</code>, <code>bdu</code>, <code>bjq</code>, <code>bawk -safe</code>, <code>blood_scout</code>, and opt-in <code>--tools +blood</code>.</li>
+					<li><strong>Compatible providers:</strong> Full catalog + <code>models.json</code> across 9 wire APIs (Anthropic Messages, OpenAI Completions/Responses/Codex, Google Gemini/Vertex, Azure OpenAI Responses, Bedrock Converse, Mistral Conversations). Google AI Ultra &amp; Copilot spoofing excluded.</li>
+					<li><strong>Built-in Blood tools:</strong> Drops <code>grep</code>/<code>find</code>/<code>ls</code> in favor of <code>bgrep</code>, <code>bfd</code>, <code>bdu</code>, <code>bjq</code>, <code>bawk -safe</code>, <code>blood_scout</code>, and pure-Blood opt-in <code>--tools +blood</code>.</li>
 				</ul>
 			</div>
 		</section>

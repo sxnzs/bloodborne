@@ -10,6 +10,10 @@ Bloodborne is a fork of [Pi](https://pi.dev) v1.9.1. It lets the agent combine s
 
 **Compare with Pi.** The [paired CLI pilot](artifacts/verify/agent-baseline/README.md) measures complete tasks with a live model. The [offline benchmarks](artifacts/DREAM.md) measure the scheduler, VM, and Hunt Mode without model latency.
 
+**Native Blood Port (`blood/`).** An in-progress port of Pi to 100% native [Blood](https://blood-lang.org/) lives under [`blood/`](blood/README.md) with zero Node dependency at runtime. All 11 workspace packages (`wire`, `oauth`, `ai` with 9 wire APIs, `catalog`, `vm`, `tools`, `mcp`, `front`, `front/harness`, `agent`, `app`) pass `cd blood && blood test` (654/654). It replaces `grep`/`find`/`ls` with the five native Blood CLI tools (`bgrep`, `bfd`, `bdu`, `bjq`, `bawk -safe`), `blood_scout`, and a pure-Blood bounded VM behind `--tools +blood`, routes HTTPS through `/usr/bin/curl` by default (secrets on stdin), and reads `~/.pi/agent` and v3 JSONL sessions. Static project site: [`site/`](site/README.md).
+
+**Open Source & Credits.** Bloodborne is MIT-licensed and built directly on [Pi](https://pi.dev) (v1.9.1, Copyright (c) 2026 Earendil Inc.) and [Blood](https://blood-lang.org/) (Anomaly / OpenCode). The experimental `bloodc` compiler in `compiler/` is an independent subset compiler, not Anomaly's upstream compiler. Upstream Pi's Google AI Ultra OAuth client (`PI_GOOGLE_AI_ULTRA_CLIENT`) and `.github/` workflows have been removed.
+
 ## Upstream Pi
 
 The installation commands below install stock Pi, not Bloodborne.
@@ -20,11 +24,8 @@ The installation commands below install stock Pi, not Bloodborne.
   </a>
 </p>
 <p align="center">
-  <a href="https://discord.com/invite/3cU7Bz4UPx"><img alt="Discord" src="https://img.shields.io/badge/discord-community-5865F2?style=flat-square&logo=discord&logoColor=white" /></a>
   <a href="https://www.npmjs.com/package/@earendil-works/pi-coding-agent"><img alt="npm" src="https://img.shields.io/npm/v/@earendil-works/pi-coding-agent?style=flat-square" /></a>
 </p>
-
-> New issues and PRs from new contributors are auto-closed by default. Maintainers review auto-closed issues daily. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Pi is a minimal, extensible agent harness that you can make your own.
 
@@ -215,7 +216,7 @@ MIT
 
 ### Forks and the Google AI Ultra plan sign-in
 
-pi's Google AI Ultra plan sign-in uses a Google OAuth client that Google approved for pi only (`PI_GOOGLE_AI_ULTRA_CLIENT` in [`packages/coding-agent/src/core/client-identity.ts`](packages/coding-agent/src/core/client-identity.ts)). Forks and other apps built on pi's packages must register their own Google OAuth client and replace pi's. `@earendil-works/pi-ai` ships no client; see "OAuth Providers" in [`packages/ai/README.md`](packages/ai/README.md#oauth-providers).
+Upstream Pi's Google AI Ultra plan sign-in used a Google OAuth client approved for Pi only (`PI_GOOGLE_AI_ULTRA_CLIENT`). Bloodborne has already removed that client from `packages/coding-agent/` and never included it in `blood/`. `@earendil-works/pi-ai` ships no client; see "OAuth Providers" in [`packages/ai/README.md`](packages/ai/README.md#oauth-providers).
 
 <p align="center">
   <a href="https://pi.dev">pi.dev</a> domain graciously donated by
