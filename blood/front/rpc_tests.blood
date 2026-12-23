@@ -76,9 +76,59 @@ test "bad input gets a parse or unknown-command response" {
     let rpc = rpc_started()
     assert string_at(one(rpc.line("{oops"))?, "command") == "parse"
     assert string_at(one(rpc.line("{\"type\":\"dance\"}"))?, "error") == "Unknown command: dance"
-    assert string_at(one(rpc.line("{\"type\":\"clear_queue\"}"))?, "error") == "clear_queue is not available in this build"
     assert string_at(one(rpc.line("{\"type\":\"prompt\"}"))?, "error") == "prompt requires a string message"
     assert rpc.line("   ").out.is_empty()
+}
+
+test "queue, retry, compaction, clone, export and tree commands are served" {
+    let rpc = rpc_started()
+    let cleared = rpc.line("{\"id\":\"q\",\"type\":\"clear_queue\"}")
+    assert cleared.out.is_empty()
+    let deq = rpc.event(.Dequeued { steering: ["s1"], follow_up: ["f1"] }, 0)
+    assert string_at(one(deq)?, "command") == "clear_queue"
+    assert field(one(deq)?, "data.steering").len() == 1
+
+    assert rpc.line("{\"type\":\"set_steering_mode\",\"mode\":\"all\"}").send.len() == 1
+    assert rpc.line("{\"type\":\"set_follow_up_mode\",\"mode\":\"one-at-a-time\"}").send.len() == 1
+    assert string_at(one(rpc.line("{\"type\":\"set_steering_mode\",\"mode\":\"bogus\"}"))?, "error").contains("mode")
+    assert rpc.line("{\"type\":\"set_auto_compaction\",\"enabled\":false}").send.len() == 1
+    assert rpc.line("{\"type\":\"set_auto_retry\",\"enabled\":true}").send.len() == 1
+    assert rpc.line("{\"type\":\"abort_retry\"}").send.len() == 1
+    assert rpc.line("{\"type\":\"abort_bash\"}").send.len() == 1
+
+    let exp = rpc.line("{\"id\":\"e\",\"type\":\"export_html\",\"outputPath\":\"out.html\"}")
+    assert exp.out.is_empty()
+    assert string_at(one(rpc.event(.Exported { location: "out.html" }, 0))?, "data.path") == "out.html"
+
+    let cloned = rpc.line("{\"id\":\"c\",\"type\":\"clone\"}")
+    assert cloned.out.is_empty()
+    assert string_at(one(rpc.event(.Reset { messages: [] }, 0))?, "command") == "clone"
+
+    let _ = rpc.line("{\"id\":\"t\",\"type\":\"get_tree\"}")
+    let _ = rpc.line("{\"id\":\"f\",\"type\":\"get_fork_messages\"}")
+    let tree = rpc.event(.Tree {
+        entries: [
+            wire.EntryInfo { id: "e1", kind: "user", text: "ask" },
+            wire.EntryInfo { id: "e2", parent: .Some("e1"), kind: "assistant", text: "ans" },
+        ],
+        leaf: .Some("e2"),
+    }, 0)
+    assert tree.out.len() == 2
+    assert field(std.json.Value.parse(tree.out[0])?, "data.entries").len() == 2
+    assert field(std.json.Value.parse(tree.out[1])?, "data.messages").len() == 1
+}
+
+test "queued images pass through and cycle_model respects scope" {
+    let rpc = rpc_started()
+    let _ = rpc.event(.Status(wire.Status {
+        cwd: "/w", model: .Some(rpc_model("alpha", true)), scoped: ["p/alpha", "p/gamma"],
+    }), 0)
+    let queued = rpc.line("{\"type\":\"steer\",\"message\":\"look\",\"images\":[{\"data\":\"AA==\",\"mimeType\":\"image/png\"}]}")
+    assert queued.send.len() == 1
+    assert queued.send[0] is .Steer { text: "look", images } && images.len() == 1
+    let _ = rpc.line("{\"type\":\"cycle_model\"}")
+    let cycled = rpc.event(.Models([rpc_model("alpha", true), rpc_model("beta", false), rpc_model("gamma", true)]), 0)
+    assert string_at(one(cycled)?, "data.model.id") == "gamma"
 }
 
 test "model commands wait for the list" {

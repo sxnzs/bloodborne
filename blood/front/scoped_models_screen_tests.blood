@@ -1,0 +1,25 @@
+// The scoped-models screen: toggling, applying and persisting model scope.
+namespace front
+
+test "scoped-models screen toggles selection and saves persistently" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "/scoped-models")
+    let asked = press(mut ui, enter(), 0)
+    assert asked.len() == 1 && asked[0] is .Send(.ListModels)
+    let _ = ui.event(.Models([model_of("alpha", true), model_of("beta", false)]))
+    let _ = press(mut ui, code_key(32, 0), 0)
+    let fx = press(mut ui, ctrl("s"), 0)
+    assert fx.len() == 1 && fx[0] is .Send(.SetScopedModels { ids, persist: true }) && ids == ["p/alpha"]
+    assert ui.screen is .None
+}
+
+test "cycle_model respects status.scoped when set" {
+    let ui = ready_ui()
+    let _ = ui.event(.Status(wire.Status {
+        cwd: "/w", model: .Some(model_of("alpha", true)), scoped: ["p/alpha", "p/gamma"],
+    }))
+    let _ = ui.event(.Models([model_of("alpha", true), model_of("beta", false), model_of("gamma", true)]))
+    let effects: Vec<Effect> = []
+    cycle_model(mut ui, true, mut effects)
+    assert sent(effects) == ["model gamma"]
+}

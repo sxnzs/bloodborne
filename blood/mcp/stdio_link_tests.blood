@@ -1,0 +1,21 @@
+// Basic stdio JSON-RPC line framing and shutdown against a tiny shell echo server.
+namespace mcp
+
+priv layer NoAbort: wire.Abort {
+    fn requested() -> bool { false }
+}
+
+test "stdio link exchanges JSON-RPC lines and closes cleanly" {
+    provide { std.sys.Host, NoAbort } {
+        let script = r#"while IFS= read -r line; do echo '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'; done"#
+        let link = StdioLink.spawn("/bin/sh", ["-c", script], Map.new(), "/tmp", [])?
+        let got = ""
+        let (link2, res) = link.request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", 5_000) { msg =>
+            got = msg.clone()
+            .Answered
+        }
+        assert res.is_ok()
+        assert got.contains("\"ok\":true")
+        link2.close()
+    }
+}

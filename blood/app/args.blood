@@ -47,6 +47,8 @@ pub struct Args {
     pub exclude_tools: Vec<str> = []
     pub no_tools: bool = false
     pub no_builtin_tools: bool = false
+    pub no_mcp: bool = false
+    pub mcp_args: Option<Vec<str>> = .None
     pub system_prompt: Option<str> = .None
     pub append_prompt: Vec<str> = []
     pub skills: Vec<str> = []
@@ -64,11 +66,17 @@ pub struct Args {
 // Options of the TypeScript program that this port has no code for.
 const NOT_PORTED: [str; 2] = ["--extension", "-e"]
 
-const COMMANDS: [str; 8] = ["install", "remove", "uninstall", "update", "list", "config", "auth", "mcp"]
+const COMMANDS: [str; 7] = ["install", "remove", "uninstall", "update", "list", "config", "auth"]
 
 /// Parses the words after the program name.
 pub fn parse_args(words: Vec<str>) -> Args {
     let a = Args {}
+    if !words.is_empty() && words[0] == "mcp" {
+        let rest: Vec<str> = []
+        for w in words[1..words.len()] { rest.push(w.clone()) }
+        a.mcp_args = .Some(rest)
+        return a
+    }
     if !words.is_empty() && listed(COMMANDS, words[0]) {
         a.errors.push("The command \"${words[0]}\" is not supported by this port. Put -- before it to send it as a prompt.")
         return a
@@ -140,7 +148,8 @@ priv fn Args.flag(mut a: Args, word: str) -> bool {
         "--no-context-files" | "-nc" => { a.no_context = true }
         "--approve" | "-a" => { a.trust = .Some(true) }
         "--no-approve" | "-na" => { a.trust = .Some(false) }
-        "--no-extensions" | "-ne" | "--no-mcp" => {}
+        "--no-mcp" => { a.no_mcp = true }
+        "--no-extensions" | "-ne" => {}
         _ => return false,
     }
     true
@@ -273,7 +282,9 @@ Usage: bloodborne [options] [--] [@files...] [messages...]
   -nc, --no-context-files        Do not read AGENTS.md and CLAUDE.md
   -a, --approve                  Trust this project's settings and resources for this run
   -na, --no-approve              Ignore them for this run
+  --no-mcp                       Do not load MCP servers for this run
   --agent-dir <dir>              Use this directory instead of ~/.pi/agent
+  mcp <list|add|remove>          Inspect or edit configured MCP servers
   -h, --help
   -v, --version
 """

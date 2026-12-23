@@ -1,0 +1,25 @@
+// The settings screen: scope switching, search filtering and toggling values.
+namespace front
+
+test "settings screen toggles values and switches between user and project scope" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "/settings")
+    let asked = press(mut ui, enter(), 0)
+    assert asked.len() == 1 && asked[0] is .Send(.GetSettings)
+    assert ui.screen is .Some(.Settings(_))
+    let _ = ui.event(.Settings { json: "{\"compaction\":{\"enabled\":true}}" })
+    let toggled = press(mut ui, enter(), 0)
+    assert toggled.len() == 1 && toggled[0] is .Send(.SetSetting { key: "compaction.enabled", value: "false", project: false })
+    let _ = press(mut ui, code_key(terminal.KEY_TAB, 0), 0)
+    let proj = press(mut ui, enter(), 0)
+    assert proj.len() == 1 && proj[0] is .Send(.SetSetting { key: "compaction.enabled", value: "false", project: true })
+    let _ = press(mut ui, escape(), 0)
+    assert ui.screen is .None
+}
+
+test "slash settings with key and value sends SetSetting directly" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "/settings retry.enabled false")
+    let fx = press(mut ui, enter(), 0)
+    assert fx.len() == 1 && fx[0] is .Send(.SetSetting { key: "retry.enabled", value: "false", project: false })
+}

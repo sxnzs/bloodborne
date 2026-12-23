@@ -1,0 +1,159 @@
+// The settings screen of /settings: search, toggle or cycle settings in user or project scope.
+namespace front
+
+priv struct SettingDef {
+    key: str
+    label: str
+    /// JSON values cycled in order by Enter.
+    choices: Vec<str>
+    default_json: str
+}
+
+priv fn setting_defs() -> Vec<SettingDef> {
+    [
+        SettingDef { key: "compaction.enabled", label: "Auto compaction", choices: ["true", "false"], default_json: "true" },
+        SettingDef { key: "retry.enabled", label: "Auto retry", choices: ["true", "false"], default_json: "true" },
+        SettingDef { key: "steeringMode", label: "Steering mode", choices: ["\"one-at-a-time\"", "\"all\""], default_json: "\"one-at-a-time\"" },
+        SettingDef { key: "followUpMode", label: "Follow-up mode", choices: ["\"one-at-a-time\"", "\"all\""], default_json: "\"one-at-a-time\"" },
+        SettingDef { key: "hideThinkingBlock", label: "Hide thinking block", choices: ["false", "true"], default_json: "false" },
+        SettingDef { key: "enableSkillCommands", label: "Skill slash commands", choices: ["true", "false"], default_json: "true" },
+        SettingDef { key: "quietStartup", label: "Quiet startup", choices: ["false", "\"header\"", "true"], default_json: "false" },
+        SettingDef { key: "doubleEscapeAction", label: "Double escape action", choices: ["\"tree\"", "\"fork\"", "\"none\""], default_json: "\"tree\"" },
+        SettingDef { key: "tuiMode", label: "TUI mode", choices: ["\"fullscreen\"", "\"regular\""], default_json: "\"fullscreen\"" },
+        SettingDef { key: "defaultProjectTrust", label: "Default project trust", choices: ["\"ask\"", "\"always\"", "\"never\""], default_json: "\"ask\"" },
+        SettingDef { key: "treeFilterMode", label: "Tree filter mode", choices: ["\"default\"", "\"no-tools\"", "\"user-only\"", "\"labeled-only\"", "\"all\""], default_json: "\"default\"" },
+        SettingDef { key: "terminal.showImages", label: "Show inline images", choices: ["true", "false"], default_json: "true" },
+        SettingDef { key: "images.autoResize", label: "Auto-resize images", choices: ["true", "false"], default_json: "true" },
+        SettingDef { key: "sessionShareDestination", label: "Share destination", choices: ["\"auto\"", "\"gist\""], default_json: "\"auto\"" },
+    ]
+}
+
+/// The open settings screen.
+pub struct SettingsScreen {
+    pub project: bool = false
+    pub query: Editor = Editor.new()
+    pub selected: u64 = 0
+    pub loading: bool = true
+    priv shown: Vec<u64> = []
+}
+
+priv const SETTINGS_ROWS: u64 = 12
+
+/// Opens the settings screen and requests the current merged settings JSON.
+pub fn open_settings(mut ui: Ui, mut effects: Vec<Effect>) {
+    let screen = SettingsScreen { loading: ui.view.settings_count == 0 }
+    screen.refresh()
+    ui.screen = .Some(.Settings(screen))
+    ui.completion = .None
+    effects.push(.Send(.GetSettings))
+}
+
+/// Applies a key. False closes the screen.
+pub fn SettingsScreen.key(mut s: SettingsScreen, mut ui: Ui, event: terminal.Event, mut effects: Vec<Effect>) -> bool {
+    let keys = ui.keys.clone()
+    let last = s.shown.len().saturating_sub(1)
+    if keys.is(event, "tui.input.tab") {
+        s.project = !s.project
+    } else if keys.is(event, "tui.select.up") {
+        s.selected = s.selected.saturating_sub(1)
+    } else if keys.is(event, "tui.select.down") {
+        s.selected = if s.selected < last { s.selected + 1 } else { last }
+    } else if keys.is(event, "tui.select.confirm") {
+        if s.selected < s.shown.len() {
+            let defs = setting_defs()
+            let def = defs[s.shown[s.selected]].clone()
+            let cur = setting_value_json(ui.view.settings_json, def.key, def.default_json)
+            let next = next_choice(def.choices, cur)
+            effects.push(.Send(.SetSetting { key: def.key, value: next, project: s.project }))
+        }
+    } else if keys.is(event, "tui.select.cancel") {
+        return false
+    } else {
+        let before = s.query.text.clone()
+        let _ = field_key(mut s.query, keys, event)
+        if s.query.text != before { s.refresh() }
+    }
+    true
+}
+
+/// Pasted text filters the settings list.
+pub fn SettingsScreen.paste(mut s: SettingsScreen, text: str) {
+    field_paste(mut s.query, text)
+    s.refresh()
+}
+
+/// Updates the screen when merged settings arrive.
+pub fn SettingsScreen.event(mut s: SettingsScreen, event: wire.Event) -> bool {
+    if event is .Settings { .. } { s.loading = false }
+    true
+}
+
+/// Renders the settings panel.
+pub fn SettingsScreen.panel(s: SettingsScreen, ui: Ui, width: u64, height: u64) -> Panel {
+    let scope: str = if s.project { "Project" } else { "User" }
+    let panel = Panel.titled(width, "Settings ($scope)")
+    let scopes: str = if s.project { "○ User | ◉ Project" } else { "◉ User | ○ Project" }
+    panel.note(width, scopes, .Muted)
+    panel.input(width, "> ", s.query)
+    let foot = Panel {}
+    foot.segments(width, [
+        key_hint(ui.keys, "tui.select.confirm", "toggle/cycle"),
+        key_hint(ui.keys, "tui.input.tab", "scope"),
+        key_hint(ui.keys, "tui.select.cancel", "close"),
+    ], .Dim)
+    foot.close(width)
+    let defs = setting_defs()
+    let room = list_room(height, panel.rows.len() + foot.rows.len() + 1, SETTINGS_ROWS)
+    if s.loading {
+        panel.note(width, "Loading...", .Muted)
+    } else if s.shown.is_empty() {
+        panel.note(width, "No matching settings", .Muted)
+    } else {
+        let (first, visible) = list_window(s.shown.len(), s.selected, room)
+        for i in first..first + visible {
+            let def = defs[s.shown[i]].clone()
+            let val = setting_value_json(ui.view.settings_json, def.key, def.default_json)
+            let chosen = i == s.selected
+            let row = Line { bg: if chosen { .SelectedBg } else { .Plain } }
+            row.add(if chosen { "› " } else { "  " }, .Accent)
+            row.add(def.label, .Text, if chosen { BOLD } else { 0 })
+            let right = clip(val, width.saturating_sub(row.width() + 2))
+            row.add(" ".repeat(width.saturating_sub(row.width() + cells(right))), .Plain)
+            row.add(right, .Accent)
+            panel.rows.push(row)
+        }
+    }
+    for row in foot.rows { panel.rows.push(row.clone()) }
+    panel
+}
+
+priv fn SettingsScreen.refresh(mut s: SettingsScreen) {
+    let defs = setting_defs()
+    let needle = std.text.lower(s.query.text.trim())
+    let out: Vec<u64> = []
+    for i in 0..defs.len() {
+        let hay = std.text.lower("${defs[i].key} ${defs[i].label}")
+        if needle.is_empty() || hay.contains(needle) { out.push(i) }
+    }
+    s.shown = out
+    if s.selected >= s.shown.len() { s.selected = s.shown.len().saturating_sub(1) }
+}
+
+priv fn setting_value_json(raw: str, key: str, fallback: str) -> str {
+    let parsed = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return fallback.clone() }
+    let cur = parsed
+    for part in std.text.split(key, ".") {
+        let found = cur.get(part) ?? .Null
+        if found.is_null() { return fallback.clone() }
+        cur = found
+    }
+    cur.encode()
+}
+
+priv fn next_choice(choices: Vec<str>, current: str) -> str {
+    if choices.is_empty() { return current.clone() }
+    for i in 0..choices.len() {
+        if choices[i] == current { return choices[(i + 1) % choices.len()].clone() }
+    }
+    choices[0].clone()
+}

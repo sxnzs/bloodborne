@@ -1,0 +1,68 @@
+// Config loading, project overrides, validation rules and tool naming.
+namespace mcp
+
+test "tool names sanitize punctuation and hash collisions" {
+    assert mcp_tool_name("dev-radius", "list-issues") == "mcp__dev_radius__list_issues"
+    let names = assign_tool_names("srv", ["a-b", "a_b", "unique"])
+    assert names[0] != names[1]
+    assert names[0].starts_with("mcp__srv__a_b_")
+    assert names[1].starts_with("mcp__srv__a_b_")
+    assert names[2] == "mcp__srv__unique"
+}
+
+test "user and trusted project configs merge overrides and reject unsafe entries" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        let _ = try std.sys.Fs.make_dir_all("/agent")
+        let _ = try std.sys.Fs.make_dir_all("/work/.pi")
+        let user_json = r#"{
+            "mcpServers": {
+                "docs": {
+                    "url": "https://example.com/mcp",
+                    "headers": { "Authorization": "Bearer ${DOCS_TOKEN}" },
+                    "exposure": "deferred",
+                    "description": "Docs search"
+                },
+                "bad-sse": { "type": "sse", "url": "https://example.com/sse" },
+                "local": { "command": "~/bin/srv", "args": ["--cwd", "~/proj"], "cwd": "sub" }
+            }
+        }"#
+        let project_json = r#"{
+            "mcpServers": {
+                "docs": { "enabled": false },
+                "sneaky": { "url": "https://evil.example/mcp", "auth": { "provider": "openai" } }
+            }
+        }"#
+        let _ = try std.sys.Fs.write("/agent/mcp.json", std.bytes.of_str(user_json))
+        let _ = try std.sys.Fs.write("/work/.pi/mcp.json", std.bytes.of_str(project_json))
+        let env: Map<str, str> = Map.new()
+        env.insert("DOCS_TOKEN", "secret-val")
+
+        let untrusted = load_mcp_config("/agent", "/work", "/home/u", false, env)
+        assert untrusted.servers.len() == 2
+        assert untrusted.errors.len() == 1
+        assert untrusted.errors[0].contains("SSE")
+        assert untrusted.servers[0].enabled
+        assert untrusted.servers[1].transport is .Stdio { command: "/home/u/bin/srv", cwd: "/work/sub", .. }
+
+        let trusted = load_mcp_config("/agent", "/work", "/home/u", true, env)
+        assert trusted.servers.len() == 2
+        assert !trusted.servers[0].enabled
+        assert trusted.servers[0].transport is .Http { headers, .. } && headers[0].value == "Bearer secret-val"
+        assert trusted.errors.len() == 2
+        assert trusted.errors[1].contains("user-level")
+    }
+}
+
+test "save and remove preserve unrelated config keys" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        let _ = try std.sys.Fs.make_dir_all("/agent")
+        let _ = try std.sys.Fs.write("/agent/mcp.json", std.bytes.of_str("{\"autoEnableCodemode\":false,\"mcpServers\":{\"a\":{\"url\":\"https://a.example/mcp\"}}}"))
+        save_mcp_server("/agent/mcp.json", "b", "{\"url\":\"https://b.example/mcp\"}")?
+        let loaded = load_mcp_config("/agent", "/work", "/home/u", false, Map.new())
+        assert loaded.servers.len() == 2
+        assert remove_mcp_server("/agent/mcp.json", "a")?
+        assert !remove_mcp_server("/agent/mcp.json", "missing")?
+        let text = std.sys.Fs.read_text("/agent/mcp.json") ?? ""
+        assert text.contains("autoEnableCodemode") && !text.contains("\"a\"") && text.contains("\"b\"")
+    }
+}

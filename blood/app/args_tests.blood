@@ -16,7 +16,10 @@ test "what the port lacks is refused by name" {
     assert parse_args(["install", "x"]).errors.len() == 1
     assert parse_args(["-zz"]).errors[0] == "Unknown option: -zz"
     assert parse_args(["--session"]).errors[0] == "--session requires a value"
-    assert parse_args(["--no-mcp", "-ne"]).errors.is_empty()
+    let no_mcp = parse_args(["--no-mcp", "-ne"])
+    assert no_mcp.errors.is_empty() && no_mcp.no_mcp
+    let mcp_cmd = parse_args(["mcp", "list", "--local"])
+    assert mcp_cmd.errors.is_empty() && mcp_cmd.mcp_args == .Some(["list", "--local"])
 }
 
 test "options that cannot go together" {

@@ -55,7 +55,10 @@ priv fn lists(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.L
     keys(mut child, mut watch, "\x1b")?
     check(mut watch, "two slow escapes do nothing", row_count(watch, "/tree") == 0)
     keys(mut child, mut watch, "\x1b")?
-    expect(mut child, mut watch, "a double escape asks for the tree", "/tree is not available")
+    expect(mut child, mut watch, "a double escape asks for the tree", "Session Tree")
+    keys(mut child, mut watch, "\x1b")?
+    settle_for(mut child, mut watch, 200)
+    check(mut watch, "escape closes the tree", row_count(watch, "Session Tree") == 0)
     leave(mut child, mut watch)?
 }
 

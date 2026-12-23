@@ -30,6 +30,17 @@ priv struct Stage {
     logged_out: Vec<str> = []
     login_replies: Vec<str> = []
     ask_login_input: bool = false
+    share_result: std.Result<str, str> = .Ok("https://gist.github.com/example/123")
+    shared_paths: Vec<str> = []
+}
+
+priv layer FakeSharer(stage: std.sync.Shared<std.sync.Mutex<Stage>>): Sharer {
+    fn share(html_path: str) -> std.Result<str, str> {
+        std.sync.Shared.with_mutex(stage) { mut s =>
+            s.shared_paths.push(html_path.clone())
+            s.share_result.clone()
+        }
+    }
 }
 
 priv layer FakeAccounts(stage: std.sync.Shared<std.sync.Mutex<Stage>>): wire.Accounts {

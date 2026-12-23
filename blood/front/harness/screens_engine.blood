@@ -32,6 +32,13 @@ priv fn screen_command(events: std.sync.Channel<wire.Event>, mut script: Script,
             }
         }
         .DeleteSession { path } => script.sessions.retain { session => session.path != path },
+        .ListEntries => send(events, .Tree {
+            entries: [
+                wire.EntryInfo { id: "e1", kind: "user", text: "first prompt" },
+                wire.EntryInfo { id: "e2", parent: .Some("e1"), kind: "assistant", text: "first reply" },
+            ],
+            leaf: .Some("e2"),
+        }),
         _ => {},
     }
 }

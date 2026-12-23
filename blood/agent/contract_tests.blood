@@ -140,9 +140,14 @@ test "labels are set, shown in the tree and removed" {
     }
 }
 
-test "a command the core cannot serve yet says so" {
-    let s = served(Stage {}, test_setup(), [.Share])
-    assert notices(s).split(" is not available yet").len() == 2
+test "sharing exports HTML, calls Sharer and emits Exported or error notice" {
+    let ok = served(Stage {}, test_setup(), [.Prompt { text: "hi", images: [] }, .Share])
+    let exported = ""
+    for e in ok.events { if e is .Exported { location } { exported = location.clone() } }
+    assert exported == "https://gist.github.com/example/123"
+    assert ok.stage.shared_paths.len() == 1
+    let bad = served(Stage { share_result: .Err("gh not logged in") }, test_setup(), [.Prompt { text: "hi", images: [] }, .Share])
+    assert notices(bad).contains("gh not logged in")
 }
 
 test "the switches show in the status" {

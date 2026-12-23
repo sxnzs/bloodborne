@@ -1,0 +1,352 @@
+// The session tree of /tree: indented branches, filters, search, label editing and branch navigation.
+namespace front
+
+/// Which entries the tree shows.
+@derive(Copy, Eq)
+pub enum TreeFilter { Default, NoTools, UserOnly, LabeledOnly, All }
+
+priv struct TreeRow {
+    index: u64
+    id: str
+    prefix: str = ""
+    is_leaf: bool = false
+}
+
+priv enum TreeMode {
+    Browse
+    Label { id: str, input: Editor }
+    Summarize { id: str, input: Editor }
+}
+
+/// The open session tree screen.
+pub struct TreeScreen {
+    pub filter: TreeFilter = .Default
+    pub query: Editor = Editor.new()
+    pub selected: u64 = 0
+    pub loading: bool = true
+    priv rows: Vec<TreeRow> = []
+    priv mode: TreeMode = .Browse
+}
+
+priv const TREE_ROWS: u64 = 12
+
+/// Opens the session tree and requests all entries from the core.
+pub fn open_tree(mut ui: Ui, mut effects: Vec<Effect>) {
+    ui.screen = .Some(.Tree(TreeScreen {}))
+    ui.completion = .None
+    effects.push(.Send(.ListEntries))
+}
+
+/// Applies a key. False closes the tree.
+pub fn TreeScreen.key(mut s: TreeScreen, mut ui: Ui, event: terminal.Event, mut effects: Vec<Effect>) -> bool {
+    let keys = ui.keys.clone()
+    match s.mode.clone() {
+        .Label { id, input } => {
+            s.label_key(keys, event, id, input, mut effects)
+            return true
+        }
+        .Summarize { id, input } => {
+            return s.summarize_key(keys, event, id, input, mut effects)
+        }
+        .Browse => {}
+    }
+    let last = s.rows.len().saturating_sub(1)
+    if keys.is(event, "tui.input.tab") {
+        s.filter = next_filter(s.filter)
+        s.refresh(ui.view)
+    } else if is_ctrl(event, 'l') {
+        if s.chosen() is .Some(id) {
+            let input = Editor.new()
+            if s.selected < s.rows.len() {
+                input.set_text(ui.view.tree.items[s.rows[s.selected].index].label.clone() ?? "")
+            }
+            s.mode = .Label { id, input }
+        }
+    } else if is_ctrl(event, 's') {
+        if s.chosen() is .Some(id) {
+            s.mode = .Summarize { id, input: Editor.new() }
+        }
+    } else if keys.is(event, "tui.select.up") {
+        s.selected = s.selected.saturating_sub(1)
+    } else if keys.is(event, "tui.select.down") {
+        s.selected = if s.selected < last { s.selected + 1 } else { last }
+    } else if keys.is(event, "tui.select.pageUp") {
+        s.selected = s.selected.saturating_sub(TREE_ROWS)
+    } else if keys.is(event, "tui.select.pageDown") {
+        s.selected = if s.selected + TREE_ROWS < last { s.selected + TREE_ROWS } else { last }
+    } else if keys.is(event, "tui.select.confirm") {
+        if s.chosen() is .Some(id) {
+            effects.push(.Send(.Navigate { entry_id: id, summarize: false, instructions: "" }))
+            return false
+        }
+    } else if keys.is(event, "tui.select.cancel") {
+        return false
+    } else {
+        let before = s.query.text.clone()
+        let _ = field_key(mut s.query, keys, event)
+        if s.query.text != before {
+            s.refresh(ui.view)
+            s.selected = s.rows.len().saturating_sub(1)
+        }
+    }
+    true
+}
+
+/// Pasted text goes into the active input.
+pub fn TreeScreen.paste(mut s: TreeScreen, view: View, text: str) {
+    match s.mode.clone() {
+        .Label { id, input } => {
+            let next = input.clone()
+            field_paste(mut next, text)
+            s.mode = .Label { id: id.clone(), input: next }
+        }
+        .Summarize { id, input } => {
+            let next = input.clone()
+            field_paste(mut next, text)
+            s.mode = .Summarize { id: id.clone(), input: next }
+        }
+        .Browse => {
+            field_paste(mut s.query, text)
+            s.refresh(view)
+        }
+    }
+}
+
+/// Handles tree updates from the core.
+pub fn TreeScreen.event(mut s: TreeScreen, view: View, event: wire.Event) -> bool {
+    match event {
+        .Tree { .. } => {
+            let keep = s.chosen()
+            s.loading = false
+            s.refresh(view)
+            if keep is .Some(id) {
+                s.select_id(id)
+            } else if view.tree_leaf is .Some(leaf) {
+                s.select_id(leaf)
+            }
+        }
+        .Notice { is_error, .. } => {
+            if is_error && s.loading { return false }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Renders the session tree panel.
+pub fn TreeScreen.panel(s: TreeScreen, ui: Ui, width: u64, height: u64) -> Panel {
+    match s.mode.clone() {
+        .Label { input, .. } => {
+            let panel = Panel.titled(width, "Set Entry Label (empty to clear)")
+            panel.input(width, "> ", input)
+            panel.segments(width, [key_hint(ui.keys, "tui.select.confirm", "to save"), key_hint(ui.keys, "tui.select.cancel", "to cancel")], .Dim)
+            panel.close(width)
+            return panel
+        }
+        .Summarize { input, .. } => {
+            let panel = Panel.titled(width, "Navigate with Branch Summary")
+            panel.note(width, "Optional instructions for summarizing the left branch:", .Muted)
+            panel.input(width, "> ", input)
+            panel.segments(width, [key_hint(ui.keys, "tui.select.confirm", "to navigate"), key_hint(ui.keys, "tui.select.cancel", "to cancel")], .Dim)
+            panel.close(width)
+            return panel
+        }
+        .Browse => {}
+    }
+    let panel = Panel.titled(width, "Session Tree")
+    panel.segments(width, ["Filter: ${filter_name(s.filter)}", "${s.rows.len()} entries"], .Muted)
+    panel.input(width, "> ", s.query)
+    let foot = Panel {}
+    foot.segments(width, [
+        key_hint(ui.keys, "tui.select.confirm", "jump"),
+        "ctrl+s summarize",
+        "ctrl+l label",
+        key_hint(ui.keys, "tui.input.tab", "filter"),
+        key_hint(ui.keys, "tui.select.cancel", "close"),
+    ], .Dim)
+    foot.close(width)
+    let room = list_room(height, panel.rows.len() + foot.rows.len() + 1, TREE_ROWS)
+    if s.loading {
+        panel.note(width, "Loading...", .Muted)
+    } else if s.rows.is_empty() {
+        panel.note(width, "No matching entries", .Muted)
+    } else {
+        let (first, visible) = list_window(s.rows.len(), s.selected, room)
+        for i in first..first + visible { panel.rows.push(s.row(ui, i, width)) }
+        if visible < s.rows.len() { panel.note(width, "(${s.selected + 1}/${s.rows.len()})", .Muted) }
+    }
+    for row in foot.rows { panel.rows.push(row.clone()) }
+    panel
+}
+
+priv fn TreeScreen.chosen(s: TreeScreen) -> Option<str> {
+    if s.selected >= s.rows.len() { return .None }
+    .Some(s.rows[s.selected].id.clone())
+}
+
+priv fn TreeScreen.select_id(mut s: TreeScreen, id: str) {
+    for i in 0..s.rows.len() {
+        if s.rows[i].id == id { s.selected = i }
+    }
+}
+
+priv fn TreeScreen.label_key(mut s: TreeScreen, keys: Keybindings, event: terminal.Event, id: str, input: Editor, mut effects: Vec<Effect>) {
+    if keys.is(event, "tui.select.cancel") {
+        s.mode = .Browse
+        return
+    }
+    if keys.is(event, "tui.select.confirm") {
+        effects.push(.Send(.SetLabel { entry_id: id.clone(), label: input.expanded().trim() }))
+        effects.push(.Send(.ListEntries))
+        s.mode = .Browse
+        return
+    }
+    let next = input.clone()
+    let _ = field_key(mut next, keys, event)
+    s.mode = .Label { id: id.clone(), input: next }
+}
+
+priv fn TreeScreen.summarize_key(mut s: TreeScreen, keys: Keybindings, event: terminal.Event, id: str, input: Editor, mut effects: Vec<Effect>) -> bool {
+    if keys.is(event, "tui.select.cancel") {
+        s.mode = .Browse
+        return true
+    }
+    if keys.is(event, "tui.select.confirm") {
+        effects.push(.Send(.Navigate { entry_id: id.clone(), summarize: true, instructions: input.expanded().trim() }))
+        s.mode = .Browse
+        return false
+    }
+    let next = input.clone()
+    let _ = field_key(mut next, keys, event)
+    s.mode = .Summarize { id: id.clone(), input: next }
+    true
+}
+
+priv fn TreeScreen.refresh(mut s: TreeScreen, view: View) {
+    let entries = view.tree.items
+    let children: Map<str, Vec<u64>> = Map.new()
+    let roots: Vec<u64> = []
+    let known: Set<str> = Set.new()
+    for e in entries { known.insert(e.id.clone()) }
+    for i in 0..entries.len() {
+        let p = entries[i].parent.clone() ?? ""
+        if p.is_empty() || !known.contains_str(p) {
+            roots.push(i)
+        } else {
+            let list = children.lookup_str(p) ?? []
+            list.push(i)
+            children.insert(p, list)
+        }
+    }
+    let out: Vec<TreeRow> = []
+    let needle = std.text.lower(s.query.text.trim())
+    for k in 0..roots.len() {
+        walk_tree(entries, children, view.tree_leaf, s.filter, needle, roots[k], "", 0, k + 1 == roots.len(), mut out)
+    }
+    s.rows = out
+    if s.selected >= s.rows.len() { s.selected = s.rows.len().saturating_sub(1) }
+}
+
+priv fn walk_tree(
+    entries: Vec<wire.EntryInfo>, children: Map<str, Vec<u64>>, leaf: Option<str>,
+    filter: TreeFilter, needle: str, idx: u64, lead: str, depth: u64, is_last: bool, mut out: Vec<TreeRow>,
+) {
+    let e = entries[idx].clone()
+    let shown = matches_filter(e, filter) && matches_query(e, needle)
+    let kids = children.lookup_str(e.id) ?? []
+    let next_lead = if depth == 0 {
+        ""
+    } else if is_last {
+        "$lead   "
+    } else {
+        "$lead│  "
+    }
+    if shown {
+        let branch: str = if depth == 0 { "" } else if is_last { "└─ " } else { "├─ " }
+        out.push(TreeRow {
+            index: idx,
+            id: e.id.clone(),
+            prefix: "$lead$branch",
+            is_leaf: leaf == .Some(e.id.clone()),
+        })
+    }
+    let child_depth = if shown { depth + 1 } else { depth }
+    for k in 0..kids.len() {
+        walk_tree(entries, children, leaf, filter, needle, kids[k], if shown { next_lead.clone() } else { lead.clone() }, child_depth, k + 1 == kids.len(), mut out)
+    }
+}
+
+priv fn matches_filter(e: wire.EntryInfo, filter: TreeFilter) -> bool {
+    match filter {
+        .All => true,
+        .UserOnly => e.kind == "user",
+        .LabeledOnly => e.label is .Some(_),
+        .NoTools => e.kind != "toolResult" && !is_meta_kind(e.kind),
+        .Default => !is_meta_kind(e.kind),
+    }
+}
+
+priv fn is_meta_kind(kind: str) -> bool {
+    kind == "system" || kind == "model_change" || kind == "thinking_level_change" || kind == "label" || kind == "session_info" || kind == "context_edit"
+}
+
+priv fn matches_query(e: wire.EntryInfo, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let hay = std.text.lower("${e.kind} ${e.text} ${e.label.clone() ?? ""}")
+    hay.contains(needle)
+}
+
+priv fn TreeScreen.row(s: TreeScreen, ui: Ui, i: u64, width: u64) -> Line {
+    let entry = ui.view.tree.items[s.rows[i].index].clone()
+    let chosen = i == s.selected
+    let row = Line { bg: if chosen { .SelectedBg } else { .Plain } }
+    row.add(if chosen { "› " } else { "  " }, .Accent)
+    row.add(s.rows[i].prefix, .Dim)
+    if s.rows[i].is_leaf { row.add("● ", .Accent) }
+    let tag: str = match entry.kind {
+        "user" => "user",
+        "assistant" => "assistant",
+        "toolResult" => "tool",
+        "bashExecution" => "bash",
+        "compaction" => "compact",
+        "branch_summary" => "summary",
+        other => other.clone(),
+    }
+    let tag_color: Tok = if entry.kind == "user" { .Success } else if entry.kind == "assistant" { .Accent } else if entry.stop == "error" || entry.stop == "aborted" { .Error } else { .Muted }
+    row.add(tag, tag_color, if chosen { BOLD } else { 0 })
+    if entry.label is .Some(lbl) { row.add(" [${safe_one(lbl)}]", .Warning) }
+    let room = width.saturating_sub(row.width() + 2)
+    let snippet = safe_one(entry.text)
+    if !snippet.is_empty() && room > 0 {
+        row.add(" ", .Plain)
+        row.add(clip(snippet, room), .Text)
+    }
+    row
+}
+
+priv fn next_filter(f: TreeFilter) -> TreeFilter {
+    match f {
+        .Default => .NoTools,
+        .NoTools => .UserOnly,
+        .UserOnly => .LabeledOnly,
+        .LabeledOnly => .All,
+        .All => .Default,
+    }
+}
+
+priv fn filter_name(f: TreeFilter) -> str {
+    match f {
+        .Default => "default",
+        .NoTools => "no-tools",
+        .UserOnly => "user-only",
+        .LabeledOnly => "labeled-only",
+        .All => "all",
+    }
+}
+
+priv fn is_ctrl(event: terminal.Event, letter: u32) -> bool {
+    if event is .Key { code, mods, kind, .. } {
+        return kind != terminal.KEY_RELEASE && (mods & terminal.MOD_CTRL) != 0 && (mods & terminal.MOD_ALT) == 0 && (code == letter || code == letter - 32)
+    }
+    false
+}

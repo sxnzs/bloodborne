@@ -7,7 +7,9 @@ A native port of Bloodborne to [Blood](https://blood-lang.org/) (toolchain v0.0.
 | Package | Holds | Ported from |
 | --- | --- | --- |
 | `wire` | Shared types and the service contracts between packages. No I/O. | `packages/ai/src/types.ts`, `packages/agent/src/types.ts` |
+| `oauth` | Shared OAuth helpers: PKCE, device code, callback validation, redirect handling | `packages/ai/src/utils/oauth` |
 | `ai` | HTTP transport, SSE, provider adapters, model catalog, credentials, retry | `packages/ai/src` |
+| `mcp` | MCP client (stdio and Streamable HTTP), config loader, exposure rules, `tool_search`, resources, `wire.Toolbox` layer | `packages/coding-agent/src/core/mcp` |
 | `tools` | `read`, `write`, `edit`, `bash`, the five Blood CLI tools, Scout, the opt-in Blood VM tool | `packages/coding-agent/src/core/tools`, `src/extensions/codemode/blood-*.ts` |
 | `agent` | Agent loop, turn policy, sessions, compaction, settings, prompts, skills | `packages/agent/src`, `packages/coding-agent/src/core` |
 | `vm` | The bounded VM behind the `blood` tool: lexer, checker, bytecode, interpreter | `compiler/src` |
@@ -39,6 +41,11 @@ Dependencies go one way: `app` uses everything, and every other package uses onl
 | `bgrep`, `bfd`, `bdu`, `bjq`, `bawk` in `~/.local/bin` or `BLOODBORNE_BIN_DIR` | Search tools and Scout | Those tools return an error |
 | `bash`, or the shell in the `shellPath` setting | The `bash` tool and `!` commands | The tool returns an error |
 | `/bin/sh` | Settings values written as `!command` | Those values are not resolved |
+| `gh` | `/share` (secret GitHub gist) | Command returns an error notice |
+
+Build the release binary from this directory:
+
+    blood build app --release -o out/bloodborne
 
 The model catalog is inside the binary. A folder of model data replaces it: the one in `BLOODBORNE_DATA_DIR`, else `data` beside the binary. After the model data changes, pack it again from this directory:
 
@@ -48,14 +55,14 @@ It does not need Node, Rust or `bloodc`. `--tools +blood` uses the VM in this di
 
 ## Order of work
 
-1. **Core.** One native binary, `cd blood && blood test` passing for every package, and a whole turn working end to end. Nothing below starts before this.
-2. **Parity with regular Pi**, all in Blood:
-   - Providers: every catalog provider and `models.json` endpoint that speaks Anthropic Messages, OpenAI Completions, OpenAI Responses or Google Gemini. Then `openai-codex-responses`, `azure-openai-responses`, `google-vertex`, `bedrock-converse-stream` and `mistral-conversations`, with their logins.
-   - Tools: the bounded VM behind `--tools +blood`.
-   - MCP.
-   - Interface: session tree, fork and resume, model and thinking pickers, settings screens, themes, keybindings, print, JSON and RPC modes.
+1. **Core.** Done: one native binary (`blood build app --release -o out/bloodborne`), `cd blood && blood test` passing for every package, and end-to-end turns verified.
+2. **Parity with regular Pi**, all in Blood (done):
+   - Providers: 9 wire APIs (`anthropic-messages`, `openai-completions`, `openai-responses`, `openai-codex-responses`, `google-generative-ai`, `google-vertex`, `azure-openai-responses`, `bedrock-converse-stream`, `mistral-conversations`), `models.json` endpoints, and logins.
+   - Tools: `read`, `write`, `edit`, `bash`, the five Blood CLI tools (`bgrep`, `bfd`, `bdu`, `bjq`, `bawk -safe`), `blood_scout`, and the opt-in pure-Blood VM behind `--tools +blood`.
+   - MCP: stdio and Streamable HTTP client, user and trusted project `mcp.json`, exposure rules, `tool_search`, MCP resources, `--no-mcp`, and `bloodborne mcp <list|add|remove>`.
+   - Interface: `/tree` session tree, `/fork`, `/clone`, `/resume`, `/share` (via `gh gist`), `/trust`, `/login` (interactive prompt screen), `/logout`, `/model`, `/scoped-models`, `/thinking`, `/settings`, `/theme`, `/reload`, `/changelog`, `/bug`, keybindings, print, JSON, and full RPC mode.
    - Skills, prompt templates, compaction and recovery.
-3. **OpenCode features** that Pi does not have, once parity works end to end.
+3. **OpenCode features** that Pi does not have, next.
 
 ## Not ported
 

@@ -55,9 +55,17 @@ pub fn View.apply(mut view: View, move event: wire.Event) {
         .Notice { text, is_error } => view.note(text, is_error),
         // Nothing in the transcript shows these yet.
         .ShellResult(run) => shell_result(mut view, run),
-        .Queue { .. } | .Dequeued { .. } | .Tree { .. } | .Draft { .. } => {}
+        .Queue { .. } | .Dequeued { .. } | .Draft { .. } => {}
+        .Tree { entries, leaf } => {
+            view.tree.items = entries.clone()
+            view.tree.count += 1
+            view.tree_leaf = leaf.clone()
+        }
         .Exported { location } => view.note("Session exported to: $location", false),
-        .Providers(list) => view.note(providers_notice(list), false),
+        .Providers(list) => {
+            view.providers.items = list.clone()
+            view.providers.count += 1
+        }
         .LoginPrompt { message, url, code, .. } => {
             let text = message.clone()
             if url is .Some(link) { text.push("\nOpen: $link") }
@@ -71,7 +79,15 @@ pub fn View.apply(mut view: View, move event: wire.Event) {
                 view.note("Logged in to $provider", false)
             }
         }
-        .Settings { .. } | .Resources(_) | .TrustRequest { .. } => {}
+        .Settings { json } => {
+            view.settings_json = json.clone()
+            view.settings_count += 1
+        }
+        .Resources(list) => {
+            view.resources.items = list.clone()
+            view.resources.count += 1
+        }
+        .TrustRequest { .. } => {}
         .Closed => {
             settle(mut view, false)
             view.closed = true

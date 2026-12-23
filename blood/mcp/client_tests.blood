@@ -1,0 +1,64 @@
+// End-to-end MCP client lifecycle over a scripted HTTP transport.
+namespace mcp
+
+priv struct MockHttp {
+    replies: Vec<str> = [],
+    calls: Vec<str> = [],
+}
+
+priv layer MockTransport(state: std.sync.Shared<std.sync.Mutex<MockHttp>>): ai.Transport {
+    fn send(call: ai.HttpCall, on: ai.Received -> bool) fails { ai.TransportError } {
+        let body = std.sync.Shared.with_mutex(state) { mut s =>
+            s.calls.push(call.body.clone())
+            if s.replies.is_empty() { "" } else { (try s.replies.remove(0)).ok() ?? "" }
+        }
+        let headers: Vec<ai.Header> = [ai.Header { name: "content-type", value: "application/json" }]
+        let status: u16 = if body.is_empty() { 202 } else { 200 }
+        let want = on(.Head { status, headers })
+        if want && !body.is_empty() {
+            let _ = on(.Chunk { bytes: std.bytes.of_str(body) })
+        }
+    }
+}
+
+priv layer ClientNoAbort: wire.Abort {
+    fn requested() -> bool { false }
+}
+
+test "connect initializes, lists tools and calls a tool" {
+    let replies: Vec<str> = [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","instructions":"Demo tools.\nMore.","capabilities":{"resources":{}}}}"#,
+        "",
+        r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","description":"Says pong","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}}},"annotations":{"readOnlyHint":true}}]}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"pong"}]}}"#,
+    ]
+    let state = std.sync.Shared.new_mutex(MockHttp { replies })
+    defer std.sync.Shared.release_mutex(move state)
+    provide { MockTransport(state), ClientNoAbort, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        let cfg = ServerConfig {
+            name: "demo",
+            exposures: Exposures { server: .Deferred },
+            transport: .Http { url: "https://demo.example/mcp", headers: [], auth_provider: .None },
+        }
+        let client = connect_server(cfg, "0.1.0", [])
+        assert client.connected && client.has_resources
+        assert client.tools.len() == 1
+        assert client.tools[0].full_name == "mcp__demo__ping"
+        assert client.tools[0].read_only
+        let (c2, out) = client.call_tool("ping", "{\"msg\":\"hi\"}", "/tmp")
+        assert !out.is_error
+        assert out.content[0] is .Text { text: "pong" }
+        c2.close()
+    }
+}
+
+test "MCP tool text over 20KB is truncated in the middle and saved" {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.make_dir_all("/tmp")
+        let big = "a".repeat(25_000)
+        let cut = maybe_truncate_text(big, "/tmp", "mcp-demo")
+        assert cut.contains("chars truncated")
+        assert cut.contains("Full output saved to /tmp/mcp-demo-")
+        assert cut.len() < big.len()
+    }
+}

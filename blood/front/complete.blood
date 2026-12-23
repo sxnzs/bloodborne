@@ -6,17 +6,31 @@ priv struct Builtin {
     description: str
 }
 
-priv const BUILTINS: [(str, str); 11] = [
+priv const BUILTINS: [(str, str); 25] = [
     ("model", "Select model"),
+    ("scoped-models", "Select models to cycle through"),
     ("thinking", "Set thinking level"),
     ("theme", "Change the color theme"),
+    ("settings", "Change settings"),
+    ("tree", "Browse and navigate the session tree"),
+    ("fork", "Fork from a previous user message"),
     ("resume", "Resume another session"),
     ("new", "Start a new session"),
+    ("clone", "Clone the current branch into a new session"),
     ("compact", "Manually compact the session context"),
     ("name", "Set session display name"),
     ("session", "Show session info and stats"),
     ("copy", "Copy last agent message to clipboard"),
+    ("export", "Export session to HTML or JSONL"),
+    ("import", "Import a session JSONL file"),
+    ("share", "Share session via GitHub gist"),
+    ("login", "Sign in to a provider"),
+    ("logout", "Sign out of a provider"),
+    ("reload", "Reload settings and resources"),
+    ("trust", "Set project trust"),
     ("hotkeys", "Show all keyboard shortcuts"),
+    ("changelog", "Show release notes"),
+    ("bug", "Show bug report details"),
     ("quit", "Quit"),
 ]
 

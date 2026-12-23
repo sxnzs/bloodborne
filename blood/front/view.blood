@@ -86,6 +86,12 @@ pub struct View {
     pub open_reply: Option<u64> = .None
     pub models: Answer<wire.Model> = Answer<wire.Model> {}
     pub sessions: Answer<wire.SessionInfo> = Answer<wire.SessionInfo> {}
+    pub tree: Answer<wire.EntryInfo> = Answer<wire.EntryInfo> {}
+    pub tree_leaf: Option<str> = .None
+    pub settings_json: str = "{}"
+    pub settings_count: u64 = 0
+    pub providers: Answer<wire.ProviderInfo> = Answer<wire.ProviderInfo> {}
+    pub resources: Answer<wire.ResourceInfo> = Answer<wire.ResourceInfo> {}
     pub commands: Vec<wire.SlashCommand> = []
     /// Counts transcript replacements, so renderers drop their caches.
     pub generation: u64 = 0

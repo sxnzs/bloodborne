@@ -1,0 +1,271 @@
+// Stdio MCP link: JSON-RPC lines over stdin/stdout with bounded stderr capture and clean shutdown.
+namespace mcp
+
+const MAX_STDERR_TAIL: u64 = 4_096
+const READ_POLL_NS: u64 = 20_000_000
+
+/// Why a stdio MCP exchange did not finish.
+pub enum StdioFailure {
+    Aborted,
+    TimedOut,
+    Closed { stderr: str },
+    Broken { message: str },
+    Io { message: str },
+}
+
+/// The words for `failure`.
+pub fn StdioFailure.describe(failure: StdioFailure, timeout_ms: u64) -> str {
+    match failure {
+        .Aborted => "MCP request aborted",
+        .TimedOut => "MCP request timed out after ${timeout_ms}ms",
+        .Closed { stderr } => {
+            if stderr.is_empty() {
+                "MCP stdio server closed unexpectedly"
+            } else {
+                "MCP stdio server closed unexpectedly: $stderr"
+            }
+        }
+        .Broken { message } => message.clone(),
+        .Io { message } => message.clone(),
+    }
+}
+
+/// One running stdio MCP server process.
+pub struct StdioLink {
+    child: Option<std.sys.IoChild> = .None,
+    stdout_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    stderr_tail: std.bytes.Bytes = std.bytes.Bytes.new(),
+    max_bytes: u64 = MAX_MESSAGE_BYTES,
+    closed: bool = false,
+}
+
+/// Starts `command` with `args`, `cwd`, and inherited environment merged with `extra_env`.
+pub fn StdioLink.spawn(
+    command: str, args: Vec<str>, extra_env: Map<str, str>, cwd: str, inherited: Vec<(str, str)>,
+) -> StdioLink needs { std.sys.Process } fails { StdioFailure } {
+    let cmd = std.sys.command(command)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.in_dir(mut cmd, cwd)
+    let merged: Vec<str> = []
+    for (k, v) in inherited {
+        if !extra_env.contains_str(k) { merged.push("$k=$v") }
+    }
+    for k in extra_env.keys() {
+        if extra_env.lookup_str(k) is .Some(v) { merged.push("$k=$v") }
+    }
+    cmd.env = .Some(merged)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Pipe
+    options.stdout = .Capture
+    options.stderr = .Capture
+    options.own_group = true
+    options.reset_sigpipe = true
+    let spawned = try std.sys.spawn_io(cmd, options)
+    match move spawned {
+        .Ok(child) => StdioLink { child: .Some(child) },
+        .Err(e) => fail .Io { message: "Cannot start MCP server \"$command\": ${e.kind}" },
+    }
+}
+
+/// Sends a JSON-RPC request line and hands each incoming message line to `on` until answered.
+pub fn StdioLink.request(
+    move link: StdioLink, message: str, timeout_ms: u64, on: str -> Heard,
+) -> (StdioLink, std.Result<(), StdioFailure>) needs { std.sys.Clock, wire.Abort } {
+    let StdioLink { child, stdout_buf, stderr_tail, max_bytes, closed } = move link
+    if closed {
+        let stderr = stderr_of(stderr_tail)
+        return (StdioLink { child, stdout_buf, stderr_tail, max_bytes, closed }, .Err(.Closed { stderr }))
+    }
+    let (next_child, res): (Option<std.sys.IoChild>, std.Result<(), StdioFailure>) = match move child {
+        .None => {
+            let stderr = stderr_of(stderr_tail)
+            (Option.None<std.sys.IoChild>, .Err(.Closed { stderr }))
+        }
+        .Some(c) => {
+            let (c2, r) = child_request(move c, mut stdout_buf, mut stderr_tail, max_bytes, mut closed, message, timeout_ms, on)
+            (.Some(move c2), r)
+        }
+    }
+    (StdioLink { child: move next_child, stdout_buf, stderr_tail, max_bytes, closed }, res)
+}
+
+/// Sends a notification line without waiting for a reply.
+pub fn StdioLink.notify(move link: StdioLink, message: str) -> (StdioLink, std.Result<(), StdioFailure>) {
+    let StdioLink { child, stdout_buf, stderr_tail, max_bytes, closed } = move link
+    if closed {
+        let stderr = stderr_of(stderr_tail)
+        return (StdioLink { child, stdout_buf, stderr_tail, max_bytes, closed }, .Err(.Closed { stderr }))
+    }
+    let (next_child, err): (Option<std.sys.IoChild>, Option<StdioFailure>) = match move child {
+        .None => {
+            let stderr = stderr_of(stderr_tail)
+            (Option.None<std.sys.IoChild>, .Some(.Closed { stderr }))
+        }
+        .Some(c) => {
+            let e = child_write_line(mut c, message, stderr_of(stderr_tail))
+            if e.is_some() { closed = true }
+            (.Some(move c), e)
+        }
+    }
+    let res: std.Result<(), StdioFailure> = match err {
+        .Some(e) => .Err(e),
+        .None => .Ok(()),
+    }
+    (StdioLink { child: move next_child, stdout_buf, stderr_tail, max_bytes, closed }, res)
+}
+
+/// Stops the server process and releases its handle.
+pub fn StdioLink.close(move link: StdioLink) needs { std.sys.Process } {
+    let StdioLink { child, .. } = move link
+    match move child {
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => {}
+    }
+}
+
+/// Recent stderr output captured from the server for diagnostics.
+pub fn StdioLink.stderr_text(link: StdioLink) -> str {
+    stderr_of(link.stderr_tail)
+}
+
+priv fn stderr_of(tail: std.bytes.Bytes) -> str {
+    std.text.trim(std.text.from_utf8_lossy(tail.view_of()))
+}
+
+priv enum ReadState { Read, Waiting, Eof }
+
+priv fn child_request(
+    move child: std.sys.IoChild, mut stdout_buf: std.bytes.Bytes, mut stderr_tail: std.bytes.Bytes,
+    max_bytes: u64, mut closed: bool, message: str, timeout_ms: u64, on: str -> Heard,
+) -> (std.sys.IoChild, std.Result<(), StdioFailure>) needs { std.sys.Clock, wire.Abort } {
+    let deadline = stdio_deadline(timeout_ms)
+    if child_write_line(mut child, message, stderr_of(stderr_tail)) is .Some(err) {
+        closed = true
+        return (move child, .Err(err))
+    }
+    let answered = false
+    loop {
+        if wire.Abort.requested() { return (move child, .Err(.Aborted)) }
+        let delivered = try deliver_buffered_lines(mut child, mut stdout_buf, stderr_tail, max_bytes, mut deadline, timeout_ms, mut answered, on)
+        match delivered {
+            .Ok(true) => return (move child, .Ok(())),
+            .Err(err) => return (move child, .Err(err.clone())),
+            .Ok(false) => {}
+        }
+        if std.sys.Clock.now() >= deadline { return (move child, .Err(.TimedOut)) }
+        let status = child_read_step(mut child, mut stdout_buf)
+        child_drain_stderr(mut child, mut stderr_tail)
+        match status {
+            .Read => {}
+            .Waiting => {}
+            .Eof => {
+                if deliver_tail(mut stdout_buf, mut answered, on) { return (move child, .Ok(())) }
+                closed = true
+                let stderr = stderr_of(stderr_tail)
+                return (move child, .Err(.Closed { stderr }))
+            }
+        }
+    }
+}
+
+priv fn child_write_line(mut child: std.sys.IoChild, message: str, stderr: str) -> Option<StdioFailure> {
+    let line = message.clone()
+    line.push("\n")
+    let data = std.bytes.of_str(line)
+    let sent = 0u64
+    while sent < data.len() {
+        let wrote = try child.write_some(data.view_of()[sent..data.len()])
+        match wrote {
+            .Ok(n) => {
+                if n == 0 { return .Some(.Closed { stderr: stderr.clone() }) }
+                sent += n
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock { continue }
+                return .Some(.Closed { stderr: stderr.clone() })
+            }
+        }
+    }
+    .None
+}
+
+priv fn child_read_step(mut child: std.sys.IoChild, mut stdout_buf: std.bytes.Bytes) -> ReadState needs { std.sys.Clock } {
+    let chunk = std.bytes.Bytes.new()
+    let read = try child.read_stdout_within(mut chunk, READ_POLL_NS)
+    match read {
+        .Ok(n) => {
+            if n == 0 {
+                .Eof
+            } else {
+                stdout_buf.push_bytes(chunk.view_of())
+                .Read
+            }
+        }
+        .Err(e) => {
+            if e.kind is .TimedOut { .Waiting } else { .Eof }
+        }
+    }
+}
+
+priv fn child_drain_stderr(mut child: std.sys.IoChild, mut stderr_tail: std.bytes.Bytes) needs { std.sys.Clock } {
+    let chunk = std.bytes.Bytes.new()
+    let read = try child.read_stderr_within(mut chunk, 1_000_000u64)
+    if read is .Ok(n) && n > 0 {
+        stderr_tail.push_bytes(chunk.view_of())
+        if stderr_tail.len() > MAX_STDERR_TAIL {
+            let keep = stderr_tail.view_of()[stderr_tail.len() - MAX_STDERR_TAIL..stderr_tail.len()]
+            let trimmed = std.bytes.Bytes.new()
+            trimmed.push_bytes(keep)
+            stderr_tail = trimmed
+        }
+    }
+}
+
+priv fn deliver_buffered_lines(
+    mut child: std.sys.IoChild, mut stdout_buf: std.bytes.Bytes, stderr_tail: std.bytes.Bytes,
+    max_bytes: u64, mut deadline: u64, timeout_ms: u64, mut answered: bool, on: str -> Heard,
+) -> bool needs { std.sys.Clock } fails { StdioFailure } {
+    if stdout_buf.len() > max_bytes {
+        fail .Broken { message: "MCP stdio message exceeds $max_bytes bytes" }
+    }
+    loop {
+        let view = stdout_buf.view_of()
+        let nl: Option<u64> = .None
+        for i in 0..view.len {
+            if view[i] == '\n' {
+                nl = .Some(i)
+                break
+            }
+        }
+        let .Some(pos) = nl else { break }
+        let line = std.text.trim(std.text.from_utf8_lossy(view[0..pos]))
+        let rest = std.bytes.Bytes.new()
+        if pos + 1 < view.len { rest.push_bytes(view[pos + 1..view.len]) }
+        stdout_buf = rest
+        if line.is_empty() { continue }
+        match on(line) {
+            .Answered => { answered = true }
+            .Progressed => { deadline = stdio_deadline(timeout_ms) }
+            .Ignored => {}
+            .Respond { message } => { let _ = child_write_line(mut child, message, stderr_of(stderr_tail)) }
+        }
+        if answered { return true }
+    }
+    answered
+}
+
+priv fn deliver_tail(mut stdout_buf: std.bytes.Bytes, mut answered: bool, on: str -> Heard) -> bool {
+    let line = std.text.trim(std.text.from_utf8_lossy(stdout_buf.view_of()))
+    stdout_buf.clear()
+    if line.is_empty() { return answered }
+    match on(line) {
+        .Answered => true,
+        _ => answered,
+    }
+}
+
+priv fn stdio_deadline(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let limit = if timeout_ms > 1_000_000_000_000 { 1_000_000_000_000u64 } else { timeout_ms }
+    now + limit * 1_000_000
+}

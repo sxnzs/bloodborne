@@ -345,17 +345,19 @@ test "a double escape on an empty editor asks for the tree or the fork list, or 
     let ui = ready_ui()
     let _ = press(mut ui, escape(), 1000)
     let _ = press(mut ui, escape(), 1600)
-    assert notices(ui).is_empty()
+    assert ui.screen is .None && ui.overlay is .None
     let _ = press(mut ui, escape(), 1700)
-    assert notices(ui).len() == 1 && notices(ui)[0].contains("/tree")
+    assert ui.screen is .Some(.Tree(_))
+    ui.screen = .None
     ui.double_escape = "fork"
     let _ = press(mut ui, escape(), 5000)
     let _ = press(mut ui, escape(), 5100)
-    assert notices(ui).len() == 2 && notices(ui)[1].contains("/fork")
+    assert ui.overlay is .Some(o) && o.kind == .Fork
+    ui.overlay = .None
     ui.double_escape = "none"
     let _ = press(mut ui, escape(), 9000)
     let _ = press(mut ui, escape(), 9100)
-    assert notices(ui).len() == 2
+    assert ui.screen is .None && ui.overlay is .None
 }
 
 test "escape with text in the editor does not count towards a double escape" {

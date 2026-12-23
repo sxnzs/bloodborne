@@ -1,11 +1,6 @@
 // The built-in slash commands and the lists they open.
 namespace front
 
-// Built-in commands of the reference that the core contract cannot express yet.
-priv const UNAVAILABLE: [str; 7] = [
-    "settings", "tree", "scoped-models", "share", "bug", "changelog", "fork",
-]
-
 /// Runs a built-in command. False means the text is a prompt: a template, a skill or plain text.
 pub fn slash_command(mut ui: Ui, text: str, mut effects: Vec<Effect>) -> bool {
     let space = std.text.find(text, " ") catch { std.NotFound { .. } => text.len() }
@@ -19,8 +14,12 @@ pub fn slash_command(mut ui: Ui, text: str, mut effects: Vec<Effect>) -> bool {
         "new" => effects.push(.Send(.NewSession)),
         "compact" => effects.push(.Send(.Compact { instructions: argument })),
         "model" => model_command(mut ui, argument, mut effects),
+        "scoped-models" => open_scoped_models(mut ui, mut effects),
         "thinking" => thinking_command(mut ui, argument, mut effects),
         "resume" => open_sessions(mut ui, mut effects),
+        "tree" => open_tree(mut ui, mut effects),
+        "fork" => open_fork(mut ui, mut effects),
+        "settings" => settings_command(mut ui, argument, mut effects),
         "theme" => theme_command(mut ui, argument, mut effects),
         "name" => {
             if argument.is_empty() {
@@ -41,12 +40,13 @@ pub fn slash_command(mut ui: Ui, text: str, mut effects: Vec<Effect>) -> bool {
             let path = path_argument(argument)
             if path.is_empty() { ui.view.note("Usage: /import <path.jsonl>", true) } else { confirm_import(mut ui, path) }
         }
+        "share" => effects.push(.Send(.Share)),
         "hotkeys" => ui.view.note(hotkeys(ui.keys), false),
         "reload" => effects.push(.Send(.Reload)),
         "clone" => effects.push(.Send(.Clone)),
         "login" => {
             if argument.is_empty() {
-                effects.push(.Send(.ListProviders))
+                open_providers(mut ui, mut effects)
             } else {
                 let parts: Vec<str> = []
                 for w in std.text.split_whitespace(argument) { parts.push(w.clone()) }
@@ -62,18 +62,51 @@ pub fn slash_command(mut ui: Ui, text: str, mut effects: Vec<Effect>) -> bool {
                 effects.push(.Send(.Logout { provider: argument }))
             }
         }
-        "trust" => ui.view.note("/trust is not available in this build", true),
-        _ => {
-            for known in UNAVAILABLE {
-                if known == name {
-                    ui.view.note("/$name is not available in this build", true)
-                    return true
-                }
-            }
-            return false
-        }
+        "trust" => trust_command(mut ui, argument, mut effects),
+        "changelog" => ui.view.note(changelog_text(), false),
+        "bug" => ui.view.note(bug_report_text(ui.view.status), false),
+        _ => return false,
     }
     true
+}
+
+priv fn settings_command(mut ui: Ui, argument: str, mut effects: Vec<Effect>) {
+    if argument.is_empty() {
+        open_settings(mut ui, mut effects)
+        return
+    }
+    let space = std.text.find(argument, " ") catch { std.NotFound { .. } => {
+        ui.view.note("Usage: /settings [<key> <json-value>]", true)
+        return
+    } }
+    let key = argument[..space].trim()
+    let value = argument[space..].trim()
+    if key.is_empty() || value.is_empty() {
+        ui.view.note("Usage: /settings [<key> <json-value>]", true)
+        return
+    }
+    effects.push(.Send(.SetSetting { key, value, project: false }))
+}
+
+priv fn trust_command(mut ui: Ui, argument: str, mut effects: Vec<Effect>) {
+    match argument {
+        "once" => effects.push(.Send(.Trust { trusted: true, remember: false })),
+        "always" => effects.push(.Send(.Trust { trusted: true, remember: true })),
+        "no" => effects.push(.Send(.Trust { trusted: false, remember: false })),
+        "never" => effects.push(.Send(.Trust { trusted: false, remember: true })),
+        "" => open_trust(mut ui, ui.view.status.cwd),
+        _ => ui.view.note("Usage: /trust [once|always|no|never]", true),
+    }
+}
+
+priv fn changelog_text() -> str {
+    "bloodborne 0.1.0 (native Blood port)\n- Native Blood binary with 9 provider wire APIs (curl HTTPS default, native TLS opt-in)\n- Blood CLI tools (bgrep, bfd, bdu, bjq, bawk -safe), blood_scout, and opt-in pure-Blood VM (--tools +blood)\n- MCP client (stdio + Streamable HTTP, tool_search, resources, bloodborne mcp CLI)\n- Session tree, fork, clone, share, resume, scoped models, settings, themes, login, JSON and RPC modes"
+}
+
+priv fn bug_report_text(status: wire.Status) -> str {
+    let model = if status.model is .Some(m) { "${m.provider}/${m.id}" } else { "(none)" }
+    let session = status.session_path.clone() ?? "(in-memory)"
+    "Report issues at https://github.com/sxnzs/bloodborne/issues/new\nVersion: bloodborne 0.1.0 (native Blood)\nModel: $model\nSession: $session"
 }
 
 // The first word of what follows the command, or the text in quotes. "" when there is none.
@@ -184,7 +217,18 @@ pub fn cycle_model(mut ui: Ui, forward: bool, mut effects: Vec<Effect>) {
         effects.push(.Send(.ListModels))
         return
     }
-    let count = ui.view.models.items.len()
+    let pool: Vec<wire.Model> = if ui.view.status.scoped.is_empty() {
+        ui.view.models.items.clone()
+    } else {
+        let filtered: Vec<wire.Model> = []
+        for model in ui.view.models.items {
+            if ui.view.status.scoped.contains("${model.provider}/${model.id}") {
+                filtered.push(model.clone())
+            }
+        }
+        if filtered.is_empty() { ui.view.models.items.clone() } else { filtered }
+    }
+    let count = pool.len()
     if count < 2 {
         ui.view.note("Only one model available", false)
         return
@@ -192,10 +236,10 @@ pub fn cycle_model(mut ui: Ui, forward: bool, mut effects: Vec<Effect>) {
     let at: u64 = 0
     if ui.view.status.model is .Some(current) {
         for i in 0..count {
-            let model = ui.view.models.items[i].clone()
+            let model = pool[i].clone()
             if model.id == current.id && model.provider == current.provider { at = i }
         }
     }
-    let next = ui.view.models.items[if forward { (at + 1) % count } else { (at + count - 1) % count }].clone()
+    let next = pool[if forward { (at + 1) % count } else { (at + count - 1) % count }].clone()
     effects.push(.Send(.SetModel { provider: next.provider.clone(), id: next.id.clone() }))
 }

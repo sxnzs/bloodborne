@@ -3,7 +3,7 @@ namespace front
 
 /// Which list is open.
 @derive(Copy, Eq)
-pub enum OverlayKind { Models, Thinking, Themes, Import }
+pub enum OverlayKind { Models, Thinking, Themes, Import, Fork, Trust, Providers }
 
 /// An open selector.
 pub struct Overlay {
@@ -56,6 +56,54 @@ pub fn open_themes(mut ui: Ui) {
     ui.completion = .None
 }
 
+/// Opens the fork picker listing user messages in the current session.
+pub fn open_fork(mut ui: Ui, mut effects: Vec<Effect>) {
+    let picker = Picker.new("Fork from message", fork_items(ui.view))
+    ui.overlay = .Some(Overlay { kind: .Fork, picker, loading: ui.view.tree.count == 0 })
+    ui.completion = .None
+    effects.push(.Send(.ListEntries))
+}
+
+/// Opens the project trust selector for `cwd`.
+pub fn open_trust(mut ui: Ui, cwd: str) {
+    let items: Vec<PickItem> = [
+        PickItem { label: "Trust once (this run)", value: "once" },
+        PickItem { label: "Always trust this folder", value: "always" },
+        PickItem { label: "Do not trust (this run)", value: "no" },
+        PickItem { label: "Never trust this folder", value: "never" },
+    ]
+    ui.overlay = .Some(Overlay { kind: .Trust, picker: Picker.new("Trust project ${safe_one(cwd)}?", items) })
+    ui.completion = .None
+}
+
+/// Opens the provider login picker.
+pub fn open_providers(mut ui: Ui, mut effects: Vec<Effect>) {
+    let picker = Picker.new("Sign in to provider", provider_items(ui.view))
+    ui.overlay = .Some(Overlay { kind: .Providers, picker, loading: ui.view.providers.count == 0 })
+    ui.completion = .None
+    effects.push(.Send(.ListProviders))
+}
+
+priv fn fork_items(view: View) -> Vec<PickItem> {
+    let items: Vec<PickItem> = []
+    for e in view.tree.items {
+        if e.kind == "user" {
+            items.push(PickItem { label: safe_one(e.text), detail: e.id.clone(), value: e.id.clone() })
+        }
+    }
+    items
+}
+
+priv fn provider_items(view: View) -> Vec<PickItem> {
+    let items: Vec<PickItem> = []
+    for p in view.providers.items {
+        let state = if p.status.is_empty() { "not signed in" } else { p.status.clone() }
+        let method = if p.methods.is_empty() { "" } else { p.methods[0].clone() }
+        items.push(PickItem { label: "${p.id} (${p.name})", detail: state, value: "${p.id}|$method" })
+    }
+    items
+}
+
 priv fn model_items(view: View) -> Vec<PickItem> {
     let items: Vec<PickItem> = []
     for model in view.models.items {
@@ -78,7 +126,9 @@ pub fn refresh_overlay(mut ui: Ui) {
     overlay.loading = false
     match overlay.kind {
         .Models => overlay.picker.set_items(model_items(ui.view)),
-        .Thinking | .Themes | .Import => {},
+        .Fork => overlay.picker.set_items(fork_items(ui.view)),
+        .Providers => overlay.picker.set_items(provider_items(ui.view)),
+        .Thinking | .Themes | .Import | .Trust => {},
     }
     if !chosen.is_empty() {
         overlay.picker.select_value(chosen)
@@ -163,6 +213,22 @@ priv fn choose(mut ui: Ui, kind: OverlayKind, value: str, mut effects: Vec<Effec
         }
         .Thinking => {
             if wire.thinking_from(value) is .Some(level) { effects.push(.Send(.SetThinking(level))) }
+        }
+        .Fork => effects.push(.Send(.Fork { entry_id: value.clone() })),
+        .Trust => {
+            let (trusted, remember) = match value {
+                "once" => (true, false),
+                "always" => (true, true),
+                "never" => (false, true),
+                _ => (false, false),
+            }
+            effects.push(.Send(.Trust { trusted, remember }))
+        }
+        .Providers => {
+            let at = std.text.find(value, "|") catch { std.NotFound { .. } => value.len() }
+            let provider = value[..at].clone()
+            let method = if at + 1 < value.len() { value[at + 1..].clone() } else { "" }
+            effects.push(.Send(.Login { provider, method }))
         }
     }
 }

@@ -39,7 +39,7 @@ const NO_MODEL: str = "No model selected. Choose one with /model, or set up a pr
 
 /// Serves commands until `Quit` or until the command channel closes. The last event is `Closed`.
 pub fn serve(commands: std.sync.Channel<wire.Command>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, move setup: Setup, move session: Session)
-    needs { Host, wire.Provider, wire.Accounts, wire.Toolbox, wire.Abort, Pause, Trash, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    needs { Host, wire.Provider, wire.Accounts, wire.Toolbox, wire.Abort, Pause, Trash, Sharer, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let work: std.sync.Channel<wire.Command> = std.sync.Channel.new(0)
     set_queue_modes(desk, setup.settings.steering_all, setup.settings.follow_up_all)
     scope {
@@ -94,7 +94,7 @@ priv fn hand_over(work: std.sync.Channel<wire.Command>, desk: std.sync.Shared<st
 }
 
 priv fn run_jobs(work: std.sync.Channel<wire.Command>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, move setup: Setup, move session: Session)
-    needs { Host, wire.Provider, wire.Accounts, wire.Toolbox, wire.Abort, Pause, Trash, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    needs { Host, wire.Provider, wire.Accounts, wire.Toolbox, wire.Abort, Pause, Trash, Sharer, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let e = engine_for(setup, session)
     e.greet(desk)
     while (try work.recv()).ok() is .Some(c) {
@@ -111,7 +111,7 @@ priv fn run_jobs(work: std.sync.Channel<wire.Command>, desk: std.sync.Shared<std
 }
 
 priv fn Engine.run_job(mut e: Engine, c: wire.Command, desk: std.sync.Shared<std.sync.Mutex<Desk>>)
-    needs { Host, wire.Provider, wire.Accounts, wire.Toolbox, wire.Abort, Pause, Trash, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    needs { Host, wire.Provider, wire.Accounts, wire.Toolbox, wire.Abort, Pause, Trash, Sharer, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let done = try e.handle(c, desk)
     if done is .Err(err) { complain(err.text()) }
 }
@@ -140,7 +140,7 @@ priv fn Engine.greet(mut e: Engine, desk: std.sync.Shared<std.sync.Mutex<Desk>>)
 }
 
 priv fn Engine.handle(mut e: Engine, c: wire.Command, desk: std.sync.Shared<std.sync.Mutex<Desk>>)
-    needs { Host, wire.Provider, wire.Accounts, wire.Toolbox, wire.Abort, Pause, Trash, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    needs { Host, wire.Provider, wire.Accounts, wire.Toolbox, wire.Abort, Pause, Trash, Sharer, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { SessionError } {
     match c {
         .Prompt { text, images } => {
@@ -219,7 +219,7 @@ priv fn Engine.handle(mut e: Engine, c: wire.Command, desk: std.sync.Shared<std.
         }
         .ImportSession { path } => e.import(path),
         .Export { path, format, theme } => e.export(path, format, theme),
-        .Share => not_yet("Sharing a session"),
+        .Share => e.share(),
         .GetSettings => Host.emit(settings_event(e.setup.settings)),
         .SetSetting { key, value, project } => change_setting(mut e, desk, key, value, project),
         .ListProviders => Host.emit(.Providers(wire.Accounts.providers())),
@@ -317,8 +317,24 @@ priv fn Engine.import(mut e: Engine, path: str) needs { Host, wire.Provider, std
     }
 }
 
-// A command without an answer would leave the front end waiting.
-priv fn not_yet(what: str) needs { Host } { complain("$what is not available yet") }
+priv fn Engine.share(e: Engine) needs { Host, wire.Toolbox, Sharer, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let _ = try std.sys.Fs.make_dir_all("/tmp")
+    let temp = "/tmp/bloodborne-share-${random_hex(6)}.html"
+    let base = e.setup.sources.cwd.clone()
+    let home = e.setup.sources.home.clone()
+    let state = ExportState { system: e.core.system.clone(), tools: wire.Toolbox.specs() }
+    let written = try export_session_html(e.core.session, temp, base, home, state, wire.ExportTheme {})
+    match written {
+        .Err(problem) => { complain("Failed to export session for sharing: ${problem.text}") }
+        .Ok(_) => {
+            defer { let _ = try std.sys.Fs.remove(temp) }
+            match Sharer.share(temp) {
+                .Ok(url) => Host.emit(.Exported { location: url }),
+                .Err(msg) => complain(msg),
+            }
+        }
+    }
+}
 
 priv fn complain(text: str) needs { Host } { Host.emit(.Notice { text: text.clone(), is_error: true }) }
 

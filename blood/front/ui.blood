@@ -97,6 +97,19 @@ pub fn Ui.event(mut ui: Ui, move event: wire.Event) -> Vec<Effect> {
     match event {
         .Queue { steering, follow_up } => ui.queued = queued_from(steering, follow_up),
         .Dequeued { steering, follow_up } => dequeued(mut ui, steering, follow_up),
+        .Draft { text } => ui.editor.set_text(text),
+        .TrustRequest { cwd } => open_trust(mut ui, cwd),
+        .LoginPrompt { request_id, message, url, code, wants_input, secret, .. } => {
+            if wants_input {
+                ui.screen = .Some(.Login(LoginScreen {
+                    request_id: request_id.clone(),
+                    message: message.clone(),
+                    url: url.clone(),
+                    code: code.clone(),
+                    secret,
+                }))
+            }
+        }
         .Reset { messages: _ } => {
             ui.queued = []
             ui.scroll = 0
@@ -105,9 +118,13 @@ pub fn Ui.event(mut ui: Ui, move event: wire.Event) -> Vec<Effect> {
         _ => {},
     }
     let models = ui.view.models.count
+    let providers = ui.view.providers.count
+    let trees = ui.view.tree.count
     let seen = event.clone()
     ui.view.apply(move event)
     if ui.view.models.count != models { models_arrived(mut ui, mut effects) }
+    if ui.view.providers.count != providers && ui.overlay is .Some(o) && o.kind == .Providers { refresh_overlay(mut ui) }
+    if ui.view.tree.count != trees && ui.overlay is .Some(o) && o.kind == .Fork { refresh_overlay(mut ui) }
     ui.screen_event(seen, mut effects)
     effects
 }

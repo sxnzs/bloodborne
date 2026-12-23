@@ -1,0 +1,600 @@
+// JSON-RPC MCP client over either stdio or Streamable HTTP: initialize, tools/list, tools/call, resources.
+namespace mcp
+
+const PROTOCOL_VERSION: str = "2025-11-25"
+const MAX_TOOL_TEXT_BYTES: u64 = 20_480
+const MAX_LIST_PAGES: u64 = 64
+
+/// One tool discovered from a connected MCP server.
+pub struct DiscoveredTool {
+    pub raw_name: str,
+    pub full_name: str,
+    pub description: str,
+    pub schema: str,
+    pub declarable: bool,
+    pub read_only: bool,
+    pub exposure: Exposure,
+}
+
+/// One resource offered by an MCP server.
+pub struct DiscoveredResource {
+    pub server: str,
+    pub uri: str,
+    pub name: str,
+    pub description: str = "",
+    pub mime_type: str = "",
+}
+
+/// One resource URI template offered by an MCP server.
+pub struct DiscoveredTemplate {
+    pub server: str,
+    pub uri_template: str,
+    pub name: str,
+    pub description: str = "",
+    pub mime_type: str = "",
+}
+
+/// Live connection state for one MCP server.
+pub struct McpClient {
+    pub config: ServerConfig,
+    pub instructions: str = "",
+    pub has_resources: bool = false,
+    pub tools: Vec<DiscoveredTool> = [],
+    pub connected: bool = false,
+    pub error: str = "",
+    next_id: u64 = 1,
+    link: Option<Link> = .None,
+}
+
+priv enum Link {
+    Stdio(StdioLink),
+    Http(HttpLink),
+}
+
+priv struct RpcReply {
+    result: Option<std.json.Value> = .None,
+    error_code: Option<i64> = .None,
+    error_msg: str = "",
+}
+
+priv enum CallFailure {
+    Aborted,
+    TimedOut,
+    SessionExpired,
+    Transient { message: str },
+    Fatal { message: str },
+}
+
+priv fn CallFailure.message(f: CallFailure) -> str {
+    match f {
+        .Aborted => "MCP request aborted",
+        .TimedOut => "MCP request timed out",
+        .SessionExpired => "MCP session expired",
+        .Transient { message } => message.clone(),
+        .Fatal { message } => message.clone(),
+    }
+}
+
+/// Connects to `config`, negotiates protocol revision, and loads its tools list.
+pub fn connect_server(config: ServerConfig, version: str, inherited_env: Vec<(str, str)>) -> McpClient
+    needs { ai.Transport, std.sys.Process, std.sys.Clock, wire.Abort } {
+    let opened = open_link(config, inherited_env)
+    let client = match move opened {
+        .Ok(link) => McpClient { config: config.clone(), link: .Some(move link) },
+        .Err(msg) => return McpClient { config: config.clone(), error: msg },
+    }
+    let (c1, negotiated) = negotiate(move client, version)
+    client = move c1
+    if negotiated is .Err(msg) {
+        client = disconnect_client(move client)
+        client.error = msg
+        return client
+    }
+    let (c2, listed) = list_tools(move client)
+    client = move c2
+    match move listed {
+        .Ok(tools) => {
+            client.tools = tools
+            client.connected = true
+            client.error = ""
+        }
+        .Err(msg) => {
+            client = disconnect_client(move client)
+            client.error = msg
+        }
+    }
+    client
+}
+
+priv fn disconnect_client(move client: McpClient) -> McpClient needs { ai.Transport, std.sys.Process } {
+    let McpClient { config, instructions, has_resources, tools, connected: _, error, next_id, link } = move client
+    match move link {
+        .Some(.Stdio(s)) => s.close(),
+        .Some(.Http(h)) => h.close(),
+        .None => {}
+    }
+    McpClient { config, instructions, has_resources, tools, connected: false, error, next_id, link: .None }
+}
+
+/// Calls a tool on a connected server, mapping MCP content blocks and errors to `wire.ToolOutcome`.
+pub fn McpClient.call_tool(
+    move client: McpClient, raw_name: str, args_json: str, tmp_dir: str,
+) -> (McpClient, wire.ToolOutcome) needs { ai.Transport, std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } {
+    let parsed_args = try std.json.Value.parse(if std.text.trim(args_json).is_empty() { "{}" } else { args_json })
+    let args_val = match move parsed_args {
+        .Ok(v) => v,
+        .Err(_) => return (move client, tool_error("Invalid JSON arguments for tool $raw_name")),
+    }
+    let params = std.json.object()
+    params.push("name", .Str(raw_name.clone()))
+    params.push("arguments", args_val)
+    let timeout = client.config.timeout_ms
+    let server_name = client.config.name.clone()
+    let (c2, replied) = rpc_call(move client, "tools/call", params.finish().encode(), timeout)
+    let reply = match move replied {
+        .Ok(r) => r,
+        .Err(e) => return (move c2, tool_error(e.message())),
+    }
+    if reply.error_code is .Some(code) {
+        return (move c2, tool_error("MCP tool error ($code): ${reply.error_msg}"))
+    }
+    let result = reply.result ?? .Null
+    (move c2, tool_outcome_from_result(result, server_name, tmp_dir))
+}
+
+/// Lists resources from the server, omitting MCP App entries (`ui://`, `text/html;profile=mcp-app`).
+pub fn McpClient.list_resources(move client: McpClient, cursor: Option<str>)
+    -> (McpClient, std.Result<(Vec<DiscoveredResource>, Option<str>), str>)
+    needs { ai.Transport, std.sys.Clock, wire.Abort } {
+    let params = std.json.object()
+    if cursor is .Some(c) { params.push("cursor", .Str(c.clone())) }
+    let server_name = client.config.name.clone()
+    let (c2, replied) = rpc_call_retry_once(move client, "resources/list", params.finish().encode())
+    let reply = match move replied {
+        .Ok(r) => r,
+        .Err(msg) => return (move c2, .Err(msg)),
+    }
+    if reply.error_code is .Some(code) { return (move c2, .Err("MCP error ($code): ${reply.error_msg}")) }
+    let root = reply.result ?? .Null
+    let out: Vec<DiscoveredResource> = []
+    if cli_member(root, "resources") is .List { items } {
+        for i in 0..items.len() {
+            let item = items[i].clone()
+            let uri = cli_member(item, "uri").as_str() ?? ""
+            let mime = cli_member(item, "mimeType").as_str() ?? ""
+            if is_mcp_app_resource(uri, mime) { continue }
+            out.push(DiscoveredResource {
+                server: server_name.clone(),
+                uri,
+                name: cli_member(item, "name").as_str() ?? "",
+                description: cli_member(item, "description").as_str() ?? "",
+                mime_type: mime,
+            })
+        }
+    }
+    let next = cli_member(root, "nextCursor").as_str()
+    (move c2, .Ok((out, next)))
+}
+
+/// Lists resource templates from the server, omitting MCP App entries.
+pub fn McpClient.list_resource_templates(move client: McpClient, cursor: Option<str>)
+    -> (McpClient, std.Result<(Vec<DiscoveredTemplate>, Option<str>), str>)
+    needs { ai.Transport, std.sys.Clock, wire.Abort } {
+    let params = std.json.object()
+    if cursor is .Some(c) { params.push("cursor", .Str(c.clone())) }
+    let server_name = client.config.name.clone()
+    let (c2, replied) = rpc_call_retry_once(move client, "resources/templates/list", params.finish().encode())
+    let reply = match move replied {
+        .Ok(r) => r,
+        .Err(msg) => return (move c2, .Err(msg)),
+    }
+    if reply.error_code is .Some(code) { return (move c2, .Err("MCP error ($code): ${reply.error_msg}")) }
+    let root = reply.result ?? .Null
+    let out: Vec<DiscoveredTemplate> = []
+    if cli_member(root, "resourceTemplates") is .List { items } {
+        for i in 0..items.len() {
+            let item = items[i].clone()
+            let uri_t = cli_member(item, "uriTemplate").as_str() ?? ""
+            let mime = cli_member(item, "mimeType").as_str() ?? ""
+            if is_mcp_app_resource(uri_t, mime) { continue }
+            out.push(DiscoveredTemplate {
+                server: server_name.clone(),
+                uri_template: uri_t,
+                name: cli_member(item, "name").as_str() ?? "",
+                description: cli_member(item, "description").as_str() ?? "",
+                mime_type: mime,
+            })
+        }
+    }
+    let next = cli_member(root, "nextCursor").as_str()
+    (move c2, .Ok((out, next)))
+}
+
+/// Reads a single resource URI from the server.
+pub fn McpClient.read_resource(move client: McpClient, uri: str, tmp_dir: str) -> (McpClient, wire.ToolOutcome)
+    needs { ai.Transport, std.sys.Fs, std.sys.Clock, wire.Abort } {
+    let params = std.json.object()
+    params.push("uri", .Str(uri.clone()))
+    let (c2, replied) = rpc_call_retry_once(move client, "resources/read", params.finish().encode())
+    let reply = match move replied {
+        .Ok(r) => r,
+        .Err(msg) => return (move c2, tool_error(msg)),
+    }
+    if reply.error_code is .Some(code) { return (move c2, tool_error("MCP error ($code): ${reply.error_msg}")) }
+    let root = reply.result ?? .Null
+    let blocks: Vec<wire.Block> = []
+    if cli_member(root, "contents") is .List { items } {
+        for i in 0..items.len() {
+            let item = items[i].clone()
+            let mime = cli_member(item, "mimeType").as_str() ?? ""
+            if cli_member(item, "text").as_str() is .Some(text) {
+                blocks.push(.Text { text: maybe_truncate_text(text, tmp_dir, "mcp-resource") })
+            } else if cli_member(item, "blob").as_str() is .Some(blob) {
+                if mime.starts_with("image/") {
+                    blocks.push(.Image { data: blob, mime })
+                } else {
+                    blocks.push(.Text { text: save_blob(blob, mime, tmp_dir) })
+                }
+            }
+        }
+    }
+    if blocks.is_empty() { blocks.push(.Text { text: "(empty resource)" }) }
+    (move c2, wire.ToolOutcome { content: blocks })
+}
+
+/// Closes the underlying stdio or HTTP link.
+pub fn McpClient.close(move client: McpClient) needs { ai.Transport, std.sys.Process } {
+    let McpClient { link, .. } = move client
+    match move link {
+        .Some(.Stdio(s)) => s.close(),
+        .Some(.Http(h)) => h.close(),
+        .None => {}
+    }
+}
+
+priv fn open_link(config: ServerConfig, inherited_env: Vec<(str, str)>) -> std.Result<Link, str>
+    needs { std.sys.Process } {
+    match config.transport {
+        .Stdio { command, args, env, cwd } => {
+            let spawned = try StdioLink.spawn(command, args, env, cwd, inherited_env)
+            match move spawned {
+                .Ok(link) => .Ok(.Stdio(move link)),
+                .Err(e) => .Err(e.describe(config.timeout_ms)),
+            }
+        }
+        .Http { url, headers, auth_provider: _ } => {
+            let link = HttpLink { url: url.clone(), headers: headers.clone() }
+            if config.protocol == STATELESS_VERSION { link.use_protocol(STATELESS_VERSION) }
+            .Ok(.Http(link))
+        }
+    }
+}
+
+priv fn negotiate(move client: McpClient, version: str) -> (McpClient, std.Result<(), str>)
+    needs { ai.Transport, std.sys.Clock, wire.Abort } {
+    if client.config.protocol == STATELESS_VERSION {
+        return discover_stateless(move client)
+    }
+    let init_params = std.json.object()
+    init_params.push("protocolVersion", .Str(PROTOCOL_VERSION))
+    init_params.push("capabilities", std.json.object().finish())
+    let info = std.json.object()
+    info.push("name", .Str("bloodborne"))
+    info.push("version", .Str(version.clone()))
+    init_params.push("clientInfo", info.finish())
+
+    let timeout = client.config.timeout_ms
+    let (c2, replied) = rpc_call(move client, "initialize", init_params.finish().encode(), timeout)
+    let reply = match move replied {
+        .Ok(r) => r,
+        .Err(e) => return (move c2, .Err(e.message())),
+    }
+    if reply.error_code is .Some(code) {
+        if code == -32601 || code == -32600 {
+            return discover_stateless(move c2)
+        }
+        return (move c2, .Err("MCP initialize failed ($code): ${reply.error_msg}"))
+    }
+    let root = reply.result ?? .Null
+    if cli_member(root, "protocolVersion").as_str() is .Some(ver) {
+        c2 = use_protocol_on_link(move c2, ver)
+    }
+    c2.instructions = cli_member(root, "instructions").as_str() ?? ""
+    c2.has_resources = !cli_member(cli_member(root, "capabilities"), "resources").is_null()
+    let (c3, _) = rpc_notify(move c2, "notifications/initialized")
+    (move c3, .Ok(()))
+}
+
+priv fn discover_stateless(move client: McpClient) -> (McpClient, std.Result<(), str>)
+    needs { ai.Transport, std.sys.Clock, wire.Abort } {
+    client = use_protocol_on_link(move client, STATELESS_VERSION)
+    let timeout = client.config.timeout_ms
+    let (c2, replied) = rpc_call(move client, "server/discover", "{}", timeout)
+    let reply = match move replied {
+        .Ok(r) => r,
+        .Err(e) => return (move c2, .Err(e.message())),
+    }
+    if reply.error_code is .Some(code) {
+        return (move c2, .Err("MCP server/discover failed ($code): ${reply.error_msg}"))
+    }
+    let root = reply.result ?? .Null
+    c2.instructions = cli_member(root, "instructions").as_str() ?? ""
+    c2.has_resources = !cli_member(cli_member(root, "capabilities"), "resources").is_null()
+    (move c2, .Ok(()))
+}
+
+priv fn use_protocol_on_link(move client: McpClient, version: str) -> McpClient {
+    let McpClient { config, instructions, has_resources, tools, connected, error, next_id, link } = move client
+    let next_link: Option<Link> = match move link {
+        .Some(.Http(h)) => {
+            let updated = h.clone()
+            updated.use_protocol(version)
+            .Some(.Http(updated))
+        }
+        other => other,
+    }
+    McpClient { config, instructions, has_resources, tools, connected, error, next_id, link: move next_link }
+}
+
+priv fn list_tools(move client: McpClient) -> (McpClient, std.Result<Vec<DiscoveredTool>, str>)
+    needs { ai.Transport, std.sys.Clock, wire.Abort } {
+    let raw_items: Vec<std.json.Value> = []
+    let raw_names: Vec<str> = []
+    let cursor: Option<str> = .None
+    for _page in 0..MAX_LIST_PAGES {
+        let params = std.json.object()
+        if cursor.clone() is .Some(c) { params.push("cursor", .Str(c)) }
+        let (c2, replied) = rpc_call_retry_once(move client, "tools/list", params.finish().encode())
+        client = move c2
+        let reply = match move replied {
+            .Ok(r) => r,
+            .Err(msg) => return (move client, .Err(msg)),
+        }
+        if reply.error_code is .Some(code) {
+            return (move client, .Err("MCP tools/list failed ($code): ${reply.error_msg}"))
+        }
+        let root = reply.result ?? .Null
+        if cli_member(root, "tools") is .List { items } {
+            for i in 0..items.len() {
+                let item = items[i].clone()
+                let name = cli_member(item, "name").as_str() ?? ""
+                if name.is_empty() { continue }
+                raw_names.push(name)
+                raw_items.push(item)
+            }
+        }
+        let next = cli_member(root, "nextCursor").as_str()
+        if next is .Some(c) && !c.is_empty() {
+            cursor = .Some(c)
+        } else {
+            break
+        }
+    }
+    let full_names = assign_tool_names(client.config.name, raw_names)
+    let out: Vec<DiscoveredTool> = []
+    for i in 0..raw_items.len() {
+        let item = raw_items[i].clone()
+        let raw_name = raw_names[i].clone()
+        let schema_val = cli_member(item, "inputSchema")
+        let schema = normalize_input_schema(if schema_val.is_null() { "{}" } else { schema_val.encode() })
+        let read_only = cli_member(cli_member(item, "annotations"), "readOnlyHint").as_bool() ?? false
+        out.push(DiscoveredTool {
+            raw_name: raw_name.clone(),
+            full_name: full_names[i].clone(),
+            description: cli_member(item, "description").as_str() ?? "",
+            schema: schema.clone(),
+            declarable: is_declarable_schema(schema),
+            read_only,
+            exposure: client.config.exposures.of(raw_name),
+        })
+    }
+    (move client, .Ok(out))
+}
+
+priv fn rpc_call_retry_once(move client: McpClient, method: str, params_json: str)
+    -> (McpClient, std.Result<RpcReply, str>) needs { ai.Transport, std.sys.Clock, wire.Abort } {
+    let timeout = client.config.timeout_ms
+    let (c2, first) = rpc_call(move client, method, params_json, timeout)
+    match move first {
+        .Ok(r) => (move c2, .Ok(r.clone())),
+        .Err(.Transient { .. }) => {
+            let (c3, second) = rpc_call(move c2, method, params_json, timeout)
+            match move second {
+                .Ok(r) => (move c3, .Ok(r.clone())),
+                .Err(e) => (move c3, .Err(e.message())),
+            }
+        }
+        .Err(e) => (move c2, .Err(e.message())),
+    }
+}
+
+priv fn handle_rpc_line(line: str, id: u64, mut reply: RpcReply, mut got_reply: bool) -> Heard {
+    let parsed = try std.json.Value.parse(line)
+    let .Ok(obj) = move parsed else { return .Ignored }
+    let msg_method = cli_member(obj, "method").as_str() ?? ""
+    if msg_method == "notifications/progress" { return .Progressed }
+    let resp_id = cli_member(obj, "id")
+    if !resp_id.is_null() && !msg_method.is_empty() {
+        // Server-initiated request (roots/elicitation/sampling): return unsupported error so calls don't hang.
+        let resp_id_json = resp_id.encode()
+        return .Respond { message: "{\"jsonrpc\":\"2.0\",\"id\":$resp_id_json,\"error\":{\"code\":-32601,\"message\":\"Method not supported\"}}" }
+    }
+    if resp_id.as_u64() == .Some(id) {
+        let err = cli_member(obj, "error")
+        if !err.is_null() {
+            reply.error_code = .Some((cli_member(err, "code").as_f64() ?? -32000.0).to_i64())
+            reply.error_msg = cli_member(err, "message").as_str() ?? "Unknown MCP error"
+        } else {
+            reply.result = .Some(cli_member(obj, "result"))
+        }
+        got_reply = true
+        return .Answered
+    }
+    .Ignored
+}
+
+priv fn rpc_call(move client: McpClient, method: str, params_json: str, timeout_ms: u64)
+    -> (McpClient, std.Result<RpcReply, CallFailure>) needs { ai.Transport, std.sys.Clock, wire.Abort } {
+    let McpClient { config, instructions, has_resources, tools, connected, error, next_id, link } = move client
+    let id = next_id
+    next_id += 1
+    let id_json = "$id"
+    let msg = "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"method\":${std.json.Value.Str { value: method.clone() }.encode()},\"params\":$params_json}"
+    let reply = RpcReply {}
+    let got_reply = false
+    let (next_link, failed): (Option<Link>, Option<CallFailure>) = match move link {
+        .Some(.Stdio(s)) => {
+            let (s2, sent) = s.request(msg, timeout_ms) { line => handle_rpc_line(line, id, mut reply, mut got_reply) }
+            let fail_opt: Option<CallFailure> = match sent {
+                .Ok(_) => .None,
+                .Err(e) => .Some(match e {
+                    .Aborted => .Aborted,
+                    .TimedOut => .TimedOut,
+                    _ => .Fatal { message: e.describe(timeout_ms) },
+                }),
+            }
+            (.Some(.Stdio(move s2)), fail_opt)
+        }
+        .Some(.Http(h)) => {
+            let sent = try h.request(msg, id_json, [], timeout_ms) { line => handle_rpc_line(line, id, mut reply, mut got_reply) }
+            let fail_opt: Option<CallFailure> = match sent {
+                .Ok(_) => .None,
+                .Err(e) => .Some(match e {
+                    .Aborted => .Aborted,
+                    .TimedOut => .TimedOut,
+                    .SessionExpired => .SessionExpired,
+                    .Status { status, message } => {
+                        if status == 408 || status == 429 || status >= 500 {
+                            .Transient { message: message.clone() }
+                        } else {
+                            .Fatal { message: message.clone() }
+                        }
+                    }
+                    .Network { detail } => .Transient { message: detail.clone() },
+                    _ => .Fatal { message: e.describe(timeout_ms) },
+                }),
+            }
+            (.Some(.Http(move h)), fail_opt)
+        }
+        .None => (Option.None<Link>, .Some(.Fatal { message: "MCP server is not connected" })),
+    }
+    let back = McpClient { config, instructions, has_resources, tools, connected, error, next_id, link: move next_link }
+    if failed is .Some(err) { return (move back, .Err(err)) }
+    if !got_reply { return (move back, .Err(.Fatal { message: "MCP server returned no matching response" })) }
+    (move back, .Ok(reply))
+}
+
+priv fn rpc_notify(move client: McpClient, method: str) -> (McpClient, std.Result<(), str>)
+    needs { ai.Transport, std.sys.Clock, wire.Abort } {
+    let McpClient { config, instructions, has_resources, tools, connected, error, next_id, link } = move client
+    let timeout = config.timeout_ms
+    let msg = "{\"jsonrpc\":\"2.0\",\"method\":${std.json.Value.Str { value: method.clone() }.encode()}}"
+    let (next_link, err): (Option<Link>, Option<str>) = match move link {
+        .Some(.Stdio(s)) => {
+            let (s2, sent) = s.notify(msg)
+            let e_opt: Option<str> = match sent { .Ok(_) => .None, .Err(e) => .Some(e.describe(timeout)) }
+            (.Some(.Stdio(move s2)), e_opt)
+        }
+        .Some(.Http(h)) => {
+            let sent = try h.notify(msg, timeout)
+            let e_opt: Option<str> = match sent { .Ok(_) => .None, .Err(e) => .Some(e.describe(timeout)) }
+            (.Some(.Http(move h)), e_opt)
+        }
+        .None => (Option.None<Link>, .Some("MCP server is not connected")),
+    }
+    let back = McpClient { config, instructions, has_resources, tools, connected, error, next_id, link: move next_link }
+    if err is .Some(m) { (move back, .Err(m)) } else { (move back, .Ok(())) }
+}
+
+priv fn tool_outcome_from_result(result: std.json.Value, server: str, tmp_dir: str) -> wire.ToolOutcome
+    needs { std.sys.Fs } {
+    let is_error = cli_member(result, "isError").as_bool() ?? false
+    let blocks: Vec<wire.Block> = []
+    if cli_member(result, "content") is .List { items } {
+        for i in 0..items.len() {
+            let item = items[i].clone()
+            let kind = cli_member(item, "type").as_str() ?? ""
+            if kind == "text" {
+                let text = cli_member(item, "text").as_str() ?? ""
+                blocks.push(.Text { text: maybe_truncate_text(text, tmp_dir, "mcp-$server") })
+            } else if kind == "image" {
+                let data = cli_member(item, "data").as_str() ?? ""
+                let mime = cli_member(item, "mimeType").as_str() ?? "image/png"
+                if !data.is_empty() { blocks.push(.Image { data, mime }) }
+            } else if kind == "resource_link" {
+                let uri = cli_member(item, "uri").as_str() ?? ""
+                let name = cli_member(item, "name").as_str() ?? uri.clone()
+                blocks.push(.Text { text: "Resource link: $name ($uri). Use read_mcp_resource with server \"$server\" and uri \"$uri\"." })
+            } else if kind == "resource" {
+                let res = cli_member(item, "resource")
+                let mime = cli_member(res, "mimeType").as_str() ?? ""
+                if cli_member(res, "text").as_str() is .Some(text) {
+                    blocks.push(.Text { text: maybe_truncate_text(text, tmp_dir, "mcp-$server") })
+                } else if cli_member(res, "blob").as_str() is .Some(blob) {
+                    if mime.starts_with("image/") {
+                        blocks.push(.Image { data: blob, mime })
+                    } else {
+                        blocks.push(.Text { text: save_blob(blob, mime, tmp_dir) })
+                    }
+                }
+            }
+        }
+    }
+    let structured = cli_member(result, "structuredContent")
+    if blocks.is_empty() && !structured.is_null() {
+        blocks.push(.Text { text: maybe_truncate_text(structured.encode(), tmp_dir, "mcp-$server") })
+    }
+    if blocks.is_empty() { blocks.push(.Text { text: "(no output)" }) }
+    let details = if structured.is_null() { "null" } else { structured.encode() }
+    wire.ToolOutcome { content: blocks, details, is_error }
+}
+
+priv fn maybe_truncate_text(text: str, tmp_dir: str, prefix: str) -> str needs { std.sys.Fs } {
+    if text.len() <= MAX_TOOL_TEXT_BYTES { return text.clone() }
+    let half = MAX_TOOL_TEXT_BYTES / 2
+    let head_end = half
+    while head_end > 0 && !std.text.is_char_boundary(text, head_end) { head_end -= 1 }
+    let tail_start = text.len() - half
+    while tail_start < text.len() && !std.text.is_char_boundary(text, tail_start) { tail_start += 1 }
+    let omitted = if tail_start > head_end { tail_start - head_end } else { 0 }
+    let saved = save_text(text, tmp_dir, prefix)
+    let note = if saved.is_empty() { "" } else { " Full output saved to $saved." }
+    "${text[0..head_end]}\n…$omitted chars truncated…$note\n${text[tail_start..text.len()]}"
+}
+
+priv fn save_text(text: str, tmp_dir: str, prefix: str) -> str needs { std.sys.Fs } {
+    let dir = if tmp_dir.is_empty() { "/tmp" } else { tmp_dir.clone() }
+    let hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text).view_of())[0..6])
+    let path = std.path.join(dir, "$prefix-$hash.txt")
+    let wrote = try std.sys.Fs.write(path, std.bytes.of_str(text))
+    if wrote.is_ok() { path } else { "" }
+}
+
+priv fn save_blob(b64: str, mime: str, tmp_dir: str) -> str needs { std.sys.Fs } {
+    let dir = if tmp_dir.is_empty() { "/tmp" } else { tmp_dir.clone() }
+    let hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(b64).view_of())[0..6])
+    let path = std.path.join(dir, "mcp-blob-$hash.bin")
+    let decoded = try std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)
+    let bytes = match move decoded {
+        .Ok(b) => b,
+        .Err(_) => return "Binary resource ($mime): base64 decode failed",
+    }
+    let wrote = try std.sys.Fs.write(path, bytes)
+    if wrote.is_ok() { "Binary resource ($mime) saved to $path" } else { "Binary resource ($mime): could not save file" }
+}
+
+priv fn is_mcp_app_resource(uri: str, mime: str) -> bool {
+    uri.starts_with("ui://") || mime.lower().starts_with("text/html;profile=mcp-app")
+}
+
+priv fn tool_error(message: str) -> wire.ToolOutcome {
+    wire.ToolOutcome { content: [.Text { text: message.clone() }], is_error: true }
+}
+
+priv fn cli_member(value: std.json.Value, name: str) -> std.json.Value {
+    let found = try value.get(name)
+    match move found {
+        .Ok(inner) => inner,
+        .Err(_) => .Null,
+    }
+}

@@ -17,6 +17,9 @@ priv enum RpcWait {
     Compaction { job: u64 }
     /// The shell command of a `bash` request and, once it ran, its result.
     Shell { job: u64, call_id: str, result: Option<wire.ToolResult> }
+    Dequeued
+    Exported
+    Entries { fork_only: bool }
     Settled
 }
 
@@ -49,12 +52,6 @@ pub struct RpcSession {
     priv quit_sent: bool = false
     pub closed: bool = false
 }
-
-// Commands of the reference that the core contract cannot express yet.
-priv const RPC_UNAVAILABLE: [str; 11] = [
-    "clear_queue", "set_steering_mode", "set_follow_up_mode", "set_auto_compaction", "set_auto_retry",
-    "abort_retry", "export_html", "clone", "get_fork_messages", "get_entries", "get_tree",
-]
 
 priv const BUSY_PROMPT: str = "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
 
@@ -105,8 +102,12 @@ pub fn RpcSession.event(mut rpc: RpcSession, event: wire.Event, now_ms: u64) -> 
             if is_error {
                 rpc.notice = text.clone()
                 rpc_replaced(mut rpc, .Some(text.clone()), mut step)
+                rpc_export_failed(mut rpc, text, mut step)
             }
         }
+        .Dequeued { steering, follow_up } => rpc_dequeued(mut rpc, steering, follow_up, mut step),
+        .Exported { location } => rpc_exported(mut rpc, location, mut step),
+        .Tree { entries, leaf } => rpc_entries(mut rpc, entries, leaf, mut step),
         .CompactionStart { reason } => {
             rpc.compacting = true
             rpc.compaction_reason = reason.clone()
@@ -157,7 +158,36 @@ priv fn rpc_command(mut rpc: RpcSession, id: Option<str>, kind: str, request: st
             step.send.push(.Abort)
             if rpc_running(rpc) { rpc_wait(mut rpc, id, kind, .Settled) } else { step.out.push(rpc_success(id, kind, "")) }
         }
-        "abort_bash" => rpc_abort_bash(mut rpc, id, mut step),
+        "abort_bash" => {
+            step.send.push(.AbortShell)
+            step.out.push(rpc_success(id, kind, ""))
+        }
+        "abort_retry" => {
+            step.send.push(.AbortRetry)
+            step.out.push(rpc_success(id, kind, ""))
+        }
+        "clear_queue" => {
+            rpc_wait(mut rpc, id, kind, .Dequeued)
+            step.send.push(.ClearQueue)
+        }
+        "set_steering_mode" => rpc_queue_mode(id, kind, request, false, mut step),
+        "set_follow_up_mode" => rpc_queue_mode(id, kind, request, true, mut step),
+        "set_auto_compaction" => rpc_bool_switch(id, kind, request, true, mut step),
+        "set_auto_retry" => rpc_bool_switch(id, kind, request, false, mut step),
+        "export_html" => {
+            let path: str = rpc_text(request, "outputPath") ?? ""
+            rpc_wait(mut rpc, id, kind, .Exported)
+            step.send.push(.Export { path, format: "html", theme: wire.ExportTheme {} })
+        }
+        "clone" => rpc_replace(mut rpc, id, kind, .Clone, mut step),
+        "get_entries" | "get_tree" => {
+            rpc_wait(mut rpc, id, kind, .Entries { fork_only: false })
+            step.send.push(.ListEntries)
+        }
+        "get_fork_messages" => {
+            rpc_wait(mut rpc, id, kind, .Entries { fork_only: true })
+            step.send.push(.ListEntries)
+        }
         "new_session" => {
             if rpc_text(request, "parentSession") is .Some(_) {
                 step.out.push(rpc_failure(id, kind, "parentSession is not available in this build"))
@@ -237,12 +267,6 @@ priv fn rpc_command(mut rpc: RpcSession, id: Option<str>, kind: str, request: st
         "get_commands" => step.out.push(rpc_success(id, kind, rpc_command_list(rpc.commands))),
         "get_last_assistant_text" => step.out.push(rpc_success(id, kind, rpc_last_text(rpc.messages))),
         _ => {
-            for known in RPC_UNAVAILABLE {
-                if known == kind {
-                    step.out.push(rpc_failure(id, kind, "$kind is not available in this build"))
-                    return
-                }
-            }
             step.out.push(rpc_failure(id, kind, "Unknown command: $kind"))
         }
     }
@@ -294,25 +318,120 @@ priv fn rpc_prompt(mut rpc: RpcSession, id: Option<str>, request: std.json.Value
         step.out.push(rpc_failure(id, "prompt", BUSY_PROMPT))
         return
     }
-    if !images.is_empty() {
-        step.out.push(rpc_failure(id, "prompt", "Images on a queued message are not available in this build"))
-        return
-    }
-    step.send.push(if behavior == "steer" { .Steer { text: message } } else { .FollowUp { text: message } })
+    step.send.push(if behavior == "steer" { .Steer { text: message, images } } else { .FollowUp { text: message, images } })
     step.out.push(rpc_success(id, "prompt", "{\"disposition\":\"queued\"}"))
 }
 
 priv fn rpc_queue(mut rpc: RpcSession, id: Option<str>, kind: str, request: std.json.Value, mut step: RpcStep) {
     let .Some(message) = rpc_text(request, "message") else { return rpc_missing(id, kind, "message", mut step) }
-    let images = request.get("images") ?? .Null
-    if !images.is_null() && images.len() > 0 {
-        step.out.push(rpc_failure(id, kind, "Images on a queued message are not available in this build"))
+    let .Some(images) = rpc_images(request) else {
+        step.out.push(rpc_failure(id, kind, "images must be a list of image blocks"))
         return
     }
     // With nothing running, the core takes a queued message as a new prompt.
     if !rpc_running(rpc) { let _ = rpc_job(mut rpc) }
-    step.send.push(if kind == "steer" { .Steer { text: message } } else { .FollowUp { text: message } })
+    step.send.push(if kind == "steer" { .Steer { text: message, images } } else { .FollowUp { text: message, images } })
     step.out.push(rpc_success(id, kind, "{\"disposition\":\"queued\"}"))
+}
+
+priv fn rpc_queue_mode(id: Option<str>, kind: str, request: std.json.Value, follow_up: bool, mut step: RpcStep) {
+    let mode: str = rpc_text(request, "mode") ?? ""
+    if mode != "all" && mode != "one-at-a-time" {
+        step.out.push(rpc_failure(id, kind, "mode must be \"all\" or \"one-at-a-time\""))
+        return
+    }
+    step.send.push(.SetQueueMode { follow_up, all: mode == "all" })
+    step.out.push(rpc_success(id, kind, ""))
+}
+
+priv fn rpc_bool_switch(id: Option<str>, kind: str, request: std.json.Value, compaction: bool, mut step: RpcStep) {
+    let val = request.get("enabled") ?? .Null
+    let .Some(on) = val.as_bool() else {
+        step.out.push(rpc_failure(id, kind, "$kind requires a boolean enabled"))
+        return
+    }
+    step.send.push(if compaction { .SetAutoCompaction(on) } else { .SetAutoRetry(on) })
+    step.out.push(rpc_success(id, kind, ""))
+}
+
+priv fn rpc_dequeued(mut rpc: RpcSession, steering: Vec<str>, follow_up: Vec<str>, mut step: RpcStep) {
+    for i in 0..rpc.pending.len() {
+        if !(rpc.pending[i].wait is .Dequeued) { continue }
+        let waiting = rpc.pending[i].clone()
+        let w = std.json.Writer.new()
+        w.object() { mut w =>
+            w.field_array("steering") { mut w => for s in steering { w.str(s) } }
+            w.field_array("followUp") { mut w => for s in follow_up { w.str(s) } }
+        }
+        step.out.push(rpc_success(waiting.id, waiting.command, w.finish()))
+        let _ = try rpc.pending.remove(i)
+        return
+    }
+}
+
+priv fn rpc_exported(mut rpc: RpcSession, location: str, mut step: RpcStep) {
+    for i in 0..rpc.pending.len() {
+        if !(rpc.pending[i].wait is .Exported) { continue }
+        let waiting = rpc.pending[i].clone()
+        let w = std.json.Writer.new()
+        w.object() { mut w => w.field_str("path", location) }
+        step.out.push(rpc_success(waiting.id, waiting.command, w.finish()))
+        let _ = try rpc.pending.remove(i)
+        return
+    }
+}
+
+priv fn rpc_export_failed(mut rpc: RpcSession, error: str, mut step: RpcStep) {
+    for i in 0..rpc.pending.len() {
+        if !(rpc.pending[i].wait is .Exported) { continue }
+        let waiting = rpc.pending[i].clone()
+        step.out.push(rpc_failure(waiting.id, waiting.command, error))
+        let _ = try rpc.pending.remove(i)
+        return
+    }
+}
+
+priv fn rpc_entries(mut rpc: RpcSession, entries: Vec<wire.EntryInfo>, leaf: Option<str>, mut step: RpcStep) {
+    let rest: Vec<RpcPending> = []
+    for waiting in rpc.pending {
+        let .Entries { fork_only } = waiting.wait.clone() else {
+            rest.push(waiting.clone())
+            continue
+        }
+        let w = std.json.Writer.new()
+        if fork_only {
+            w.object() { mut w =>
+                w.field_array("messages") { mut w =>
+                    for e in entries {
+                        if e.kind == "user" {
+                            w.object() { mut w =>
+                                w.field_str("entryId", e.id)
+                                w.field_str("text", e.text)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            w.object() { mut w =>
+                w.field_array("entries") { mut w =>
+                    for e in entries {
+                        w.object() { mut w =>
+                            w.field_str("id", e.id)
+                            if e.parent is .Some(p) { w.field_str("parentId", p) }
+                            w.field_str("type", e.kind)
+                            w.field_str("text", e.text)
+                            if e.label is .Some(lbl) { w.field_str("label", lbl) }
+                            w.field_u64("timestamp", e.at_ms)
+                        }
+                    }
+                }
+                if leaf is .Some(l) { w.field_str("leafId", l) }
+            }
+        }
+        step.out.push(rpc_success(waiting.id, waiting.command, w.finish()))
+    }
+    rpc.pending = rest
 }
 
 // A run in progress is stopped first, as the reference does when the session changes.
@@ -320,23 +439,6 @@ priv fn rpc_replace(mut rpc: RpcSession, id: Option<str>, kind: str, move comman
     if rpc_running(rpc) { step.send.push(.Abort) }
     rpc_wait(mut rpc, id, kind, .Replaced)
     step.send.push(command)
-}
-
-// The core has one abort, which stops a bash command only when nothing else is running.
-priv fn rpc_abort_bash(mut rpc: RpcSession, id: Option<str>, mut step: RpcStep) {
-    let shells: u64 = 0
-    let others: u64 = 0
-    for waiting in rpc.pending {
-        if waiting.wait is .Shell { .. } { shells += 1 } else { others += 1 }
-    }
-    if shells == 0 {
-        step.out.push(rpc_success(id, "abort_bash", ""))
-    } else if others > 0 {
-        step.out.push(rpc_failure(id, "abort_bash", "abort_bash cannot stop only the shell command in this build"))
-    } else {
-        step.send.push(.Abort)
-        step.out.push(rpc_success(id, "abort_bash", ""))
-    }
 }
 
 priv fn rpc_cycle_thinking(mut rpc: RpcSession, id: Option<str>, mut step: RpcStep) {
@@ -394,7 +496,18 @@ priv fn rpc_models(mut rpc: RpcSession, models: Vec<wire.Model>, mut step: RpcSt
 }
 
 priv fn rpc_cycle_model(mut rpc: RpcSession, waiting: RpcPending, models: Vec<wire.Model>, mut step: RpcStep) {
-    let count = models.len()
+    let scoped = !rpc.status.scoped.is_empty()
+    let pool: Vec<wire.Model> = if scoped {
+        let filtered: Vec<wire.Model> = []
+        for m in models {
+            if rpc.status.scoped.contains("${m.provider}/${m.id}") { filtered.push(m.clone()) }
+        }
+        if filtered.is_empty() { models.clone() } else { filtered }
+    } else {
+        models.clone()
+    }
+    let is_scoped = scoped && pool.len() <= models.len()
+    let count = pool.len()
     if count < 2 {
         step.out.push(rpc_success(waiting.id, waiting.command, "null"))
         return
@@ -402,10 +515,10 @@ priv fn rpc_cycle_model(mut rpc: RpcSession, waiting: RpcPending, models: Vec<wi
     let at: u64 = 0
     if rpc.status.model is .Some(current) {
         for i in 0..count {
-            if models[i].id == current.id && models[i].provider == current.provider { at = i }
+            if pool[i].id == current.id && pool[i].provider == current.provider { at = i }
         }
     }
-    let next = models[(at + 1) % count].clone()
+    let next = pool[(at + 1) % count].clone()
     step.send.push(.SetModel { provider: next.provider.clone(), id: next.id.clone() })
     rpc.status.model = .Some(next.clone())
     let w = std.json.Writer.new()
@@ -413,7 +526,7 @@ priv fn rpc_cycle_model(mut rpc: RpcSession, waiting: RpcPending, models: Vec<wi
         w.key("model")
         write_model(mut w, next)
         w.field_str("thinkingLevel", rpc.status.thinking.name())
-        w.field_bool("isScoped", false)
+        w.field_bool("isScoped", is_scoped)
     }
     step.out.push(rpc_success(waiting.id, waiting.command, w.finish()))
 }

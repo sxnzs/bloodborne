@@ -46,7 +46,7 @@ priv fn served(move stage: Stage, move setup: Setup, commands: Vec<wire.Command>
         let session = Session.start("/w", setup.session_dir, "sid", .None)
         let path = session.path.clone() ?? ""
         provide { DeskAbort(desk), DeskHost(desk, output) } {
-            provide { FakePause(shared), NoTrash, FakeProvider(shared), FakeAccounts(shared), FakeTools(shared) } { serve(input, desk, setup, session) }
+            provide { FakePause(shared), NoTrash, FakeSharer(shared), FakeProvider(shared), FakeAccounts(shared), FakeTools(shared) } { serve(input, desk, setup, session) }
         }
         file = std.sys.Fs.read_text(path) ?? ""
     }

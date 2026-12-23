@@ -11,7 +11,7 @@ pub fn main() -> u8 needs {
     let words = std.os.args()
     let a = parse_args(words)
     if a.help {
-        say(HELP)
+        say("$HELP\n")
         return 0
     }
     if a.version {
@@ -23,6 +23,17 @@ pub fn main() -> u8 needs {
         return 1
     }
     let place = here(a)
+    if a.mcp_args is .Some(sub) {
+        let notices: Vec<str> = []
+        let loaded = try load_settings(sources_of(a, place), place.cwd, mut notices)
+        let trusted = match loaded { .Ok((_, t)) => t is .Yes, .Err(_) => false }
+        let env: Map<str, str> = Map.new()
+        for (k, v) in std.sys.Env.vars() { env.insert(k.clone(), v.clone()) }
+        if ai.wants_native_transport(env) {
+            return provide { NativeByAddress, wire.Abort.Never } { run_mcp_command(sub, place, trusted) }
+        }
+        return provide { ai.Transport.Curl, wire.Abort.Never } { run_mcp_command(sub, place, trusted) }
+    }
     if a.export is .Some(input) {
         let out: str = a.messages.get_cloned(0) ?? ""
         return export_file(input, out, place)
@@ -62,21 +73,63 @@ pub fn main() -> u8 needs {
         }
     }
     let all = config.catalog.models()
+    let use_mcp = !a.no_mcp && !a.no_tools && !a.list_models
+    let inherited_env = std.sys.Env.vars()
+    let mcp_env = config.env.clone()
+    let mcp_trusted = run.prepared.trust is .Yes
+    let mcp_cwd = run.prepared.session.header.cwd.clone()
+    let mcp_allow = allow_mcp_patterns(a.tools)
+    let mcp_exclude = a.exclude_tools.clone()
+    let mcp_tmp = setup.tmp_dir.clone()
     // Curl carries HTTPS unless the environment opts in to Blood's own TLS.
     let native = ai.wants_native_transport(config.env)
     provide { std.tasks.PoolTasks, agent.DeskAbort(desk), agent.DeskHost(desk, events) } {
         if native {
             provide {
                 NativeByAddress, ai.Provider.Live(config), ai.Accounts.Live(config), tools.Toolbox.Live(setup, run.active),
-                agent.Pause.Live, agent.Trash.Live, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
-            } { talk_or_say(a, place, run, all, desk, commands, events) }
+                agent.Pause.Live, agent.Trash.Live, agent.Sharer.Live, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+            } { run_with_mcp(use_mcp, a, place, mut run, all, desk, commands, events, mcp_cwd, mcp_trusted, mcp_env, mcp_allow, mcp_exclude, mcp_tmp, inherited_env) }
         } else {
             provide {
                 ai.Transport.Curl, ai.Provider.Live(config), ai.Accounts.Live(config), tools.Toolbox.Live(setup, run.active),
-                agent.Pause.Live, agent.Trash.Live, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
-            } { talk_or_say(a, place, run, all, desk, commands, events) }
+                agent.Pause.Live, agent.Trash.Live, agent.Sharer.Live, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+            } { run_with_mcp(use_mcp, a, place, mut run, all, desk, commands, events, mcp_cwd, mcp_trusted, mcp_env, mcp_allow, mcp_exclude, mcp_tmp, inherited_env) }
         }
     }
+}
+
+priv fn allow_mcp_patterns(tools: Option<Vec<str>>) -> Option<Vec<str>> {
+    let .Some(list) = tools else { return .None }
+    let has_mcp = false
+    for item in list { if item.starts_with("mcp__") { has_mcp = true } }
+    if !has_mcp { return .None }
+    .Some(list.clone())
+}
+
+priv fn run_with_mcp(
+    use_mcp: bool, a: Args, place: Place, mut run: Begun, all: Vec<wire.Model>,
+    desk: std.sync.Shared<std.sync.Mutex<agent.Desk>>, commands: std.sync.Channel<wire.Command>,
+    events: std.sync.Channel<wire.Event>, mcp_cwd: str, mcp_trusted: bool, mcp_env: Map<str, str>,
+    mcp_allow: Option<Vec<str>>, mcp_exclude: Vec<str>, mcp_tmp: str, inherited_env: Vec<(str, str)>,
+) -> u8
+    needs {
+        agent.Host, agent.Pause, agent.Trash, agent.Sharer, wire.Abort, ai.Transport, wire.Provider, wire.Accounts, wire.Toolbox, std.tasks.Tasks,
+        std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+    if !use_mcp {
+        return talk_or_say(a, place, run, all, "", desk, commands, events)
+    }
+    let loaded = mcp.load_mcp_config(place.agent_dir, mcp_cwd, place.home, mcp_trusted, mcp_env)
+    let mgr = mcp.Manager.start(loaded, mcp_allow, mcp_exclude, VERSION, mcp_tmp, inherited_env)
+    for n in mgr.notices() { run.prepared.notices.push(n.clone()) }
+    let summary = mgr.prompt_summary()
+    let shared = std.sync.Shared.new_mutex(move mgr)
+    let code = provide { mcp.Toolbox.Mcp(shared) } {
+        talk_or_say(a, place, run, all, summary, desk, commands, events)
+    }
+    std.sync.Shared.release_mutex_with(move shared) { move m => m.close() }
+    code
 }
 
 // Everything about the session that needs an answer from the user. False when there is nothing to open.
@@ -122,13 +175,13 @@ priv fn begin_run(a: Args, place: Place) -> Begun needs { std.sys.Stdio, std.sys
     Begun { prepared, openings: first, active: chosen.active.clone(), single }
 }
 
-priv fn talk_or_say(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, desk: std.sync.Shared<std.sync.Mutex<agent.Desk>>, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>) -> u8
+priv fn talk_or_say(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, mcp_summary: str, desk: std.sync.Shared<std.sync.Mutex<agent.Desk>>, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>) -> u8
     needs {
-        agent.Host, agent.Pause, agent.Trash, wire.Abort, wire.Provider, wire.Accounts, wire.Toolbox, std.tasks.Tasks,
+        agent.Host, agent.Pause, agent.Trash, agent.Sharer, wire.Abort, wire.Provider, wire.Accounts, wire.Toolbox, std.tasks.Tasks,
         std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random,
         terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
-    let code = try talk(a, place, run, all, desk, commands, events)
+    let code = try talk(a, place, run, all, mcp_summary, desk, commands, events)
     match code {
         .Ok(c) => c,
         .Err(e) => {
@@ -138,9 +191,9 @@ priv fn talk_or_say(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, des
     }
 }
 
-priv fn talk(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, desk: std.sync.Shared<std.sync.Mutex<agent.Desk>>, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>) -> u8
+priv fn talk(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, mcp_summary: str, desk: std.sync.Shared<std.sync.Mutex<agent.Desk>>, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>) -> u8
     needs {
-        agent.Host, agent.Pause, agent.Trash, wire.Abort, wire.Provider, wire.Accounts, wire.Toolbox, std.tasks.Tasks,
+        agent.Host, agent.Pause, agent.Trash, agent.Sharer, wire.Abort, wire.Provider, wire.Accounts, wire.Toolbox, std.tasks.Tasks,
         std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random,
         terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } fails { Refused } {
@@ -153,6 +206,13 @@ priv fn talk(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, desk: std.
     let prompts: Vec<front.Prompt> = []
     for o in run.openings { prompts.push(front.Prompt { text: o.text.clone(), images: o.images.clone() }) }
     let ready = start(a, place, run.prepared.clone(), all)?
+    if !mcp_summary.is_empty() {
+        if ready.setup.prompt.append.is_empty() {
+            ready.setup.prompt.append = mcp_summary.clone()
+        } else {
+            ready.setup.prompt.append.push("\n\n$mcp_summary")
+        }
+    }
     if single && ready.setup.model is .None { fail Refused { reason: NO_MODELS } }
     let header = ready.session.header_text()
     let setup = ready.setup.clone()

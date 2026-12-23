@@ -4,6 +4,10 @@ namespace front
 /// The open screen.
 pub enum Screen {
     Sessions(SessionScreen)
+    Tree(TreeScreen)
+    Settings(SettingsScreen)
+    ScopedModels(ScopedModelsScreen)
+    Login(LoginScreen)
 }
 
 /// A key while a screen is open.
@@ -33,6 +37,22 @@ priv fn Screen.key(move screen: Screen, mut ui: Ui, event: terminal.Event, mut e
             let list = open
             if list.key(mut ui, event, mut effects) { .Some(.Sessions(list)) } else { .None }
         }
+        .Tree(open) => {
+            let tree = open
+            if tree.key(mut ui, event, mut effects) { .Some(.Tree(tree)) } else { .None }
+        }
+        .Settings(open) => {
+            let settings = open
+            if settings.key(mut ui, event, mut effects) { .Some(.Settings(settings)) } else { .None }
+        }
+        .ScopedModels(open) => {
+            let scoped = open
+            if scoped.key(mut ui, event, mut effects) { .Some(.ScopedModels(scoped)) } else { .None }
+        }
+        .Login(open) => {
+            let login = open
+            if login.key(ui.keys.clone(), event, mut effects) { .Some(.Login(login)) } else { .None }
+        }
     }
 }
 
@@ -43,6 +63,26 @@ priv fn Screen.paste(move screen: Screen, ui: Ui, text: str) -> Option<Screen> {
             list.paste(ui.view, text)
             .Some(.Sessions(list))
         }
+        .Tree(open) => {
+            let tree = open
+            tree.paste(ui.view, text)
+            .Some(.Tree(tree))
+        }
+        .Settings(open) => {
+            let settings = open
+            settings.paste(text)
+            .Some(.Settings(settings))
+        }
+        .ScopedModels(open) => {
+            let scoped = open
+            scoped.paste(ui.view, text)
+            .Some(.ScopedModels(scoped))
+        }
+        .Login(open) => {
+            let login = open
+            login.paste(text)
+            .Some(.Login(login))
+        }
     }
 }
 
@@ -52,6 +92,21 @@ priv fn Screen.event(move screen: Screen, mut ui: Ui, event: wire.Event, mut eff
             let list = open
             if list.event(ui.view, event) { .Some(.Sessions(list)) } else { .None }
         }
+        .Tree(open) => {
+            let tree = open
+            if tree.event(ui.view, event) { .Some(.Tree(tree)) } else { .None }
+        }
+        .Settings(open) => {
+            let settings = open
+            if settings.event(event) { .Some(.Settings(settings)) } else { .None }
+        }
+        .ScopedModels(open) => {
+            let scoped = open
+            if scoped.event(ui.view, event) { .Some(.ScopedModels(scoped)) } else { .None }
+        }
+        .Login(open) => {
+            if LoginScreen.event(event) { .Some(.Login(open)) } else { .None }
+        }
     }
 }
 
@@ -59,5 +114,9 @@ priv fn Screen.event(move screen: Screen, mut ui: Ui, event: wire.Event, mut eff
 pub fn screen_panel(ui: Ui, screen: Screen, width: u64, height: u64) -> Panel {
     match screen {
         .Sessions(list) => list.panel(ui, width, height),
+        .Tree(tree) => tree.panel(ui, width, height),
+        .Settings(settings) => settings.panel(ui, width, height),
+        .ScopedModels(scoped) => scoped.panel(ui, width, height),
+        .Login(login) => login.panel(ui, width),
     }
 }

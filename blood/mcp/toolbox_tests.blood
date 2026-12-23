@@ -1,0 +1,88 @@
+// Toolbox.Mcp exposes direct tools, tool_search for deferred tools, and dispatches calls.
+namespace mcp
+
+priv layer BaseTools: wire.Toolbox {
+    fn specs() -> Vec<wire.ToolSpec> {
+        [wire.ToolSpec { name: "read", description: "read a file", schema: "{}" }]
+    }
+    fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome {
+        wire.ToolOutcome { content: [.Text { text: "base:${call.name}" }] }
+    }
+}
+
+priv struct BoxHttp {
+    replies: Vec<str> = [],
+}
+
+priv layer BoxTransport(state: std.sync.Shared<std.sync.Mutex<BoxHttp>>): ai.Transport {
+    fn send(call: ai.HttpCall, on: ai.Received -> bool) fails { ai.TransportError } {
+        let body = std.sync.Shared.with_mutex(state) { mut s =>
+            if s.replies.is_empty() { "" } else { (try s.replies.remove(0)).ok() ?? "" }
+        }
+        let status: u16 = if body.is_empty() { 202 } else { 200 }
+        let headers: Vec<ai.Header> = [ai.Header { name: "content-type", value: "application/json" }]
+        if on(.Head { status, headers }) && !body.is_empty() {
+            let _ = on(.Chunk { bytes: std.bytes.of_str(body) })
+        }
+    }
+}
+
+priv layer BoxNoAbort: wire.Abort {
+    fn requested() -> bool { false }
+}
+
+priv fn has_spec(specs: Vec<wire.ToolSpec>, name: str) -> bool {
+    for s in specs { if s.name == name { return true } }
+    false
+}
+
+test "Toolbox.Mcp exposes tool_search, loads deferred tools, and dispatches calls" {
+    let replies: Vec<str> = [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","instructions":"Math helper"}}"#,
+        "",
+        r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"add","description":"Adds numbers","inputSchema":{"type":"object","properties":{"a":{"type":"number"}}}}]}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"sum=42"}]}}"#,
+    ]
+    let http = std.sync.Shared.new_mutex(BoxHttp { replies })
+    defer std.sync.Shared.release_mutex(move http)
+    provide { BoxTransport(http), BoxNoAbort, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, BaseTools } {
+        let cfg = LoadedConfig {
+            servers: [ServerConfig {
+                name: "math",
+                exposures: Exposures { server: .Deferred },
+                transport: .Http { url: "https://math.example/mcp", headers: [], auth_provider: .None },
+            }],
+        }
+        let mgr = Manager.start(cfg, .None, [], "0.1.0", "/tmp", [])
+        let shared = std.sync.Shared.new_mutex(move mgr)
+        provide { Toolbox.Mcp(shared) } {
+            let first = wire.Toolbox.specs()
+            assert has_spec(first, "read") && has_spec(first, "tool_search")
+            assert !has_spec(first, "mcp__math__add")
+
+            let searched = wire.Toolbox.run(
+                wire.ToolCall { id: "c1", name: "tool_search", args: "{\"query\":\"add\"}" },
+                wire.ToolContext {},
+                |_s| {},
+            )
+            assert !searched.is_error
+            let after = wire.Toolbox.specs()
+            assert has_spec(after, "mcp__math__add")
+
+            let called = wire.Toolbox.run(
+                wire.ToolCall { id: "c2", name: "mcp__math__add", args: "{\"a\":42}" },
+                wire.ToolContext {},
+                |_s| {},
+            )
+            assert !called.is_error && called.content[0] is .Text { text: "sum=42" }
+
+            let base = wire.Toolbox.run(
+                wire.ToolCall { id: "c3", name: "read", args: "{}" },
+                wire.ToolContext {},
+                |_s| {},
+            )
+            assert base.content[0] is .Text { text: "base:read" }
+        }
+        std.sync.Shared.release_mutex_with(move shared) { move m => m.close() }
+    }
+}

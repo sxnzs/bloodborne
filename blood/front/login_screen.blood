@@ -1,0 +1,57 @@
+// The interactive sign-in prompt screen for `Event.LoginPrompt` when `wants_input` is true.
+namespace front
+
+/// An active login input prompt.
+pub struct LoginScreen {
+    pub request_id: str
+    pub message: str
+    pub url: Option<str> = .None
+    pub code: Option<str> = .None
+    pub secret: bool = false
+    pub input: Editor = Editor.new()
+    pub waiting: bool = false
+}
+
+/// Applies a key. False closes the prompt screen.
+pub fn LoginScreen.key(mut s: LoginScreen, keys: Keybindings, event: terminal.Event, mut effects: Vec<Effect>) -> bool {
+    if keys.is(event, "tui.select.cancel") {
+        effects.push(.Send(.LoginCancel))
+        return false
+    }
+    if s.waiting { return true }
+    if keys.is(event, "tui.select.confirm") {
+        effects.push(.Send(.LoginInput { request_id: s.request_id.clone(), value: s.input.expanded() }))
+        s.waiting = true
+        return true
+    }
+    let _ = field_key(mut s.input, keys, event)
+    true
+}
+
+/// Pastes text into the login input field.
+pub fn LoginScreen.paste(mut s: LoginScreen, text: str) {
+    if !s.waiting { field_paste(mut s.input, text) }
+}
+
+/// Closes when sign-in completes.
+pub fn LoginScreen.event(event: wire.Event) -> bool {
+    !(event is .LoginDone { .. })
+}
+
+/// Renders the login prompt panel.
+pub fn LoginScreen.panel(s: LoginScreen, ui: Ui, width: u64) -> Panel {
+    let panel = Panel.titled(width, "Sign In")
+    panel.wrapped(width, s.message, .Text)
+    if s.url is .Some(link) { panel.wrapped(width, "Open: $link", .Accent) }
+    if s.code is .Some(pin) { panel.wrapped(width, "Code: $pin", .Warning) }
+    if s.waiting {
+        panel.note(width, "Waiting for provider...", .Muted)
+    } else if s.secret {
+        panel.secret(width, "> ", s.input)
+    } else {
+        panel.input(width, "> ", s.input)
+    }
+    panel.segments(width, [key_hint(ui.keys, "tui.select.confirm", "to submit"), key_hint(ui.keys, "tui.select.cancel", "to cancel")], .Dim)
+    panel.close(width)
+    panel
+}

@@ -1,0 +1,49 @@
+// The session tree screen: filtering, label editing and navigation.
+namespace front
+
+priv fn sample_tree_event() -> wire.Event {
+    .Tree {
+        entries: [
+            wire.EntryInfo { id: "u1", kind: "user", text: "hello" },
+            wire.EntryInfo { id: "a1", parent: .Some("u1"), kind: "assistant", text: "world" },
+            wire.EntryInfo { id: "t1", parent: .Some("a1"), kind: "toolResult", text: "read" },
+            wire.EntryInfo { id: "u2", parent: .Some("t1"), kind: "user", text: "follow up", label: .Some("keep") },
+            wire.EntryInfo { id: "m1", parent: .Some("u2"), kind: "model_change", text: "p/m" },
+        ],
+        leaf: .Some("u2"),
+    }
+}
+
+test "tree filters, labels and jumps to the chosen entry" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "/tree")
+    assert sent(press(mut ui, enter(), 0)) == ["other"]
+    assert ui.screen is .Some(.Tree(_))
+    let _ = ui.event(sample_tree_event())
+    assert ui.screen is .Some(.Tree(t)) && t.rows.len() == 4
+    let _ = press(mut ui, code_key(terminal.KEY_TAB, 0), 0)
+    assert ui.screen is .Some(.Tree(t2)) && t2.filter == .NoTools && t2.rows.len() == 3
+    let _ = press(mut ui, code_key(terminal.KEY_TAB, 0), 0)
+    assert ui.screen is .Some(.Tree(t3)) && t3.filter == .UserOnly && t3.rows.len() == 2
+    let _ = press(mut ui, code_key(terminal.KEY_TAB, 0), 0)
+    assert ui.screen is .Some(.Tree(t4)) && t4.filter == .LabeledOnly && t4.rows.len() == 1
+    let effects = press(mut ui, enter(), 0)
+    assert ui.screen is .None
+    assert effects.len() == 1 && effects[0] is .Send(.Navigate { entry_id: "u2", summarize: false, .. })
+}
+
+test "tree ctrl+l edits a label and ctrl+s navigates with a summary" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "/tree")
+    let _ = press(mut ui, enter(), 0)
+    let _ = ui.event(sample_tree_event())
+    let _ = press(mut ui, ctrl("l"), 0)
+    let _ = keys_in(mut ui, "!")
+    let lbl_fx = press(mut ui, enter(), 0)
+    assert lbl_fx.len() == 2 && lbl_fx[0] is .Send(.SetLabel { entry_id: "u2", label: "keep!" })
+    let _ = press(mut ui, ctrl("s"), 0)
+    let _ = keys_in(mut ui, "short")
+    let sum_fx = press(mut ui, enter(), 0)
+    assert sum_fx.len() == 1 && sum_fx[0] is .Send(.Navigate { entry_id: "u2", summarize: true, instructions: "short" })
+    assert ui.screen is .None
+}

@@ -1,0 +1,47 @@
+// Sharing a session via GitHub CLI (`gh gist create --public=false`).
+namespace agent
+
+const GH_AUTH_TIMEOUT_NS: u64 = 10_000_000_000
+const GH_GIST_TIMEOUT_NS: u64 = 30_000_000_000
+
+/// Publishes an exported HTML session file and returns the resulting URL.
+pub shareable service Sharer {
+    fn share(html_path: str) -> std.Result<str, str>
+}
+
+/// Shares sessions as secret GitHub gists using the local `gh` CLI.
+pub layer Sharer.Live: Sharer needs { std.sys.Process } {
+    fn share(html_path: str) -> std.Result<str, str> {
+        let auth = std.sys.command("gh")
+        auth.args = ["auth", "status"]
+        auth.stdout = .Null
+        auth.stderr = .Capture
+        auth.timeout_ns = GH_AUTH_TIMEOUT_NS
+        let auth_run = try std.sys.Process.run_status(auth)
+        let .Ok(auth_out) = auth_run else {
+            return .Err("GitHub CLI (gh) is not installed. Install it from https://cli.github.com/")
+        }
+        if auth_out.timed_out || !(auth_out.status is .Code { code: 0 }) {
+            return .Err("GitHub CLI is not logged in. Run 'gh auth login' first.")
+        }
+        let gist = std.sys.command("gh")
+        gist.args = ["gist", "create", "--public=false", html_path.clone()]
+        gist.stdout = .Capture
+        gist.stderr = .Capture
+        gist.timeout_ns = GH_GIST_TIMEOUT_NS
+        let gist_run = try std.sys.Process.run_status(gist)
+        let .Ok(gist_out) = gist_run else {
+            return .Err("Failed to run gh gist create")
+        }
+        if gist_out.timed_out {
+            return .Err("gh gist create timed out")
+        }
+        if !(gist_out.status is .Code { code: 0 }) {
+            let err = std.text.trim(gist_out.stderr)
+            return .Err(if err.is_empty() { "gh gist create failed" } else { err })
+        }
+        let url = std.text.trim(gist_out.stdout)
+        if url.is_empty() { return .Err("gh gist create returned no URL") }
+        .Ok(url)
+    }
+}

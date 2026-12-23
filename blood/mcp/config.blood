@@ -1,0 +1,451 @@
+// Loading and editing `mcp.json` (user and trusted project entries), plus collision-free tool names.
+namespace mcp
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 60_000
+
+/// How this client reaches one MCP server.
+pub enum ServerTransport {
+    Stdio { command: str, args: Vec<str>, env: Map<str, str>, cwd: str },
+    Http { url: str, headers: Vec<ai.Header>, auth_provider: Option<str> },
+}
+
+/// One validated server entry from `mcp.json`.
+pub struct ServerConfig {
+    pub name: str,
+    /// `"user"` or `"project"`.
+    pub source: str = "user",
+    pub enabled: bool = true,
+    pub timeout_ms: u64 = DEFAULT_TIMEOUT_MS,
+    /// `"auto"` or `"2026-07-28"`.
+    pub protocol: str = "auto",
+    pub description: str = "",
+    pub exposures: Exposures = Exposures {},
+    pub transport: ServerTransport,
+}
+
+/// Result of reading user and (when trusted) project MCP configs.
+pub struct LoadedConfig {
+    pub servers: Vec<ServerConfig> = [],
+    pub errors: Vec<str> = [],
+}
+
+/// Loads `~/.pi/agent/mcp.json` and, when `trusted` is true, `<cwd>/.pi/mcp.json`.
+pub fn load_mcp_config(
+    agent_dir: str, cwd: str, home: str, trusted: bool, env: Map<str, str>,
+) -> LoadedConfig needs { std.sys.Fs, std.sys.Process } {
+    let out = LoadedConfig {}
+    let cache = ai.CommandCache {}
+    defer ai.CommandCache.close(move cache)
+    let user_path = std.path.join(agent_dir, "mcp.json")
+    load_file(user_path, "user", cwd, home, env, cache, mut out, false)
+    if trusted {
+        let project_path = std.path.join(std.path.join(cwd, ".pi"), "mcp.json")
+        load_file(project_path, "project", cwd, home, env, cache, mut out, true)
+    }
+    out
+}
+
+priv fn load_file(
+    path: str, source: str, cwd: str, home: str, env: Map<str, str>, cache: ai.CommandCache,
+    mut out: LoadedConfig, allow_override: bool,
+) needs { std.sys.Fs, std.sys.Process } {
+    let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+    if !exists { return }
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = read else {
+        out.errors.push("Cannot read MCP config $path")
+        return
+    }
+    if std.text.trim(text).is_empty() { return }
+    let parsed = try std.json.Value.parse(strip_bom(text))
+    let .Ok(root) = move parsed else {
+        out.errors.push("Invalid JSON in MCP config $path")
+        return
+    }
+    let servers_val = cfg_member(root, "mcpServers")
+    if servers_val.is_null() { return }
+    if servers_val is .Object { keys, values } {
+        let seen_norm: Vec<str> = []
+        for i in 0..keys.len() {
+            let name = keys[i].clone()
+            let entry = values[i].clone()
+            if !valid_server_name(name) {
+                out.errors.push("MCP server \"$name\" in $path: name may contain only letters, digits, '_' and '-'")
+                continue
+            }
+            let norm = name.replace("-", "_")
+            if seen_norm.contains(norm) {
+                out.errors.push("MCP server \"$name\" in $path collides with another server differing only in '-' and '_'")
+                continue
+            }
+            seen_norm.push(norm.clone())
+            if allow_override && is_override_only(entry) {
+                apply_override(mut out, name, entry, path)
+                continue
+            }
+            match parse_server_entry(name, source, entry, cwd, home, env, cache) {
+                .Ok(cfg) => replace_or_push(mut out.servers, cfg),
+                .Err(msg) => out.errors.push("MCP server \"$name\" in $path: $msg"),
+            }
+        }
+        return
+    }
+    out.errors.push("mcpServers in $path must be a JSON object")
+}
+
+priv fn is_override_only(entry: std.json.Value) -> bool {
+    cfg_member(entry, "command").is_null() && cfg_member(entry, "url").is_null() && cfg_member(entry, "type").is_null()
+}
+
+priv fn apply_override(mut out: LoadedConfig, name: str, entry: std.json.Value, path: str) {
+    let norm = name.replace("-", "_")
+    let at: Option<u64> = .None
+    for i in 0..out.servers.len() {
+        if out.servers[i].name.replace("-", "_") == norm { at = .Some(i) }
+    }
+    let .Some(idx) = at else {
+        out.errors.push("MCP server \"$name\" in $path: override requires a matching user-level server")
+        return
+    }
+    let enabled_v = cfg_member(entry, "enabled")
+    if !enabled_v.is_null() {
+        let .Some(b) = enabled_v.as_bool() else {
+            out.errors.push("MCP server \"$name\" in $path: enabled must be true or false")
+            return
+        }
+        out.servers[idx].enabled = b
+    }
+    if !cfg_member(entry, "exposure").is_null() || !cfg_member(entry, "toolExposure").is_null() {
+        match read_exposures(entry) {
+            .Ok(exp) => {
+                if !cfg_member(entry, "exposure").is_null() { out.servers[idx].exposures.server = exp.server }
+                if !cfg_member(entry, "toolExposure").is_null() { out.servers[idx].exposures.tools = exp.tools.clone() }
+            }
+            .Err(msg) => out.errors.push("MCP server \"$name\" in $path: $msg"),
+        }
+    }
+}
+
+priv fn replace_or_push(mut servers: Vec<ServerConfig>, move cfg: ServerConfig) {
+    let norm = cfg.name.replace("-", "_")
+    for i in 0..servers.len() {
+        if servers[i].name.replace("-", "_") == norm {
+            servers[i] = move cfg
+            return
+        }
+    }
+    servers.push(move cfg)
+}
+
+priv fn parse_server_entry(
+    name: str, source: str, entry: std.json.Value, cwd: str, home: str, env: Map<str, str>, cache: ai.CommandCache,
+) -> std.Result<ServerConfig, str> needs { std.sys.Process } {
+    if !entry.is_object() { return .Err("entry must be a JSON object") }
+    let kind = cfg_member(entry, "type").as_str() ?? ""
+    if kind == "sse" {
+        return .Err("legacy SSE transport is not supported; use streamable HTTP (/mcp)")
+    }
+    let has_cmd = !cfg_member(entry, "command").is_null()
+    let has_url = !cfg_member(entry, "url").is_null()
+    let use_http = if kind == "http" || kind == "streamable-http" {
+        true
+    } else if kind == "stdio" {
+        false
+    } else if !kind.is_empty() {
+        return .Err("type must be \"stdio\", \"http\", or \"streamable-http\"")
+    } else if has_url {
+        true
+    } else if has_cmd {
+        false
+    } else {
+        return .Err("must specify either \"command\" or \"url\"")
+    }
+
+    let enabled = true
+    let enabled_v = cfg_member(entry, "enabled")
+    if !enabled_v.is_null() {
+        let .Some(b) = enabled_v.as_bool() else { return .Err("enabled must be true or false") }
+        enabled = b
+    }
+
+    let timeout_ms = DEFAULT_TIMEOUT_MS
+    let timeout_v = cfg_member(entry, "timeout")
+    if !timeout_v.is_null() {
+        let .Some(secs) = timeout_v.as_f64() else { return .Err("timeout must be a positive number of seconds") }
+        if !(secs > 0.0) { return .Err("timeout must be a positive number of seconds") }
+        timeout_ms = (secs * 1000.0).to_u64()
+    }
+
+    let protocol = cfg_member(entry, "protocol").as_str() ?? "auto"
+    if protocol != "auto" && protocol != STATELESS_VERSION {
+        return .Err("protocol must be \"auto\" or \"$STATELESS_VERSION\"")
+    }
+    let description = cfg_member(entry, "description").as_str() ?? ""
+    let exposures = match read_exposures(entry) {
+        .Ok(exp) => exp,
+        .Err(msg) => return .Err(msg),
+    }
+
+    let transport = if use_http {
+        parse_http_transport(entry, source, env, cache)?
+    } else {
+        parse_stdio_transport(entry, cwd, home, env, cache)?
+    }
+    .Ok(ServerConfig {
+        name: name.clone(), source: source.clone(), enabled, timeout_ms, protocol: protocol.clone(),
+        description: description.clone(), exposures, transport,
+    })
+}
+
+priv fn parse_stdio_transport(
+    entry: std.json.Value, session_cwd: str, home: str, env: Map<str, str>, cache: ai.CommandCache,
+) -> std.Result<ServerTransport, str> needs { std.sys.Process } {
+    let raw_cmd = cfg_member(entry, "command").as_str() ?? ""
+    if std.text.trim(raw_cmd).is_empty() { return .Err("stdio server requires a non-empty \"command\"") }
+    let command = expand_home(raw_cmd, home)
+    let args: Vec<str> = []
+    let args_v = cfg_member(entry, "args")
+    if !args_v.is_null() {
+        if args_v is .List { items } {
+            for i in 0..items.len() {
+                let .Some(a) = items[i].as_str() else { return .Err("args entries must be strings") }
+                args.push(expand_home(a, home))
+            }
+        } else {
+            return .Err("args must be an array of strings")
+        }
+    }
+    let server_env: Map<str, str> = Map.new()
+    let env_v = cfg_member(entry, "env")
+    if !env_v.is_null() {
+        if env_v is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let .Some(raw_val) = values[i].as_str() else { return .Err("env.$k must be a string") }
+                let .Some(resolved) = ai.config_value(raw_val, env, cache) else {
+                    return .Err(ai.config_value_error(raw_val, "env.$k", env))
+                }
+                server_env.insert(k, resolved)
+            }
+        } else {
+            return .Err("env must be an object mapping names to strings")
+        }
+    }
+    let raw_cwd = cfg_member(entry, "cwd").as_str() ?? ""
+    let cwd = if raw_cwd.is_empty() {
+        session_cwd.clone()
+    } else {
+        let expanded = expand_home(raw_cwd, home)
+        if std.path.is_abs(expanded) { std.path.normalize(expanded) } else { std.path.normalize(std.path.join(session_cwd, expanded)) }
+    }
+    .Ok(.Stdio { command, args, env: server_env, cwd })
+}
+
+priv fn parse_http_transport(
+    entry: std.json.Value, source: str, env: Map<str, str>, cache: ai.CommandCache,
+) -> std.Result<ServerTransport, str> needs { std.sys.Process } {
+    let url = cfg_member(entry, "url").as_str() ?? ""
+    if std.text.trim(url).is_empty() { return .Err("HTTP server requires a non-empty \"url\"") }
+    if (try std.url.parse(url)).is_err() { return .Err("invalid URL \"$url\"") }
+    if source == "project" && !cfg_member(entry, "auth").is_null() {
+        return .Err("auth is only allowed in the user-level mcp.json")
+    }
+    let auth_provider = match read_auth_provider(entry, url) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err(msg),
+    }
+    let headers: Vec<ai.Header> = []
+    let headers_v = cfg_member(entry, "headers")
+    if !headers_v.is_null() {
+        if headers_v is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let .Some(raw_val) = values[i].as_str() else { return .Err("headers.$k must be a string") }
+                let .Some(resolved) = ai.config_value(raw_val, env, cache) else {
+                    return .Err(ai.config_value_error(raw_val, "header $k", env))
+                }
+                ai.set_header(mut headers, k, resolved)
+            }
+        } else {
+            return .Err("headers must be an object mapping header names to strings")
+        }
+    }
+    .Ok(.Http { url: url.clone(), headers, auth_provider })
+}
+
+/// True when `name` contains only ASCII letters, digits, `_`, or `-`.
+pub fn valid_server_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn sanitize_part(part: str) -> str {
+    let out = ""
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if ok {
+            out.push(part[i..i + 1].clone())
+        } else {
+            out.push("_")
+        }
+    }
+    out
+}
+
+/// The registered tool name `mcp__<server>__<tool>` for one tool.
+pub fn mcp_tool_name(server: str, tool: str) -> str {
+    "mcp__${sanitize_part(server)}__${sanitize_part(tool)}"
+}
+
+/// Assigns registered names for every tool of `server`, adding a short hash suffix to tools whose
+/// sanitized names collide.
+pub fn assign_tool_names(server: str, raw_names: Vec<str>) -> Vec<str> {
+    let base: Vec<str> = []
+    let counts: Map<str, u64> = Map.new()
+    for raw in raw_names {
+        let name = mcp_tool_name(server, raw)
+        counts.insert(name.clone(), (counts.lookup_str(name) ?? 0) + 1)
+        base.push(name)
+    }
+    let out: Vec<str> = []
+    for i in 0..raw_names.len() {
+        let name = base[i].clone()
+        if (counts.lookup_str(name) ?? 0) > 1 {
+            let digest = std.crypto.sha256(std.bytes.of_str(raw_names[i]).view_of())
+            let hash = std.enc.hex_str(digest[0..4])
+            out.push("${name}_$hash")
+        } else {
+            out.push(name)
+        }
+    }
+    out
+}
+
+/// Adds or replaces `name` in `path`'s `mcpServers` object while keeping unrelated fields.
+pub fn save_mcp_server(path: str, name: str, entry_json: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !valid_server_name(name) {
+        fail StoreError { message: "Invalid MCP server name \"$name\": use letters, digits, '_' and '-'" }
+    }
+    let entry_parsed = try std.json.Value.parse(entry_json)
+    let .Ok(entry_val) = move entry_parsed else {
+        fail StoreError { message: "MCP server entry is not valid JSON" }
+    }
+    let root = read_config_root(path)?
+    let root_obj = std.json.object()
+    let servers_obj = std.json.object()
+    let had_servers = false
+    if root is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "mcpServers" {
+                had_servers = true
+                if values[i] is .Object { keys: s_keys, values: s_vals } {
+                    let replaced = false
+                    for j in 0..s_keys.len() {
+                        if s_keys[j] == name {
+                            servers_obj.push(name.clone(), entry_val.clone())
+                            replaced = true
+                        } else {
+                            servers_obj.push(s_keys[j].clone(), s_vals[j].clone())
+                        }
+                    }
+                    if !replaced { servers_obj.push(name.clone(), entry_val.clone()) }
+                } else {
+                    servers_obj.push(name.clone(), entry_val.clone())
+                }
+            } else {
+                root_obj.push(keys[i].clone(), values[i].clone())
+            }
+        }
+    }
+    if !had_servers { servers_obj.push(name.clone(), entry_val) }
+    root_obj.push("mcpServers", servers_obj.finish())
+    write_config_file(path, root_obj.finish().encode())?
+}
+
+/// Removes `name` from `path`'s `mcpServers` object. Returns false if it was not present.
+pub fn remove_mcp_server(path: str, name: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+    if !exists { return false }
+    let root = read_config_root(path)?
+    let root_obj = std.json.object()
+    let removed = false
+    if root is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "mcpServers" && values[i] is .Object { keys: s_keys, values: s_vals } {
+                let servers_obj = std.json.object()
+                for j in 0..s_keys.len() {
+                    if s_keys[j] == name {
+                        removed = true
+                    } else {
+                        servers_obj.push(s_keys[j].clone(), s_vals[j].clone())
+                    }
+                }
+                root_obj.push("mcpServers", servers_obj.finish())
+            } else {
+                root_obj.push(keys[i].clone(), values[i].clone())
+            }
+        }
+    }
+    if !removed { return false }
+    write_config_file(path, root_obj.finish().encode())?
+    true
+}
+
+priv fn read_config_root(path: str) -> std.json.Value needs { std.sys.Fs } fails { StoreError } {
+    let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+    if !exists { return std.json.object().finish() }
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = read else { fail StoreError { message: "Cannot read $path" } }
+    if std.text.trim(text).is_empty() { return std.json.object().finish() }
+    let parsed = try std.json.Value.parse(strip_bom(text))
+    let .Ok(root) = move parsed else { fail StoreError { message: "$path is not valid JSON" } }
+    if !root.is_object() { fail StoreError { message: "$path must contain a JSON object" } }
+    root
+}
+
+priv fn write_config_file(path: str, compact: str) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let dir = std.path.parent(path) ?? "/"
+    let made = try std.sys.Fs.make_dir_all(dir)
+    if made is .Err(e) { fail StoreError { message: "Cannot create $dir: ${e.kind}" } }
+    let laid_out: Option<str> = try std.json.format_pretty(compact)
+    let pretty = laid_out ?? compact.clone()
+    pretty.push("\n")
+    let temp = "$path.${std.sys.Clock.now()}.tmp"
+    let written = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600u32)?
+        let put = try std.sys.Fs.write_all(fd, std.bytes.of_str(pretty).view_of())
+        std.sys.Fs.close_quiet(move fd)
+        put?
+        std.sys.Fs.rename(temp, path)?
+    }
+    if written is .Err(e) {
+        let _ = try std.sys.Fs.remove(temp)
+        fail StoreError { message: "Cannot write $path: ${e.kind}" }
+    }
+}
+
+priv fn expand_home(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { return std.path.normalize(std.path.join(home, path[2..path.len()].clone())) }
+    path.clone()
+}
+
+priv fn strip_bom(text: str) -> str {
+    if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text.clone() }
+}
+
+priv fn cfg_member(value: std.json.Value, name: str) -> std.json.Value {
+    let found = try value.get(name)
+    match move found {
+        .Ok(inner) => inner,
+        .Err(_) => .Null,
+    }
+}
