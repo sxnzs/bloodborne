@@ -1,0 +1,89 @@
+// The `gemini` tool: hands a task to Google's own `gemini` CLI (`@google/gemini-cli`), which runs on the user's
+// own Google AI Pro / Code Assist sign-in and permission settings. Nothing here reads that sign-in.
+namespace tools
+
+pub const GEMINI_TOOL_NAME: str = "gemini"
+
+/// The program the tool runs.
+pub const GEMINI_PROGRAM: str = "gemini"
+
+priv const GEMINI_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"task\"],\"properties\":{\"task\":{\"type\":\"string\",\"minLength\":1,\"description\":\"The whole task, with every path and fact it needs: Gemini CLI does not see this conversation. Say whether it may change files.\"},\"model\":{\"type\":\"string\",\"description\":\"A Gemini model id. Leave out for the user's default.\"}}}"
+
+priv fn gemini_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: GEMINI_TOOL_NAME,
+        description: "Hand a whole task to Google's Gemini CLI agent, which runs on the user's own Google sign-in. It works in the current directory with its own tools, may edit files, and returns its final answer. The user's Gemini CLI settings decide which commands it may run. It can take minutes.",
+        schema: GEMINI_SCHEMA,
+        read_only: false,
+        mode: .Sequential,
+        snippet: "Hand a task to Google's Gemini CLI agent",
+        guidelines: ["Use gemini only when the user asks for Gemini CLI or their Google plan: it spends that plan's quota."],
+    }
+}
+
+/// Runs one task to its end. `on` gets a line for each step.
+pub fn gemini_tool(setup: Setup, program: str, raw: str, on: str -> ()) -> wire.ToolOutcome
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } {
+    let done = try {
+        let args = decode_args(GEMINI_TOOL_NAME, GEMINI_SCHEMA, raw)?
+        let task = task_arg(args)?
+        let argv: Vec<str> = ["--output-format=stream-json", "--approval-mode=auto_edit"]
+        let model = str_arg(args, "model")
+        if model != "" { argv.push("--model=$model") }
+        argv.push("--prompt=$task")
+        hand_off(setup, .Gemini, program, argv, on)?
+    }
+    match done {
+        .Ok(outcome) => outcome,
+        .Err(refusal) => error_outcome(refusal.message),
+    }
+}
+
+priv fn gemini_event(event: std.json.Value, mut seen: Progress, on: str -> ()) {
+    match str_arg(event, "type") {
+        "init" => {
+            let sid = str_arg(event, "session_id")
+            if sid != "" { seen.conversation = sid }
+        }
+        "message" => {
+            if str_arg(event, "role") != "assistant" { return }
+            let chunk = str_arg(event, "content")
+            if bool_arg(event, "delta") {
+                seen.text.push(chunk)
+            } else if chunk != "" {
+                seen.text = chunk
+            }
+        }
+        "tool_use" => {
+            let tool = str_arg(event, "tool_name")
+            if tool == "" { tool = str_arg(event, "tool") }
+            if tool == "" { tool = "tool" }
+            take_step(.Gemini, tool, mut seen, on)
+        }
+        "error" => {
+            if str_arg(event, "severity") == "warning" { return }
+            let msg = str_arg(event, "message")
+            if msg != "" { seen.last_error = msg }
+        }
+        "result" => {
+            let status = str_arg(event, "status")
+            let err_text = gemini_error_text(event)
+            let ok = if status != "" { status == "success" } else { err_text == "" }
+            let text = if ok {
+                let resp = str_arg(event, "response")
+                if resp != "" { resp } else { seen.text.clone() }
+            } else {
+                if err_text != "" { err_text } else { seen.last_error.clone() }
+            }
+            seen.answer = .Some(Answer { ok, text, conversation: seen.conversation.clone() })
+        }
+        _ => {}
+    }
+}
+
+priv fn gemini_error_text(event: std.json.Value) -> str {
+    let .Some(err) = event.get_view("error") else { return "" }
+    if err.is_null() { return "" }
+    if err.as_str() is .Some(text) { return text }
+    str_arg(err, "message")
+}

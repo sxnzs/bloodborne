@@ -1,0 +1,93 @@
+// The `copilot` tool: hands a task to GitHub's own `copilot` CLI, which runs on the user's own GitHub Copilot
+// sign-in and permission settings. Nothing here reads that sign-in or imitates editor headers.
+namespace tools
+
+pub const COPILOT_TOOL_NAME: str = "copilot"
+
+/// The program the tool runs.
+pub const COPILOT_PROGRAM: str = "copilot"
+
+priv const COPILOT_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"task\"],\"properties\":{\"task\":{\"type\":\"string\",\"minLength\":1,\"description\":\"The whole task, with every path and fact it needs: Copilot does not see this conversation. Say whether it may change files.\"},\"model\":{\"type\":\"string\",\"description\":\"A GitHub Copilot model id. Leave out for the user's default.\"}}}"
+
+priv fn copilot_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: COPILOT_TOOL_NAME,
+        description: "Hand a whole task to GitHub's Copilot CLI agent, which runs on the user's own GitHub Copilot plan. It works in the current directory with its own tools and permission settings, may edit files, and returns its final answer. It can take minutes.",
+        schema: COPILOT_SCHEMA,
+        read_only: false,
+        mode: .Sequential,
+        snippet: "Hand a task to GitHub's Copilot CLI agent",
+        guidelines: ["Use copilot only when the user asks for GitHub Copilot or their Copilot plan: it spends that plan's quota."],
+    }
+}
+
+/// Runs one task to its end. `on` gets a line for each step.
+pub fn copilot_tool(setup: Setup, program: str, raw: str, on: str -> ()) -> wire.ToolOutcome
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } {
+    let done = try {
+        let args = decode_args(COPILOT_TOOL_NAME, COPILOT_SCHEMA, raw)?
+        let task = task_arg(args)?
+        let argv: Vec<str> = ["--output-format=json", "--silent"]
+        let model = str_arg(args, "model")
+        if model != "" { argv.push("--model=$model") }
+        argv.push("--prompt=$task")
+        hand_off(setup, .Copilot, program, argv, on)?
+    }
+    match done {
+        .Ok(outcome) => outcome,
+        .Err(refusal) => error_outcome(refusal.message),
+    }
+}
+
+priv fn copilot_event(event: std.json.Value, mut seen: Progress, on: str -> ()) {
+    let kind = str_arg(event, "type")
+    let data = event.get_view("data")
+    match kind {
+        "session.start" => {
+            let sid = if data is .Some(d) { str_arg(d, "sessionId") } else { "" }
+            if sid == "" { sid = str_arg(event, "sessionId") }
+            if sid != "" { seen.conversation = sid }
+        }
+        "tool.execution_start" => {
+            let tool = if data is .Some(d) { str_arg(d, "toolName") } else { "" }
+            if tool == "" && data is .Some(d) { tool = str_arg(d, "name") }
+            if tool == "" { tool = "tool" }
+            take_step(.Copilot, tool, mut seen, on)
+        }
+        "assistant.message" => {
+            let content = if data is .Some(d) { str_arg(d, "content") } else { str_arg(event, "content") }
+            if content != "" { seen.text = content }
+        }
+        "session.error" | "error" => {
+            let msg = if data is .Some(d) { str_arg(d, "message") } else { "" }
+            if msg == "" { msg = str_arg(event, "message") }
+            if msg == "" { msg = str_arg(event, "error") }
+            if msg != "" { seen.last_error = msg }
+        }
+        "result" | "workflow.result" => {
+            let ok = copilot_result_ok(event, seen.last_error)
+            let sid = str_arg(event, "sessionId")
+            if sid == "" && data is .Some(d) { sid = str_arg(d, "sessionId") }
+            if sid == "" { sid = seen.conversation.clone() }
+            let text = if ok {
+                let direct = str_arg(event, "result")
+                if direct == "" && data is .Some(d) { direct = str_arg(d, "content") }
+                if direct != "" { direct } else { seen.text.clone() }
+            } else {
+                let err = str_arg(event, "error")
+                if err == "" { err = str_arg(event, "message") }
+                if err == "" && data is .Some(d) { err = str_arg(d, "message") }
+                if err != "" { err } else { seen.last_error.clone() }
+            }
+            seen.answer = .Some(Answer { ok, text, conversation: sid })
+        }
+        _ => {}
+    }
+}
+
+priv fn copilot_result_ok(event: std.json.Value, last_error: str) -> bool {
+    if num_arg(event, "exitCode") is .Some(code) { return code == 0.0 }
+    if str_arg(event, "status") == "error" { return false }
+    if str_arg(event, "error") != "" { return false }
+    last_error == ""
+}

@@ -1,0 +1,83 @@
+// The `codex` tool: hands a task to OpenAI's own `codex` CLI, which runs on the user's own Codex sign-in and
+// sandbox settings. Nothing here reads that sign-in.
+namespace tools
+
+pub const CODEX_TOOL_NAME: str = "codex"
+
+/// The program the tool runs.
+pub const CODEX_PROGRAM: str = "codex"
+
+priv const CODEX_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"task\"],\"properties\":{\"task\":{\"type\":\"string\",\"minLength\":1,\"description\":\"The whole task, with every path and fact it needs: Codex does not see this conversation. Say whether it may change files.\"},\"model\":{\"type\":\"string\",\"description\":\"A Codex model id. Leave out for the user's default.\"}}}"
+
+priv fn codex_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: CODEX_TOOL_NAME,
+        description: "Hand a whole task to OpenAI's Codex CLI agent, which runs on the user's own ChatGPT/Codex sign-in. It works in the current directory under its own sandbox and approval settings, may edit files, and returns its final answer. It can take minutes.",
+        schema: CODEX_SCHEMA,
+        read_only: false,
+        mode: .Sequential,
+        snippet: "Hand a task to OpenAI's Codex CLI agent",
+        guidelines: ["Use codex only when the user asks for Codex CLI: it spends that plan's quota."],
+    }
+}
+
+/// Runs one task to its end. `on` gets a line for each step.
+pub fn codex_tool(setup: Setup, program: str, raw: str, on: str -> ()) -> wire.ToolOutcome
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } {
+    let done = try {
+        let args = decode_args(CODEX_TOOL_NAME, CODEX_SCHEMA, raw)?
+        let task = task_arg(args)?
+        let argv: Vec<str> = ["exec", "--json"]
+        let model = str_arg(args, "model")
+        if model != "" {
+            argv.push("--model")
+            argv.push(model)
+        }
+        argv.push("--")
+        argv.push(task)
+        hand_off(setup, .Codex, program, argv, on)?
+    }
+    match done {
+        .Ok(outcome) => outcome,
+        .Err(refusal) => error_outcome(refusal.message),
+    }
+}
+
+priv fn codex_event(event: std.json.Value, mut seen: Progress, on: str -> ()) {
+    match str_arg(event, "type") {
+        "thread.started" => {
+            let tid = str_arg(event, "thread_id")
+            if tid != "" { seen.conversation = tid }
+        }
+        "item.started" => {
+            let .Some(item) = event.get_view("item") else { return }
+            let kind = str_arg(item, "type")
+            if kind == "command_execution" || kind == "file_change" || kind == "web_search" {
+                take_step(.Codex, kind, mut seen, on)
+            } else if kind == "mcp_tool_call" {
+                let name = str_arg(item, "tool")
+                take_step(.Codex, if name != "" { name } else { kind }, mut seen, on)
+            }
+        }
+        "item.completed" => {
+            let .Some(item) = event.get_view("item") else { return }
+            if str_arg(item, "type") == "agent_message" {
+                let text = str_arg(item, "text")
+                if text != "" { seen.text = text }
+            }
+        }
+        "error" => {
+            let msg = str_arg(event, "message")
+            if msg != "" { seen.last_error = msg }
+        }
+        "turn.completed" => {
+            seen.answer = .Some(Answer { ok: true, text: seen.text.clone(), conversation: seen.conversation.clone() })
+        }
+        "turn.failed" => {
+            let err = if event.get_view("error") is .Some(e) { str_arg(e, "message") } else { "" }
+            if err == "" { err = seen.last_error.clone() }
+            seen.answer = .Some(Answer { ok: false, text: err, conversation: seen.conversation.clone() })
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,64 @@
+// The `codex` tool against a shell script that plays OpenAI's `codex` CLI.
+namespace tools
+
+const FAKE_CODEX: str = """
+#!/bin/sh
+for a in "$$@"; do echo "$$a" >> args; task=$$a; done
+case "$$task" in
+answer*)
+  echo '{"type":"thread.started","thread_id":"th-1"}'
+  echo '{"type":"item.started","item":{"id":"i1","type":"command_execution"}}'
+  echo '{"type":"item.started","item":{"id":"i2","type":"mcp_tool_call","tool":"search"}}'
+  echo '{"type":"item.completed","item":{"id":"i3","type":"agent_message","text":"4417"}}'
+  echo '{"type":"turn.completed"}'
+  ;;
+fail*)
+  echo '{"type":"thread.started","thread_id":"th-2"}'
+  echo '{"type":"turn.failed","error":{"message":"rate limit reached"}}'
+  exit 1
+  ;;
+crash*) echo 'not logged in' >&2; exit 1;;
+esac
+"""
+
+priv fn ask_codex(dir: str, json: str, mut heard: Vec<str>) -> wire.ToolOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } fails { std.sys.IoError } {
+    put("$dir/codex", FAKE_CODEX)?
+    let _ = bash_says(setup_in(dir), "chmod +x codex")
+    codex_tool(setup_in(dir), "$dir/codex", json, |line| heard.push(line.clone()))
+}
+
+test "codex runs a task to its answer and shows its steps" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-codex")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let heard: Vec<str> = []
+        let got = ask_codex(temp.path(), r#"{"task":"answer --flag","model":"gpt-5-codex"}"#, mut heard)?
+        assert said(got) == "4417" && !got.is_error
+        assert str_arg(details_of(got), "conversation") == "th-1"
+        assert heard == ["Codex is starting", "Codex, step 1: command_execution", "Codex, step 2: search"]
+        assert contents("${temp.path()}/args")
+            == "exec\n--json\n--model\ngpt-5-codex\n--\nanswer --flag\n"
+    }
+}
+
+test "codex failures report the error and sign-in hint" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-codex-bad")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let heard: Vec<str> = []
+        for (task, why) in [("fail", "rate limit reached"), ("crash", "not logged in"), ("silent", "it ended without an answer")] {
+            let got = ask_codex(temp.path(), "{\"task\":\"$task\"}", mut heard)?
+            assert got.is_error && said(got).starts_with("Codex failed: $why\n") && said(got).contains("`codex login`")
+        }
+    }
+}
+
+test "codex is offered only with a program, and never as read-only" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        provide { Toolbox.Live(setup_in("/tmp"), ["read"]), Toolbox.HandOff(setup_in("/tmp"), HandOffPrograms { codex: .Some("/nowhere/codex") }) } {
+            assert offered() == "read codex" && !wire.Toolbox.specs()[1].read_only
+            assert ask("codex", r#"{"task":"x"}"#).is_error
+        }
+    }
+}

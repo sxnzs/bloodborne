@@ -36,7 +36,8 @@ pub fn run_doctor(a: Args, place: Place) -> u8
     checks.push(agent_dir)
     if notices.is_empty() { checks.push(Check { state: .Ok, text: "settings: read without problems" }) }
     for text in notices { checks.push(Check { state: .Warn, text: "settings: $text" }) }
-    for c in model_checks(a, place, settings) { checks.push(c.clone()) }
+    for c in model_checks(a, place, setup, settings) { checks.push(c.clone()) }
+    checks.push(hand_off_check())
     for c in mcp_checks(place, trusted) { checks.push(c.clone()) }
     say("${report_text(checks)}\n")
     exit_code(checks)
@@ -120,7 +121,7 @@ pub fn agent_dir_check(place: Place) -> Check needs { std.sys.Fs } {
     }
 }
 
-priv fn model_checks(a: Args, place: Place, settings: agent.Settings) -> Vec<Check>
+priv fn model_checks(a: Args, place: Place, setup: tools.Setup, settings: agent.Settings) -> Vec<Check>
     needs { ai.Transport, wire.Abort, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let notices: Vec<str> = []
     let configured = try provider_config(a, place, settings, mut notices)
@@ -128,7 +129,8 @@ priv fn model_checks(a: Args, place: Place, settings: agent.Settings) -> Vec<Che
         .Ok(c) => c,
         .Err(e) => return [Check { state: .Warn, text: "models: ${e.reason}" }],
     }
-    let models = provide { ai.Provider.Live(config) } { wire.Provider.models() }
+    let claude_program = std.sys.which(tools.CLAUDE_PROGRAM, .BinaryOnly)
+    let models = provide { ai.Provider.Live(config), tools.Provider.Claude(setup, claude_program) } { wire.Provider.models() }
     let out: Vec<Check> = []
     for text in notices { out.push(Check { state: .Warn, text: "models: $text" }) }
     out.push(models_check(models))
@@ -141,6 +143,25 @@ pub fn models_check(models: Vec<wire.Model>) -> Check {
     let providers: Vec<str> = []
     for m in models { if !providers.contains(m.provider) { providers.push(m.provider.clone()) } }
     Check { state: .Ok, text: "models: ${models.len()} from ${counted(providers.len(), "provider")} (${std.text.join(providers, ", ")})" }
+}
+
+/// Optional delegated coding-plan CLIs on PATH (`antigravity`, `claude`, `copilot`, `gemini`, `codex`).
+pub fn hand_off_check() -> Check needs { std.sys.Env, std.sys.Fs } {
+    let candidates: [(str, str); 5] = [
+        (tools.ANTIGRAVITY_TOOL_NAME, tools.ANTIGRAVITY_PROGRAM),
+        (tools.CLAUDE_TOOL_NAME, tools.CLAUDE_PROGRAM),
+        (tools.COPILOT_TOOL_NAME, tools.COPILOT_PROGRAM),
+        (tools.GEMINI_TOOL_NAME, tools.GEMINI_PROGRAM),
+        (tools.CODEX_TOOL_NAME, tools.CODEX_PROGRAM),
+    ]
+    let found: Vec<str> = []
+    for (tool, prog) in candidates {
+        if std.sys.which(prog, .BinaryOnly) is .Some(_) { found.push("$tool ($prog)") }
+    }
+    if found.is_empty() {
+        return Check { state: .Ok, text: "agent tools: none installed (optional: agy, claude, copilot, gemini, codex)" }
+    }
+    Check { state: .Ok, text: "agent tools: ${std.text.join(found, ", ")}" }
 }
 
 /// The configured MCP servers. None of them is started.

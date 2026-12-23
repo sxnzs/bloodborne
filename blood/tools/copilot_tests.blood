@@ -1,0 +1,65 @@
+// The `copilot` tool against a shell script that plays GitHub's `copilot` CLI.
+namespace tools
+
+const FAKE_COPILOT: str = """
+#!/bin/sh
+for a in "$$@"; do echo "$$a" >> args; case "$$a" in --prompt=*) task=$${a#--prompt=};; esac; done
+case "$$task" in
+answer*)
+  echo '{"type":"session.start","data":{"sessionId":"cp-1"}}'
+  echo '{"type":"tool.execution_start","data":{"toolCallId":"t1","toolName":"view"}}'
+  echo '{"type":"tool.execution_start","data":{"toolCallId":"t2","toolName":"edit"}}'
+  echo '{"type":"assistant.message","data":{"content":"4417"}}'
+  echo '{"type":"result","exitCode":0,"data":{}}'
+  ;;
+fail*)
+  echo '{"type":"session.start","data":{"sessionId":"cp-2"}}'
+  echo '{"type":"session.error","data":{"message":"not authenticated"}}'
+  echo '{"type":"result","exitCode":1,"data":{}}'
+  exit 1
+  ;;
+crash*) echo 'please log in' >&2; exit 1;;
+esac
+"""
+
+priv fn ask_copilot(dir: str, json: str, mut heard: Vec<str>) -> wire.ToolOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } fails { std.sys.IoError } {
+    put("$dir/copilot", FAKE_COPILOT)?
+    let _ = bash_says(setup_in(dir), "chmod +x copilot")
+    copilot_tool(setup_in(dir), "$dir/copilot", json, |line| heard.push(line.clone()))
+}
+
+test "copilot runs a task to its answer and shows its steps" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-copilot")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let heard: Vec<str> = []
+        let got = ask_copilot(temp.path(), r#"{"task":"answer --flag","model":"gpt-5"}"#, mut heard)?
+        assert said(got) == "4417" && !got.is_error
+        assert str_arg(details_of(got), "conversation") == "cp-1"
+        assert heard == ["Copilot is starting", "Copilot, step 1: view", "Copilot, step 2: edit"]
+        assert contents("${temp.path()}/args")
+            == "--output-format=json\n--silent\n--model=gpt-5\n--prompt=answer --flag\n"
+    }
+}
+
+test "copilot failures report the error and sign-in hint" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-copilot-bad")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let heard: Vec<str> = []
+        for (task, why) in [("fail", "not authenticated"), ("crash", "please log in"), ("silent", "it ended without an answer")] {
+            let got = ask_copilot(temp.path(), "{\"task\":\"$task\"}", mut heard)?
+            assert got.is_error && said(got).starts_with("Copilot failed: $why\n") && said(got).contains("`copilot login`")
+        }
+    }
+}
+
+test "copilot is offered only with a program, and never as read-only" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        provide { Toolbox.Live(setup_in("/tmp"), ["read"]), Toolbox.HandOff(setup_in("/tmp"), HandOffPrograms { copilot: .Some("/nowhere/copilot") }) } {
+            assert offered() == "read copilot" && !wire.Toolbox.specs()[1].read_only
+            assert ask("copilot", r#"{"task":"x"}"#).is_error
+        }
+    }
+}

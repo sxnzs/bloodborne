@@ -86,6 +86,17 @@ test "MCP servers are counted without being started, and a broken file is report
     }
 }
 
+test "agent tools report which optional coding-plan CLIs are on PATH" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "/usr/bin")])?) } {
+        let none = hand_off_check()
+        assert none.state == .Ok && none.text.contains("none installed")
+        put("/usr/bin/claude", "")?
+        put("/usr/bin/copilot", "")?
+        let some = hand_off_check()
+        assert some.state == .Ok && some.text == "agent tools: claude (claude), copilot (copilot)"
+    }
+}
+
 test "the report has one marked line for each check" {
     let checks: Vec<Check> = [Check { state: .Ok, text: "a" }, Check { state: .Warn, text: "b" }, Check { state: .Missing, text: "c" }]
     assert report_text(checks) == "[ok] a\n[warn] b\n[missing] c" && exit_code(checks) == 0

@@ -1,0 +1,66 @@
+// The `gemini` tool against a shell script that plays Google's `gemini` CLI.
+namespace tools
+
+const FAKE_GEMINI: str = """
+#!/bin/sh
+for a in "$$@"; do echo "$$a" >> args; case "$$a" in --prompt=*) task=$${a#--prompt=};; esac; done
+case "$$task" in
+answer*)
+  echo '{"type":"init","session_id":"g-1","model":"gemini-2.5-pro"}'
+  echo '{"type":"tool_use","tool_name":"read_file"}'
+  echo '{"type":"tool_use","tool":"run_shell_command"}'
+  echo '{"type":"message","role":"assistant","content":"44","delta":true}'
+  echo '{"type":"message","role":"assistant","content":"17","delta":true}'
+  echo '{"type":"result","status":"success"}'
+  ;;
+fail*)
+  echo '{"type":"init","session_id":"g-2"}'
+  echo '{"type":"error","severity":"warning","message":"retrying"}'
+  echo '{"type":"result","status":"error","error":{"message":"quota exceeded"}}'
+  exit 1
+  ;;
+crash*) echo 'sign in required' >&2; exit 1;;
+esac
+"""
+
+priv fn ask_gemini(dir: str, json: str, mut heard: Vec<str>) -> wire.ToolOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } fails { std.sys.IoError } {
+    put("$dir/gemini", FAKE_GEMINI)?
+    let _ = bash_says(setup_in(dir), "chmod +x gemini")
+    gemini_tool(setup_in(dir), "$dir/gemini", json, |line| heard.push(line.clone()))
+}
+
+test "gemini runs a task to its streamed answer and shows its steps" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-gemini")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let heard: Vec<str> = []
+        let got = ask_gemini(temp.path(), r#"{"task":"answer --flag","model":"gemini-2.5-pro"}"#, mut heard)?
+        assert said(got) == "4417" && !got.is_error
+        assert str_arg(details_of(got), "conversation") == "g-1"
+        assert heard == ["Gemini is starting", "Gemini, step 1: read_file", "Gemini, step 2: run_shell_command"]
+        assert contents("${temp.path()}/args")
+            == "--output-format=stream-json\n--approval-mode=auto_edit\n--model=gemini-2.5-pro\n--prompt=answer --flag\n"
+    }
+}
+
+test "gemini failures report the error and sign-in hint" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-gemini-bad")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let heard: Vec<str> = []
+        for (task, why) in [("fail", "quota exceeded"), ("crash", "sign in required"), ("silent", "it ended without an answer")] {
+            let got = ask_gemini(temp.path(), "{\"task\":\"$task\"}", mut heard)?
+            assert got.is_error && said(got).starts_with("Gemini failed: $why\n") && said(got).contains("`gemini`")
+        }
+    }
+}
+
+test "gemini is offered only with a program, and never as read-only" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        provide { Toolbox.Live(setup_in("/tmp"), ["read"]), Toolbox.HandOff(setup_in("/tmp"), HandOffPrograms { gemini: .Some("/nowhere/gemini") }) } {
+            assert offered() == "read gemini" && !wire.Toolbox.specs()[1].read_only
+            assert ask("gemini", r#"{"task":"x"}"#).is_error
+        }
+    }
+}

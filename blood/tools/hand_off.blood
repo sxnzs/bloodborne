@@ -2,29 +2,47 @@
 // answer. The program runs unmodified, with its own sign-in and permission settings. Nothing here reads that sign-in.
 namespace tools
 
-/// Adds the `antigravity` and `claude` tools to a toolbox, each one only if there is a program to run. Both programs
-/// can change files, so neither tool counts as read-only.
-pub layer Toolbox.HandOff(setup: Setup, agy: Option<str>, claude: Option<str>): wire.Toolbox
+/// Installed external agent programs the `HandOff` layer may delegate whole tasks to.
+pub struct HandOffPrograms {
+    pub antigravity: Option<str> = .None
+    pub claude: Option<str> = .None
+    pub copilot: Option<str> = .None
+    pub gemini: Option<str> = .None
+    pub codex: Option<str> = .None
+}
+
+/// Adds delegated coding-plan agent tools to a toolbox, each only when its program is installed. Every program
+/// may change files under its own permission settings, so none counts as read-only.
+pub layer Toolbox.HandOff(setup: Setup, programs: HandOffPrograms): wire.Toolbox
     needs { wire.Toolbox, std.sys.Process, std.sys.Clock, wire.Abort } {
     fn specs() -> Vec<wire.ToolSpec> {
         let out = wire.Toolbox.specs()
-        if agy.is_some() { out.push(antigravity_spec()) }
-        if claude.is_some() { out.push(claude_spec()) }
+        if programs.antigravity.is_some() { out.push(antigravity_spec()) }
+        if programs.claude.is_some() { out.push(claude_spec()) }
+        if programs.copilot.is_some() { out.push(copilot_spec()) }
+        if programs.gemini.is_some() { out.push(gemini_spec()) }
+        if programs.codex.is_some() { out.push(codex_spec()) }
         out
     }
     fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome {
-        if call.name == ANTIGRAVITY_TOOL_NAME && agy is .Some(path) { return antigravity_tool(setup, path, call.args, on) }
-        if call.name == CLAUDE_TOOL_NAME && claude is .Some(path) { return claude_tool(setup, path, call.args, on) }
+        if call.name == ANTIGRAVITY_TOOL_NAME && programs.antigravity is .Some(path) { return antigravity_tool(setup, path, call.args, on) }
+        if call.name == CLAUDE_TOOL_NAME && programs.claude is .Some(path) { return claude_tool(setup, path, call.args, on) }
+        if call.name == COPILOT_TOOL_NAME && programs.copilot is .Some(path) { return copilot_tool(setup, path, call.args, on) }
+        if call.name == GEMINI_TOOL_NAME && programs.gemini is .Some(path) { return gemini_tool(setup, path, call.args, on) }
+        if call.name == CODEX_TOOL_NAME && programs.codex is .Some(path) { return codex_tool(setup, path, call.args, on) }
         wire.Toolbox.run(call, context, on)
     }
 }
 
 // A program that takes whole tasks. It writes one JSON event a line.
-priv enum Agent { Antigravity, Claude }
+priv enum Agent { Antigravity, Claude, Copilot, Gemini, Codex }
 
 // What the events have said so far.
 priv struct Progress {
     steps: u64 = 0
+    conversation: str = ""
+    text: str = ""
+    last_error: str = ""
     answer: Option<Answer> = .None
 }
 
@@ -82,6 +100,9 @@ priv fn agent_name(agent: Agent) -> str {
     match agent {
         .Antigravity => "Antigravity",
         .Claude => "Claude",
+        .Copilot => "Copilot",
+        .Gemini => "Gemini",
+        .Codex => "Codex",
     }
 }
 
@@ -112,6 +133,9 @@ priv fn take_event(agent: Agent, line: str, mut seen: Progress, on: str -> ()) {
     match agent {
         .Antigravity => antigravity_event(event, mut seen, on),
         .Claude => claude_event(event, mut seen, on),
+        .Copilot => copilot_event(event, mut seen, on),
+        .Gemini => gemini_event(event, mut seen, on),
+        .Codex => codex_event(event, mut seen, on),
     }
 }
 
@@ -153,11 +177,15 @@ priv fn report_answer(agent: Agent, seen: Progress, stderr: str) -> wire.ToolOut
         if answer.ok { return answer_outcome(name, answer, seen.steps) }
         why = answer.text.trim()
     }
+    if why.is_empty() { why = seen.last_error.trim() }
     if why.is_empty() { why = truncate_tail(stderr.trim(), 20, 4000).content }
     if why.is_empty() { why = "it ended without an answer" }
     let sign_in = match agent {
         .Antigravity => "agy login",
         .Claude => "claude auth login",
+        .Copilot => "copilot login",
+        .Gemini => "gemini",
+        .Codex => "codex login",
     }
     fail Refusal { message: "$name failed: $why\nIf it is not signed in, the user can run `$sign_in`." }
 }
