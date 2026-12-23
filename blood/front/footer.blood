@@ -34,6 +34,23 @@ priv fn provider_count(models: Vec<wire.Model>) -> u64 {
     seen.len()
 }
 
+/// The editor's lower line. It is heavy as far as the context window is full, in half cells. `label` goes near its end.
+pub fn context_line(status: wire.Status, width: u64, label: str) -> Line {
+    let window = if status.model is .Some(model) { model.context_window } else { 0 }
+    let halves: u64 = if window == 0 { 0 } else { std.num.min(status.context_tokens.saturating_mul(width * 2) / window, width * 2) }
+    // The first words already leave a mark.
+    if halves == 0 && width > 0 && window > 0 && status.context_tokens > 0 { halves = 1 }
+    let tenths: u64 = if window == 0 { 0 } else { status.context_tokens.saturating_mul(1000) / window }
+    let level: Tok = if tenths > 900 { .Error } else if tenths > 700 { .Warning } else { .Accent }
+    let out = Line {}
+    out.add("━".repeat(halves / 2), level)
+    if halves % 2 == 1 { out.add("╾", level) }
+    out.add("─".repeat(width - (halves + 1) / 2), .BorderMuted)
+    let used = cells(label) + 2
+    if !label.is_empty() && used + 2 <= width { out.overlay(width - used - 2, used, [Span { text: " $label ", color: .Muted }]) }
+    out
+}
+
 /// The footer rows for a screen `width` cells wide.
 pub fn footer_rows(view: View, branch: Option<str>, home: str, width: u64) -> Vec<Line> {
     [status_bar(view, width), session_row(view, branch, home, width)]

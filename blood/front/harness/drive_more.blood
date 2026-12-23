@@ -170,14 +170,14 @@ priv fn regular(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os
     // The frame may still be arriving when its first rows match.
     settle_for(mut child, mut watch, 300)
     check(mut watch, "keeps one footer on screen", row_count(watch, "claude-sonnet-test") == 1)
-    check(mut watch, "and one editor", row_count(watch, "─".repeat(100)) == 2)
+    check(mut watch, "and one editor", rule_count(watch, 100) == 2)
     check(mut watch, "with the rails, on the terminal's own background", row_count(watch, "▎ ◆ $ printf evil") == 1 && !watch.raw.contains(YHARNAM_PAGE))
     keys(mut child, mut watch, "typed here")?
     expect(mut child, mut watch, "rewrites the editor row in place", "typed here")
     child.resize(pty.WinSize.new(30, 70))?
     watch.term.resize(30, 70)
     settle_for(mut child, mut watch, 600)
-    check(mut watch, "redraws for the new width", row_count(watch, "─".repeat(70)) == 2 && row_count(watch, "typed here") == 1)
+    check(mut watch, "redraws for the new width", rule_count(watch, 70) == 2 && row_count(watch, "typed here") == 1)
     keys(mut child, mut watch, "\x03")?
     settle_for(mut child, mut watch, 700)
     keys(mut child, mut watch, "\x07")?

@@ -311,7 +311,7 @@ priv fn editor_panel(ui: Ui, width: u64, height: u64) -> Panel {
     }
     let left = rows.len() - first - visible
     let below = if left > 0 { "↓ $left more" } else { "" }
-    panel.rows.push(border(width, .BorderMuted, below))
+    panel.rows.push(context_line(ui.view.status, width, below))
     let wanted = CONTENT_COLUMN + column
     let column_at = if wanted < width { wanted } else { width.saturating_sub(1) }
     panel.cursor = .Some((column_at, at - first + 1))

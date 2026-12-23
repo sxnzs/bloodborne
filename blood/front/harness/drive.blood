@@ -322,6 +322,16 @@ priv fn row_count(watch: Watch, needle: str) -> u64 {
 // The page of the default dark theme as a background color.
 priv const YHARNAM_PAGE: str = "48;2;9;9;9"
 
+// The rows that hold a line of `width` cells. The part that shows the used context is heavy.
+priv fn rule_count(watch: Watch, width: u64) -> u64 {
+    let found: u64 = 0
+    for row in 0..watch.term.rows() {
+        let drawn = watch.term.row_text(row).replace("━", "─").replace("╾", "─")
+        if drawn.contains("─".repeat(width)) { found += 1 }
+    }
+    found
+}
+
 priv fn session(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     expect(mut child, mut watch, "draws the header", "◈ BLOODBORNE")
     expect(mut child, mut watch, "draws the footer", "claude-sonnet-test · medium")
@@ -353,7 +363,7 @@ priv fn session(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os
     child.resize(pty.WinSize.new(20, 60))?
     watch.term.resize(20, 60)
     settle_for(mut child, mut watch, 600)
-    check(mut watch, "redraws for the new size", row_count(watch, "─".repeat(60)) >= 2)
+    check(mut watch, "redraws for the new size", rule_count(watch, 60) >= 2)
     expect(mut child, mut watch, "keeps the footer after a resize", "claude-sonnet-test")
 
     keys(mut child, mut watch, "first")?

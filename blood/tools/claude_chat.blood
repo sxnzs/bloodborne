@@ -29,7 +29,7 @@ priv const CLAUDE_MODELS: [(str, str); 5] = [
 priv fn claude_model(id: str, name: str) -> wire.Model {
     wire.Model {
         id: id.clone(),
-        name: "$name (through claude)",
+        name: name.clone(),
         api: wire.PROGRAM_API,
         provider: ANTHROPIC,
         base_url: "",

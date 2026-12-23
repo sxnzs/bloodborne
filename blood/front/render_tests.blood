@@ -261,6 +261,17 @@ priv fn footer_view(context_tokens: u64) -> View {
     view
 }
 
+test "the context line fills in half cells and changes color at 70% and 90%" {
+    let empty = context_line(footer_view(0).status, 20, "")
+    assert empty.plain() == "─".repeat(20)
+    let tiny = context_line(footer_view(1).status, 20, "")
+    assert tiny.plain().starts_with("╾") && tiny.spans[0].color == .Accent
+    let warn = context_line(footer_view(150000).status, 20, "↓ 2 more")
+    assert warn.spans[0].color == .Warning && warn.plain().contains(" ↓ 2 more ")
+    let full = context_line(footer_view(190000).status, 20, "")
+    assert full.spans[0].color == .Error
+}
+
 test "the context gauge fills and changes color as the window does" {
     let calm = context_gauge(footer_view(24800).status, 8)
     assert calm.plain() == "━─────── 12.4%/200k auto " && calm.spans[0].color == .Accent && calm.spans[2].color == .Text
