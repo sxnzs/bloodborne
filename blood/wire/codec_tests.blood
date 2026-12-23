@@ -47,3 +47,18 @@ test "thinking names round trip" {
     for level in LEVELS { assert thinking_from(level.name()) == .Some(level) }
     assert thinking_from("huge") is .None
 }
+
+test "todos are written whole, each with its marker" {
+    let items: Vec<TodoItem> = [
+        TodoItem { id: "1", content: "say \"hi\"", status: "completed", priority: "high" },
+        TodoItem { id: "2", content: "b", status: "in_progress" },
+        TodoItem { id: "3", content: "c", status: "cancelled", priority: "low" },
+        TodoItem { id: "4", content: "d" },
+    ]
+    let w = std.json.Writer.new()
+    w.object() { mut w => put_todos(mut w, items) }
+    assert w.finish() == r#"{"todos":[{"id":"1","content":"say \"hi\"","status":"completed","priority":"high"},{"id":"2","content":"b","status":"in_progress","priority":"medium"},{"id":"3","content":"c","status":"cancelled","priority":"low"},{"id":"4","content":"d","status":"pending","priority":"medium"}]}"#
+    let marks = ""
+    for item in items { marks.push(item.marker()) }
+    assert marks == "[x][*][-][ ]"
+}

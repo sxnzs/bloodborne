@@ -1,0 +1,206 @@
+// The session's todo list: its store, the `todowrite` and `todoread` tools, and its entries in the session file.
+namespace agent
+
+/// Name of the tool that replaces the todo list.
+pub const TODOWRITE_TOOL_NAME: str = "todowrite"
+
+/// Name of the tool that reads the todo list.
+pub const TODOREAD_TOOL_NAME: str = "todoread"
+
+/// The `customType` of the session entries that hold the list.
+const TODOS_ENTRY: str = "todos"
+
+const TODOWRITE_SCHEMA: str = r#"{"type":"object","required":["todos"],"properties":{"todos":{"type":"array","description":"The whole list, in order. It replaces the current one.","items":{"type":"object","required":["id","content","status"],"properties":{"id":{"type":"string","description":"Short id that stays the same between updates."},"content":{"type":"string","description":"What to do, in one short line."},"status":{"type":"string","enum":["pending","in_progress","completed","cancelled"]},"priority":{"type":"string","enum":["high","medium","low"],"description":"Default: medium."}}}}}}"#
+
+const TODOREAD_SCHEMA: str = r#"{"type":"object","properties":{}}"#
+
+/// The todo list of the session in use. The engine and the tools share it.
+pub linear struct TodoStore {
+    items: std.sync.Shared<std.sync.Mutex<Vec<wire.TodoItem>>>
+}
+
+/// An empty store. Give it back with `release`.
+pub fn TodoStore.new() -> TodoStore {
+    let none: Vec<wire.TodoItem> = []
+    TodoStore { items: std.sync.Shared.new_mutex(none) }
+}
+
+/// Frees the store.
+pub fn TodoStore.release(move t: TodoStore) {
+    let TodoStore { items } = move t
+    std.sync.Shared.release_mutex(move items)
+}
+
+/// A copy of the list.
+pub fn TodoStore.get(t: TodoStore) -> Vec<wire.TodoItem> {
+    std.sync.Shared.with_mutex(t.items) { mut held => held.clone() }
+}
+
+/// Replaces the list.
+pub fn TodoStore.set(t: TodoStore, items: Vec<wire.TodoItem>) {
+    std.sync.Shared.with_mutex(t.items) { mut held => held = items.clone() }
+}
+
+/// Takes over the list `session` holds at its leaf, which is empty if it never had one.
+pub fn TodoStore.load_from_session(t: TodoStore, session: Session) { t.set(stored_todos(session)) }
+
+/// Appends the list to `session` as a `custom` entry. Those entries carry state and never reach the model.
+pub fn TodoStore.save_to_session(t: TodoStore, mut session: Session) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    let items = t.get()
+    let _ = session.append("custom") { mut w =>
+        w.field_str("customType", TODOS_ENTRY)
+        w.key("data")
+        w.begin_object()
+        wire.put_todos(mut w, items)
+        w.end_object()
+    }?
+}
+
+// The latest readable list on the way to the leaf. Lists on other branches do not count.
+priv fn stored_todos(session: Session) -> Vec<wire.TodoItem> {
+    let path = session.branch()
+    let at = path.len()
+    while at > 0 {
+        at -= 1
+        if todos_in_entry(session.entries[path[at]].line) is .Some(items) { return items.clone() }
+    }
+    []
+}
+
+priv fn todos_in_entry(line: str) -> Option<Vec<wire.TodoItem>> {
+    let c = std.json.Cursor.new(line)
+    if (c.str_or("type", "") ?? "") != "custom" || (c.str_or("customType", "") ?? "") != TODOS_ENTRY { return .None }
+    let entry = std.json.Value.parse(line) catch { std.json.Bad { .. } => return .None }
+    parse_todos(entry.get("data") ?? .Null).ok()
+}
+
+/// Reads and checks the `todos` of a tool call or a session entry. The error is for the model.
+priv fn parse_todos(from: std.json.Value) -> std.Result<Vec<wire.TodoItem>, str> {
+    let list = from.get("todos") ?? .Null
+    if !list.is_array() { return .Err("todowrite requires a \"todos\" array") }
+    let items: Vec<wire.TodoItem> = []
+    for i in 0..list.len() {
+        let one = list.at(i) ?? .Null
+        let id = todo_word(one, "id", "")
+        if id.is_empty() { return .Err("todos[$i] requires a non-empty \"id\" string") }
+        let content = todo_word(one, "content", "")
+        if content.is_empty() { return .Err("todos[$i] requires a non-empty \"content\" string") }
+        let status = todo_word(one, "status", "")
+        if !(status == "pending" || status == "in_progress" || status == "completed" || status == "cancelled") {
+            return .Err("todos[$i] \"status\" must be one of: pending, in_progress, completed, cancelled")
+        }
+        let priority = todo_word(one, "priority", "medium")
+        if !(priority == "high" || priority == "medium" || priority == "low") {
+            return .Err("todos[$i] \"priority\" must be one of: high, medium, low")
+        }
+        items.push(wire.TodoItem { id, content, status, priority })
+    }
+    .Ok(items)
+}
+
+// The trimmed string at `key`, `missing` without one, and "" for any other kind of value.
+priv fn todo_word(from: std.json.Value, key: str, missing: str) -> str {
+    match from.get(key) ?? .Null {
+        .Null => missing.clone(),
+        v => {
+            let text: str = v.as_str() ?? ""
+            text.trim()
+        }
+    }
+}
+
+/// Tool declaration for `todowrite`. It changes only the session's own list, so Plan mode keeps it.
+pub fn todowrite_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: TODOWRITE_TOOL_NAME,
+        description: "Replace the session's todo list, which the user sees while you work. Send every item each time, with its status: pending, in_progress, completed or cancelled.",
+        schema: TODOWRITE_SCHEMA,
+        read_only: true,
+        // `.Sequential` would make every other call of the batch wait, and lists are often sent along with `task`
+        // calls. The list is replaced under a lock, so two at once leave one list or the other, never a mix.
+        mode: .Parallel,
+        snippet: "Track the steps of longer work in a todo list the user sees",
+        guidelines: ["Use todowrite for work with three or more steps. Keep one item in_progress and mark items completed as soon as they are done."],
+    }
+}
+
+/// Tool declaration for `todoread`.
+pub fn todoread_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: TODOREAD_TOOL_NAME,
+        description: "Read the session's todo list.",
+        schema: TODOREAD_SCHEMA,
+        read_only: true,
+        // Next to a `todowrite` in one batch it has to wait for the new list.
+        mode: .Sequential,
+        snippet: "Read the session's todo list",
+    }
+}
+
+/// Adds the todo tools the command line left on to a toolbox. It belongs outside `AgentToolbox`: subagents run on
+/// what that layer wraps, so they neither see nor change the list, and its Plan mode filter lets these tools be.
+pub layer TodoToolbox(store: std.sync.Shared<std.sync.Mutex<Vec<wire.TodoItem>>>, enabled_write: bool, enabled_read: bool): wire.Toolbox
+    needs { wire.Toolbox, Host } {
+    fn specs() -> Vec<wire.ToolSpec> {
+        let out = wire.Toolbox.specs()
+        if enabled_write { out.push(todowrite_spec()) }
+        if enabled_read { out.push(todoread_spec()) }
+        out
+    }
+    fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome {
+        match call.name {
+            "todowrite" => if enabled_write { write_todos(store, call.args) } else { todo_error("Tool todowrite not found") },
+            "todoread" => if enabled_read { read_todos(store) } else { todo_error("Tool todoread not found") },
+            _ => wire.Toolbox.run(call, context, on),
+        }
+    }
+}
+
+priv fn write_todos(store: std.sync.Shared<std.sync.Mutex<Vec<wire.TodoItem>>>, args: str) -> wire.ToolOutcome needs { Host } {
+    let given = std.json.Value.parse(args) catch {
+        std.json.Bad { .. } => return todo_error("todowrite requires a valid JSON arguments object")
+    }
+    let items = match parse_todos(given) {
+        .Ok(parsed) => parsed,
+        .Err(why) => return todo_error(why),
+    }
+    // Reported under the lock, so the last list the front end gets is the one that stays.
+    std.sync.Shared.with_mutex(store) { mut held =>
+        held = items.clone()
+        Host.emit(.Todos(items.clone()))
+    }
+    let (done, active, waiting, dropped) = (0u64, 0u64, 0u64, 0u64)
+    for item in items {
+        match item.status {
+            "completed" => done += 1,
+            "in_progress" => active += 1,
+            "cancelled" => dropped += 1,
+            _ => waiting += 1,
+        }
+    }
+    let text = if items.is_empty() {
+        "Todo list cleared"
+    } else {
+        "Todo list updated: ${items.len()} total, $done completed, $active in progress, $waiting pending, $dropped cancelled"
+    }
+    todo_outcome(text, items)
+}
+
+priv fn read_todos(store: std.sync.Shared<std.sync.Mutex<Vec<wire.TodoItem>>>) -> wire.ToolOutcome {
+    let items = std.sync.Shared.with_mutex(store) { mut held => held.clone() }
+    if items.is_empty() { return todo_outcome("The todo list is empty", items) }
+    let lines: Vec<str> = []
+    for item in items {
+        let note: str = if item.priority == "medium" { "" } else { ", ${item.priority}" }
+        lines.push("${item.marker()} ${item.content} (${item.id}$note)")
+    }
+    todo_outcome(std.text.join(lines, "\n"), items)
+}
+
+priv fn todo_outcome(text: str, items: Vec<wire.TodoItem>) -> wire.ToolOutcome {
+    let w = std.json.Writer.new()
+    w.object() { mut w => wire.put_todos(mut w, items) }
+    wire.ToolOutcome { content: [.Text { text: text.clone() }], details: w.finish() }
+}
+
+priv fn todo_error(why: str) -> wire.ToolOutcome { wire.ToolOutcome { content: [.Text { text: why.clone() }], is_error: true } }

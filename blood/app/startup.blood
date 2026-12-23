@@ -105,6 +105,8 @@ pub fn start(a: Args, place: Place, move p: Prepared, all: Vec<wire.Model>) -> R
         thinking: choice.thinking,
         agent_mode: a.agent_mode,
         task_enabled: task_enabled(a),
+        todo_write_enabled: tool_enabled(a, agent.TODOWRITE_TOOL_NAME),
+        todo_read_enabled: tool_enabled(a, agent.TODOREAD_TOOL_NAME),
     }
     if found.extension_notice() is .Some(text) { notices.push(text.clone()) }
     setup.notices = notices
@@ -112,19 +114,28 @@ pub fn start(a: Args, place: Place, move p: Prepared, all: Vec<wire.Model>) -> R
     Ready { setup, session, settings }
 }
 
-/// Whether the command line leaves the `task` subagent tool on. Unlike in `tools.select_tools`, `--no-tools` and
-/// `--no-builtin-tools` win over `--tools`.
-pub fn task_enabled(a: Args) -> bool {
-    if a.no_tools || a.no_builtin_tools || tools.matches_any(a.exclude_tools, agent.TASK_TOOL_NAME) { return false }
+/// Whether the command line leaves the `task` subagent tool on.
+pub fn task_enabled(a: Args) -> bool { tool_enabled(a, agent.TASK_TOOL_NAME) }
+
+/// Whether the model may read web pages. `--offline` takes the web tools away.
+pub fn web_fetch_enabled(a: Args) -> bool { !a.offline && tool_enabled(a, ai.WEBFETCH_TOOL_NAME) }
+
+/// Whether the model may search the web.
+pub fn web_search_enabled(a: Args) -> bool { !a.offline && tool_enabled(a, ai.WEBSEARCH_TOOL_NAME) }
+
+/// Whether the command line leaves on `name`, a tool that does not come from `tools`. Unlike in `tools.select_tools`,
+/// `--no-tools` and `--no-builtin-tools` win over `--tools`.
+pub fn tool_enabled(a: Args, name: str) -> bool {
+    if a.no_tools || a.no_builtin_tools || tools.matches_any(a.exclude_tools, name) { return false }
     let .Some(entries) = a.tools else { return true }
     let modifiers = false
     let on = true
     for entry in entries {
         if entry.starts_with("+") || entry.starts_with("-") { modifiers = true }
-        if entry == "+${agent.TASK_TOOL_NAME}" { on = true }
-        if entry == "-${agent.TASK_TOOL_NAME}" { on = false }
+        if entry == "+$name" { on = true }
+        if entry == "-$name" { on = false }
     }
-    if modifiers { on } else { tools.matches_any(entries, agent.TASK_TOOL_NAME) }
+    if modifiers { on } else { tools.matches_any(entries, name) }
 }
 
 priv fn name_session(mut s: agent.Session, name: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {

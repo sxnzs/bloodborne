@@ -93,6 +93,8 @@ pub struct View {
     pub providers: Answer<wire.ProviderInfo> = Answer<wire.ProviderInfo> {}
     pub resources: Answer<wire.ResourceInfo> = Answer<wire.ResourceInfo> {}
     pub commands: Vec<wire.SlashCommand> = []
+    /// The session's todo list, in the model's order.
+    pub todos: Vec<wire.TodoItem> = []
     /// Counts transcript replacements, so renderers drop their caches.
     pub generation: u64 = 0
     pub closed: bool = false

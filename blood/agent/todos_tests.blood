@@ -1,0 +1,211 @@
+// The todo tools, the switches that take them away, and the list's way into the session file and back.
+namespace agent
+
+const PLAN_ARGS: str = r#"{"todos":[{"id":"1","content":"Read the parser","status":"completed","priority":"high"},{"id":"2","content":"Fix the bug","status":"in_progress"},{"id":"3","content":"Add a test","status":"pending","priority":"low"},{"id":"4","content":"Rewrite it","status":"cancelled"}]}"#
+
+/// Every list the front end was sent, oldest first, as "[x]1 [ ]2".
+priv fn todo_lists(s: Served) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in s.events { if e is .Todos(items) { out.push(todo_line(items)) } }
+    out
+}
+
+priv fn todo_line(items: Vec<wire.TodoItem>) -> str {
+    let marks: Vec<str> = []
+    for item in items { marks.push("${item.marker()}${item.id}") }
+    std.text.join(marks, " ")
+}
+
+priv fn write_one(id: str, status: str) -> wire.AssistantMessage {
+    call_tool("w-$id", "todowrite", "{\"todos\":[{\"id\":\"$id\",\"content\":\"do $id\",\"status\":\"$status\"}]}")
+}
+
+priv fn result_of(s: Served, call_id: str) -> wire.ToolResult fails { NotFound } {
+    for e in s.events { if e is .ToolEnd(r) && r.call_id == call_id { return r.clone() } }
+    fail NotFound {}
+}
+
+/// The file `served` keeps its first session in.
+priv fn served_path() -> str {
+    provide { std.sys.Clock.Fixed } { "/a/sessions/--w--/${session_file_name(now_ms(), "sid")}" }
+}
+
+/// One call of a todo tool over a store that holds a finished "old" item: the outcome, the list after it, the log.
+priv fn todo_call(name: str, args: str) -> (wire.ToolOutcome, str, Vec<str>) {
+    let stage = std.sync.Shared.new_mutex(Stage {})
+    defer std.sync.Shared.release_mutex(move stage)
+    let todos = TodoStore.new()
+    defer TodoStore.release(move todos)
+    todos.set([wire.TodoItem { id: "old", content: "old", status: "completed" }])
+    let out = provide { FakeTools(stage), FakeHost(stage), TodoToolbox(todos.items, true, true) } {
+        wire.Toolbox.run(wire.ToolCall { id: "c", name: name.clone(), args: args.clone() }, wire.ToolContext {}) { _ => }
+    }
+    (out, todo_line(todos.get()), std.sync.Shared.with_mutex(stage) { mut s => s.log.clone() })
+}
+
+test "a written list reaches the front end, reads back and is saved once the prompt is done" {
+    let stage = Stage { replies: [call_tool("w", "todowrite", PLAN_ARGS), call_tool("r", "todoread", "{}"), reply("ok")] }
+    let s = served(stage, test_setup(), [.Prompt { text: "go", images: [] }, .Prompt { text: "again", images: [] }])
+    assert todo_lists(s) == ["[x]1 [*]2 [ ]3 [-]4"]
+    let wrote = result_of(s, "w")?
+    assert !wrote.is_error && content_text(wrote.content, "") == "Todo list updated: 4 total, 1 completed, 1 in progress, 1 pending, 1 cancelled"
+    let read = result_of(s, "r")?
+    assert content_text(read.content, "") == "[x] Read the parser (1, high)\n[*] Fix the bug (2)\n[ ] Add a test (3, low)\n[-] Rewrite it (4)"
+    assert read.details == wrote.details && std.json.Value.parse(read.details)?.get("todos")?.len() == 4
+    // The second prompt changed nothing, so there is one entry, after the reply of the first.
+    let parts = s.session.split("\"customType\":\"todos\"")
+    assert parts.len() == 2 && parts[1].contains(",\"data\":${wrote.details}}\n") && !parts[1].contains("\"toolCall\"")
+    assert s.stage.ran.is_empty()
+}
+
+test "a read in the same batch as a write waits for it, and a write holds nothing up" {
+    assert todoread_spec().mode == .Sequential && todowrite_spec().mode == .Parallel
+    let both = write_one("a", "completed")
+    both.content.push(.Call(wire.ToolCall { id: "r", name: "todoread", args: "{}" }))
+    let s = served(Stage { replies: [both, reply("ok")] }, test_setup(), [.Prompt { text: "go", images: [] }])
+    assert content_text(result_of(s, "r")?.content, "") == "[x] do a (a)"
+}
+
+test "an empty list clears the old one" {
+    let (out, after, log) = todo_call("todowrite", "{\"todos\":[]}")
+    assert !out.is_error && content_text(out.content, "") == "Todo list cleared" && out.details == "{\"todos\":[]}"
+    assert after == "" && log == ["other"]
+    let (read, _, _) = todo_call("todoread", "")
+    assert content_text(read.content, "") == "[x] old (old)"
+}
+
+test "a bad list is refused with its reason and changes nothing" {
+    let cases: Vec<(str, str)> = [
+        ("nope", "valid JSON"),
+        ("[]", "\"todos\" array"),
+        ("{\"todos\":{}}", "\"todos\" array"),
+        ("{\"todos\":[7]}", "todos[0] requires a non-empty \"id\""),
+        ("{\"todos\":[{\"id\":\" \",\"content\":\"a\",\"status\":\"pending\"}]}", "todos[0] requires a non-empty \"id\""),
+        ("{\"todos\":[{\"id\":1,\"content\":\"a\",\"status\":\"pending\"}]}", "todos[0] requires a non-empty \"id\""),
+        ("{\"todos\":[{\"id\":\"1\",\"content\":\"a\",\"status\":\"pending\"},{\"id\":\"2\",\"status\":\"pending\"}]}", "todos[1] requires a non-empty \"content\""),
+        ("{\"todos\":[{\"id\":\"1\",\"content\":\"a\"}]}", "\"status\" must be one of"),
+        ("{\"todos\":[{\"id\":\"1\",\"content\":\"a\",\"status\":\"done\"}]}", "\"status\" must be one of"),
+        ("{\"todos\":[{\"id\":\"1\",\"content\":\"a\",\"status\":\"pending\",\"priority\":\"urgent\"}]}", "\"priority\" must be one of"),
+        ("{\"todos\":[{\"id\":\"1\",\"content\":\"a\",\"status\":\"pending\",\"priority\":3}]}", "\"priority\" must be one of"),
+    ]
+    for (args, why) in cases {
+        let (out, after, log) = todo_call("todowrite", args)
+        assert out.is_error && content_text(out.content, "").contains(why)
+        assert after == "[x]old" && log.is_empty()
+    }
+}
+
+test "plan mode keeps the todo tools, and subagents get neither" {
+    let setup = test_setup()
+    setup.agent_mode = .Plan
+    let stage = Stage {
+        specs: mixed_specs(),
+        replies: [
+            write_one("a", "pending"),
+            call_tool("t", "task", "{\"prompt\":\"look\"}"),
+            write_one("b", "pending"),
+            reply("child done"),
+            reply("done"),
+        ],
+    }
+    let s = served(stage, setup, [.Prompt { text: "plan", images: [] }])
+    assert spec_names(s.stage.requests[0].tools) == ["read", "bgrep", "task", "todowrite", "todoread"]
+    assert spec_names(s.stage.requests[2].tools) == ["read", "bgrep"]
+    // The child's own call never got to the list.
+    assert todo_lists(s) == ["[ ]a"]
+}
+
+test "a todo tool that is switched off is neither offered nor run" {
+    let setup = test_setup()
+    setup.todo_write_enabled = false
+    let s = served(Stage { replies: [write_one("a", "pending"), reply("ok")] }, setup, [.Prompt { text: "go", images: [] }])
+    assert spec_names(s.stage.requests[0].tools) == ["todoread"]
+    let refused = result_of(s, "w-a")?
+    assert refused.is_error && todo_lists(s).is_empty() && !s.session.contains("\"customType\"")
+    let other = test_setup()
+    other.todo_read_enabled = false
+    let t = served(Stage { replies: [call_tool("r", "todoread", "{}"), reply("ok")] }, other, [.Prompt { text: "go", images: [] }])
+    assert spec_names(t.stage.requests[0].tools) == ["todowrite"]
+    assert result_of(t, "r")?.is_error && t.stage.ran.is_empty()
+}
+
+test "each session shows its own list" {
+    let s = served(Stage { replies: [write_one("a", "in_progress"), reply("ok"), write_one("b", "pending"), reply("ok")] }, test_setup(), [
+        .Prompt { text: "one", images: [] },
+        .NewSession,
+        .Prompt { text: "two", images: [] },
+        .Resume { path: served_path() },
+    ])
+    assert todo_lists(s) == ["[*]a", "", "[ ]b", "[*]a"]
+    // The list comes before the transcript it belongs to.
+    for i in 0..s.events.len() {
+        if s.events[i] is .Reset { .. } { assert s.events[i - 1] is .Todos(_) }
+    }
+    assert !s.session.contains("do b")
+}
+
+test "a clone keeps the list and a saved session starts with its own" {
+    let s = served(Stage { replies: [write_one("a", "in_progress"), reply("ok")] }, test_setup(), [.Prompt { text: "one", images: [] }, .Clone])
+    assert todo_lists(s) == ["[*]a", "[*]a"]
+    let later = served(Stage {}, test_setup(), [], s.session)
+    assert todo_lists(later) == ["[*]a"]
+}
+
+test "a list written by a run that failed is saved too" {
+    let bad = reply("")
+    bad.stop = .Error
+    bad.error = .Some("bad request")
+    let s = served(Stage { replies: [write_one("a", "pending"), bad] }, test_setup(), [.Prompt { text: "go", images: [] }])
+    assert s.session.contains("\"customType\":\"todos\"")
+}
+
+test "a session gives back the last list on its branch that can be read" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let todos = TodoStore.new()
+        defer TodoStore.release(move todos)
+        let session = Session.start("/w", .Some("/s"), "sid", .None)
+        let first = user_text("hi", 1).to_json()
+        let root = session.append("message") { mut w => w.field_raw("message", first) ?? () }?
+        todos.set([wire.TodoItem { id: "1", content: "one" }])
+        todos.save_to_session(mut session)?
+        todos.set([wire.TodoItem { id: "2", content: "two", status: "completed", priority: "high" }])
+        todos.save_to_session(mut session)?
+        let latest = todos.get()
+        // Lines this program cannot use: a broken list, and state an extension keeps.
+        let _ = session.append("custom") { mut w => w.field_str("customType", "todos") }?
+        let _ = session.append("custom") { mut w => w.field_str("customType", "theirs") }?
+        let path = session.path ?? ""
+        let back = Session.load(path)?
+        todos.set([])
+        todos.load_from_session(back)
+        assert todos.get() == latest
+        assert back.whole_text() == std.sys.Fs.read_text(path)?
+        // Before the first list there was none.
+        back.leaf = .Some(root)
+        todos.load_from_session(back)
+        assert todos.get().is_empty()
+        // The model never sees the entries.
+        assert Session.load(path)?.shown_messages().len() == 1
+    }
+}
+
+test "moving in the tree takes the list of the place it goes to" {
+    let shared = std.sync.Shared.new_mutex(Stage {})
+    defer std.sync.Shared.release_mutex(move shared)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { FakeProvider(shared), FakeHost(shared) } {
+            let todos = TodoStore.new()
+            defer TodoStore.release(move todos)
+            let core = two_branches()?
+            todos.set([wire.TodoItem { id: "1", content: "one" }])
+            todos.save_to_session(mut core.session)?
+            let target = core.session.entries[1].id.clone()
+            let listed = core.session.entries[4].id.clone()
+            let e = Engine { setup: test_setup(), core, has_model: true, wanted: .Off }
+            navigate(mut e, target, false, "", todos)?
+            assert todos.get().is_empty()
+            navigate(mut e, listed, false, "", todos)?
+            assert todo_line(todos.get()) == "[ ]1"
+        }
+    }
+}

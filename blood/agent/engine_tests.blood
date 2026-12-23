@@ -29,8 +29,8 @@ priv struct Served {
     session: str
 }
 
-/// Serves `commands` in order, then the end of the channel.
-priv fn served(move stage: Stage, move setup: Setup, commands: Vec<wire.Command>) -> Served {
+/// Serves `commands` in order, then the end of the channel. The session goes on from the file text `saved`, if any.
+priv fn served(move stage: Stage, move setup: Setup, commands: Vec<wire.Command>, saved: str = "") -> Served {
     let shared = std.sync.Shared.new_mutex(stage)
     defer std.sync.Shared.release_mutex(move shared)
     let desk = std.sync.Shared.new_mutex(Desk {})
@@ -45,6 +45,11 @@ priv fn served(move stage: Stage, move setup: Setup, commands: Vec<wire.Command>
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
         let session = Session.start("/w", setup.session_dir, "sid", .None)
         let path = session.path.clone() ?? ""
+        if !saved.is_empty() {
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/") ?? ()
+            std.sys.write_text(path, saved) ?? ()
+            session = Session.load(path) ?? session
+        }
         provide { DeskAbort(desk), DeskHost(desk, output) } {
             provide { FakePause(shared), NoTrash, FakeSharer(shared), FakeProvider(shared), FakeAccounts(shared), FakeTools(shared) } { serve(input, desk, setup, session) }
         }

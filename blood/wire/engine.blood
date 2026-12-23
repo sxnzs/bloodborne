@@ -189,6 +189,27 @@ pub struct ResourceInfo {
     pub project: bool = false
 }
 
+/// One session-scoped todo checklist item.
+@derive(Eq)
+pub struct TodoItem {
+    pub id: str
+    pub content: str
+    /// "pending", "in_progress", "completed" or "cancelled".
+    pub status: str = "pending"
+    /// "high", "medium" or "low".
+    pub priority: str = "medium"
+}
+
+/// The checkbox that shows the item's status.
+pub fn TodoItem.marker(t: TodoItem) -> str {
+    match t.status {
+        "completed" => "[x]",
+        "in_progress" => "[*]",
+        "cancelled" => "[-]",
+        _ => "[ ]",
+    }
+}
+
 /// One event from the core. A front end can rebuild its whole view from these.
 pub enum Event {
     AgentStart
@@ -244,6 +265,8 @@ pub enum Event {
     Resources(Vec<ResourceInfo>)
     /// Asks whether to load the settings and resources of `cwd`. Answered by `Command.Trust`.
     TrustRequest { cwd: str }
+    /// The session's whole todo list, after every change and before the `Reset` of another session.
+    Todos(Vec<TodoItem>)
     Status(Status)
     Notice { text: str, is_error: bool }
     Closed

@@ -9,6 +9,7 @@ priv struct TreeRow {
     index: u64
     id: str
     prefix: str = ""
+    /// The conversation goes on from here. Hidden entries below it, up to the real leaf, count as part of it.
     is_leaf: bool = false
 }
 
@@ -63,7 +64,7 @@ pub fn TreeScreen.key(mut s: TreeScreen, mut ui: Ui, event: terminal.Event, mut 
             s.mode = .Label { id, input }
         }
     } else if is_ctrl(event, 's') {
-        if s.chosen() is .Some(id) {
+        if s.destination(ui.view) is .Some(id) {
             s.mode = .Summarize { id, input: Editor.new() }
         }
     } else if keys.is(event, "tui.select.up") {
@@ -75,7 +76,7 @@ pub fn TreeScreen.key(mut s: TreeScreen, mut ui: Ui, event: terminal.Event, mut 
     } else if keys.is(event, "tui.select.pageDown") {
         s.selected = if s.selected + TREE_ROWS < last { s.selected + TREE_ROWS } else { last }
     } else if keys.is(event, "tui.select.confirm") {
-        if s.chosen() is .Some(id) {
+        if s.destination(ui.view) is .Some(id) {
             effects.push(.Send(.Navigate { entry_id: id, summarize: false, instructions: "" }))
             return false
         }
@@ -121,8 +122,8 @@ pub fn TreeScreen.event(mut s: TreeScreen, view: View, event: wire.Event) -> boo
             s.refresh(view)
             if keep is .Some(id) {
                 s.select_id(id)
-            } else if view.tree_leaf is .Some(leaf) {
-                s.select_id(leaf)
+            } else {
+                for i in 0..s.rows.len() { if s.rows[i].is_leaf { s.selected = i } }
             }
         }
         .Notice { is_error, .. } => {
@@ -184,6 +185,12 @@ priv fn TreeScreen.chosen(s: TreeScreen) -> Option<str> {
     .Some(s.rows[s.selected].id.clone())
 }
 
+// Where the chosen row leads. The marked row stands for the leaf itself, so going there changes nothing.
+priv fn TreeScreen.destination(s: TreeScreen, view: View) -> Option<str> {
+    if s.selected < s.rows.len() && s.rows[s.selected].is_leaf { return view.tree_leaf.clone() }
+    s.chosen()
+}
+
 priv fn TreeScreen.select_id(mut s: TreeScreen, id: str) {
     for i in 0..s.rows.len() {
         if s.rows[i].id == id { s.selected = i }
@@ -226,11 +233,11 @@ priv fn TreeScreen.refresh(mut s: TreeScreen, view: View) {
     let entries = view.tree.items
     let children: Map<str, Vec<u64>> = Map.new()
     let roots: Vec<u64> = []
-    let known: Set<str> = Set.new()
-    for e in entries { known.insert(e.id.clone()) }
+    let known: Map<str, u64> = Map.new()
+    for i in 0..entries.len() { known.insert(entries[i].id.clone(), i) }
     for i in 0..entries.len() {
         let p = entries[i].parent.clone() ?? ""
-        if p.is_empty() || !known.contains_str(p) {
+        if p.is_empty() || !known.contains(p) {
             roots.push(i)
         } else {
             let list = children.lookup_str(p) ?? []
@@ -240,11 +247,26 @@ priv fn TreeScreen.refresh(mut s: TreeScreen, view: View) {
     }
     let out: Vec<TreeRow> = []
     let needle = std.text.lower(s.query.text.trim())
+    let leaf = if s.filter == .All { view.tree_leaf.clone() } else { marked_leaf(entries, known, view.tree_leaf) }
     for k in 0..roots.len() {
-        walk_tree(entries, children, view.tree_leaf, s.filter, needle, roots[k], "", 0, k + 1 == roots.len(), mut out)
+        walk_tree(entries, children, leaf, s.filter, needle, roots[k], "", 0, k + 1 == roots.len(), mut out)
     }
     s.rows = out
     if s.selected >= s.rows.len() { s.selected = s.rows.len().saturating_sub(1) }
+}
+
+// The leaf, or the nearest entry above it that is part of the conversation. A turn can end in bookkeeping, such as
+// the todo list, which the filters hide.
+priv fn marked_leaf(entries: Vec<wire.EntryInfo>, known: Map<str, u64>, leaf: Option<str>) -> Option<str> {
+    let at = leaf.clone()
+    // A damaged file can hold a parent loop.
+    for _ in 0..entries.len() {
+        let .Some(id) = at else { return .None }
+        let .Some(i) = known.lookup(id) else { return .None }
+        if !is_meta_kind(entries[i].kind) { return .Some(id) }
+        at = entries[i].parent.clone()
+    }
+    .None
 }
 
 priv fn walk_tree(
@@ -286,8 +308,9 @@ priv fn matches_filter(e: wire.EntryInfo, filter: TreeFilter) -> bool {
     }
 }
 
+// "other" is what the core does not interpret: the state extensions and the todo list keep, and newer entry types.
 priv fn is_meta_kind(kind: str) -> bool {
-    kind == "system" || kind == "model_change" || kind == "thinking_level_change" || kind == "label" || kind == "session_info" || kind == "context_edit"
+    kind == "other" || kind == "system" || kind == "model_change" || kind == "thinking_level_change" || kind == "label" || kind == "session_info" || kind == "context_edit"
 }
 
 priv fn matches_query(e: wire.EntryInfo, needle: str) -> bool {

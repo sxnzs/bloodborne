@@ -48,6 +48,7 @@ pub fn View.apply(mut view: View, move event: wire.Event) {
         }
         .SlashCommands(commands) => view.commands = commands.clone(),
         .Reset { messages } => reset(mut view, messages),
+        .Todos(items) => view.todos = items.clone(),
         .Status(status) => {
             view.status = status.clone()
             if status.busy && view.activity is .Idle { view.activity = .Working }

@@ -47,3 +47,21 @@ test "tree ctrl+l edits a label and ctrl+s navigates with a summary" {
     assert sum_fx.len() == 1 && sum_fx[0] is .Send(.Navigate { entry_id: "u2", summarize: true, instructions: "short" })
     assert ui.screen is .None
 }
+
+test "a turn that ends in the todo list still opens the tree at its reply" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "/tree")
+    let _ = press(mut ui, enter(), 0)
+    let _ = ui.event(.Tree {
+        entries: [
+            wire.EntryInfo { id: "u1", kind: "user", text: "hello" },
+            wire.EntryInfo { id: "a1", parent: .Some("u1"), kind: "assistant", text: "world" },
+            wire.EntryInfo { id: "o1", parent: .Some("a1"), kind: "other" },
+        ],
+        leaf: .Some("o1"),
+    })
+    assert ui.screen is .Some(.Tree(t)) && t.rows.len() == 2 && t.selected == 1 && t.rows[1].is_leaf
+    // The reply stands for the leaf, so choosing it does not drop the list.
+    let effects = press(mut ui, enter(), 0)
+    assert effects.len() == 1 && effects[0] is .Send(.Navigate { entry_id: "o1", summarize: false, .. })
+}

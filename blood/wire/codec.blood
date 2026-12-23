@@ -156,6 +156,20 @@ pub fn Usage.to_json(u: Usage) -> str {
     w.finish()
 }
 
+/// Writes `items` as the field `todos`, the same in tool details, session entries, JSON records and RPC state.
+pub fn put_todos(mut w: std.json.Writer, items: Vec<TodoItem>) {
+    w.field_array("todos") { mut w =>
+        for item in items {
+            w.object() { mut w =>
+                w.field_str("id", item.id)
+                w.field_str("content", item.content)
+                w.field_str("status", item.status)
+                w.field_str("priority", item.priority)
+            }
+        }
+    }
+}
+
 priv fn put_blocks(mut w: std.json.Writer, blocks: Vec<Block>) {
     w.field_array("content") { mut w =>
         for b in blocks { put_block(mut w, b) }

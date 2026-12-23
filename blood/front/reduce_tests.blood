@@ -180,6 +180,16 @@ test "status, lists and close are kept" {
     assert view.closed && !view.busy()
 }
 
+test "the todo list is replaced whole" {
+    let view = View.new("/w")
+    assert view.todos.is_empty()
+    let items: Vec<wire.TodoItem> = [wire.TodoItem { id: "1", content: "a" }, wire.TodoItem { id: "2", content: "b", status: "completed" }]
+    feed(mut view, [.Todos(items.clone())])
+    assert view.todos == items && view.items.is_empty()
+    feed(mut view, [.Todos([])])
+    assert view.todos.is_empty()
+}
+
 priv fn shell_card(view: View) -> ToolView {
     let at = view.items.len() - 1
     if view.items[at].entry is .Tool(tool) { return tool.clone() }

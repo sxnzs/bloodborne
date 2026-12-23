@@ -87,11 +87,13 @@ pub fn main() -> u8 needs {
         if native {
             provide {
                 NativeByAddress, ai.Provider.Live(config), ai.Accounts.Live(config), tools.Toolbox.Live(setup, run.active),
+                ai.Toolbox.Web(web_fetch_enabled(a), web_search_enabled(a)),
                 agent.Pause.Live, agent.Trash.Live, agent.Sharer.Live, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
             } { run_with_mcp(use_mcp, a, place, mut run, all, desk, commands, events, mcp_cwd, mcp_trusted, mcp_env, mcp_allow, mcp_exclude, mcp_tmp, inherited_env) }
         } else {
             provide {
                 ai.Transport.Curl, ai.Provider.Live(config), ai.Accounts.Live(config), tools.Toolbox.Live(setup, run.active),
+                ai.Toolbox.Web(web_fetch_enabled(a), web_search_enabled(a)),
                 agent.Pause.Live, agent.Trash.Live, agent.Sharer.Live, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
             } { run_with_mcp(use_mcp, a, place, mut run, all, desk, commands, events, mcp_cwd, mcp_trusted, mcp_env, mcp_allow, mcp_exclude, mcp_tmp, inherited_env) }
         }

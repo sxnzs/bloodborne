@@ -5,6 +5,9 @@ priv const SPINNER: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦"
 priv const SPINNER_MS: u64 = 80
 priv const POPUP_ROWS: u64 = 8
 priv const OVERLAY_ROWS: u64 = 10
+priv const TODO_ROWS: u64 = 4
+/// On a lower screen the todo strip is only its count.
+priv const TODO_MIN_HEIGHT: u64 = 16
 
 /// The rows of a frame, the cursor cell and the room the next input works with.
 pub struct Frame {
@@ -23,7 +26,7 @@ pub fn compose(mut ui: Ui, mut transcript: Transcript, width: u64, height: u64, 
     } else {
         editor_panel(ui, width, height)
     }
-    let above = status_rows(ui, width, now_ms)
+    let above = status_rows(ui, width, height, now_ms)
     // The editor keeps its place; the status and footer give way first on tiny screens.
     let fixed = above.len() + panel.rows.len() + footer.len()
     let page = if height > fixed + 1 { height - fixed } else { 1 }
@@ -61,7 +64,7 @@ pub fn compose_scrollback(mut ui: Ui, mut transcript: Transcript, width: u64, he
     let frame = Frame { room: Room { editor: width.saturating_sub(2), transcript: height } }
     for row in header_rows(ui, width) { frame.rows.push(row.clone()) }
     for row in transcript.window(0, transcript.height()) { frame.rows.push(row.clone()) }
-    for row in status_rows(ui, width, now_ms) { frame.rows.push(row.clone()) }
+    for row in status_rows(ui, width, height, now_ms) { frame.rows.push(row.clone()) }
     let panel_top = frame.rows.len()
     for row in panel.rows { frame.rows.push(row.clone()) }
     for row in footer_rows(ui.view, ui.branch, ui.home, width) { frame.rows.push(row.clone()) }
@@ -202,7 +205,7 @@ priv fn first_key(label: str) -> str {
     label[..end].clone()
 }
 
-priv fn status_rows(ui: Ui, width: u64, now_ms: u64) -> Vec<Line> {
+priv fn status_rows(ui: Ui, width: u64, height: u64, now_ms: u64) -> Vec<Line> {
     let rows: Vec<Line> = []
     let cancel = ui.keys.label("app.interrupt")
     let message: str = match ui.view.activity {
@@ -232,7 +235,45 @@ priv fn status_rows(ui: Ui, width: u64, now_ms: u64) -> Vec<Line> {
         let dequeue = ui.keys.label("app.message.dequeue")
         rows.push(line(clip(" ↳ $dequeue to edit all queued messages", width), .Dim))
     }
+    // Selectors and screens take the editor's place and need the room.
+    if ui.overlay is .None && ui.screen is .None {
+        for row in todo_rows(ui.view.todos, width, height) { rows.push(row.clone()) }
+    }
     rows
+}
+
+// How much is done, then a few items in the list's order. No rows without a list.
+priv fn todo_rows(todos: Vec<wire.TodoItem>, width: u64, height: u64) -> Vec<Line> {
+    if todos.is_empty() { return [] }
+    let done: u64 = 0
+    for item in todos { if item.status == "completed" { done += 1 } }
+    let rows: Vec<Line> = [line(clip(" Todos $done/${todos.len()}", width), .Muted)]
+    if height < TODO_MIN_HEIGHT { return rows }
+    let picked = picked_todos(todos)
+    for i in 0..todos.len() {
+        if !picked.contains(i) { continue }
+        let color: Tok = match todos[i].status {
+            "in_progress" => .Accent,
+            "pending" => .Text,
+            _ => .Dim,
+        }
+        rows.push(line(clip(" ${todos[i].marker()} ${safe_one(todos[i].content)}", width), color))
+    }
+    rows
+}
+
+// The items worth a row: the ones being worked on, then the next ones, then the ones that ended last.
+priv fn picked_todos(todos: Vec<wire.TodoItem>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..todos.len() { if todos[i].status == "in_progress" { order.push(i) } }
+    for i in 0..todos.len() { if todos[i].status == "pending" { order.push(i) } }
+    let at = todos.len()
+    while at > 0 {
+        at -= 1
+        if !order.contains(at) { order.push(at) }
+    }
+    if order.len() > TODO_ROWS { order.truncate(TODO_ROWS) }
+    order
 }
 
 priv fn editor_panel(ui: Ui, width: u64, height: u64) -> Panel {

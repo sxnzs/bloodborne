@@ -89,6 +89,36 @@ test "the task tool follows the tool options" {
     assert !task_enabled(parse_args(["--no-tools"])) && !task_enabled(parse_args(["--no-builtin-tools"]))
 }
 
+test "the todo and web tools follow the tool options too" {
+    let names: [str; 4] = [agent.TODOWRITE_TOOL_NAME, agent.TODOREAD_TOOL_NAME, ai.WEBFETCH_TOOL_NAME, ai.WEBSEARCH_TOOL_NAME]
+    for name in names {
+        assert tool_enabled(parse_args([]), name) && tool_enabled(parse_args(["--tools", "read,$name"]), name)
+        assert !tool_enabled(parse_args(["--tools", "read"]), name) && !tool_enabled(parse_args(["--tools", "-$name"]), name)
+        assert !tool_enabled(parse_args(["-xt", name.clone()]), name) && tool_enabled(parse_args(["-xt", "task"]), name)
+        assert !tool_enabled(parse_args(["--no-tools"]), name) && !tool_enabled(parse_args(["--no-builtin-tools"]), name)
+    }
+    let some = parse_args(["--tools", "web*"])
+    assert web_fetch_enabled(some) && web_search_enabled(some) && !tool_enabled(some, agent.TODOREAD_TOOL_NAME)
+}
+
+test "the web tools need the network" {
+    assert web_fetch_enabled(parse_args([])) && web_search_enabled(parse_args([]))
+    let one = parse_args(["-xt", "websearch"])
+    assert web_fetch_enabled(one) && !web_search_enabled(one)
+    let offline = parse_args(["--offline", "--tools", "webfetch,websearch,todoread"])
+    assert !web_fetch_enabled(offline) && !web_search_enabled(offline) && tool_enabled(offline, agent.TODOREAD_TOOL_NAME)
+}
+
+test "the engine setup carries the todo choices" {
+    provide { std.sys.Stdio.Null, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, TestProvider } {
+        std.sys.Fs.make_dir_all("/w")?
+        let usual = begin(parse_args(["--no-session"]))?.setup
+        assert usual.todo_write_enabled && usual.todo_read_enabled
+        let less = begin(parse_args(["--no-session", "--tools", "-todowrite"]))?.setup
+        assert !less.todo_write_enabled && less.todo_read_enabled
+    }
+}
+
 test "the engine setup carries the task choice" {
     provide { std.sys.Stdio.Null, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, TestProvider } {
         std.sys.Fs.make_dir_all("/w")?

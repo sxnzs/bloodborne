@@ -288,7 +288,7 @@ Usage: bloodborne [options] [--] [@files...] [messages...]
   --no-themes                    Do not look for themes
   --tui-mode <regular|fullscreen>
   --verbose                      Show everything at startup, over the quietStartup setting
-  --offline                      No network use at startup (same as PI_OFFLINE=1)
+  --offline                      No network use at startup (same as PI_OFFLINE=1), and no web tools
   -nc, --no-context-files        Do not read AGENTS.md and CLAUDE.md
   -a, --approve                  Trust this project's settings and resources for this run
   -na, --no-approve              Ignore them for this run

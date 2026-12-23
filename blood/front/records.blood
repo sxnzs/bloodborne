@@ -116,6 +116,14 @@ pub fn RecordStream.encode(mut stream: RecordStream, event: wire.Event, now_ms: 
         }
         .CompactionEnd { summary, error, aborted, will_retry } => out.push(compaction_record(stream.compaction, summary, error, aborted, will_retry)),
         .Status(status) => status_records(mut stream, status, mut out),
+        .Todos(items) => {
+            let w = std.json.Writer.new()
+            w.object() { mut w =>
+                w.field_str("type", "todos_updated")
+                wire.put_todos(mut w, items)
+            }
+            out.push(w.finish())
+        }
         .Sessions(_) => {},
         .Models(_) => {},
         .SlashCommands(_) => {},

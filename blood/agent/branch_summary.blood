@@ -2,7 +2,7 @@
 namespace agent
 
 /// Goes to another entry. A user message is left out and handed back for the editor. Returns whether the user stopped it.
-priv fn navigate(mut e: Engine, id: str, summarize: bool, instructions: str)
+priv fn navigate(mut e: Engine, id: str, summarize: bool, instructions: str, todos: TodoStore)
     needs { Host, wire.Provider, wire.Abort, Pause, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
     let .Some(entry) = e.core.session.entry(id) else { fail .NoEntry { id: id.clone() } }
     let target: Option<str> = .Some(id.clone())
@@ -24,7 +24,7 @@ priv fn navigate(mut e: Engine, id: str, summarize: bool, instructions: str)
         } else {
             e.core.session.leaf = target
         }
-        Host.emit(.Reset { messages: e.core.session.shown_messages() })
+        show_session(e, todos)
     }
     if draft is .Some(text) { Host.emit(.Draft { text }) }
 }

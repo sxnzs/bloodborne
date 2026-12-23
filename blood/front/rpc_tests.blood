@@ -173,6 +173,17 @@ test "state, messages, stats and the last text come from the events" {
     assert number_at(stats, "data.toolCalls") == 1 && number_at(stats, "data.contextUsage.tokens") == 250
 }
 
+test "the todo list is reported when it changes and is part of the state" {
+    let rpc = rpc_started()
+    assert field(one(rpc.line("{\"type\":\"get_state\"}"))?, "data.todos").is_array()
+    assert field(one(rpc.line("{\"type\":\"get_state\"}"))?, "data.todos").len() == 0
+    let step = rpc.event(.Todos([wire.TodoItem { id: "1", content: "a", status: "in_progress" }]), 0)
+    let todos = r#""todos":[{"id":"1","content":"a","status":"in_progress","priority":"medium"}]"#
+    assert step.out == ["{\"type\":\"todos_updated\",$todos}"]
+    let state = rpc.line("{\"type\":\"get_state\"}")
+    assert state.out.len() == 1 && state.out[0].contains(todos)
+}
+
 test "a new session aborts a run and answers on reset or on an error" {
     let rpc = rpc_started()
     let _ = rpc.line("{\"type\":\"prompt\",\"message\":\"hi\"}")

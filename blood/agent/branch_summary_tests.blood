@@ -22,7 +22,9 @@ priv fn gone(move stage: Stage, at: u64, summarize: bool) -> (Core, Stage) fails
             let id = core.session.entries[at].id.clone()
             let setup = test_setup()
             let e = Engine { setup, core, has_model: true, wanted: .Off }
-            navigate(mut e, id, summarize, "tests")?
+            let todos = TodoStore.new()
+            defer TodoStore.release(move todos)
+            navigate(mut e, id, summarize, "tests", todos)?
             (e.core.clone(), std.sync.Shared.with_mutex(shared) { mut s => s.clone() })
         }
     }

@@ -177,3 +177,10 @@ test "error notices are suppressed in print mode unless verbose is set" {
         assert std.sys.Stdio.CaptureControl.stderr_text()? == "skipped extension\n"
     }
 }
+
+test "a todo list is one record in JSON mode" {
+    let stream = RecordStream.new()
+    assert stream.encode(.Todos([]), 0) == [r#"{"type":"todos_updated","todos":[]}"#]
+    assert stream.encode(.Todos([wire.TodoItem { id: "1", content: "a", priority: "high" }]), 0)
+        == [r#"{"type":"todos_updated","todos":[{"id":"1","content":"a","status":"pending","priority":"high"}]}"#]
+}

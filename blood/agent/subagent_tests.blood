@@ -36,7 +36,7 @@ test "plan mode filters mutating tools, adds agent_mode prompt, and refuses muta
     let s = served(stage, setup, [.Prompt { text: "plan this", images: [] }])
     assert s.stage.requests.len() == 2
     let offered = spec_names(s.stage.requests[0].tools)
-    assert offered == ["read", "bgrep", "task"]
+    assert offered == ["read", "bgrep", "task", "todowrite", "todoread"]
     assert s.stage.requests[0].system.contains("<agent_mode>")
     assert s.stage.ran.is_empty()
     let saw_refused = false
@@ -58,8 +58,8 @@ test "switching from plan to build restores full tools and updates status" {
         .Prompt { text: "two", images: [] },
     ])
     assert s.stage.requests.len() == 2
-    assert spec_names(s.stage.requests[0].tools) == ["read", "bgrep", "task"]
-    assert spec_names(s.stage.requests[1].tools) == ["read", "bgrep", "write", "bash", "task"]
+    assert spec_names(s.stage.requests[0].tools) == ["read", "bgrep", "task", "todowrite", "todoread"]
+    assert spec_names(s.stage.requests[1].tools) == ["read", "bgrep", "write", "bash", "task", "todowrite", "todoread"]
     assert !s.stage.requests[1].system.contains("<agent_mode>")
     assert last_status(s).agent_mode == .Build
     assert notices(s).contains("Switched to build mode")
@@ -182,7 +182,7 @@ test "a disabled task tool is neither offered nor run" {
     let s = served(stage, setup, [.Prompt { text: "go", images: [] }])
     // No request in between: the call started no subagent.
     assert s.stage.requests.len() == 2 && s.stage.ran.is_empty()
-    assert spec_names(s.stage.requests[0].tools) == ["read", "bgrep", "write", "bash"]
+    assert spec_names(s.stage.requests[0].tools) == ["read", "bgrep", "write", "bash", "todowrite", "todoread"]
     let answer = ""
     for m in s.stage.requests[1].messages {
         if m is .ToolResult(r) && r.call_id == "t1" && r.is_error { answer = content_text(r.content, "\n") }

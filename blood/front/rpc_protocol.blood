@@ -41,6 +41,7 @@ pub struct RpcSession {
     priv status: wire.Status = wire.Status { cwd: "" }
     priv messages: Vec<wire.Message> = []
     priv commands: Vec<wire.SlashCommand> = []
+    priv todos: Vec<wire.TodoItem> = []
     priv pending: Vec<RpcPending> = []
     /// Commands sent that each end in one `Settled`, oldest first. The core runs them in order.
     priv jobs: Vec<u64> = []
@@ -92,6 +93,7 @@ pub fn RpcSession.event(mut rpc: RpcSession, event: wire.Event, now_ms: u64) -> 
             rpc.status = status.clone()
         }
         .SlashCommands(commands) => rpc.commands = commands.clone(),
+        .Todos(items) => rpc.todos = items.clone(),
         .Reset { messages } => {
             rpc.messages = messages.clone()
             rpc_replaced(mut rpc, .None, mut step)
@@ -675,6 +677,7 @@ priv fn rpc_state(rpc: RpcSession) -> str {
         if status.session_name is .Some(name) { w.field_str("sessionName", name) }
         w.field_u64("messageCount", conversation(rpc.messages).len())
         w.field_u64("pendingMessageCount", status.queued)
+        wire.put_todos(mut w, rpc.todos)
     }
     w.finish()
 }

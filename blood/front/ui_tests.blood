@@ -310,6 +310,57 @@ test "a frame fills the screen with transcript, editor and footer" {
     assert frame.cursor is .Some
 }
 
+/// The rows of a frame that belong to the todo strip.
+priv fn todo_strip(mut ui: Ui, width: u64, height: u64) -> Vec<str> {
+    let cache = Transcript {}
+    let out: Vec<str> = []
+    for text in plain(compose(mut ui, mut cache, width, height, 0).rows) {
+        if text.starts_with(" Todos ") || text.starts_with(" [") { out.push(text.trim_end()) }
+    }
+    out
+}
+
+test "the todo strip sits on the editor and takes no rows without a list" {
+    let ui = ready_ui()
+    let cache = Transcript {}
+    let empty = compose(mut ui, mut cache, 80, 24, 0)
+    assert todo_strip(mut ui, 80, 24).is_empty() && empty.cursor is .Some((_, before)) && before > 0
+    let _ = ui.event(.Todos([
+        wire.TodoItem { id: "1", content: "read", status: "completed" },
+        wire.TodoItem { id: "2", content: "fix\x1b[2J it", status: "in_progress" },
+        wire.TodoItem { id: "3", content: "skip", status: "cancelled" },
+        wire.TodoItem { id: "4", content: "test" },
+    ]))
+    assert todo_strip(mut ui, 80, 24) == [" Todos 1/4", " [x] read", " [*] fix it", " [-] skip", " [ ] test"]
+    let frame = compose(mut ui, mut cache, 80, 24, 0)
+    let rows = plain(frame.rows)
+    let last = rows.len()
+    for i in 0..rows.len() { if rows[i].starts_with(" [ ] test") { last = i } }
+    // The next row is the editor's border and the one after it holds the cursor, where it was before.
+    assert rows[last + 1].starts_with("─") && frame.cursor is .Some((_, row)) && row == last + 2
+    assert frame.cursor == empty.cursor && !hazard(frame.rows)
+    let scrolled = plain(compose_scrollback(mut ui, mut cache, 80, 24, 0).rows)
+    assert std.text.join(scrolled, "\n").contains("[ ] test")
+    // A low screen keeps the count, and a selector gets the whole room.
+    assert todo_strip(mut ui, 80, 12) == [" Todos 1/4"]
+    let _ = keys_in(mut ui, "/model")
+    let _ = press(mut ui, enter(), 0)
+    assert ui.overlay is .Some(_) && todo_strip(mut ui, 80, 24).is_empty()
+}
+
+test "a long todo list shows what is being done, what comes next and what ended last" {
+    let ui = ready_ui()
+    let items: Vec<wire.TodoItem> = []
+    for i in 0..9u64 { items.push(wire.TodoItem { id: "$i", content: "t$i", status: if i < 5 { "completed" } else { "pending" } }) }
+    items[8].status = "in_progress"
+    let _ = ui.event(.Todos(items.clone()))
+    assert todo_strip(mut ui, 80, 24) == [" Todos 5/9", " [ ] t5", " [ ] t6", " [ ] t7", " [*] t8"]
+    for i in 5..9u64 { items[i].status = "completed" }
+    items[6].status = "in_progress"
+    let _ = ui.event(.Todos(items))
+    assert todo_strip(mut ui, 80, 24) == [" Todos 8/9", " [x] t5", " [*] t6", " [x] t7", " [x] t8"]
+}
+
 test "an open selector replaces the editor, and file names cannot escape it" {
     let ui = ready_ui()
     let _ = keys_in(mut ui, "/resume")

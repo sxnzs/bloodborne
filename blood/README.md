@@ -8,10 +8,10 @@ A native port of [Pi](https://pi.dev) v1.9.1 ([`earendil-works/pi`](https://gith
 | --- | --- | --- |
 | `wire` | Shared types and the service contracts between packages. No I/O. | `packages/ai/src/types.ts`, `packages/agent/src/types.ts` |
 | `oauth` | Shared OAuth helpers: PKCE, device code, callback validation, redirect handling | `packages/ai/src/utils/oauth` |
-| `ai` | HTTP transport, SSE, provider adapters, model catalog, credentials, retry | `packages/ai/src` |
+| `ai` | HTTP transport, SSE, provider adapters, model catalog, credentials, retry, and the `webfetch` and `websearch` tools | `packages/ai/src` |
 | `mcp` | MCP client (stdio and Streamable HTTP), config loader, exposure rules, `tool_search`, resources, `wire.Toolbox` layer | `packages/coding-agent/src/core/mcp` |
 | `tools` | `read`, `write`, `edit`, `bash`, the five Blood CLI tools, Scout, and the opt-in Hunt Mode VM tool | `packages/coding-agent/src/core/tools`, `src/extensions/codemode/blood-*.ts` |
-| `agent` | Agent loop, turn policy, sessions, compaction, settings, prompts, skills | `packages/agent/src`, `packages/coding-agent/src/core` |
+| `agent` | Agent loop, turn policy, sessions, compaction, settings, prompts, skills, and the `task` and todo tools | `packages/agent/src`, `packages/coding-agent/src/core` |
 | `vm` | The bounded VM behind Hunt Mode (`--tools +blood`): lexer, checker, bytecode, interpreter | `compiler/src` |
 | `front` | Terminal UI and the print, JSON and RPC modes | `packages/tui/src`, `packages/coding-agent/src/modes` |
 | `catalog` | The build step that packs the model data into `ai/catalog_data.blood` | `packages/ai/scripts` |
@@ -37,7 +37,7 @@ Dependencies go one way: `app` uses everything, and every other package uses onl
 
 | Needs | For | Without it |
 | --- | --- | --- |
-| `/usr/bin/curl` | Model requests | Requests fail, unless `BLOODBORNE_TRANSPORT=native` |
+| `/usr/bin/curl` | Model requests and the web tools | Requests fail, unless `BLOODBORNE_TRANSPORT=native` |
 | `bgrep`, `bfd`, `bdu`, `bjq`, `bawk` in `~/.local/bin` or `BLOODBORNE_BIN_DIR` | Search tools and Scout | Those tools return an error |
 | `bash`, or the shell in the `shellPath` setting | The `bash` tool and `!` commands | The tool returns an error |
 | `/bin/sh` | Settings values written as `!command` | Those values are not resolved |
@@ -64,7 +64,10 @@ It does not need Node, Rust or `bloodc`. `--tools +blood` uses the VM in this di
    - Skills, prompt templates, compaction and recovery.
 3. **OpenCode features** (lean, pure Blood):
    - Slice 3A (done): Plan/Build agent modes (`--plan`, `--agent`, `/plan`, `/build`, `/mode`, `Tab`, `[PLAN]` badge, RPC `set_agent_mode`) and bounded `task` subagent tool (`explore` read-only / `general`, parallel-safe, 15-turn cap, no recursion).
-   - Next: `webfetch` + session todo list, then `bloodborne serve` / `attach` multi-client server.
+   - Slice 3B (done): a todo list per session and web tools. All four tools only read, so Plan mode keeps them, and `--tools` and `--exclude-tools` switch each one.
+     - `todowrite` and `todoread`: the list shows above the editor, as `todos_updated` in JSON and RPC mode, and as `todos` in `get_state`. It is saved after each prompt as a `custom` session entry with `customType` `todos`, which other versions of Pi keep and skip. Subagents have no access to it.
+     - `webfetch`: one http(s) page as plain text, up to 64 KiB. Redirects are reported, not followed. `websearch`: DuckDuckGo's HTML page, which sometimes answers with a bot check instead of results. `--offline` takes both away.
+   - Next: `bloodborne serve` / `attach` multi-client server.
 
 ## Not ported
 
