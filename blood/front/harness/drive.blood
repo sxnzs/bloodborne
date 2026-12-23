@@ -322,6 +322,9 @@ priv fn row_count(watch: Watch, needle: str) -> u64 {
 // The page of the default dark theme as a background color.
 priv const YHARNAM_PAGE: str = "48;2;9;9;9"
 
+// What the interface library fills its canvas with, which no theme here uses.
+priv const CANVAS: str = "48;2;15;18;22"
+
 // The rows that hold a line of `width` cells. The part that shows the used context is heavy.
 priv fn rule_count(watch: Watch, width: u64) -> u64 {
     let found: u64 = 0
@@ -343,7 +346,7 @@ priv fn session(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os
     keys(mut child, mut watch, "hello there")?
     expect(mut child, mut watch, "echoes what is typed", "hello there")
     keys(mut child, mut watch, "\r")?
-    expect(mut child, mut watch, "shows the working indicator", "Working...")
+    expect(mut child, mut watch, "shows the working indicator", "Working…")
     expect(mut child, mut watch, "streams to the end of the turn", "Finished blink end.")
     expect(mut child, mut watch, "renders the highlighted code block", "fn main() { let x = 1; } // comment")
     expect(mut child, mut watch, "keeps the last tool output rows", "line 7 of output red")
@@ -363,7 +366,7 @@ priv fn session(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os
     child.resize(pty.WinSize.new(20, 60))?
     watch.term.resize(20, 60)
     settle_for(mut child, mut watch, 600)
-    check(mut watch, "redraws for the new size", rule_count(watch, 60) >= 2)
+    check(mut watch, "redraws for the new size", rule_count(watch, 60) == 1)
     expect(mut child, mut watch, "keeps the footer after a resize", "claude-sonnet-test")
 
     keys(mut child, mut watch, "first")?
@@ -395,6 +398,7 @@ priv fn session(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os
     keys(mut child, mut watch, "dusk\r")?
     expect(mut child, mut watch, "a chosen theme is applied", "Theme: dusk")
     check(mut watch, "and draws in its color", watch.raw.contains("38;2;208;160;80"))
+    check(mut watch, "and leaves the rest of each row to the terminal", !watch.raw.contains(CANVAS))
     keys(mut child, mut watch, "look at @main")?
     expect(mut child, mut watch, "@ completes file names", "src/main.rs")
     keys(mut child, mut watch, "\t")?

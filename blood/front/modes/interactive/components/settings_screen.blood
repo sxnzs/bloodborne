@@ -105,7 +105,7 @@ pub fn SettingsScreen.panel(s: SettingsScreen, ui: Ui, width: u64, height: u64) 
     let defs = setting_defs()
     let room = list_room(height, panel.rows.len() + foot.rows.len() + 1, SETTINGS_ROWS)
     if s.loading {
-        panel.note(width, "Loading...", .Muted)
+        panel.note(width, "Loading…", .Muted)
     } else if s.shown.is_empty() {
         panel.note(width, "No matching settings", .Muted)
     } else {

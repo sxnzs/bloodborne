@@ -61,7 +61,7 @@ priv fn picks_provider(name: str) -> bool {
     name == "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"
 }
 
-priv fn claude_go_err(message: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Error: $message")
+priv fn claude_go_err(message: str) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    complain(message)
     1
 }

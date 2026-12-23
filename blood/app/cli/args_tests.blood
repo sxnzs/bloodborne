@@ -104,3 +104,13 @@ test "attach needs a usable URL and refuses options the server decides" {
     for url in ["127.0.0.1:4096", "http://h/?token=x", "ftp://h"] { assert parse_args(["attach", url.clone()]).errors.len() == 1 }
     assert parse_args(["attach", "http://h", "--model", "m"]).errors == ["--model cannot be used with attach: the server's own options decide it"]
 }
+
+test "the model page keeps every id whole and lines up the names" {
+    assert model_page(["a/fox  Fox", "bb/owl  Snow Owl"], Ink { on: false }) == ["a/fox   Fox", "bb/owl  Snow Owl"]
+}
+
+test "the help page has the words of the plain one" {
+    assert help_page(Ink { on: false }) == HELP
+    let shown = help_page(Ink { on: true })
+    assert shown.replace("\x1b[1m", "").replace("\x1b[2m", "").replace("\x1b[0m", "") == HELP
+}

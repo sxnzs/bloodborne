@@ -7,11 +7,11 @@ pub struct Panel {
     pub cursor: Option<(u64, u64)> = .None
 }
 
-/// A panel that starts with a border and its title.
+/// A panel that starts with an empty row and its title.
 pub fn Panel.titled(width: u64, title: str) -> Panel {
     let panel = Panel {}
-    panel.rows.push(border(width, .BorderMuted, ""))
-    panel.wrapped(width, title, .Accent, BOLD)
+    panel.rows.push(blank())
+    panel.wrapped(width, title, .Text, BOLD)
     panel
 }
 
@@ -32,7 +32,7 @@ pub fn Panel.keys(mut panel: Panel, width: u64, hints: Vec<(str, str)>) {
             row = Line {}
             used = 0
         }
-        let gap: u64 = if used == 0 { 1 } else { 2 }
+        let gap: u64 = 2
         row.add(" ".repeat(gap), .Plain)
         row.add(clip(keys, width.saturating_sub(used + gap)), .Dim)
         row.add(clip(" $what", width.saturating_sub(used + gap + cells(keys))), .Muted)
@@ -43,17 +43,17 @@ pub fn Panel.keys(mut panel: Panel, width: u64, hints: Vec<(str, str)>) {
 
 /// One row of `text`, cut to the width.
 pub fn Panel.note(mut panel: Panel, width: u64, text: str, color: Tok) {
-    panel.rows.push(line(clip(" ${safe_one(text)}", width), color))
+    panel.rows.push(line(clip("  ${safe_one(text)}", width), color))
 }
 
 /// `text` over as many rows as it needs.
 pub fn Panel.wrapped(mut panel: Panel, width: u64, text: str, color: Tok, attr: u64 = 0) {
-    let room = width.saturating_sub(1)
+    let room = width.saturating_sub(CONTENT_COLUMN)
     let source = Line {}
     source.add(safe_one(text), color, attr)
     for row in wrap(source, if room > 0 { room } else { 1 }) {
         let indented = Line {}
-        indented.add(" ", color)
+        indented.add("  ", color)
         for span in row.spans { indented.add(span.text, span.color, span.attr) }
         panel.rows.push(move indented)
     }
@@ -65,7 +65,7 @@ pub fn Panel.segments(mut panel: Panel, width: u64, segments: Vec<str>, color: T
     for segment in segments {
         if segment.is_empty() { continue }
         let joined: str = if row.is_empty() { segment.clone() } else { "$row · $segment" }
-        if cells(joined) + 2 > width && !row.is_empty() {
+        if cells(joined) + CONTENT_COLUMN + 1 > width && !row.is_empty() {
             panel.note(width, row, color)
             row = segment.clone()
         } else {
@@ -77,7 +77,7 @@ pub fn Panel.segments(mut panel: Panel, width: u64, segments: Vec<str>, color: T
 
 /// A one-line input with the cursor in it. The text scrolls so that the cursor stays visible.
 pub fn Panel.input(mut panel: Panel, width: u64, prompt: str, field: Editor) {
-    let lead = cells(prompt) + 1
+    let lead = cells(prompt) + CONTENT_COLUMN
     let room = width.saturating_sub(lead)
     let before = safe_one(field.text[..field.cursor].clone())
     let after = safe_one(field.text[field.cursor..].clone())
@@ -86,7 +86,7 @@ pub fn Panel.input(mut panel: Panel, width: u64, prompt: str, field: Editor) {
     }
     let column = lead + cells(before)
     panel.cursor = .Some((if column < width { column } else { width.saturating_sub(1) }, panel.rows.len()))
-    panel.rows.push(line(clip(" $prompt$before$after", width), .Text))
+    panel.rows.push(line(clip("  $prompt$before$after", width), .Text))
 }
 
 /// A one-line input that hides what is typed.
@@ -120,9 +120,9 @@ pub fn border(width: u64, color: Tok, label: str) -> Line {
     line("── $label $rest", color)
 }
 
-/// "keys what" for the keys of an action, empty when it has none.
+/// "key what" for the first key of an action, empty when it has none.
 pub fn key_hint(keys: Keybindings, action: str, what: str) -> str {
-    let label = keys.label(action)
+    let label = first_key(keys.label(action))
     if label.is_empty() { "" } else { "$label $what" }
 }
 

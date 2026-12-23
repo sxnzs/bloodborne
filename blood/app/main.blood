@@ -11,7 +11,7 @@ pub fn main() -> u8 needs {
     let words = std.os.args()
     let a = parse_args(words)
     if a.help {
-        say("$HELP\n")
+        say("${help_page(ink_for(1))}\n")
         return 0
     }
     if a.version {
@@ -19,7 +19,7 @@ pub fn main() -> u8 needs {
         return 0
     }
     if !a.errors.is_empty() {
-        for e in a.errors { std.sys.Stdio.eprintln("Error: $e") }
+        for e in a.errors { complain(e) }
         return 1
     }
     if a.completions_args is .Some(words) { return run_completions(words) }
@@ -42,7 +42,7 @@ pub fn main() -> u8 needs {
         match chosen {
             .Ok(go) => { if !go { return 0 } }
             .Err(e) => {
-                std.sys.Stdio.eprintln("Error: ${e.reason}")
+                complain(e.reason)
                 return 1
             }
         }
@@ -51,7 +51,7 @@ pub fn main() -> u8 needs {
     let run = match move begun {
         .Ok(ready) => ready,
         .Err(e) => {
-            std.sys.Stdio.eprintln("Error: ${e.reason}")
+            complain(e.reason)
             return 1
         }
     }
@@ -66,7 +66,7 @@ pub fn main() -> u8 needs {
     let config = match move configured {
         .Ok(c) => c,
         .Err(e) => {
-            std.sys.Stdio.eprintln("Error: ${e.reason}")
+            complain(e.reason)
             return 1
         }
     }
@@ -127,7 +127,7 @@ priv fn run_beside(a: Args, place: Place) -> u8
                 provide { ai.Accounts.Live(config) } { run_auth_command(a.auth_args.clone() ?? []) }
             },
             .Err(e) => {
-                std.sys.Stdio.eprintln("Error: ${e.reason}")
+                complain(e.reason)
                 1
             }
         }
@@ -146,7 +146,7 @@ priv fn run_beside(a: Args, place: Place) -> u8
             run_attach(a, place, Remote { url: a.attach_url.clone() ?? "", token }, single, prompts)
         }
         .Err(e) => {
-            std.sys.Stdio.eprintln("Error: ${e.reason}")
+            complain(e.reason)
             1
         }
     }
@@ -249,7 +249,7 @@ priv fn talk_or_say(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, mcp
     match code {
         .Ok(c) => c,
         .Err(e) => {
-            std.sys.Stdio.eprintln("Error: ${e.reason}")
+            complain(e.reason)
             1
         }
     }
@@ -263,7 +263,10 @@ priv fn talk(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, mcp_summar
     } fails { Refused } {
     if a.list_models {
         let lines = model_lines(wire.Provider.models(), a.model_search)
-        if lines.is_empty() { say("$NO_MODELS\n") } else { say("${std.text.join(lines, "\n")}\n") }
+        if lines.is_empty() { say("$NO_MODELS\n") } else {
+            let ink = ink_for(1)
+            say("${std.text.join(if ink.on { model_page(lines, ink) } else { lines }, "\n")}\n")
+        }
         return 0
     }
     let single = run.single

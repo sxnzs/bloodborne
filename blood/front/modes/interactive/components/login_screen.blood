@@ -54,7 +54,7 @@ pub fn LoginScreen.panel(s: LoginScreen, ui: Ui, width: u64, height: u64) -> Pan
     for row in told.rows { panel.rows.push(row.clone()) }
     panel.space(airy)
     if s.waiting {
-        panel.note(width, "Waiting for provider...", .Muted)
+        panel.note(width, "Waiting for provider…", .Muted)
     } else if s.secret {
         panel.secret(width, "> ", s.input)
     } else {

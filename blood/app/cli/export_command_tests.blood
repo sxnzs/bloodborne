@@ -2,7 +2,7 @@
 namespace app
 
 test "--export writes a page with the theme's backgrounds and reports a missing file" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([])?), std.sys.Stdio.Null } {
         std.sys.Fs.make_dir_all("/w")?
         std.sys.write_text("/w/s.jsonl", "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"cwd\":\"/w\"}\n")?
         let place = Place { cwd: "/w", home: "/h", agent_dir: "/a", session_dir: .None }

@@ -121,10 +121,10 @@ pub fn Picker.rows(picker: Picker, width: u64, max: u64) -> Vec<Line> {
         let item = picker.items[picker.shown[i]].clone()
         let chosen = i == picker.selected
         let row = Line { bg: if chosen { .SelectedBg } else { .Plain } }
-        row.add(if chosen { "→ " } else { "  " }, .Accent)
+        row.add(if chosen { "› " } else { "  " }, .Accent)
         let label = clip(safe_one(item.label), width.saturating_sub(2))
         let used = cells(label)
-        row.add(label, if chosen { .Accent } else { .Text })
+        row.add(label, if chosen { .Accent } else { .Text }, if chosen { BOLD } else { 0 })
         if !item.state.is_empty() {
             row.add(clip(" ${safe_one(item.state)}", width.saturating_sub(used + 2)), item.state_color)
         }
@@ -137,7 +137,7 @@ pub fn Picker.rows(picker: Picker, width: u64, max: u64) -> Vec<Line> {
     }
     if visible < count {
         let at = picker.selected + 1
-        out.push(line("  ($at/$count)", .Muted))
+        out.push(line("  $at of $count", .Muted))
     }
     out
 }

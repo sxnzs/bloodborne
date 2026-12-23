@@ -4,9 +4,9 @@ namespace app
 const COMPLETIONS_USAGE: str = "Usage: bloodborne completions <bash|zsh|fish>"
 
 /// Prints the completion script for the named shell. Returns 0 on success, 1 on bad usage.
-pub fn run_completions(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+pub fn run_completions(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio } {
     if args.is_empty() {
-        std.sys.Stdio.eprintln("Error: $COMPLETIONS_USAGE")
+        complain(COMPLETIONS_USAGE)
         return 1
     }
     if args[0] == "-h" || args[0] == "--help" {
@@ -14,7 +14,7 @@ pub fn run_completions(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
         return 0
     }
     if args.len() > 1 {
-        std.sys.Stdio.eprintln("Error: Unexpected argument \"${args[1]}\". $COMPLETIONS_USAGE")
+        complain("Unexpected argument \"${args[1]}\". $COMPLETIONS_USAGE")
         return 1
     }
     match completion_script(args[0]) {
@@ -23,7 +23,7 @@ pub fn run_completions(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
             0
         }
         .None => {
-            std.sys.Stdio.eprintln("Error: Unknown shell \"${args[0]}\". $COMPLETIONS_USAGE")
+            complain("Unknown shell \"${args[0]}\". $COMPLETIONS_USAGE")
             1
         }
     }

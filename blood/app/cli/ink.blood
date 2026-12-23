@@ -1,0 +1,36 @@
+// Weight and color for what the commands print. Only a person at a terminal gets them: anything
+// else reading the output sees the plain text it always did.
+namespace app
+
+/// Styles text for one output stream, or leaves it alone.
+@derive(Copy)
+pub struct Ink { pub on: bool }
+
+/// The ink for a stream: 1 is stdout, 2 is stderr. `NO_COLOR` and a dumb terminal turn it off.
+pub fn ink_for(stream: i32) -> Ink needs { std.sys.Env, std.sys.Stdio } {
+    let refused = std.sys.Env.var_non_empty("NO_COLOR") is .Some(_) || std.sys.Env.var("TERM") == .Some("dumb")
+    Ink { on: !refused && std.sys.Stdio.is_tty(stream) }
+}
+
+// The terminal's own palette, so that the output follows its theme.
+priv fn Ink.wrap(ink: Ink, code: str, text: str) -> str {
+    if !ink.on || text.is_empty() { return text.clone() }
+    "\x1b[${code}m$text\x1b[0m"
+}
+
+pub fn Ink.bold(ink: Ink, text: str) -> str { ink.wrap("1", text) }
+pub fn Ink.dim(ink: Ink, text: str) -> str { ink.wrap("2", text) }
+pub fn Ink.good(ink: Ink, text: str) -> str { ink.wrap("32", text) }
+pub fn Ink.warn(ink: Ink, text: str) -> str { ink.wrap("33", text) }
+pub fn Ink.bad(ink: Ink, text: str) -> str { ink.wrap("31", text) }
+
+/// `text` with spaces up to `width` cells.
+pub fn pad(text: str, width: u64) -> str {
+    let used = front.cells(text)
+    if used >= width { text.clone() } else { "$text${" ".repeat(width - used)}" }
+}
+
+/// Says on stderr what went wrong.
+pub fn complain(text: str) needs { std.sys.Env, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${ink_for(2).bad("Error:")} $text")
+}

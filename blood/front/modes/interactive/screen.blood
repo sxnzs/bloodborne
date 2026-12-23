@@ -8,7 +8,7 @@ priv const OVERLAY_ROWS: u64 = 10
 priv const TODO_ROWS: u64 = 4
 /// On a lower screen the todo strip is only its count.
 priv const TODO_MIN_HEIGHT: u64 = 16
-priv const PLACEHOLDER: str = "Ask anything… (/ commands, @ files, ! shell)"
+priv const PLACEHOLDER: str = "Ask anything…  / commands · @ files · ! shell"
 
 /// The rows of a frame, the cursor cell and the room the next input works with.
 pub struct Frame {
@@ -87,24 +87,15 @@ priv fn card_layout(ui: Ui, width: u64) -> Layout {
     }
 }
 
-// The name with a few hints at the other end, over a rule.
+// The name, with the version at the other end. The empty editor and the cards say which keys do what.
 priv fn header_rows(ui: Ui, width: u64) -> Vec<Line> {
     if !ui.show_header { return [] }
     let title = Line {}
     title.add(" ◈ ", .BorderAccent, BOLD)
     title.add("BLOODBORNE", .Text, BOLD)
-    // Hints that do not fit are left out from the end, so that none is cut.
-    let all: Vec<str> = ["/ commands", "! shell", "@ files", key_hint(ui.keys, "app.tools.expand", "expand")]
-    let hints: str = ""
-    for text in all {
-        if text.is_empty() { continue }
-        let more: str = if hints.is_empty() { text.clone() } else { "$hints · $text" }
-        if title.width() + 2 + cells(more) + 1 > width { break }
-        hints = more
-    }
-    if !hints.is_empty() { let _ = title.flush_right(line("$hints ", .Dim), width) }
+    let _ = title.flush_right(line("${wire.VERSION} ", .Dim), width)
     title.clip_to(width)
-    [title, border(width, .BorderMuted, "")]
+    [title]
 }
 
 priv fn transcript_rows(mut ui: Ui, mut transcript: Transcript, width: u64, page: u64) -> Vec<Line> {
@@ -211,17 +202,18 @@ priv fn search_box(mut frame: Frame, ui: Ui, width: u64, page: u64) {
 
 priv fn first_key(label: str) -> str {
     let end = std.text.find(label, "/") catch { std.NotFound { .. } => label.len() }
-    label[..end].clone()
+    // The slash itself can be the key.
+    if end == 0 { label.clone() } else { label[..end].clone() }
 }
 
 priv fn status_rows(ui: Ui, width: u64, height: u64, now_ms: u64) -> Vec<Line> {
     let rows: Vec<Line> = []
-    let cancel = ui.keys.label("app.interrupt")
+    let cancel = first_key(ui.keys.label("app.interrupt"))
     let message: str = match ui.view.activity {
         .Idle => "",
-        .Working => "Working... ($cancel to interrupt)",
-        .Retrying { attempt, max, delay_ms, error: _ } => "Retrying ($attempt/$max) in ${delay_ms / 1000}s... ($cancel to cancel)",
-        .Compacting { reason: _ } => "Compacting context... ($cancel to cancel)",
+        .Working => "Working… $cancel to interrupt",
+        .Retrying { attempt, max, delay_ms, error: _ } => "Retrying $attempt of $max in ${delay_ms / 1000}s… $cancel to cancel",
+        .Compacting { reason: _ } => "Compacting context… $cancel to cancel",
     }
     if !message.is_empty() {
         rows.push(blank())
@@ -256,7 +248,7 @@ priv fn todo_rows(todos: Vec<wire.TodoItem>, width: u64, height: u64) -> Vec<Lin
     if todos.is_empty() { return [] }
     let done: u64 = 0
     for item in todos { if item.status == "completed" { done += 1 } }
-    let rows: Vec<Line> = [line(clip("  ◆ Todos $done/${todos.len()}", width), .Muted)]
+    let rows: Vec<Line> = [line(clip("  Todos $done/${todos.len()}", width), .Muted)]
     if height < TODO_MIN_HEIGHT { return rows }
     let picked = picked_todos(todos)
     for i in 0..todos.len() {
@@ -302,7 +294,8 @@ priv fn editor_panel(ui: Ui, width: u64, height: u64) -> Panel {
     let first = if at + 1 > visible { at + 1 - visible } else { 0 }
     let panel = Panel {}
     let above = if first > 0 { "↑ $first more" } else { "" }
-    panel.rows.push(border(width, .BorderMuted, above))
+    // The surface sets the editor apart; a rule is only drawn to carry a label.
+    panel.rows.push(if above.is_empty() { blank() } else { border(width, .BorderMuted, above) })
     for i in first..first + visible {
         let row = rows[i]
         // The placeholder is drawn behind the cursor, which stays where typing starts.
@@ -317,6 +310,7 @@ priv fn editor_panel(ui: Ui, width: u64, height: u64) -> Panel {
     panel.cursor = .Some((column_at, at - first + 1))
     if ui.completion is .Some(completion) {
         for row in completion.picker.rows(width, POPUP_ROWS) { panel.rows.push(row.clone()) }
+        panel.rows.push(blank())
     }
     panel
 }
@@ -337,18 +331,18 @@ priv fn overlay_panel(ui: Ui, overlay: Overlay, width: u64, height: u64) -> Pane
     panel.space(airy)
     if overlay.kind.searches() {
         let query = safe_one(picker.query)
-        let column = cells(query) + 3
+        let column = cells(query) + CONTENT_COLUMN + 2
         panel.cursor = .Some((if column < width { column } else { width.saturating_sub(1) }, panel.rows.len()))
-        panel.rows.push(line(clip(" > $query", width), .Text))
+        panel.rows.push(line(clip("  > $query", width), .Text))
         panel.space(airy)
     }
     if overlay.loading {
-        panel.note(width, "  Loading...", .Muted)
+        panel.note(width, "Loading…", .Muted)
     } else {
         let room = if notes.is_empty() { OVERLAY_ROWS } else { list_room(height, notes.len() + 6, OVERLAY_ROWS) }
-        for row in picker.rows(width.saturating_sub(1), room) {
+        for row in picker.rows(width.saturating_sub(CONTENT_COLUMN), room) {
             // In line with the title, and marked by the arrow and color alone.
-            let shifted = Line { spans: [Span { text: " " }] }
+            let shifted = Line { spans: [Span { text: " ".repeat(CONTENT_COLUMN) }] }
             for span in row.spans { shifted.spans.push(span.clone()) }
             panel.rows.push(move shifted)
         }

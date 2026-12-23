@@ -17,7 +17,6 @@ priv fn style_of(theme: Theme, color: Tok, row_bg: Tok, attr: u64) -> terminal.S
 /// the regular mode writes into the terminal's own scrollback, which keeps its own.
 pub fn paint(mut grid: terminal.Grid, frame: Frame, theme: Theme) {
     let width = grid.clip.w.to_u64()
-    let paged = !(theme.page is .Default)
     for row in 0..frame.rows.len() {
         let bg = frame.rows[row].bg
         let column: u64 = 0
@@ -33,10 +32,9 @@ pub fn paint(mut grid: terminal.Grid, frame: Frame, theme: Theme) {
             let text = if terminal.has_term_hazard(span.text) { safe_one(span.text) } else { span.text.clone() }
             column = terminal.put_str_clipped(mut grid, column, row, width - column, text, style)
         }
-        if bg != .Plain || paged {
-            let style = style_of(theme, .Plain, bg, 0)
-            while column < width { column = terminal.put_str(mut grid, column, row, " ", style) }
-        }
+        // To the end of the row even without a background: the canvas below has a color of its own.
+        let rest = style_of(theme, .Plain, bg, 0)
+        while column < width { column = terminal.put_str(mut grid, column, row, " ", rest) }
         let rail = frame.rows[row].rail
         if rail != .Plain && width > 0 {
             let _ = terminal.put_str(mut grid, 0, row, RAIL, style_of(theme, rail, bg, 0))

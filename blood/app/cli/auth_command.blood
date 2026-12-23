@@ -15,7 +15,7 @@ Commands:
 const SECRET_ON_TERMINAL: str = "Give the key on stdin, like: bloodborne auth login <provider> --api-key < key.txt. To type it hidden, use /login in a session."
 
 /// Runs the `auth` subcommand and returns the process exit code.
-pub fn run_auth_command(args: Vec<str>) -> u8 needs { wire.Accounts, std.sys.Stdio, std.sys.Poll } {
+pub fn run_auth_command(args: Vec<str>) -> u8 needs { std.sys.Env, wire.Accounts, std.sys.Stdio, std.sys.Poll } {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         say("$AUTH_USAGE\n")
         return 0
@@ -43,18 +43,61 @@ pub fn run_auth_command(args: Vec<str>) -> u8 needs { wire.Accounts, std.sys.Std
     }
 }
 
-priv fn auth_list() -> u8 needs { wire.Accounts, std.sys.Stdio } {
+priv fn auth_list() -> u8 needs { wire.Accounts, std.sys.Env, std.sys.Stdio } {
+    let ink = ink_for(1)
+    if ink.on {
+        say(account_page(wire.Accounts.providers(), ink))
+        return 0
+    }
     for info in wire.Accounts.providers() {
-        let ways: Vec<str> = []
-        for m in info.methods {
-            let way = if m == "api_key" { "API key" } else { "account" }
-            if !ways.contains(way) { ways.push(way.clone()) }
-        }
         let state = if info.credential == .Missing { "-" } else { info.credential.text() }
-        say("${info.id}  $state  (${std.text.join(ways, ", ")})\n")
+        say("${info.id}  $state  (${ways_in(info)})\n")
         if !info.note.is_empty() { say("    ${info.note}\n") }
     }
     0
+}
+
+priv fn ways_in(info: wire.ProviderInfo) -> str {
+    let ways: Vec<str> = []
+    for m in info.methods {
+        let way = if m == "api_key" { "API key" } else { "account" }
+        if !ways.contains(way) { ways.push(way.clone()) }
+    }
+    std.text.join(ways, ", ")
+}
+
+// A provider's note under its name, broken between words.
+priv fn note_text(note: str, ink: Ink) -> str {
+    let out: str = ""
+    if note.is_empty() { return out }
+    for row in front.wrap(front.line(note, .Plain), NOTE_WIDTH) { out.push("      ${ink.dim(row.plain().trim_end())}\n") }
+    out
+}
+
+const NOTE_WIDTH: u64 = 76
+
+/// The providers for a person: the ones with a credential first, then how to sign in to the others.
+pub fn account_page(providers: Vec<wire.ProviderInfo>, ink: Ink) -> str {
+    let widest: u64 = 0
+    for info in providers { widest = std.num.max<u64>(widest, front.cells(info.id)) }
+    let ready: str = ""
+    let rest: str = ""
+    for info in providers {
+        let note = note_text(info.note, ink)
+        // A sign-in of another program does not connect this one.
+        if info.credential == .Missing || info.credential == .Foreign {
+            let ways = if info.credential == .Foreign { "${ways_in(info)} (${info.credential.text()})" } else { ways_in(info) }
+            rest.push("    ${pad(info.id, widest)}  ${ink.dim(ways)}\n")
+            rest.push(note)
+        } else {
+            ready.push("  ${ink.good("✓")} ${pad(info.id, widest)}  ${ink.dim(info.credential.text())}\n")
+            ready.push(note)
+        }
+    }
+    let out: str = ""
+    if !ready.is_empty() { out.push("\n  ${ink.bold("Connected")}\n$ready") }
+    if !rest.is_empty() { out.push("\n  ${ink.bold("Available")}\n$rest") }
+    out
 }
 
 /// The sign-in method for `flag` among `methods`: a device code unless a browser is asked for or is the only
@@ -69,7 +112,7 @@ pub fn auth_method(methods: Vec<str>, flag: str) -> Option<str> {
     .None
 }
 
-priv fn auth_login(provider: str, flag: str) -> u8 needs { wire.Accounts, std.sys.Stdio, std.sys.Poll } {
+priv fn auth_login(provider: str, flag: str) -> u8 needs { std.sys.Env, wire.Accounts, std.sys.Stdio, std.sys.Poll } {
     if provider == "anthropic" && flag != "--api-key" { return auth_err(ai.SUBSCRIPTION_REFUSED) }
     let .Some(info) = known_provider(provider) else {
         return auth_err("Unknown provider \"$provider\". See: bloodborne auth list")
@@ -88,7 +131,7 @@ priv fn auth_login(provider: str, flag: str) -> u8 needs { wire.Accounts, std.sy
     0
 }
 
-priv fn auth_logout(provider: str) -> u8 needs { wire.Accounts, std.sys.Stdio } {
+priv fn auth_logout(provider: str) -> u8 needs { std.sys.Env, wire.Accounts, std.sys.Stdio } {
     if wire.Accounts.logout(provider) is .Some(why) { return auth_err(why) }
     say("Signed out of $provider\n")
     0
@@ -134,7 +177,7 @@ priv fn stdin_ready() -> bool needs { std.sys.Poll } {
     }
 }
 
-priv fn auth_err(message: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Error: $message")
+priv fn auth_err(message: str) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    complain(message)
     1
 }

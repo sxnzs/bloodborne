@@ -11,3 +11,22 @@ pub fn model_lines(models: Vec<wire.Model>, search: str) -> Vec<str> {
     out.sort()
     out
 }
+
+/// The same lines for a person: the names in a column of their own, quieter than what `--model` takes.
+pub fn model_page(lines: Vec<str>, ink: Ink) -> Vec<str> {
+    let widest: u64 = 0
+    for l in lines { widest = std.num.max<u64>(widest, front.cells(split_name(l).0)) }
+    let out: Vec<str> = []
+    for l in lines {
+        let (id, name) = split_name(l)
+        let slash = std.text.find(id, "/") catch { std.NotFound { .. } => 0 }
+        let gap = " ".repeat(widest - front.cells(id) + 2)
+        out.push("${ink.dim(id[..slash].clone())}${id[slash..].clone()}$gap${ink.dim(name)}")
+    }
+    out
+}
+
+priv fn split_name(text: str) -> (str, str) {
+    let at = std.text.find(text, "  ") catch { std.NotFound { .. } => return (text.clone(), "") }
+    (text[..at].clone(), text[at + 2..].clone())
+}

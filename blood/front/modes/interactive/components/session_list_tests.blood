@@ -54,7 +54,7 @@ test "a row shows the count and the age" {
 test "tab asks for every directory and escape closes" {
     let ui = listed_ui([info("a", 1)])
     assert key(mut ui, terminal.KEY_TAB) == "list_sessions true"
-    assert shown(mut ui).contains("Loading...")
+    assert shown(mut ui).contains("Loading…")
     assert key(mut ui, terminal.KEY_ESCAPE) == ""
     assert ui.screen is .None
 }
@@ -112,7 +112,7 @@ test "a new search selects the best match, and a long list scrolls" {
     for i in 0..40 { many.push(info("n$i", 100 - i)) }
     let ui = listed_ui(move many)
     for _ in 0..15 { let _ = key(mut ui, terminal.KEY_DOWN) }
-    assert shown(mut ui).contains("(16/40)")
+    assert shown(mut ui).contains("16 of 40")
     let _ = key(mut ui, '3')
     let _ = key(mut ui, '9')
     assert key(mut ui, terminal.KEY_ENTER) == "resume /s/n39"

@@ -1,4 +1,4 @@
-// The two rows under the editor: a status bar with the mode, model and context, then a quieter row
+// The two rows under the editor: the mode, model and context, then a quieter row
 // with where the session is and what it has used.
 namespace front
 
@@ -73,13 +73,14 @@ priv fn status_bar(view: View, width: u64) -> Line {
 
 // `prefix` is put in front of the model's name.
 priv fn mode_and_model(status: wire.Status, prefix: str) -> Line {
-    let row = Line { bg: .ToolPendingBg }
+    // The text lines up with the editor's. Build is the usual mode, so only Plan has a color.
+    let row = Line {}
     if status.agent_mode == .Plan {
-        row.add(" ◈ PLAN", .Warning, BOLD)
+        row.add("  Plan", .Warning, BOLD)
     } else {
-        row.add(" ◈ BUILD", .Accent, BOLD)
+        row.add("  Build", .Muted)
     }
-    row.add(" │ ", .BorderMuted)
+    row.add("  ", .Plain)
     let .Some(model) = status.model else {
         row.add("no-model", .Dim)
         return row
@@ -87,7 +88,7 @@ priv fn mode_and_model(status: wire.Status, prefix: str) -> Line {
     row.add(prefix, .Dim)
     row.add(safe_one(model.id), .Text, BOLD)
     if model.reasoning {
-        row.add(" · ", .BorderMuted)
+        row.add(" · ", .Dim)
         row.add(status.thinking.name(), level_color(status.thinking))
     }
     row
@@ -103,7 +104,8 @@ priv fn context_readout(status: wire.Status) -> Line {
     let level: Tok = if tenths > 900 { .Error } else if tenths > 700 { .Warning } else { .Accent }
     out.add(" ${tenths / 10}.${tenths % 10}%", if level == .Accent { .Text } else { level })
     out.add("/${format_tokens(window)}", .Dim)
-    if status.auto_compaction { out.add(" auto", .Dim) }
+    // Compacting on its own is the default, so only its absence is worth a word.
+    if !status.auto_compaction { out.add(" · no auto-compact", .Warning) }
     out.add(" ", .Dim)
     out
 }
@@ -112,10 +114,10 @@ priv fn session_row(view: View, branch: Option<str>, home: str, width: u64) -> L
     let status = view.status.clone()
     let row = Line {}
     let path = short_path(safe_one(status.cwd), home)
-    row.add("  $path", .Muted)
+    row.add("  $path", .Dim)
     let checked_out: Option<str> = if status.git_branch is .Some(name) { .Some(name.clone()) } else { branch.clone() }
-    if checked_out is .Some(name) { row.add("  ⎇ ${safe_one(name)}", .Accent) }
-    if status.session_name is .Some(name) { row.add("  ·  ${safe_one(name)}", .Dim) }
+    if checked_out is .Some(name) { row.add(" (${safe_one(name)})", .Dim) }
+    if status.session_name is .Some(name) { row.add(" · ${safe_one(name)}", .Muted) }
     let parts = usage_parts(view)
     // The cost, which is last, stays the longest.
     for skipped in 0..parts.len() {

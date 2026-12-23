@@ -339,66 +339,101 @@ pub const HELP: str = """
 bloodborne - a coding agent
 
 Usage: bloodborne [options] [--] [@files...] [messages...]
-       bloodborne serve [--host <address>] [--port <n>] [--token <secret>] [options]
-       bloodborne attach <url> [--token <secret>] [-p] [messages...]
-       bloodborne auth <list|login|logout> [provider]
-       bloodborne claude-go [claude options]
-       bloodborne completions <bash|zsh|fish>
-       bloodborne doctor
+       bloodborne <command> [options]
 
-  -p, --print                    Answer the prompts, print the last reply and exit
-  --mode <text|json|rpc>         json prints one event per line and exits; rpc serves commands on stdin
+Commands:
+  auth <list|login|logout>       Sign in to a provider with a subscription or an API key
+  mcp <list|add|remove>          Inspect or edit configured MCP servers
+  serve                          Serve the agent over HTTP, with a web page, on 127.0.0.1:4096.
+                                 --host <address> and --port <n> change that, and port 0 picks a
+                                 free one; --token <secret> (or BLOODBORNE_SERVER_TOKEN)
+                                 is asked of every client
+  attach <url>                   Talk to a running serve from this terminal. Takes --token <secret>,
+                                 and prompts like the plain command
+  claude-go                      Run Claude Code on your OpenCode Go plan. Everything after it goes
+                                 to claude, like --model kimi-k3. Plain claude is not changed
+  doctor                         Check what bloodborne needs to run
+  completions <bash|zsh|fish>    Print a shell completion script to stdout
+
+Model:
   --model <pattern>              Model id, provider/id or part of a name, with optional :<thinking>
   --provider <name>              Look for --model in one provider only
   --models <list>                Models to cycle through: ids, names or globs, separated by commas
-  --api-key <key>                Use this key for the provider of --model, without saving it
+  --list-models [search]         List the models you can use
   --thinking <level>             off, minimal, low, medium, high, xhigh or max
+  --api-key <key>                Use this key for the provider of --model, without saving it
+
+Mode:
   --agent <build|plan>           Start in Build mode (all tools) or Plan mode (read-only)
   --plan                         Start in read-only Plan mode (same as --agent plan)
-  --list-models [search]         List the models you can use
+  -p, --print                    Answer the prompts, print the last reply and exit
+  --mode <text|json|rpc>         json prints one event per line and exits; rpc serves commands on stdin
+
+Session:
   -c, --continue                 Continue the latest session of this directory
   -r, --resume                   Pick a session to resume
   --session <path|id>            Open a session
-  --export <file> [out.html]     Write a session file as an HTML page and exit
   --session-id <id>              Open or create the session with this id
   --fork <path|id>               Copy a session into a new one
-  --session-dir <dir>            Store and look up sessions here
   --no-session                   Do not save the session
+  --session-dir <dir>            Store and look up sessions here
   -n, --name <name>              Name the session
+  --export <file> [out.html]     Write a session file as an HTML page and exit
+
+Tools:
   -t, --tools <list>             Use only these tools, or change the default with +name and -name
   -xt, --exclude-tools <list>    Leave these tools out
   -nt, --no-tools                Use no tools
   -nbt, --no-builtin-tools       Start from no tools; --tools can add some
+  --no-mcp                       Do not load MCP servers for this run
+
+Context:
   --system-prompt <text|path>    Replace the system prompt
   --append-system-prompt <text|path>
+                                 Add to the system prompt
+  -nc, --no-context-files        Do not read AGENTS.md and CLAUDE.md
   --skill <path>                 Load a skill file or directory
   -ns, --no-skills               Do not look for skills
   --prompt-template <path>       Load a prompt template file or directory
   -np, --no-prompt-templates     Do not look for prompt templates
+  -a, --approve                  Trust this project's settings and resources for this run
+  -na, --no-approve              Ignore them for this run
+
+Screen:
   --theme <path>                 Load a theme file or directory
   --use-theme <name[/name]>      Use this theme for this run; a pair is for light/dark backgrounds
   --no-themes                    Do not look for themes
   --tui-mode <regular|fullscreen>
+                                 Keep the session in the terminal's scrollback, or take the whole screen
   --verbose                      Show everything at startup, over the quietStartup setting
-  --offline                      No network use at startup (same as PI_OFFLINE=1), and no web tools
-  -nc, --no-context-files        Do not read AGENTS.md and CLAUDE.md
-  -a, --approve                  Trust this project's settings and resources for this run
-  -na, --no-approve              Ignore them for this run
-  --no-mcp                       Do not load MCP servers for this run
+
+Other:
   --agent-dir <dir>              Use this directory instead of ~/.pi/agent
-  mcp <list|add|remove>          Inspect or edit configured MCP servers
-  auth <list|login|logout>       Sign in to a provider with a subscription or an API key
-  claude-go                      Run Claude Code on your OpenCode Go plan. Everything after it goes
-                                 to claude, like --model kimi-k3. Plain claude is not changed
-  serve                          Serve the agent over HTTP, with a web page, on 127.0.0.1:4096.
-                                 --port 0 picks a free port; --token (or BLOODBORNE_SERVER_TOKEN)
-                                 is asked of every client
-  attach <url>                   Talk to a running serve from this terminal
-  completions <bash|zsh|fish>    Print a shell completion script to stdout
-  doctor                         Check what bloodborne needs to run
-  -h, --help
-  -v, --version
+  --offline                      No network use at startup (same as PI_OFFLINE=1), and no web tools
+  -h, --help                     Show this text
+  -v, --version                  Show the version
 """
+
+// Where the descriptions start in `HELP`.
+const HELP_COLUMN: u64 = 33
+
+/// The help text, with its headings heavier and its descriptions quieter than the options.
+pub fn help_page(ink: Ink) -> str {
+    if !ink.on { return HELP.clone() }
+    let out: Vec<str> = []
+    for l in std.text.split(HELP, "\n") {
+        if l.starts_with("Usage: ") {
+            out.push("${ink.bold("Usage:")}${l[6..].clone()}")
+        } else if !l.starts_with(" ") {
+            out.push(ink.bold(l))
+        } else if l.len() > HELP_COLUMN && l[HELP_COLUMN - 1..HELP_COLUMN] == " " {
+            out.push("${l[..HELP_COLUMN].clone()}${ink.dim(l[HELP_COLUMN..].clone())}")
+        } else {
+            out.push(l.clone())
+        }
+    }
+    std.text.join(out, "\n")
+}
 
 priv fn listed(names: [str], word: str) -> bool {
     for n in names { if n == word { return true } }

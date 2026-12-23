@@ -47,7 +47,7 @@ priv fn mcp_list(place: Place, trusted: bool) -> u8
     let report = mgr.status_report()
     let failed = !loaded.errors.is_empty()
     for err in loaded.errors {
-        std.sys.Stdio.eprintln("Error: $err")
+        complain("$err")
     }
     if report.is_empty() && loaded.errors.is_empty() {
         say("No MCP servers configured.\n")
@@ -94,7 +94,7 @@ priv fn mcp_config_path(place: Place, local: bool) -> str {
     }
 }
 
-priv fn mcp_add(args: Vec<str>, place: Place) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn mcp_add(args: Vec<str>, place: Place) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let local = false
     let name = ""
     let url = ""
@@ -193,7 +193,7 @@ priv fn mcp_add(args: Vec<str>, place: Place) -> u8 needs { std.sys.Fs, std.sys.
     }
 }
 
-priv fn mcp_remove(args: Vec<str>, place: Place) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn mcp_remove(args: Vec<str>, place: Place) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let local = false
     let name = ""
     for w in args {
@@ -220,7 +220,7 @@ priv fn mcp_remove(args: Vec<str>, place: Place) -> u8 needs { std.sys.Fs, std.s
     }
 }
 
-priv fn mcp_err(message: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Error: $message")
+priv fn mcp_err(message: str) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    complain(message)
     1
 }

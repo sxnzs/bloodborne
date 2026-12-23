@@ -140,7 +140,7 @@ priv fn leave(mut out: Writer) {
 
 priv fn item(mut out: Writer, kind: md.ListKind, task: md.TaskState) {
     let marker: str = match kind {
-        .Bullet => "- ",
+        .Bullet => "• ",
         .Ordered { start } => "$start. ",
     }
     match task {
@@ -154,23 +154,18 @@ priv fn item(mut out: Writer, kind: md.ListKind, task: md.TaskState) {
 }
 
 priv fn heading(mut out: Writer, level: u64, source: [u8], mut inlines: md.Inlines) {
-    let attr = if level == 1 { BOLD | UNDERLINE } else { BOLD }
+    // Two weights are enough to tell sections from what is inside them.
+    let attr = if level > 2 { BOLD | ITALIC } else { BOLD }
     let rows = inline_rows(out, source, .MdHeading, attr, false, mut inlines)
-    let first = true
-    for row in rows {
-        let spans: Vec<Span> = []
-        if first && level > 2 { spans.push(Span { text: "${"#".repeat(level)} ", color: .MdHeading, attr }) }
-        for span in row { spans.push(span.clone()) }
-        put(mut out, spans)
-        first = false
-    }
+    for row in rows { put(mut out, row.clone()) }
     gap(mut out)
 }
 
 priv fn code_block(mut out: Writer, info: str, code: str) {
     let parts = std.text.split(info.trim(), " ")
     let language = if parts.is_empty() { "" } else { parts[0].clone() }
-    put(mut out, [Span { text: "```$language", color: .MdCodeBlockBorder }])
+    // The indent and the colors set code apart, so the fences are left out.
+    if !language.is_empty() { put(mut out, [Span { text: language.clone(), color: .MdCodeBlockBorder }]) }
     let body: str = code.clone()
     if body.ends_with("\n") { body = body[..body.len() - 1].clone() }
     for source in highlight(body, language, .MdCodeBlock) {
@@ -178,7 +173,6 @@ priv fn code_block(mut out: Writer, info: str, code: str) {
         for span in source.spans { spans.push(span.clone()) }
         put(mut out, spans)
     }
-    put(mut out, [Span { text: "```", color: .MdCodeBlockBorder }])
     gap(mut out)
 }
 
@@ -228,7 +222,7 @@ priv fn write_table(mut out: Writer, rows: Vec<Vec<Vec<Span>>>) {
     for r in 0..rows.len() {
         let spans: Vec<Span> = []
         for i in 0..rows[r].len() {
-            if i > 0 { spans.push(Span { text: " │ ", color: .MdCodeBlockBorder }) }
+            if i > 0 { spans.push(Span { text: "   " }) }
             let width: u64 = 0
             for span in rows[r][i] {
                 width += cells(span.text)
@@ -240,7 +234,7 @@ priv fn write_table(mut out: Writer, rows: Vec<Vec<Vec<Span>>>) {
         if r == 0 {
             let rule: str = ""
             for i in 0..widths.len() {
-                if i > 0 { rule.push("─┼─") }
+                if i > 0 { rule.push("   ") }
                 rule.push("─".repeat(widths[i]))
             }
             put(mut out, [Span { text: rule, color: .MdCodeBlockBorder }])
