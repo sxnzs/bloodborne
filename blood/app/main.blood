@@ -1,7 +1,7 @@
 // The program: reads the command line, starts the engine and runs one of the front ends beside it.
 namespace app
 
-const VERSION: str = "0.1.0"
+const VERSION: str = "0.2.0"
 const NO_MODELS: str = "No models available. Sign in with `bloodborne auth login <provider>`, set a provider's API key in the environment, or add it to auth.json or models.json in the agent directory."
 const STDIN_LIMIT: u64 = 64_000_000
 

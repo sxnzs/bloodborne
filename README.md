@@ -4,7 +4,7 @@
   <img alt="Bloodborne" src="art/mascot/bloodborne-banner.png" width="100%">
 </p>
 
-Bloodborne is an MIT-licensed fork of [Pi](https://pi.dev) v1.9.1, ported to 100% native [Blood](https://blood-lang.org/). The port in [`blood/`](blood/README.md) builds to one standalone 8.2 MB release binary, requires no Node at run time, passes 745 workspace tests across 11 packages, and reads the same `~/.pi/agent` profile and v3 JSONL sessions as Pi.
+Bloodborne is an MIT-licensed fork of [Pi](https://pi.dev) v1.9.1, ported to 100% native [Blood](https://blood-lang.org/). The port in [`blood/`](blood/README.md) builds to one standalone 8.4 MB release binary, requires no Node at run time, passes 793 workspace tests across 11 packages, and reads the same `~/.pi/agent` profile and v3 JSONL sessions as Pi.
 
 ## Quickstart
 
@@ -42,7 +42,7 @@ Inside a session, `/login` connects a provider. Common invocations:
 - **Plan and Build modes:** Plan mode restricts calls to read-only tools; Build mode exposes all active tools. Start with `--plan` or `--agent <build|plan>`, and switch with `/plan`, `/build`, `/mode [build|plan]`, or `Tab`.
 - **Subagents:** the `task` tool delegates work to a bounded subagent (up to 15 turns, no recursion). `explore` is read-only; `general` inherits the current mode's tool permissions. `--tools` and `--exclude-tools` apply to `task`.
 - **Multi-client server & diagnostics:** `bloodborne serve` exposes a live session over HTTP + SSE (`/health`, `/state`, `/events`, `/command`) with a self-contained dark web UI at `/`, optional bearer token (`--token` or `BLOODBORNE_SERVER_TOKEN`), and same-site origin/host checks when unauthenticated. `bloodborne attach <url>` connects a terminal, print, JSON, or RPC client without owning the session. `bloodborne doctor` checks runtime dependencies without starting an engine.
-- **Interfaces:** terminal UI, print, JSON, and RPC modes, with `/tree`, `/fork`, `/clone`, `/resume`, `/settings`, `/scoped-models`, `/login`, `/logout`, `/trust`, and `/share` (secret gist via `gh`).
+- **Interfaces & themes:** gothic Yharnam Broadsheet terminal UI (1-row masthead, left-railed prompts & tool cards, elevated editor, 2-row status dock with context gauge, and built-in `yharnam`, `clocktower`, `hunters-dream`, `dark`, and `light` themes), plus print, JSON, and RPC modes, `/tree`, `/fork`, `/clone`, `/resume`, `/settings`, `/scoped-models`, `/login`, `/logout`, `/trust`, and `/share` (secret gist via `gh`).
 - **Pi compatibility:** reads `~/.pi/agent` settings, credentials, skills, prompt templates, and v3 JSONL sessions. TypeScript extensions do not run in the native port.
 - **Honest attribution:** identifies itself as `bloodborne` (including Codex login). Leaves out Google AI Ultra OAuth and GitHub Copilot OAuth, and refuses Anthropic subscription tokens (`sk-ant-oat*`); those plans work through their unmodified first-party CLIs (`agy`/`gemini`, `copilot`, `claude`).
 
@@ -56,7 +56,7 @@ Measured on Linux ARM64 (Apple M5, 10 cores) with `node scripts/benchmark-native
 | `--help` | 0.64 ms (2.08 ms) | 145.45 ms (176.75 ms) | 227.3x |
 | `--list-models` | 21.90 ms (27.25 ms) | 147.29 ms (164.33 ms) | 6.7x |
 
-Standalone release binary: `8.20 MiB` (`8,601,184` bytes). Package a tarball with `SHA256SUMS` via `scripts/build-blood-release.sh`.
+Standalone release binary: `8.41 MiB` (`8,820,352` bytes; `8.20 MiB` at the time of the v0.1.0 benchmark above). Verify the port with `scripts/verify-native.sh` and package a tarball with `SHA256SUMS` via `scripts/build-blood-release.sh`.
 
 ## Repository Layout
 
