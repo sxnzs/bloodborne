@@ -62,3 +62,43 @@ test "plan and agent mode options are parsed and validated" {
     assert parse_args(["--agent", "build"]).agent_mode == .Build
     assert parse_args(["--agent", "bogus"]).errors[0] == "Invalid agent mode \"bogus\". Valid values: build, plan"
 }
+
+test "doctor takes the options that say where to look" {
+    let a = parse_args(["doctor", "--agent-dir", "/a", "--approve"])
+    assert a.errors.is_empty() && a.doctor && a.agent_dir == .Some("/a") && a.trust == .Some(true)
+    assert !parse_args(["--", "doctor"]).doctor && parse_args(["--", "doctor"]).messages == ["doctor"]
+    assert parse_args(["doctor", "why"]).errors == ["doctor takes no prompts"]
+}
+
+test "serve listens on loopback unless told otherwise, and keeps the usual options" {
+    let usual = parse_args(["serve"])
+    assert usual.errors.is_empty() && usual.serve && usual.serve_host == "127.0.0.1" && usual.serve_port == 4096 && usual.serve_token is .None
+    let own = parse_args(["serve", "--host", "0.0.0.0", "--port", "0", "--token", "made-up", "--no-session", "--model", "x", "--no-mcp", "--plan"])
+    assert own.errors.is_empty() && own.serve_host == "0.0.0.0" && own.serve_port == 0 && own.serve_token == .Some("made-up")
+    assert own.no_session && own.no_mcp && own.model == .Some("x") && own.agent_mode == .Plan
+}
+
+test "serve refuses what it cannot do" {
+    for port in ["65536", "-1", "http", ""] {
+        assert parse_args(["serve", "--port", port.clone()]).errors == ["Invalid port \"$port\""]
+    }
+    assert parse_args(["serve", "--token", ""]).errors == ["--token requires a value"]
+    assert parse_args(["serve", "hello"]).errors == ["serve takes no prompts"]
+    assert parse_args(["serve", "-p"]).errors == ["serve cannot be combined with --print or --mode"]
+    // The options of `serve` mean nothing without it.
+    assert parse_args(["--port", "1"]).errors[0] == "Unknown option: --port"
+}
+
+test "attach takes the server, its token and what this side still decides" {
+    let a = parse_args(["attach", "http://127.0.0.1:4096/", "--token", "made-up", "--mode", "json", "one", "@b.txt"])
+    assert a.errors.is_empty() && a.attach_url == .Some("http://127.0.0.1:4096") && a.attach_token == .Some("made-up") && a.serve_token is .None
+    assert a.mode == .Json && a.messages == ["one"] && a.files == ["b.txt"]
+    let late = parse_args(["attach", "-p", "do it", "https://box.example"])
+    assert late.errors.is_empty() && late.print && late.messages == ["do it"] && late.attach_url == .Some("https://box.example")
+}
+
+test "attach needs a usable URL and refuses options the server decides" {
+    assert parse_args(["attach"]).errors.len() == 1 && parse_args(["attach", "--help"]).errors.is_empty()
+    for url in ["127.0.0.1:4096", "http://h/?token=x", "ftp://h"] { assert parse_args(["attach", url.clone()]).errors.len() == 1 }
+    assert parse_args(["attach", "http://h", "--model", "m"]).errors == ["--model cannot be used with attach: the server's own options decide it"]
+}

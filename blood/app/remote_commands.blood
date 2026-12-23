@@ -1,0 +1,145 @@
+// The commands a server takes as JSON, and the way back: what `serve` reads from `POST /command` and what
+// `attach` sends there.
+namespace app
+
+/// A body that is not a command. The text is for the client.
+pub struct BadCommand {
+    pub reason: str
+}
+
+/// The command in a request body.
+pub fn command_from(body: str) -> wire.Command fails { BadCommand } {
+    let request = std.json.Value.parse(body) catch { std.json.Bad { .. } => fail BadCommand { reason: "The body is not JSON" } }
+    if !request.is_object() { fail BadCommand { reason: "The body must be a JSON object" } }
+    let .Some(kind) = text_at(request, "type") else { fail BadCommand { reason: "The command has no type" } }
+    match kind {
+        "prompt" => {
+            let (text, images) = message_at(request, kind)?
+            .Prompt { text, images }
+        }
+        "steer" => {
+            let (text, images) = message_at(request, kind)?
+            .Steer { text, images }
+        }
+        "follow_up" => {
+            let (text, images) = message_at(request, kind)?
+            .FollowUp { text, images }
+        }
+        "abort" => .Abort,
+        "abort_retry" => .AbortRetry,
+        "abort_bash" => .AbortShell,
+        "clear_queue" => .ClearQueue,
+        "list_models" => .ListModels,
+        "bash" => .Shell {
+            line: required(request, kind, "command")?,
+            hidden: if request.get_view("excludeFromContext") is .Some(v) { v.as_bool() ?? false } else { false },
+        },
+        "set_agent_mode" => {
+            let name = required(request, kind, "mode")?
+            let .Some(mode) = wire.agent_mode_from(name) else { fail BadCommand { reason: "Unknown agent mode: $name" } }
+            .SetAgentMode(mode)
+        }
+        "set_thinking" => {
+            let name = required(request, kind, "level")?
+            let .Some(level) = wire.thinking_from(name) else { fail BadCommand { reason: "Unknown thinking level: $name" } }
+            .SetThinking(level)
+        }
+        "set_model" => .SetModel { provider: required(request, kind, "provider")?, id: required(request, kind, "modelId")? },
+        "set_session_name" => .SetName { name: required(request, kind, "name")? },
+        "new_session" => .NewSession,
+        "compact" => .Compact { instructions: text_at(request, "customInstructions") ?? "" },
+        "quit" => .Quit,
+        _ => fail BadCommand { reason: "Unknown command: $kind" },
+    }
+}
+
+/// The request body for a command. `.None` for one a server does not take.
+pub fn command_json(command: wire.Command) -> Option<str> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match command {
+        .Prompt { text, images } => put_message(mut w, "prompt", text, images),
+        .Steer { text, images } => put_message(mut w, "steer", text, images),
+        .FollowUp { text, images } => put_message(mut w, "follow_up", text, images),
+        .Abort => w.field_str("type", "abort"),
+        .AbortRetry => w.field_str("type", "abort_retry"),
+        .AbortShell => w.field_str("type", "abort_bash"),
+        .ClearQueue => w.field_str("type", "clear_queue"),
+        .ListModels => w.field_str("type", "list_models"),
+        .Shell { line, hidden } => {
+            w.field_str("type", "bash")
+            w.field_str("command", line)
+            w.field_bool("excludeFromContext", hidden)
+        }
+        .SetAgentMode(mode) => {
+            w.field_str("type", "set_agent_mode")
+            w.field_str("mode", mode.name())
+        }
+        .SetThinking(level) => {
+            w.field_str("type", "set_thinking")
+            w.field_str("level", level.name())
+        }
+        .SetModel { provider, id } => {
+            w.field_str("type", "set_model")
+            w.field_str("provider", provider)
+            w.field_str("modelId", id)
+        }
+        .SetName { name } => {
+            w.field_str("type", "set_session_name")
+            w.field_str("name", name)
+        }
+        .NewSession => w.field_str("type", "new_session"),
+        .Compact { instructions } => {
+            w.field_str("type", "compact")
+            w.field_str("customInstructions", instructions)
+        }
+        .Quit => w.field_str("type", "quit"),
+        _ => return .None,
+    }
+    w.end_object()
+    .Some(w.finish())
+}
+
+priv fn put_message(mut w: std.json.Writer, kind: str, text: str, images: Vec<wire.Block>) {
+    w.field_str("type", kind)
+    w.field_str("message", text)
+    if images.is_empty() { return }
+    w.field_array("images") { mut w =>
+        for image in images {
+            if image is .Image { data, mime } {
+                w.object() { mut w =>
+                    w.field_str("data", data)
+                    w.field_str("mimeType", mime)
+                }
+            }
+        }
+    }
+}
+
+priv fn text_at(value: std.json.Value, name: str) -> Option<str> {
+    let .Some(found) = value.get_view(name) else { return .None }
+    found.as_str()
+}
+
+priv fn required(request: std.json.Value, kind: str, name: str) -> str fails { BadCommand } {
+    let text = text_at(request, name) ?? ""
+    if text.trim().is_empty() { fail BadCommand { reason: "$kind requires a string $name" } }
+    text
+}
+
+// The text and images of a prompt. One of them may be missing, not both.
+priv fn message_at(request: std.json.Value, kind: str) -> (str, Vec<wire.Block>) fails { BadCommand } {
+    let images: Vec<wire.Block> = []
+    if request.get_view("images") is .Some(list) && !list.is_null() {
+        if !list.is_array() { fail BadCommand { reason: "images must be a list" } }
+        for i in 0..list.len() {
+            let item = list.at(i) ?? .Null
+            let data = text_at(item, "data")
+            let mime = text_at(item, "mimeType")
+            if data is .None || mime is .None { fail BadCommand { reason: "Every image needs a string data and mimeType" } }
+            images.push(.Image { data: data ?? "", mime: mime ?? "" })
+        }
+    }
+    let text: str = if images.is_empty() { required(request, kind, "message")? } else { text_at(request, "message") ?? "" }
+    (text, images)
+}

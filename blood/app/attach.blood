@@ -1,0 +1,208 @@
+// `bloodborne attach <url>`: a front end of this process on the engine behind `bloodborne serve`. One task
+// turns the server's records back into events, another turns the front end's commands into requests.
+namespace app
+
+const SEND_PATIENCE_MS: u64 = 10_000
+const NOT_REMOTE: str = "This is not available while attached to a server"
+
+/// Lets go of the server: its event stream ends, and a request that is under way.
+shareable service Detach {
+    fn now();
+}
+
+layer Detach.Flag: wire.Abort, Detach {
+    let flag: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn requested() -> bool { flag.load(.SeqCst) }
+    fn now() { flag.store(true, .SeqCst) }
+}
+
+/// The server to attach to.
+pub struct Remote {
+    pub url: str
+    /// Empty for a server without one.
+    pub token: str = ""
+}
+
+/// How the event stream ended.
+pub enum Ending {
+    /// This side let go.
+    Detached
+    /// The session on the server is over.
+    Closed
+    Lost { reason: str }
+}
+
+/// Runs the front end the command line asks for on the engine behind `remote` and returns the exit code.
+pub fn run_attach(a: Args, place: Place, remote: Remote, single: bool, prompts: Vec<front.Prompt>) -> u8
+    needs {
+        ai.Transport, Detach, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+    let commands: std.sync.Channel<wire.Command> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move commands)
+    let events: std.sync.Channel<wire.Event> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move events)
+    let opened: std.sync.Channel<wire.Status> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move opened)
+    let code: u8 = 1
+    scope {
+        let reader = fork { read_events(remote, events, opened) }
+        let sender = fork { send_commands(remote, single, commands, events) }
+        if (try opened.recv()).ok() is .Some(status) {
+            let ran = try attached_front(a, place, single, prompts, status, commands, events)
+            match ran {
+                .Ok(c) => code = c,
+                .Err(e) => std.sys.Stdio.eprintln("Error: ${e.reason}"),
+            }
+        }
+        std.sync.Channel.close(commands)
+        let undelivered = std.tasks.Task.join_ok(move sender)
+        let ending = std.tasks.Task.join_ok(move reader)
+        if undelivered is .Some(reason) { std.sys.Stdio.eprintln("Error: $reason") }
+        match ending {
+            .Detached => {},
+            .Closed => std.sys.Stdio.eprintln("The session at ${remote.url} has ended"),
+            .Lost { reason } => {
+                std.sys.Stdio.eprintln("Error: $reason")
+                code = 1
+            }
+        }
+    }
+    code
+}
+
+priv fn attached_front(a: Args, place: Place, single: bool, prompts: Vec<front.Prompt>, status: wire.Status, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>) -> u8
+    needs {
+        std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } fails { Refused } {
+    if a.mode == .Rpc { return front.run_rpc(commands, events) }
+    if !single { return front.run_interactive(commands, events, attached_options(a, place, status, prompts)?) }
+    if status.model is .None { fail Refused { reason: "The server has no model to answer with" } }
+    // The end of a run that is under way would pass for the end of this one.
+    if status.busy { fail Refused { reason: "The agent is working on something else. Try again when it is done." } }
+    let format: front.PrintFormat = if a.mode == .Json { .Json } else { .Text }
+    front.run_print(commands, events, front.PrintOptions { format, prompts: prompts.clone(), verbose: a.verbose })
+}
+
+priv fn Remote.headers(remote: Remote) -> Vec<ai.Header> {
+    let headers: Vec<ai.Header> = [ai.Header { name: "content-type", value: "application/json" }]
+    if !remote.token.is_empty() { headers.push(ai.Header { name: "authorization", value: "Bearer ${remote.token}" }) }
+    headers
+}
+
+// ---- from the server ----
+
+/// Reads the event stream until either side ends it. `opened` gets the first status, or is closed without one.
+pub fn read_events(remote: Remote, events: std.sync.Channel<wire.Event>, opened: std.sync.Channel<wire.Status>) -> Ending needs { ai.Transport } {
+    let sse = ai.Sse {}
+    let status: u16 = 0
+    let refusal = ""
+    let open = false
+    let ending: Option<Ending> = .None
+    let call = ai.HttpCall { method: "GET", url: "${remote.url}/events", headers: remote.headers(), idle_ms: 0 }
+    let sent = try ai.Transport.send(call) { got =>
+        match got {
+            .Head { status: s, .. } => status = s,
+            .Chunk { bytes } => {
+                if status != 200 {
+                    if refusal.len() < 4_096 { refusal.push(std.text.from_utf8_lossy(bytes.view_of())) }
+                } else {
+                    for e in sse.push(bytes) {
+                        let read = try event_from(e.data)
+                        match read {
+                            .Ok(.Some(event)) => {
+                                if event is .Closed {
+                                    ending = .Some(.Closed)
+                                    break
+                                }
+                                if event is .Status(first) && !open {
+                                    open = true
+                                    let _ = opened.send(first.clone())
+                                }
+                                let _ = events.send(event)
+                            }
+                            .Ok(.None) => {},
+                            // Every stream starts with a status, so this is some other server.
+                            .Err(_) => if !open {
+                                ending = .Some(.Lost { reason: strange(remote) })
+                                break
+                            },
+                        }
+                    }
+                }
+            }
+        }
+        ending is .None
+    }
+    let _ = events.send(.Closed)
+    std.sync.Channel.close(opened)
+    if ending is .Some(known) { return known.clone() }
+    match sent {
+        .Err(.Aborted) => .Detached,
+        .Err(.Network { detail }) => .Lost { reason: if open { "Lost the connection to ${remote.url}: $detail" } else { "Could not connect to ${remote.url}: $detail" } },
+        .Ok(_) => .Lost { reason: if open { "The server at ${remote.url} hung up" } else if status == 200 { strange(remote) } else { refused(remote, status, refusal) } },
+    }
+}
+
+priv fn strange(remote: Remote) -> str { "${remote.url} is not a bloodborne server" }
+
+// A refusal in words that say what to do about it.
+priv fn refused(remote: Remote, status: u16, body: str) -> str {
+    if status == 401 {
+        return if remote.token.is_empty() {
+            "The server at ${remote.url} needs a token. Pass --token or set $TOKEN_VARIABLE."
+        } else {
+            "The server at ${remote.url} does not accept this token"
+        }
+    }
+    let said = std.json.Cursor.new(body).str_or("error", "") ?? ""
+    if said.is_empty() { "The server at ${remote.url} answered with status $status" } else { "The server at ${remote.url} answered: $said" }
+}
+
+// ---- to the server ----
+
+/// Sends the front end's commands on. `Quit` only ends this side: the server and its session stay. Returns
+/// why a prompt of a single-shot run was not delivered.
+pub fn send_commands(remote: Remote, single: bool, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>) -> Option<str>
+    needs { ai.Transport, Detach } {
+    while (try commands.recv()).ok() is .Some(command) {
+        if command is .Quit { break }
+        let .Some(body) = command_json(command) else {
+            let _ = events.send(.Notice { text: NOT_REMOTE, is_error: true })
+            // Whoever asked for one of these lists waits for it.
+            if command is .ListEntries { let _ = events.send(.Tree { entries: [], leaf: .None }) }
+            if command is .ListSessions { .. } { let _ = events.send(.Sessions([])) }
+            continue
+        }
+        if deliver(remote, body) is .Some(reason) {
+            if single && command is .Prompt { .. } {
+                Detach.now()
+                return .Some(reason)
+            }
+            let _ = events.send(.Notice { text: reason, is_error: true })
+        }
+    }
+    Detach.now()
+    .None
+}
+
+// Returns why the server did not take the command.
+priv fn deliver(remote: Remote, body: str) -> Option<str> needs { ai.Transport } {
+    let status: u16 = 0
+    let answer = ""
+    let call = ai.HttpCall { method: "POST", url: "${remote.url}/command", headers: remote.headers(), body: body.clone(), idle_ms: SEND_PATIENCE_MS }
+    let sent = try ai.Transport.send(call) { got =>
+        match got {
+            .Head { status: s, .. } => status = s,
+            .Chunk { bytes } => answer.push(std.text.from_utf8_lossy(bytes.view_of())),
+        }
+        true
+    }
+    match sent {
+        .Err(.Aborted) => .None,
+        .Err(.Network { detail }) => .Some("Could not reach ${remote.url}: $detail"),
+        .Ok(_) => if status == 200 { .None } else { .Some(refused(remote, status, answer)) },
+    }
+}

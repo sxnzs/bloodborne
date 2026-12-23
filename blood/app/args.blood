@@ -50,6 +50,18 @@ pub struct Args {
     pub no_builtin_tools: bool = false
     pub no_mcp: bool = false
     pub mcp_args: Option<Vec<str>> = .None
+    /// Check what the program needs to run, and exit.
+    pub doctor: bool = false
+    /// Serve the agent over HTTP instead of talking to a person.
+    pub serve: bool = false
+    pub serve_host: str = "127.0.0.1"
+    /// 0 picks a free port.
+    pub serve_port: u16 = 4096
+    pub serve_token: Option<str> = .None
+    /// Talk to the agent of a running `serve` instead of one of our own.
+    pub attach_url: Option<str> = .None
+    pub attach_token: Option<str> = .None
+    priv attach: bool = false
     pub system_prompt: Option<str> = .None
     pub append_prompt: Vec<str> = []
     pub skills: Vec<str> = []
@@ -69,6 +81,15 @@ const NOT_PORTED: [str; 2] = ["--extension", "-e"]
 
 const COMMANDS: [str; 7] = ["install", "remove", "uninstall", "update", "list", "config", "auth"]
 
+// Options of `serve` and `attach` only.
+const SERVE_WITH_VALUE: [str; 3] = ["--host", "--port", "--token"]
+
+// What still counts when the agent runs elsewhere. The server's own options decide the rest.
+const ATTACH_OPTIONS: [str; 13] = [
+    "--token", "-p", "--print", "--mode", "--verbose", "--use-theme", "--tui-mode", "--agent-dir", "--offline",
+    "-h", "--help", "-v", "--version",
+]
+
 /// Parses the words after the program name.
 pub fn parse_args(words: Vec<str>) -> Args {
     let a = Args {}
@@ -83,6 +104,7 @@ pub fn parse_args(words: Vec<str>) -> Args {
         return a
     }
     let i: u64 = 0
+    if !words.is_empty() && a.subcommand(words[0]) { i = 1 }
     while i < words.len() {
         let word = words[i].clone()
         i += 1
@@ -90,8 +112,12 @@ pub fn parse_args(words: Vec<str>) -> Args {
             for w in words[i..words.len()] { a.positional(w) }
             break
         }
+        if a.attach && word.starts_with("-") && !listed(ATTACH_OPTIONS, word) {
+            a.errors.push("$word cannot be used with attach: the server's own options decide it")
+            break
+        }
         if a.flag(word) { continue }
-        if takes_value(word) {
+        if a.takes_value(word) {
             if i == words.len() {
                 a.errors.push("$word requires a value")
                 break
@@ -127,7 +153,23 @@ pub fn parse_args(words: Vec<str>) -> Args {
     a
 }
 
+// A command that takes the usual options after it.
+priv fn Args.subcommand(mut a: Args, word: str) -> bool {
+    match word {
+        "doctor" => { a.doctor = true }
+        "serve" => { a.serve = true }
+        "attach" => { a.attach = true }
+        _ => return false,
+    }
+    true
+}
+
 priv fn Args.positional(mut a: Args, word: str) {
+    // The first plain word after `attach` is where the server is.
+    if a.attach && a.attach_url is .None {
+        a.set_server(word)
+        return
+    }
     if word.starts_with("@") { a.files.push(word[1..word.len()].clone()) } else { a.messages.push(word.clone()) }
 }
 
@@ -165,7 +207,11 @@ const WITH_VALUE: [str; 26] = [
     "--append-system-prompt", "--skill", "--prompt-template",
 ]
 
-priv fn takes_value(word: str) -> bool { listed(WITH_VALUE, word) }
+priv fn Args.takes_value(a: Args, word: str) -> bool {
+    if a.serve && listed(SERVE_WITH_VALUE, word) { return true }
+    if a.attach && word == "--token" { return true }
+    listed(WITH_VALUE, word)
+}
 
 priv fn Args.set(mut a: Args, word: str, value: str) {
     match word {
@@ -206,6 +252,12 @@ priv fn Args.set(mut a: Args, word: str, value: str) {
         "--append-system-prompt" => a.append_prompt.push(value.clone()),
         "--skill" => a.skills.push(value.clone()),
         "--prompt-template" => a.templates.push(value.clone()),
+        "--host" => { a.serve_host = value.clone() }
+        "--port" => a.set_port(value),
+        "--token" => {
+            if value.is_empty() { a.errors.push("--token requires a value") }
+            if a.serve { a.serve_token = .Some(value.clone()) } else { a.attach_token = .Some(value.clone()) }
+        }
         _ => a.errors.push("Unknown option: $word"),
     }
 }
@@ -216,6 +268,24 @@ priv fn Args.set_mode(mut a: Args, value: str) {
         "json" => { a.mode = .Json }
         "rpc" => { a.mode = .Rpc }
         _ => a.errors.push("Invalid mode \"$value\". Valid values: text, json, rpc"),
+    }
+}
+
+priv fn Args.set_port(mut a: Args, value: str) {
+    let port: Option<u64> = try std.text.parse_u64(value)
+    let .Some(n) = port else { return a.errors.push("Invalid port \"$value\"") }
+    if n > 65_535 { return a.errors.push("Invalid port \"$value\"") }
+    a.serve_port = n.to_u16()
+}
+
+// The routes go right behind the address, so nothing may follow it.
+priv fn Args.set_server(mut a: Args, value: str) {
+    let end = value.len()
+    while end > 0 && value.byte(end - 1) == '/' { end -= 1 }
+    a.attach_url = .Some(value[0..end].clone())
+    let web = value.starts_with("http://") || value.starts_with("https://")
+    if !web || value.contains("?") || value.contains("#") {
+        a.errors.push("Invalid server URL \"$value\". Give it like http://127.0.0.1:4096, and the token with --token")
     }
 }
 
@@ -247,12 +317,20 @@ priv fn Args.check_together(mut a: Args) {
         if ai.is_subscription_token(key) { a.errors.push(ai.SUBSCRIPTION_REFUSED.clone()) }
     }
     if a.provider is .Some(_) && a.model is .None { a.errors.push("--provider requires --model") }
+    if a.attach && a.attach_url is .None && !a.help && !a.version { a.errors.push("attach requires the URL of a server, like http://127.0.0.1:4096") }
+    if a.serve && (a.print || a.mode != .Text) { a.errors.push("serve cannot be combined with --print or --mode") }
+    if (a.serve || a.doctor) && !(a.messages.is_empty() && a.files.is_empty()) {
+        a.errors.push("${if a.serve { "serve" } else { "doctor" }} takes no prompts")
+    }
 }
 
 pub const HELP: str = """
 bloodborne - a coding agent
 
 Usage: bloodborne [options] [--] [@files...] [messages...]
+       bloodborne serve [--host <address>] [--port <n>] [--token <secret>] [options]
+       bloodborne attach <url> [--token <secret>] [-p] [messages...]
+       bloodborne doctor
 
   -p, --print                    Answer the prompts, print the last reply and exit
   --mode <text|json|rpc>         json prints one event per line and exits; rpc serves commands on stdin
@@ -295,6 +373,11 @@ Usage: bloodborne [options] [--] [@files...] [messages...]
   --no-mcp                       Do not load MCP servers for this run
   --agent-dir <dir>              Use this directory instead of ~/.pi/agent
   mcp <list|add|remove>          Inspect or edit configured MCP servers
+  serve                          Serve the agent over HTTP, with a web page, on 127.0.0.1:4096.
+                                 --port 0 picks a free port; --token (or BLOODBORNE_SERVER_TOKEN)
+                                 is asked of every client
+  attach <url>                   Talk to a running serve from this terminal
+  doctor                         Check what bloodborne needs to run
   -h, --help
   -v, --version
 """

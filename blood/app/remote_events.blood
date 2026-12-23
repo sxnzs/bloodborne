@@ -1,0 +1,313 @@
+// The events a server sends its clients as JSON, and the way back: what `serve` writes to `GET /events`
+// and what `attach` reads there. Most records are those of JSON mode; the rest are only needed by a screen.
+namespace app
+
+/// The records for one core event, in order. `now_ms` is a monotonic clock for tool durations.
+pub fn event_records(mut stream: front.RecordStream, event: wire.Event, now_ms: u64) -> Vec<str> {
+    let out = stream.encode(event, now_ms)
+    match event {
+        .Status(status) => out.push(status_record(status)),
+        .Reset { messages } => out.push(reset_record(messages)),
+        .Notice { text, is_error } => out.push(record("notice") { mut w =>
+            w.field_str("text", text)
+            w.field_bool("isError", is_error)
+        }),
+        .Queue { steering, follow_up } => out.push(queue_record("queue_update", steering, follow_up)),
+        .Dequeued { steering, follow_up } => out.push(queue_record("dequeued", steering, follow_up)),
+        .SlashCommands(commands) => out.push(record("slash_commands") { mut w => put_slash_commands(mut w, commands) }),
+        .Models(models) => out.push(record("models") { mut w => put_models(mut w, models) }),
+        .ShellResult(run) => out.push(record("shell_result") { mut w => put_raw(mut w, "run", run.to_json()) }),
+        .Closed => out.push(record("closed") { mut _w => }),
+        _ => {},
+    }
+    out
+}
+
+/// The record that carries the whole status.
+pub fn status_record(status: wire.Status) -> str { record("status") { mut w => put_status(mut w, status) } }
+
+/// The record that carries the whole todo list.
+pub fn todos_record(todos: Vec<wire.TodoItem>) -> str { record("todos_updated") { mut w => wire.put_todos(mut w, todos) } }
+
+/// The record that replaces a client's transcript.
+pub fn reset_record(messages: Vec<wire.Message>) -> str { record("reset") { mut w => put_messages(mut w, messages) } }
+
+/// The answer to `GET /state`: the status and the todo list.
+pub fn state_json(status: wire.Status, todos: Vec<wire.TodoItem>) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        put_status(mut w, status)
+        wire.put_todos(mut w, todos)
+    }
+    w.finish()
+}
+
+priv fn record(kind: str, fields: (mut std.json.Writer) -> ()) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("type", kind)
+        fields(mut w)
+    }
+    w.finish()
+}
+
+priv fn queue_record(kind: str, steering: Vec<str>, follow_up: Vec<str>) -> str {
+    record(kind) { mut w =>
+        put_texts(mut w, "steering", steering)
+        put_texts(mut w, "followUp", follow_up)
+    }
+}
+
+priv fn put_texts(mut w: std.json.Writer, name: str, texts: Vec<str>) {
+    w.field_array(name) { mut w => for t in texts { w.str(t) } }
+}
+
+priv fn put_messages(mut w: std.json.Writer, messages: Vec<wire.Message>) {
+    w.key("messages")
+    w.begin_array()
+    for m in messages { try { w.raw(m.to_json())? } catch { std.json.Bad { .. } => w.null() } }
+    w.end_array()
+}
+
+priv fn put_models(mut w: std.json.Writer, models: Vec<wire.Model>) {
+    w.field_array("models") { mut w => for m in models { put_model(mut w, m) } }
+}
+
+priv fn put_slash_commands(mut w: std.json.Writer, commands: Vec<wire.SlashCommand>) {
+    w.field_array("commands") { mut w =>
+        for c in commands {
+            w.object() { mut w =>
+                w.field_str("name", c.name)
+                w.field_str("description", c.description)
+                w.field_str("source", c.source)
+            }
+        }
+    }
+}
+
+// `json` comes from a codec, or from a model's catalog entry that may be broken.
+priv fn put_raw(mut w: std.json.Writer, name: str, json: str) {
+    let valid = (try std.json.Value.parse(json)).is_ok()
+    w.key(name)
+    try { w.raw(if valid { json } else { "null" })? } catch { std.json.Bad { .. } => w.null() }
+}
+
+// The names are those of `get_state` in RPC mode where it has them.
+priv fn put_status(mut w: std.json.Writer, s: wire.Status) {
+    w.field_str("cwd", s.cwd)
+    if s.git_branch is .Some(branch) { w.field_str("gitBranch", branch) }
+    if s.model is .Some(model) {
+        w.key("model")
+        put_model(mut w, model)
+    }
+    w.field_str("thinkingLevel", s.thinking.name())
+    w.field_str("agentMode", s.agent_mode.name())
+    w.field_bool("busy", s.busy)
+    w.field_str("sessionId", s.session_id)
+    if s.session_path is .Some(path) { w.field_str("sessionFile", path) }
+    if s.session_name is .Some(name) { w.field_str("sessionName", name) }
+    put_texts(mut w, "scopedModels", s.scoped)
+    w.field_bool("subscription", s.subscription)
+    put_raw(mut w, "usage", s.usage.to_json())
+    w.field_u64("contextTokens", s.context_tokens)
+    w.field_bool("autoCompaction", s.auto_compaction)
+    w.field_u64("pendingMessageCount", s.queued)
+    w.field_bool("steeringAll", s.steering_all)
+    w.field_bool("followUpAll", s.follow_up_all)
+}
+
+// Only what a client shows or chooses by; where a model is served from stays here.
+priv fn put_model(mut w: std.json.Writer, m: wire.Model) {
+    w.object() { mut w =>
+        w.field_str("id", m.id)
+        w.field_str("name", m.name)
+        w.field_str("api", m.api)
+        w.field_str("provider", m.provider)
+        w.field_bool("reasoning", m.reasoning)
+        w.field_bool("images", m.images)
+        w.field_u64("contextWindow", m.context_window)
+        w.field_u64("maxTokens", m.max_tokens)
+        put_raw(mut w, "thinkingLevelMap", m.thinking_map)
+    }
+}
+
+/// The event a record stands for. `.None` for one that only repeats what another record says, and for a
+/// kind this version does not know.
+pub fn event_from(text: str) -> Option<wire.Event> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    let event: wire.Event = match c.field("type")?.as_str()? {
+        "agent_start" => .AgentStart,
+        "agent_end" => .AgentEnd { will_retry: c.bool_or("willRetry", false)? },
+        "agent_settled" => .Settled { aborted: c.bool_or("aborted", false)? },
+        "turn_start" => .TurnStart,
+        "turn_end" => return turn_end_from(c)?,
+        "message_start" => .MessageStart(wire.message_from_json(c.field("message")?.raw()?)?),
+        "message_end" => .MessageEnd(wire.message_from_json(c.field("message")?.raw()?)?),
+        "message_update" => return delta_from(c.field("assistantMessageEvent")?)?,
+        "tool_execution_start" => .ToolStart(wire.ToolCall {
+            id: c.field("toolCallId")?.as_str()?, name: c.field("toolName")?.as_str()?, args: raw_text(c.field("args")?)?,
+        }),
+        "tool_execution_update" => .ToolUpdate {
+            call_id: c.field("toolCallId")?.as_str()?, tool: c.field("toolName")?.as_str()?,
+            output: c.field("partialResult")?.field("content")?.index(0)?.str_or("text", "")?,
+        },
+        "tool_execution_end" => return tool_end_from(c)?,
+        "auto_retry_start" => .RetryStart {
+            attempt: c.u64_or("attempt", 0)?, max: c.u64_or("maxAttempts", 0)?, delay_ms: c.u64_or("delayMs", 0)?,
+            error: c.str_or("errorMessage", "")?,
+        },
+        "auto_retry_end" => .RetryEnd { ok: c.bool_or("success", false)? },
+        "compaction_start" => .CompactionStart { reason: c.str_or("reason", "")? },
+        "compaction_end" => {
+            let summary: Option<str> = if c.opt_field("result")? is .Some(r) { r.opt_str("summary")? } else { .None }
+            .CompactionEnd {
+                summary, error: c.opt_str("errorMessage")?, aborted: c.bool_or("aborted", false)?, will_retry: c.bool_or("willRetry", false)?,
+            }
+        }
+        "todos_updated" => .Todos(todos_from(c)?),
+        "status" => .Status(status_from(c)?),
+        "reset" => {
+            let messages: Vec<wire.Message> = []
+            let items = c.field("messages")?
+            while items.next_elem()? is .Some(m) { messages.push(wire.message_from_json(m.raw()?)?) }
+            .Reset { messages }
+        }
+        "notice" => .Notice { text: c.str_or("text", "")?, is_error: c.bool_or("isError", false)? },
+        "queue_update" => .Queue { steering: texts_from(c, "steering")?, follow_up: texts_from(c, "followUp")? },
+        "dequeued" => .Dequeued { steering: texts_from(c, "steering")?, follow_up: texts_from(c, "followUp")? },
+        "slash_commands" => {
+            let commands: Vec<wire.SlashCommand> = []
+            let items = c.field("commands")?
+            while items.next_elem()? is .Some(e) {
+                commands.push(wire.SlashCommand {
+                    name: e.field("name")?.as_str()?, description: e.str_or("description", "")?, source: e.str_or("source", "prompt")?,
+                })
+            }
+            .SlashCommands(commands)
+        }
+        "models" => {
+            let models: Vec<wire.Model> = []
+            let items = c.field("models")?
+            while items.next_elem()? is .Some(m) { models.push(model_from(m)?) }
+            .Models(models)
+        }
+        "shell_result" => {
+            let .Shell(run) = wire.message_from_json(c.field("run")?.raw()?)? else { return .None }
+            .ShellResult(run.clone())
+        }
+        "closed" => .Closed,
+        _ => return .None,
+    }
+    .Some(event)
+}
+
+priv fn raw_text(c: std.json.Cursor) -> str fails { std.json.Bad } { std.text.from_utf8_lossy(c.raw()?) }
+
+priv fn texts_from(c: std.json.Cursor, name: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(items) = c.opt_field(name)? else { return out }
+    let rest = items
+    while rest.next_elem()? is .Some(e) { out.push(e.as_str()?) }
+    out
+}
+
+priv fn turn_end_from(c: std.json.Cursor) -> Option<wire.Event> fails { std.json.Bad } {
+    let .Assistant(message) = wire.message_from_json(c.field("message")?.raw()?)? else { return .None }
+    let results: Vec<wire.ToolResult> = []
+    let items = c.field("toolResults")?
+    while items.next_elem()? is .Some(r) {
+        if wire.message_from_json(r.raw()?)? is .ToolResult(result) { results.push(result.clone()) }
+    }
+    .Some(.TurnEnd { message: message.clone(), results })
+}
+
+priv fn delta_from(e: std.json.Cursor) -> Option<wire.Event> fails { std.json.Bad } {
+    let index = e.field("contentIndex")?.as_u64()?
+    let delta: wire.Delta = match e.field("type")?.as_str()? {
+        "text_delta" => .Text { index, text: e.str_or("delta", "")? },
+        "thinking_delta" => .Thinking { index, text: e.str_or("delta", "")? },
+        "toolcall_start" => .CallStart { index, id: e.str_or("id", "")?, name: e.str_or("toolName", "")? },
+        "toolcall_delta" => .CallArgs { index, json: e.str_or("delta", "")? },
+        "text_end" | "thinking_end" | "toolcall_end" => .BlockEnd { index },
+        // A block starts with its first delta.
+        _ => return .None,
+    }
+    .Some(.MessageDelta(delta))
+}
+
+// The record has the parts of a tool result message under other names, so the message codec reads them.
+priv fn tool_end_from(c: std.json.Cursor) -> Option<wire.Event> fails { std.json.Bad } {
+    let result = c.field("result")?
+    let details: str = if result.opt_field("details")? is .Some(d) { raw_text(d)? } else { "null" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("role", "toolResult")
+    w.field_str("toolCallId", c.field("toolCallId")?.as_str()?)
+    w.field_str("toolName", c.field("toolName")?.as_str()?)
+    w.field_raw("content", raw_text(result.field("content")?)?)?
+    w.field_raw("details", details)?
+    w.field_bool("isError", c.bool_or("isError", false)?)
+    w.end_object()
+    let .ToolResult(found) = wire.message_from_json(w.finish())? else { return .None }
+    .Some(.ToolEnd(found.clone()))
+}
+
+priv fn todos_from(c: std.json.Cursor) -> Vec<wire.TodoItem> fails { std.json.Bad } {
+    let out: Vec<wire.TodoItem> = []
+    let items = c.field("todos")?
+    while items.next_elem()? is .Some(t) {
+        out.push(wire.TodoItem {
+            id: t.str_or("id", "")?, content: t.str_or("content", "")?, status: t.str_or("status", "pending")?, priority: t.str_or("priority", "medium")?,
+        })
+    }
+    out
+}
+
+priv fn status_from(c: std.json.Cursor) -> wire.Status fails { std.json.Bad } {
+    wire.Status {
+        cwd: c.field("cwd")?.as_str()?,
+        git_branch: c.opt_str("gitBranch")?,
+        model: if c.opt_field("model")? is .Some(m) { .Some(model_from(m)?) } else { .None },
+        thinking: wire.thinking_from(c.str_or("thinkingLevel", "off")?) ?? .Off,
+        agent_mode: wire.agent_mode_from(c.str_or("agentMode", "build")?) ?? .Build,
+        scoped: texts_from(c, "scopedModels")?,
+        subscription: c.bool_or("subscription", false)?,
+        session_id: c.str_or("sessionId", "")?,
+        session_path: c.opt_str("sessionFile")?,
+        session_name: c.opt_str("sessionName")?,
+        usage: usage_from(c)?,
+        context_tokens: c.u64_or("contextTokens", 0)?,
+        auto_compaction: c.bool_or("autoCompaction", true)?,
+        queued: c.u64_or("pendingMessageCount", 0)?,
+        steering_all: c.bool_or("steeringAll", false)?,
+        follow_up_all: c.bool_or("followUpAll", false)?,
+        busy: c.bool_or("busy", false)?,
+    }
+}
+
+// Usage has no reader of its own, but the message codec knows it.
+priv fn usage_from(c: std.json.Cursor) -> wire.Usage fails { std.json.Bad } {
+    let .Some(usage) = c.opt_field("usage")? else { return wire.Usage {} }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("role", "assistant")
+    w.field_raw("usage", raw_text(usage)?)?
+    w.end_object()
+    let .Assistant(read) = wire.message_from_json(w.finish())? else { return wire.Usage {} }
+    read.usage
+}
+
+priv fn model_from(c: std.json.Cursor) -> wire.Model fails { std.json.Bad } {
+    wire.Model {
+        id: c.field("id")?.as_str()?,
+        name: c.str_or("name", "")?,
+        api: c.str_or("api", "")?,
+        provider: c.field("provider")?.as_str()?,
+        base_url: "",
+        reasoning: c.bool_or("reasoning", false)?,
+        images: c.bool_or("images", false)?,
+        context_window: c.u64_or("contextWindow", 0)?,
+        max_tokens: c.u64_or("maxTokens", 0)?,
+        thinking_map: if c.opt_field("thinkingLevelMap")? is .Some(m) { raw_text(m)? } else { "{}" },
+    }
+}

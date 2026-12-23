@@ -1,0 +1,92 @@
+// What `doctor` reports, on an in-memory disk and made-up environments.
+namespace app
+
+test "curl is required unless native TLS is asked for" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "/usr/bin")])?) } {
+        let gone = transport_check()
+        assert gone.state == .Missing && exit_code([gone]) == 1
+        put("/usr/bin/curl", "")?
+        assert transport_check().state == .Ok && transport_check().text == "HTTPS transport: /usr/bin/curl"
+    }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOODBORNE_TRANSPORT", "native")])?) } {
+        assert transport_check().state == .Ok && exit_code([transport_check()]) == 0
+    }
+}
+
+test "tools count only where the program runs them from" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "/usr/bin")])?) } {
+        put("/h/.local/bin/bgrep", "")?
+        put("/usr/bin/bfd", "")?
+        let checks = tool_checks(tool_setup(test_place(), "/w", agent.settings_from("{}", "{}")))
+        assert checks.len() == 5
+        assert checks[0].state == .Ok && checks[0].text == "bgrep: /h/.local/bin/bgrep"
+        assert checks[1].state == .Warn && checks[1].text.contains("found at /usr/bin/bfd") && checks[1].text.contains("BLOODBORNE_BIN_DIR=/usr/bin")
+        assert checks[2].state == .Missing && checks[3].state == .Missing && checks[4].state == .Missing
+        // The program starts without them.
+        assert exit_code(checks) == 0
+    }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOODBORNE_BIN_DIR", "bin")])?) } {
+        let checks = tool_checks(tool_setup(test_place(), "/w", agent.settings_from("{}", "{}")))
+        assert checks.len() == 1 && checks[0].text == "Blood tools: BLOODBORNE_BIN_DIR must be an absolute path"
+    }
+}
+
+test "a file that cannot be executed is not a tool" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("doctor")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        put("$dir/bgrep", "#!/bin/sh\n")?
+        assert tool_checks(tools.Setup { cwd: "/", bin_dir: dir.clone() })[0].state != .Ok
+    }
+}
+
+test "the shell is the one bash commands get" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "/usr/bin")])?) } {
+        put("/bin/sh", "")?
+        let usual = tool_setup(test_place(), "/w", agent.settings_from("{}", "{}"))
+        assert shell_check(usual).state == .Warn
+        put("/bin/bash", "")?
+        assert shell_check(usual).state == .Ok && shell_check(usual).text == "shell: /bin/bash"
+        let own = tool_setup(test_place(), "/w", agent.settings_from(r#"{"shellPath":"/opt/fish"}"#, "{}"))
+        assert shell_check(own).state == .Missing && shell_check(own).text.contains("/opt/fish")
+    }
+}
+
+test "an agent directory may be new but not unreadable" {
+    provide { std.sys.MemFs } {
+        assert agent_dir_check(test_place()).state == .Warn && exit_code([agent_dir_check(test_place())]) == 0
+        std.sys.Fs.make_dir_all("/a")?
+        assert agent_dir_check(test_place()).state == .Ok
+        put("/file", "x")?
+        let blocked = Place { cwd: "/w", home: "/h", agent_dir: "/file" }
+        assert agent_dir_check(blocked).state == .Missing && exit_code([agent_dir_check(blocked)]) == 1
+    }
+}
+
+test "models are counted by provider" {
+    assert models_check([]).state == .Warn
+    let some = models_check([model_of("p", "one", "One"), model_of("p", "two", "Two"), model_of("q", "three", "Three")])
+    assert some.state == .Ok && some.text == "models: 3 from 2 providers (p, q)"
+}
+
+test "MCP servers are counted without being started, and a broken file is reported" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("doctor")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let place = Place { cwd: "/w", home: "/h", agent_dir: dir.clone() }
+        assert report_text(mcp_checks(place, false)) == "[ok] MCP: 0 servers configured"
+        let ran = "$dir/ran"
+        put("$dir/mcp.json", "{\"mcpServers\":{\"one\":{\"command\":\"/bin/touch\",\"args\":[\"$ran\"]},\"two\":{\"url\":\"http://127.0.0.1:1/\",\"enabled\":false}}}")?
+        assert report_text(mcp_checks(place, false)) == "[ok] MCP: 2 servers configured, 1 disabled"
+        assert !std.sys.Fs.exists(ran)?
+        put("$dir/mcp.json", "{")?
+        assert report_text(mcp_checks(place, false)) == "[warn] MCP: Invalid JSON in MCP config $dir/mcp.json"
+    }
+}
+
+test "the report has one marked line for each check" {
+    let checks: Vec<Check> = [Check { state: .Ok, text: "a" }, Check { state: .Warn, text: "b" }, Check { state: .Missing, text: "c" }]
+    assert report_text(checks) == "[ok] a\n[warn] b\n[missing] c" && exit_code(checks) == 0
+}

@@ -1,0 +1,391 @@
+// `serve` and `attach` over loopback, with the real engine behind them and a made-up provider.
+namespace app
+
+/// Holds an answer back until the test lets go of it.
+priv shareable service Gate {
+    fn open();
+    fn is_open() -> bool;
+}
+
+priv layer HeldGate: Gate {
+    let flag: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn open() { flag.store(true, .SeqCst) }
+    fn is_open() -> bool { flag.load(.SeqCst) }
+}
+
+// Says "hel", waits for the gate or an abort, and says "lo".
+priv layer SlowProvider: wire.Provider needs { Gate, wire.Abort, std.sys.Clock } {
+    fn stream(req: wire.Request, on: wire.Delta -> ()) -> wire.AssistantMessage {
+        let reply = wire.AssistantMessage { content: [.Text { text: "hello" }], stop: .Stop, model: req.model.id.clone(), provider: req.model.provider.clone(), api: "x" }
+        on(.Start)
+        on(.Text { index: 0, text: "hel" })
+        while !Gate.is_open() {
+            if wire.Abort.requested() {
+                reply.stop = .Aborted
+                return reply
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        on(.Text { index: 0, text: "lo" })
+        on(.BlockEnd { index: 0 })
+        reply
+    }
+    fn models() -> Vec<wire.Model> { [model_of("p", "one", "One"), model_of("p", "two", "Two")] }
+}
+
+priv layer NoAccounts: wire.Accounts {
+    fn providers() -> Vec<wire.ProviderInfo> { [] }
+    fn login(provider: str, method: str, show: wire.LoginStep -> (), reply: () -> wire.LoginReply) -> Option<str> { .Some("no") }
+    fn logout(provider: str) -> Option<str> { .Some("no") }
+}
+
+priv layer NoTrash: agent.Trash { fn put(path: str) {} }
+
+priv layer NoSharer: agent.Sharer { fn share(html_path: str) -> std.Result<str, str> { .Err("no") } }
+
+/// What a test found wrong. Asserts cannot cross into the closure that looks at a running server.
+priv struct Wrong {
+    list: Vec<str> = []
+}
+
+priv fn Wrong.unless(mut w: Wrong, ok: bool, what: str) { if !ok { w.list.push(what.clone()) } }
+
+// Runs `look` against a server on a free port, then lets a client quit it. Every task has ended and the port
+// is free afterwards.
+priv fn with_server(token: str, look: |u16, mut Wrong| -> ()) -> Vec<str> needs { Gate, std.sys.Host, std.tasks.Tasks } {
+    let wrong = Wrong {}
+    let desk = std.sync.Shared.new_mutex(agent.Desk {})
+    defer std.sync.Shared.release_mutex(move desk)
+    let commands: std.sync.Channel<wire.Command> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move commands)
+    let events: std.sync.Channel<wire.Event> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move events)
+    provide { std.sys.MemFs, agent.DeskAbort(desk), agent.DeskHost(desk, events), SlowProvider, NoAccounts, NoTools, agent.Pause.Live, NoTrash, NoSharer } {
+        std.sys.Fs.make_dir_all("/w") ?? ()
+        let ready = begin(parse_args(["--model", "one", "--no-session"])) catch { Refused { reason } => return [reason.clone()] }
+        let server = Server.open("127.0.0.1", 0) catch { Refused { reason } => return [reason.clone()] }
+        let port = server.port
+        scope {
+            let engine = fork { agent.serve(commands, desk, ready.setup.clone(), ready.session.clone()) }
+            let http_side = fork { server.run(commands, events, token) }
+            look(port, mut wrong)
+            let bye = answer_to(port, post_with("/command", "{\"type\":\"quit\"}", "Authorization: Bearer $token\r\n"))
+            wrong.unless(bye.starts_with("HTTP/1.1 200 "), "quit: $bye")
+            // Ends the engine when the request did not.
+            let _ = commands.send(.Quit)
+            std.tasks.Task.join_ok(move http_side)
+            std.tasks.Task.join_ok(move engine)
+        }
+        Server.close(move server)
+        wrong.unless(answer_to(port, get("/health")).is_empty(), "the port is still open")
+    }
+    for w in wrong.list { std.sys.Stdio.eprintln("wrong: $w") }
+    wrong.list.clone()
+}
+
+priv fn get(path: str) -> str { "GET $path HTTP/1.1\r\nHost: localhost\r\n\r\n" }
+
+priv fn post(path: str, body: str) -> str { post_with(path, body, "") }
+
+priv fn post_with(path: str, body: str, headers: str) -> str {
+    "POST $path HTTP/1.1\r\nHost: localhost\r\n${headers}Content-Length: ${body.len()}\r\n\r\n$body"
+}
+
+priv fn dial(port: u16, request: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let sent = try {
+        std.sys.Net.send(fd, std.bytes.of_str(request).view_of())?
+        std.sys.Net.set_nonblocking(fd, true)?
+    }
+    if sent is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    fd
+}
+
+// Reads on until `needle` is there, the server hangs up or five seconds are over.
+priv fn read_until(fd: std.os.Fd, mut seen: std.bytes.Bytes, needle: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < 5_000_000_000 {
+        let text = std.text.from_utf8_lossy(seen.view_of())
+        if !needle.is_empty() && text.contains(needle) { return text }
+        let read = try std.sys.Net.recv_upto(fd, mut seen, 65_536)
+        match read {
+            .Ok(0) => break,
+            .Ok(_) => {},
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+    std.text.from_utf8_lossy(seen.view_of())
+}
+
+// The whole answer to one request. Empty when there was no connection.
+priv fn answer_to(port: u16, request: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    let fd = dial(port, request) catch { std.sys.IoError { .. } => return "" }
+    let seen = std.bytes.Bytes.new()
+    let answer = read_until(fd, mut seen, "")
+    std.sys.Net.close_quiet(move fd)
+    answer
+}
+
+// Whether `/state` comes to hold `needle`. The engine takes commands in its own time.
+priv fn state_reaches(port: u16, needle: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0..500 {
+        if answer_to(port, get("/state")).contains(needle) { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+// Whether `text` holds the parts in this order.
+priv fn in_order(text: str, parts: Vec<str>) -> bool {
+    let rest = text.clone()
+    for p in parts {
+        let at: Option<u64> = try rest.find(p)
+        let .Some(found) = at else { return false }
+        rest = rest[found + p.len()..].clone()
+    }
+    true
+}
+
+test "health, page and state are answered and a command changes the state" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HeldGate } {
+        let wrong = with_server("") { port, mut wrong =>
+            let health = answer_to(port, get("/health"))
+            wrong.unless(health.starts_with("HTTP/1.1 200 OK\r\n") && health.contains("Content-Type: application/json\r\n"), health)
+            wrong.unless(health.ends_with("\r\n\r\n{\"ok\":true,\"version\":\"$VERSION\"}"), health)
+            let page = answer_to(port, get("/"))
+            wrong.unless(page.starts_with("HTTP/1.1 200 ") && page.contains("Content-Type: text/html") && page.ends_with("</html>\n"), page)
+            let state = answer_to(port, get("/state"))
+            for part in ["\"agentMode\":\"build\"", "\"thinkingLevel\":", "\"model\":{\"id\":\"one\"", "\"sessionId\":\"", "\"busy\":false", "\"todos\":[]"] {
+                wrong.unless(state.contains(part), "$part in $state")
+            }
+            let done = answer_to(port, post("/command", "{\"type\":\"set_agent_mode\",\"mode\":\"plan\"}"))
+            wrong.unless(done.starts_with("HTTP/1.1 200 ") && done.ends_with("{\"ok\":true}"), done)
+            wrong.unless(state_reaches(port, "\"agentMode\":\"plan\""), "plan mode")
+            let _ = answer_to(port, post("/command", "{\"type\":\"set_model\",\"provider\":\"p\",\"modelId\":\"two\"}"))
+            wrong.unless(state_reaches(port, "\"model\":{\"id\":\"two\""), "model two")
+        }
+        assert wrong == []
+    }
+}
+
+test "requests that make no sense are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HeldGate } {
+        let wrong = with_server("") { port, mut wrong =>
+            let cases: Vec<(str, str, str)> = [
+                (get("/nothing"), "404", "not found"), (get("/command"), "405", "method not allowed"), (post("/state", "{}"), "405", "method not allowed"),
+                (post("/command", "{"), "400", "The body is not JSON"), (post("/command", "{\"type\":\"dance\"}"), "400", "Unknown command: dance"),
+                (post("/command", "{\"type\":\"set_agent_mode\",\"mode\":\"idle\"}"), "400", "Unknown agent mode: idle"),
+                ("POST /command HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99000000\r\n\r\n", "413", "Too Large"), ("nonsense\r\n\r\n", "400", "Bad Request"),
+            ]
+            for (request, status, reason) in cases {
+                let answer = answer_to(port, request)
+                wrong.unless(answer.starts_with("HTTP/1.1 $status ") && answer.contains(reason), "$request: $answer")
+            }
+        }
+        assert wrong == []
+    }
+}
+
+test "a token guards everything but health and the page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HeldGate } {
+        let wrong = with_server("s3+cret") { port, mut wrong =>
+            let plan = "{\"type\":\"set_agent_mode\",\"mode\":\"plan\"}"
+            for request in [
+                get("/state"), get("/events"), post("/command", plan), get("/state?token="), get("/state?token=s3"), get("/state?token=s3%2Bcret2"),
+                "GET /state HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\n\r\n",
+                "GET /state HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic s3cret\r\n\r\n",
+            ] {
+                let answer = answer_to(port, request)
+                wrong.unless(answer.starts_with("HTTP/1.1 401 Unauthorized\r\n") && answer.ends_with("{\"error\":\"unauthorized\"}"), "$request: $answer")
+            }
+            wrong.unless(answer_to(port, get("/health")).starts_with("HTTP/1.1 200 "), "health")
+            wrong.unless(answer_to(port, get("/")).starts_with("HTTP/1.1 200 "), "page")
+            wrong.unless(answer_to(port, get("/state?token=s3%2Bcret")).contains("\"agentMode\":\"build\""), "a refused command had an effect")
+        }
+        // The helper that quits the server sent the token in a header.
+        assert wrong == []
+    }
+}
+
+test "without a token, websites are kept out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HeldGate } {
+        let wrong = with_server("") { port, mut wrong =>
+            let body = "{\"type\":\"abort\"}"
+            let to = "Content-Length: ${body.len()}\r\n\r\n$body"
+            // A browser names the website that sends a request, and the name it looked up.
+            for headers in ["Host: localhost:4096\r\nOrigin: https://evil.example\r\n", "Host: localhost:4096\r\nOrigin: null\r\n", "Host: localhost:4096\r\nOrigin: http://localhost:3000\r\n", "Host: evil.example:4096\r\nOrigin: http://evil.example:4096\r\n", "Host: evil.example\r\n"] {
+                let answer = answer_to(port, "POST /command HTTP/1.1\r\n$headers$to")
+                wrong.unless(answer.starts_with("HTTP/1.1 403 Forbidden\r\n"), "$headers: $answer")
+            }
+            for headers in ["Host: localhost:4096\r\nOrigin: http://localhost:4096\r\n", "Host: 127.0.0.1:4096\r\n", "Host: [::1]:4096\r\nOrigin: http://[::1]:4096\r\n"] {
+                let answer = answer_to(port, "POST /command HTTP/1.1\r\n$headers$to")
+                wrong.unless(answer.starts_with("HTTP/1.1 200 "), "$headers: $answer")
+            }
+        }
+        assert wrong == []
+    }
+}
+
+test "every listener gets every event, also one that joins in the middle of an answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HeldGate } {
+        let wrong = with_server("") { port, mut wrong =>
+            let first = dial(port, get("/events")) catch { std.sys.IoError { .. } => return wrong.unless(false, "no connection") }
+            let gone = dial(port, get("/events")) catch { std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move first)
+                return wrong.unless(false, "no connection")
+            } }
+            let seen = std.bytes.Bytes.new()
+            let start = read_until(first, mut seen, "\"type\":\"reset\"")
+            wrong.unless(in_order(start, ["HTTP/1.1 200 OK\r\n", "Content-Type: text/event-stream\r\n", "Cache-Control: no-cache\r\n", "\r\n\r\ndata: {\"type\":\"status\"", "\n\ndata: {\"type\":\"todos_updated\",\"todos\":[]}\n\n"]), start)
+            let _ = answer_to(port, post("/command", "{\"type\":\"prompt\",\"message\":\"say it\"}"))
+            let half = read_until(first, mut seen, "\"delta\":\"hel\"")
+            wrong.unless(half.contains("\"delta\":\"hel\""), half)
+            // One listener leaves without a word and another arrives.
+            std.sys.Net.close_quiet(move gone)
+            let late = dial(port, get("/events")) catch { std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move first)
+                return wrong.unless(false, "no connection")
+            } }
+            let late_seen = std.bytes.Bytes.new()
+            let joined = read_until(late, mut late_seen, "\"delta\":\"hel\"")
+            wrong.unless(in_order(joined, ["\"busy\":true", "\"type\":\"reset\"", "say it", "\"type\":\"agent_start\"", "\"type\":\"message_start\"", "\"delta\":\"hel\""]), joined)
+            Gate.open()
+            let whole = read_until(first, mut seen, "\"type\":\"agent_settled\"")
+            wrong.unless(in_order(whole, ["\"delta\":\"lo\"", "\"type\":\"message_end\"", "\"text\":\"hello\"", "\"type\":\"agent_settled\",\"aborted\":false"]), whole)
+            let rest = read_until(late, mut late_seen, "\"type\":\"agent_settled\"")
+            wrong.unless(in_order(rest, ["\"delta\":\"lo\"", "\"type\":\"message_end\"", "\"text\":\"hello\"", "\"type\":\"agent_settled\",\"aborted\":false"]), rest)
+            // The end of the session reaches whoever still listens.
+            let _ = answer_to(port, post("/command", "{\"type\":\"quit\"}"))
+            for bye in [read_until(first, mut seen, ""), read_until(late, mut late_seen, "")] { wrong.unless(bye.ends_with("data: {\"type\":\"closed\"}\n\n"), "closed") }
+            std.sys.Net.close_quiet(move first)
+            std.sys.Net.close_quiet(move late)
+        }
+        // The session was over before the helper could end it.
+        assert wrong == ["quit: "]
+    }
+}
+
+test "an abort gets through while the agent works" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HeldGate } {
+        let wrong = with_server("") { port, mut wrong =>
+            let _ = answer_to(port, post("/command", "{\"type\":\"prompt\",\"message\":\"say it\"}"))
+            wrong.unless(state_reaches(port, "\"busy\":true"), "busy")
+            let _ = answer_to(port, post("/command", "{\"type\":\"abort\"}"))
+            wrong.unless(state_reaches(port, "\"busy\":false"), "still busy")
+        }
+        assert wrong == []
+    }
+}
+
+test "attach follows the session, sends commands and leaves the server running" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HeldGate } {
+        Gate.open()
+        let wrong = with_server("s3+cret") { port, mut wrong =>
+            provide { Detach.Flag, ai.Transport.Curl } {
+                attach_and_leave(Remote { url: "http://127.0.0.1:$port", token: "s3+cret" }, mut wrong)
+            }
+            wrong.unless(answer_to(port, get("/state?token=s3%2Bcret")).contains("\"agentMode\":\"plan\""), "the server did not survive")
+        }
+        assert wrong == []
+    }
+}
+
+priv fn attach_and_leave(remote: Remote, mut wrong: Wrong) needs { ai.Transport, Detach, std.tasks.Tasks } {
+    let commands: std.sync.Channel<wire.Command> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move commands)
+    let events: std.sync.Channel<wire.Event> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move events)
+    let opened: std.sync.Channel<wire.Status> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move opened)
+    scope {
+        let reader = fork { read_events(remote, events, opened) }
+        let sender = fork { send_commands(remote, false, commands, events) }
+        let status = (try opened.recv()).ok()
+        wrong.unless(status is .Some(s) && s.agent_mode is .Build && s.model is .Some(m) && m.id == "one", "first status")
+        let _ = commands.send(.SetAgentMode(.Plan))
+        let _ = commands.send(.Prompt { text: "say it", images: [] })
+        let _ = commands.send(.ListSessions { all_dirs: false })
+        let planned = false
+        let text = ""
+        let answer = ""
+        let listed = false
+        let settled = false
+        while !(settled && listed) {
+            // Five seconds of silence count as the end.
+            let event: wire.Event = match events.recv_timeout(5_000_000_000) {
+                .Ok(e) => e,
+                .Err(_) => .Closed,
+            }
+            match event {
+                .Status(s) => if s.agent_mode is .Plan { planned = true },
+                .MessageDelta(.Text { text: more, .. }) => text.push(more),
+                .MessageEnd(.Assistant(m)) => if !m.content.is_empty() && m.content[0] is .Text { text: whole, .. } { answer = whole.clone() },
+                .Sessions(_) => listed = true,
+                .Settled { .. } => settled = true,
+                .Closed => break,
+                _ => {},
+            }
+        }
+        wrong.unless(planned && listed && settled, "planned $planned, listed $listed, settled $settled")
+        wrong.unless(text == "hello" && answer == "hello", "deltas $text, answer $answer")
+        // Quitting here is no business of the server's.
+        let _ = commands.send(.Quit)
+        wrong.unless(std.tasks.Task.join_ok(move sender) is .None, "undelivered")
+        wrong.unless(std.tasks.Task.join_ok(move reader) is .Detached, "ending")
+    }
+}
+
+test "attach says why it could not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HeldGate } {
+        let wrong = with_server("s3+cret") { port, mut wrong =>
+            provide { Detach.Flag, ai.Transport.Curl } {
+                let bare = lost(Remote { url: "http://127.0.0.1:$port" })
+                wrong.unless(bare.contains("needs a token. Pass --token or set BLOODBORNE_SERVER_TOKEN"), bare)
+                let bad = lost(Remote { url: "http://127.0.0.1:$port", token: "other" })
+                wrong.unless(bad.contains("does not accept this token"), bad)
+                let nobody = lost(Remote { url: "http://127.0.0.1:1" })
+                wrong.unless(nobody.contains("Could not connect to http://127.0.0.1:1"), nobody)
+            }
+        }
+        assert wrong == []
+    }
+}
+
+priv fn lost(remote: Remote) -> str needs { ai.Transport } {
+    let events: std.sync.Channel<wire.Event> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move events)
+    let opened: std.sync.Channel<wire.Status> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move opened)
+    match read_events(remote, events, opened) {
+        .Lost { reason } => reason,
+        _ => "not lost",
+    }
+}
+
+// Why no server could listen there. Empty when one did.
+priv fn not_opened(host: str, port: u16) -> str needs { std.sys.Net } {
+    let server = Server.open(host, port) catch { Refused { reason } => return reason.clone() }
+    Server.close(move server)
+    ""
+}
+
+test "only hosts that can be bound are taken" {
+    provide { std.sys.Host } {
+        for host in ["example.com", "", "1.2.3"] { assert not_opened(host, 0).contains("--host must be localhost or an IP address") }
+        let server = Server.open("[::1]", 0)?
+        let url = server.url()
+        assert url == "http://[::1]:${server.port}" && server.port != 0
+        // The port is taken now.
+        assert not_opened("::1", server.port).starts_with("Could not listen on ::1 port ")
+        Server.close(move server)
+    }
+    assert is_loopback("localhost") && is_loopback("127.0.0.1") && is_loopback("[::1]") && !is_loopback("0.0.0.0") && !is_loopback("::")
+    assert is_token("aZ9-._~+/==") && !is_token("a b") && !is_token("") && !is_token("a\n") && !is_token("a=b")
+}

@@ -1,0 +1,104 @@
+// The JSON between `serve` and `attach`: what one side writes, the other reads back unchanged.
+namespace app
+
+// Encodes an event, reads its records back and encodes the result again. Returns what differs.
+priv fn altered(events: Vec<wire.Event>) -> Vec<str> {
+    let there = front.RecordStream.new()
+    let back = front.RecordStream.new()
+    let before: Vec<str> = []
+    let after: Vec<str> = []
+    for e in events {
+        for r in event_records(mut there, e, 0) {
+            before.push(r.clone())
+            let read = try event_from(r)
+            match read {
+                .Ok(.Some(again)) => for s in event_records(mut back, again, 0) { after.push(s.clone()) },
+                .Ok(.None) => {},
+                .Err(_) => after.push("unreadable: $r"),
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for r in before { if !after.contains(r) { out.push("lost: $r") } }
+    for r in after { if !before.contains(r) { out.push("new: $r") } }
+    out
+}
+
+priv fn a_status() -> wire.Status {
+    let model = model_of("p", "one", "One")
+    model.reasoning = true
+    model.context_window = 200_000
+    wire.Status {
+        cwd: "/w", git_branch: .Some("main"), model: .Some(model), thinking: .High, agent_mode: .Plan, scoped: ["p/one"], subscription: true,
+        session_id: "s1", session_path: .Some("/a/s1.jsonl"), session_name: .Some("a \"name\""), usage: wire.Usage { input: 3, output: 4 },
+        context_tokens: 7, auto_compaction: false, queued: 2, steering_all: true, follow_up_all: true, busy: true,
+    }
+}
+
+priv fn an_answer() -> wire.AssistantMessage {
+    let call = wire.ToolCall { id: "c1", name: "read", args: "{\"path\":\"a\\nb\"}" }
+    wire.AssistantMessage {
+        content: [.Thinking { text: "hm" }, .Text { text: "one\ntwo" }, .Call(call)], stop: .ToolUse, model: "one", provider: "p", api: "x",
+    }
+}
+
+test "events survive the way to a client" {
+    let result = wire.ToolResult { call_id: "c1", tool: "read", content: [.Text { text: "out" }], details: "{\"n\":1}", is_error: true }
+    let info = model_of("p", "two", "Two")
+    info.images = true
+    let events: Vec<wire.Event> = [
+        .Status(a_status()), .Status(wire.Status { cwd: "/" }),
+        .Todos([wire.TodoItem { id: "1", content: "a", status: "in_progress", priority: "high" }]), .Todos([]),
+        .SlashCommands([wire.SlashCommand { name: "skill:x", description: "d", source: "skill" }]),
+        .Reset { messages: [.User { content: [.Text { text: "hi" }, .Image { data: "QUJD", mime: "image/png" }], at_ms: 5 }, .Assistant(an_answer()), .ToolResult(result.clone())] },
+        .Queue { steering: ["a"], follow_up: ["b", "c"] }, .Dequeued { steering: [], follow_up: ["d"] },
+        .Models([info]), .Notice { text: "careful", is_error: true }, .Notice { text: "fine", is_error: false },
+        .ShellResult(wire.ShellRun { command: "ls", output: "a\n", exit_code: .Some(2), hidden: true }),
+        .AgentStart, .TurnStart, .MessageStart(.Assistant(wire.AssistantMessage { content: [], model: "one", provider: "p", api: "x", stop: .Pending })),
+        .MessageDelta(.Thinking { index: 0, text: "h" }), .MessageDelta(.Thinking { index: 0, text: "m" }), .MessageDelta(.BlockEnd { index: 0 }),
+        .MessageDelta(.Text { index: 1, text: "one\ntwo" }),
+        .MessageDelta(.CallStart { index: 2, id: "c1", name: "read" }), .MessageDelta(.CallArgs { index: 2, json: "{\"path\":" }), .MessageDelta(.CallArgs { index: 2, json: "\"a\\nb\"}" }),
+        .MessageEnd(.Assistant(an_answer())),
+        .ToolStart(wire.ToolCall { id: "c1", name: "read", args: "{\"path\":\"a\"}" }), .ToolUpdate { call_id: "c1", tool: "read", output: "o" }, .ToolEnd(result.clone()),
+        .TurnEnd { message: an_answer(), results: [result] }, .AgentEnd { will_retry: true },
+        .RetryStart { attempt: 1, max: 3, delay_ms: 2_000, error: "busy" }, .RetryEnd { ok: false },
+        .CompactionStart { reason: "threshold" }, .CompactionEnd { summary: .Some("short"), error: .None, aborted: false, will_retry: true },
+        .CompactionEnd { summary: .None, error: .Some("no"), aborted: true, will_retry: false },
+        .Settled { aborted: true }, .Closed,
+    ]
+    assert altered(events) == []
+}
+
+test "an unknown record is skipped and a broken one refused" {
+    assert event_from("{\"type\":\"from_the_future\",\"x\":1}")? is .None
+    assert (try event_from("{\"type\":\"status\"}")).is_err()
+    assert (try event_from("not json")).is_err()
+}
+
+test "commands survive the way to the server" {
+    let commands: Vec<wire.Command> = [
+        .Prompt { text: "a \"b\"\nc", images: [.Image { data: "QUJD", mime: "image/png" }] }, .Steer { text: "s", images: [] }, .FollowUp { text: "f", images: [] },
+        .Abort, .AbortRetry, .AbortShell, .ClearQueue, .ListModels, .Shell { line: "ls", hidden: true }, .SetAgentMode(.Plan), .SetThinking(.High),
+        .SetModel { provider: "p", id: "one" }, .SetName { name: "n" }, .NewSession, .Compact { instructions: "keep a" }, .Quit,
+    ]
+    for c in commands {
+        let .Some(text) = command_json(c) else { assert false }
+        assert command_json(command_from(text)?) == .Some(text.clone())
+    }
+    assert command_json(.ListEntries) is .None
+}
+
+test "a command that makes no sense says why" {
+    let cases: Vec<(str, str)> = [
+        ("", "The body is not JSON"), ("[1]", "The body must be a JSON object"), ("{}", "The command has no type"),
+        ("{\"type\":\"dance\"}", "Unknown command: dance"), ("{\"type\":\"prompt\"}", "prompt requires a string message"),
+        ("{\"type\":\"prompt\",\"message\":\" \"}", "prompt requires a string message"), ("{\"type\":\"steer\",\"message\":7}", "steer requires a string message"),
+        ("{\"type\":\"set_agent_mode\",\"mode\":\"idle\"}", "Unknown agent mode: idle"), ("{\"type\":\"set_thinking\",\"level\":\"deep\"}", "Unknown thinking level: deep"),
+        ("{\"type\":\"set_model\",\"provider\":\"p\"}", "set_model requires a string modelId"),
+        ("{\"type\":\"prompt\",\"message\":\"a\",\"images\":[{\"data\":\"QUJD\"}]}", "Every image needs a string data and mimeType"),
+    ]
+    for (body, reason) in cases {
+        let read = try command_from(body)
+        assert read is .Err(e) && e.reason == reason
+    }
+}

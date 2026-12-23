@@ -1,0 +1,555 @@
+// `bloodborne serve`: the engine of this process behind a small HTTP server, for the page at `/`, for
+// `bloodborne attach` and for scripts. One task serves every connection, so a slow client only delays itself.
+namespace app
+
+/// Where `serve` and `attach` look for the token when the command line has none.
+pub const TOKEN_VARIABLE: str = "BLOODBORNE_SERVER_TOKEN"
+
+const JSON_TYPE: str = "application/json"
+// The page runs its own code only, talks to its own server only and cannot be framed.
+const PAGE_POLICY: str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+const MAX_HEAD_BYTES: u64 = 65_536
+// Images arrive inside the JSON body.
+const MAX_BODY_BYTES: u64 = 64_000_000
+const MAX_CLIENTS: u64 = 128
+// A client that is this far behind the engine is cut off. It gets the whole state when it comes back.
+const MAX_BACKLOG_BYTES: u64 = 64_000_000
+const READ_BYTES: u64 = 262_144
+// How long an idle server sleeps between two looks at its sockets.
+const PAUSE_NS: u64 = 10_000_000
+const SILENCE_NS: u64 = 30_000_000_000
+const LINGER_NS: u64 = 2_000_000_000
+const KEEPALIVE_NS: u64 = 15_000_000_000
+const FAREWELL_NS: u64 = 1_000_000_000
+
+/// Runs the engine behind a server until a client sends `quit`. The address goes to stdout, for a script to read.
+pub fn run_serve(
+    a: Args, desk: std.sync.Shared<std.sync.Mutex<agent.Desk>>, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>,
+    setup: agent.Setup, session: agent.Session,
+)
+    needs {
+        agent.Host, agent.Pause, agent.Trash, agent.Sharer, wire.Abort, wire.Provider, wire.Accounts, wire.Toolbox, std.tasks.Tasks,
+        std.sys.Net, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+    } fails { Refused } {
+    let token = a.serve_token.clone() ?? (std.sys.Env.var(TOKEN_VARIABLE) ?? "")
+    if !token.is_empty() && !is_token(token) { fail Refused { reason: "A server token can only hold letters, digits and -._~+/, and end in =" } }
+    let server = Server.open(a.serve_host, a.serve_port)?
+    defer Server.close(move server)
+    if token.is_empty() && !is_loopback(a.serve_host) {
+        std.sys.Stdio.eprintln("Warning: anyone who can reach ${server.url()} can run commands on this machine. Set a token with --token or $TOKEN_VARIABLE.")
+    }
+    let _ = try std.sys.Stdio.write_out("${server.url()}\n")
+    scope {
+        let engine = fork { agent.serve(commands, desk, setup.clone(), session.clone()) }
+        server.run(commands, events, token)
+        std.tasks.Task.join_ok(move engine)
+    }
+}
+
+/// Whether a token fits into an `Authorization: Bearer` header (RFC 6750).
+pub fn is_token(text: str) -> bool {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '=' { end -= 1 }
+    for i in 0..end {
+        let b = text.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || "-._~+/".contains(text[i..i + 1])) { return false }
+    }
+    end > 0
+}
+
+/// A listening server. End it with `Server.close`.
+pub struct Server {
+    fd: std.os.Fd
+    /// The bound port, also when a free one was asked for.
+    pub port: u16
+    host: str
+}
+
+/// Listens on a host, which is `localhost` or an IP address. Port 0 picks a free one.
+pub fn Server.open(host: str, port: u16) -> Server needs { std.sys.Net } fails { Refused } {
+    let plain = without_brackets(host)
+    let address = if plain == "localhost" {
+        std.sys.SocketAddr.localhost(port)
+    } else {
+        let ip = std.sys.IpAddr.parse(plain) catch { std.Malformed { .. } => fail Refused { reason: "--host must be localhost or an IP address, not $host" } }
+        std.sys.SocketAddr.from_ip(ip, port)
+    }
+    let opened = try std.sys.Net.listen(address, std.sys.ListenOptions {})
+    let fd = match move opened {
+        .Ok(fd) => fd,
+        .Err(e) => fail Refused { reason: "Could not listen on $plain port $port: ${e.kind.message()}" },
+    }
+    let ready = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.local_port(fd)?
+    }
+    match ready {
+        .Ok(bound) => Server { fd, port: bound, host: plain },
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail Refused { reason: "Could not listen on $plain port $port: ${e.kind.message()}" }
+        }
+    }
+}
+
+pub fn Server.close(move server: Server) needs { std.sys.Net } {
+    let Server { fd, .. } = server
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// The address to give to `attach` or a browser.
+pub fn Server.url(server: Server) -> str {
+    let host = if server.host.contains(":") { "[${server.host}]" } else { server.host.clone() }
+    "http://$host:${server.port}"
+}
+
+/// Whether only this machine can reach the host.
+pub fn is_loopback(host: str) -> bool {
+    let plain = without_brackets(host)
+    plain == "localhost" || plain == "::1" || plain.starts_with("127.")
+}
+
+priv fn without_brackets(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+}
+
+/// Serves until the engine has closed, then tells every client and hangs up. An empty token lets every
+/// program on a reachable machine in.
+pub fn Server.run(server: Server, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>, token: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    // A client that leaves in the middle of an answer must not end the program.
+    std.sys.Process.ignore_sigpipe()
+    let hub = Hub.new()
+    let clients: Vec<Client> = Vec.new_linear()
+    let idle = false
+    let pinged = std.sys.Clock.now()
+    while !hub.closed {
+        // Waiting for the engine is also the pause between two looks at the sockets.
+        let fresh = hub.catch_up(events, if idle { PAUSE_NS } else { 0 })
+        let now = std.sys.Clock.now()
+        if now - pinged >= KEEPALIVE_NS {
+            http.sse_keepalive(mut fresh)
+            pinged = now
+        }
+        if !fresh.is_empty() { broadcast(mut clients, fresh) }
+        idle = fresh.is_empty()
+        if hub.ready && accept_waiting(server, mut clients, now) { idle = false }
+        if serve_all(mut clients, hub, commands, token, now) { idle = false }
+    }
+    say_goodbye(mut clients, hub, commands, token)
+    clients.drain_with() { move c => hang_up(move c) }
+}
+
+// What the engine still had to say goes out, as long as somebody reads it.
+priv fn say_goodbye(mut clients: Vec<Client>, hub: Hub, commands: std.sync.Channel<wire.Command>, token: str) needs { std.sys.Net, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    for i in 0..clients.len_linear() { if clients[i].phase is .Streaming { clients[i].phase = .Answered } }
+    while clients.len_linear() > 0 {
+        let now = std.sys.Clock.now()
+        if now - started >= FAREWELL_NS { return }
+        if !serve_all(mut clients, hub, commands, token, now) { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+}
+
+priv fn accept_waiting(server: Server, mut clients: Vec<Client>, now: u64) -> bool needs { std.sys.Net } {
+    let any = false
+    while clients.len_linear() < MAX_CLIENTS {
+        let accepted = try std.sys.Net.accept_nonblocking(server.fd)
+        let fd = match move accepted {
+            .Ok(fd) => fd,
+            // Nobody is waiting, or the connection went away before it was taken.
+            .Err(_) => return any,
+        }
+        if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        clients.push_linear(Client { fd: move fd, touched: now })
+        any = true
+    }
+    any
+}
+
+// Moves every connection on by one step. False when none had anything to do.
+priv fn serve_all(mut clients: Vec<Client>, hub: Hub, commands: std.sync.Channel<wire.Command>, token: str, now: u64) -> bool needs { std.sys.Net } {
+    let worked = false
+    let i: u64 = 0
+    while i < clients.len_linear() {
+        match clients[i].step(hub, commands, token, now) {
+            .Idle => i += 1,
+            .Worked => {
+                worked = true
+                i += 1
+            }
+            .Over => if clients.try_remove(i) is .Some(gone) { hang_up(move gone) },
+        }
+    }
+    worked
+}
+
+priv fn broadcast(mut clients: Vec<Client>, frames: std.bytes.Bytes) {
+    for i in 0..clients.len_linear() { if clients[i].phase is .Streaming { clients[i].tx.push_bytes(frames.view_of()) } }
+}
+
+priv fn hang_up(move c: Client) needs { std.sys.Net } {
+    let Client { fd, .. } = c
+    std.sys.Net.close_quiet(move fd)
+}
+
+// ---- what a new client has to know ----
+
+/// The session as the engine reported it so far.
+priv struct Hub {
+    stream: front.RecordStream
+    /// True once the engine reported a status. There is nothing to answer with before that.
+    ready: bool = false
+    closed: bool = false
+    status: wire.Status = wire.Status { cwd: "" }
+    todos: Vec<wire.TodoItem> = []
+    slash_commands: Vec<wire.SlashCommand> = []
+    messages: Vec<wire.Message> = []
+    steering: Vec<str> = []
+    follow_up: Vec<str> = []
+    /// Whether an agent run is open.
+    running: bool = false
+    /// The start of the answer that is arriving and its deltas, joined where they continue one another.
+    partial: Vec<wire.Event> = []
+    /// The tools that are running.
+    tools: Vec<wire.ToolCall> = []
+}
+
+priv fn Hub.new() -> Hub { Hub { stream: front.RecordStream.new() } }
+
+// Takes what the engine reported, waiting up to `wait_ns` for the first event, and returns it as SSE frames.
+priv fn Hub.catch_up(mut hub: Hub, events: std.sync.Channel<wire.Event>, wait_ns: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Stdio } {
+    let frames = std.bytes.Bytes.new()
+    let next = events.recv_timeout(wait_ns)
+    loop {
+        let event: wire.Event = match next {
+            .Ok(e) => e,
+            .Err(.Timeout) => return frames,
+            .Err(.Closed) => .Closed,
+        }
+        hub.note(event)
+        for r in event_records(mut hub.stream, event, std.sys.Clock.now() / 1_000_000) { put_frame(mut frames, r) }
+        // Whoever started the server only sees this terminal.
+        if event is .Notice { text, is_error } && is_error { std.sys.Stdio.eprintln(text) }
+        if hub.closed { return frames }
+        next = events.recv_timeout(0)
+    }
+    frames
+}
+
+priv fn Hub.note(mut hub: Hub, event: wire.Event) {
+    match event {
+        .Status(status) => {
+            hub.status = status.clone()
+            hub.ready = true
+        }
+        .Todos(items) => hub.todos = items.clone(),
+        .SlashCommands(commands) => hub.slash_commands = commands.clone(),
+        .Queue { steering, follow_up } => {
+            hub.steering = steering.clone()
+            hub.follow_up = follow_up.clone()
+        }
+        .Reset { messages } => {
+            hub.messages = messages.clone()
+            hub.partial = []
+            hub.tools = []
+        }
+        .AgentStart => hub.running = true,
+        .Settled { .. } => {
+            hub.running = false
+            hub.tools = []
+        }
+        .MessageStart(message) => if message is .Assistant(_) { hub.partial = [event.clone()] },
+        .MessageDelta(delta) => add_delta(mut hub.partial, delta),
+        .MessageEnd(message) => {
+            hub.messages.push(message.clone())
+            if message is .Assistant(_) { hub.partial = [] }
+        }
+        .ShellResult(run) => {
+            hub.messages.push(.Shell(run.clone()))
+            hub.tools = []
+        }
+        .CompactionEnd { summary: .Some(text), .. } => hub.messages.push(.Summary(wire.Summary { kind: .Compaction, text: text.clone() })),
+        .ToolStart(call) => hub.tools.push(call.clone()),
+        .ToolEnd(result) => hub.tools.retain() { call => call.id != result.call_id },
+        .Closed => hub.closed = true,
+        _ => {},
+    }
+}
+
+// A long answer is thousands of deltas, and a late client only needs their sum.
+priv fn add_delta(mut partial: Vec<wire.Event>, delta: wire.Delta) {
+    if !partial.is_empty() {
+        let last = partial.len() - 1
+        let joined: Option<wire.Delta> = match (partial[last], delta) {
+            (.MessageDelta(.Text { index, text }), .Text { index: at, text: more }) if index == at => .Some(.Text { index, text: "$text$more" }),
+            (.MessageDelta(.Thinking { index, text }), .Thinking { index: at, text: more }) if index == at => .Some(.Thinking { index, text: "$text$more" }),
+            (.MessageDelta(.CallArgs { index, json }), .CallArgs { index: at, json: more }) if index == at => .Some(.CallArgs { index, json: "$json$more" }),
+            _ => .None,
+        }
+        if joined is .Some(sum) {
+            partial[last] = .MessageDelta(sum.clone())
+            return
+        }
+    }
+    partial.push(.MessageDelta(delta.clone()))
+}
+
+// The frames that bring a new client up to date.
+priv fn Hub.snapshot(hub: Hub) -> std.bytes.Bytes {
+    let events: Vec<wire.Event> = [
+        .Status(hub.status.clone()), .Todos(hub.todos.clone()), .SlashCommands(hub.slash_commands.clone()), .Reset { messages: hub.messages.clone() },
+    ]
+    if !hub.steering.is_empty() || !hub.follow_up.is_empty() {
+        events.push(.Queue { steering: hub.steering.clone(), follow_up: hub.follow_up.clone() })
+    }
+    if hub.running { events.push(.AgentStart) }
+    for e in hub.partial { events.push(e.clone()) }
+    for call in hub.tools { events.push(.ToolStart(call.clone())) }
+    let stream = front.RecordStream.new()
+    let frames = std.bytes.Bytes.new()
+    for e in events { for r in event_records(mut stream, e, 0) { put_frame(mut frames, r) } }
+    frames
+}
+
+// A line break in JSON text can only be white space between two values, and would end the frame's line.
+priv fn put_frame(mut out: std.bytes.Bytes, json: str) {
+    out.push_str("data: ")
+    out.push_str(if json.contains("\n") || json.contains("\r") { json.replace("\n", " ").replace("\r", " ") } else { json.clone() })
+    out.push_str("\n\n")
+}
+
+// ---- one connection ----
+
+priv enum Phase {
+    /// The request is still arriving.
+    Reading
+    /// The client listens to `/events`.
+    Streaming
+    /// The whole answer is in the send buffer.
+    Answered
+    /// The answer is sent. Closing before the client has read it could destroy it.
+    Lingering
+}
+
+priv enum Step { Idle, Worked, Over }
+
+priv struct Client {
+    fd: std.os.Fd
+    phase: Phase = .Reading
+    /// When something last arrived or left.
+    touched: u64
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How far the end of the head was searched.
+    scanned: u64 = 0
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much of `tx` is sent.
+    sent: u64 = 0
+    /// Whether the client was told to go on with the body.
+    encouraged: bool = false
+}
+
+priv fn Client.step(mut c: Client, hub: Hub, commands: std.sync.Channel<wire.Command>, token: str, now: u64) -> Step needs { std.sys.Net } {
+    let worked = false
+    let read = try std.sys.Net.recv_upto(c.fd, mut c.rx, READ_BYTES)
+    match read {
+        .Ok(n) => {
+            // The client is gone, unless it only closed its sending side to wait for an answer.
+            if n == 0 && !(c.phase is .Answered) { return .Over }
+            if n > 0 {
+                worked = true
+                c.touched = now
+                if c.phase is .Reading { c.consider(hub, commands, token) } else { c.rx.clear() }
+            }
+        }
+        .Err(e) => if !(e.kind is .WouldBlock) { return .Over },
+    }
+    if c.sent < c.tx.len() {
+        let wrote = try std.sys.Net.send_from(c.fd, c.tx, c.sent)
+        match wrote {
+            .Ok(n) => if n > 0 {
+                worked = true
+                c.touched = now
+                c.sent += n
+            },
+            .Err(e) => if !(e.kind is .WouldBlock) { return .Over },
+        }
+        if c.sent == c.tx.len() {
+            c.tx.clear()
+            c.sent = 0
+        } else if c.sent >= READ_BYTES {
+            c.tx.consume(c.sent)
+            c.sent = 0
+        }
+    }
+    let quiet = now - c.touched
+    match c.phase {
+        .Reading => if quiet >= SILENCE_NS { return .Over },
+        .Streaming => if c.tx.len() - c.sent > MAX_BACKLOG_BYTES { return .Over },
+        .Answered => {
+            if quiet >= SILENCE_NS { return .Over }
+            if c.tx.is_empty() {
+                if (try std.sys.Net.shutdown_write(c.fd)).is_err() { return .Over }
+                c.phase = .Lingering
+            }
+        }
+        .Lingering => if quiet >= LINGER_NS { return .Over },
+    }
+    if worked { .Worked } else { .Idle }
+}
+
+// Answers the request once enough of it is here. A client that may not ask is refused before its body arrives.
+priv fn Client.consider(mut c: Client, hub: Hub, commands: std.sync.Channel<wire.Command>, token: str) {
+    let limits = http.ConnLimits { max_head: MAX_HEAD_BYTES, max_headers: 100, max_body: MAX_BODY_BYTES }
+    let scanned = c.scanned
+    let step = http.next_head(c.rx.view_of(), mut scanned, limits)
+    c.scanned = scanned
+    let head = match step {
+        .Whole { head, .. } => head,
+        .More => return,
+        .Refused { status, .. } => return c.answer(status, JSON_TYPE, error_json(http.reason(status))),
+    }
+    let judged = try admitted(head, c.rx.view_of(), token)
+    let route = match judged {
+        .Ok(route) => route,
+        .Err(e) => return c.answer(e.status, JSON_TYPE, error_json(e.reason)),
+    }
+    match http.next_request_with_limits(c.rx.view_of(), mut scanned, limits) {
+        .Whole { req } => {
+            let body = std.bytes.to_str(c.rx.view_span(req.body)) catch { std.Malformed { .. } => "" }
+            c.respond(route, body, hub, commands)
+        }
+        .More => if head.expect_continue && !c.encouraged {
+            c.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+            c.encouraged = true
+        },
+        .Refused { status, .. } => c.answer(status, JSON_TYPE, error_json(http.reason(status))),
+    }
+}
+
+priv fn Client.respond(mut c: Client, route: Route, body: str, hub: Hub, commands: std.sync.Channel<wire.Command>) {
+    match route {
+        .Page => c.answer(200, "text/html; charset=utf-8", SERVER_PAGE),
+        .Health => c.answer(200, JSON_TYPE, "{\"ok\":true,\"version\":\"$VERSION\"}"),
+        .State => c.answer(200, JSON_TYPE, state_json(hub.status, hub.todos)),
+        .Events => {
+            let r = http.begin_response(mut c.tx, 200, [])
+            let _ = r.header(mut c.tx, "Content-Type", "text/event-stream")
+            let _ = r.header(mut c.tx, "Cache-Control", "no-cache")
+            let _ = r.header(mut c.tx, "Connection", "keep-alive")
+            // A proxy that collects the stream first would hold every event back.
+            let _ = r.header(mut c.tx, "X-Accel-Buffering", "no")
+            r.finish_headers(mut c.tx)
+            c.tx.push_bytes(hub.snapshot().view_of())
+            c.rx.clear()
+            c.phase = .Streaming
+        }
+        .Command => {
+            let read = try command_from(body)
+            match read {
+                .Ok(command) => {
+                    if commands.send(command).is_ok() {
+                        c.answer(200, JSON_TYPE, "{\"ok\":true}")
+                    } else {
+                        c.answer(503, JSON_TYPE, error_json("The session has ended"))
+                    }
+                }
+                .Err(e) => c.answer(400, JSON_TYPE, error_json(e.reason)),
+            }
+        }
+    }
+}
+
+priv fn Client.answer(mut c: Client, status: u16, kind: str, body: str) {
+    let r = http.begin_response(mut c.tx, status, [])
+    let _ = r.header(mut c.tx, "Content-Type", kind)
+    let _ = r.header(mut c.tx, "Cache-Control", "no-store")
+    let _ = r.header(mut c.tx, "Connection", "close")
+    let _ = r.header(mut c.tx, "X-Content-Type-Options", "nosniff")
+    if status == 401 { let _ = r.header(mut c.tx, "WWW-Authenticate", "Bearer") }
+    if kind != JSON_TYPE {
+        let _ = r.header(mut c.tx, "Content-Security-Policy", PAGE_POLICY)
+        let _ = r.header(mut c.tx, "X-Frame-Options", "DENY")
+        // The page's own address can hold the token.
+        let _ = r.header(mut c.tx, "Referrer-Policy", "no-referrer")
+    }
+    let b = r.begin_body_sized(mut c.tx, body.len())
+    c.tx.push_str(body)
+    b.finish(mut c.tx)
+    c.rx.clear()
+    c.phase = .Answered
+}
+
+priv fn error_json(reason: str) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w => w.field_str("error", reason) }
+    w.finish()
+}
+
+// ---- who may ask for what ----
+
+priv enum Route { Page, Health, State, Events, Command }
+
+/// Why a request is not answered.
+priv struct Denied {
+    status: u16
+    reason: str
+}
+
+priv fn admitted(head: http.RequestHead, rx: [u8], token: str) -> Route fails { Denied } {
+    let route: Route = match http.path(rx, head) {
+        "/" => .Page,
+        "/health" => .Health,
+        "/state" => .State,
+        "/events" => .Events,
+        "/command" => .Command,
+        _ => fail Denied { status: 404, reason: "not found" },
+    }
+    let wanted: http.Method = if route is .Command { .Post } else { .Get }
+    if head.method != wanted { fail Denied { status: 405, reason: "method not allowed" } }
+    // These two say nothing about the session.
+    if route is .Page || route is .Health { return route }
+    let request = http.WireRequest { head, body: std.bytes.Span { off: 0, len: 0 } }
+    if token.is_empty() {
+        same_site(request, rx)?
+    } else if !has_token(request, rx, token) {
+        fail Denied { status: 401, reason: "unauthorized" }
+    }
+    route
+}
+
+priv fn has_token(request: http.WireRequest, rx: [u8], token: str) -> bool {
+    if http.bearer_token(request, rx) is .Some(given) && std.crypto.ct_eq(given, token) { return true }
+    let pairs = http.parse_query_pairs(http.query_text(rx, request.head)) catch { _ => return false }
+    for (name, value) in pairs { if name == "token" && std.crypto.ct_eq(value, token) { return true } }
+    false
+}
+
+// Without a token, any website the user visits could send commands to a server on this machine. A browser
+// names the website in `Origin`. A website that points its own name at this machine shows in `Host`.
+priv fn same_site(request: http.WireRequest, rx: [u8]) fails { Denied } {
+    let host = http.request_header(request, rx, "Host") ?? ""
+    if !host.is_empty() && !is_local_name(host) {
+        fail Denied { status: 403, reason: "Without a token this server only answers to localhost and IP addresses" }
+    }
+    let .Some(origin) = http.request_header(request, rx, "Origin") else { return }
+    if origin != "http://$host" && origin != "https://$host" {
+        fail Denied { status: 403, reason: "Without a token this server refuses requests from other websites" }
+    }
+}
+
+// Whether a `Host` header holds a name that no website can own.
+priv fn is_local_name(host: str) -> bool {
+    let bracket: Option<u64> = try host.find("]")
+    let name: str = if bracket is .Some(end) {
+        without_brackets(host[0..end + 1].clone())
+    } else {
+        let colon: Option<u64> = try host.find(":")
+        host[0..colon ?? host.len()].clone()
+    }
+    name == "localhost" || name.ends_with(".localhost") || (try std.sys.IpAddr.parse(name)).is_ok()
+}

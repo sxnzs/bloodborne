@@ -1,0 +1,371 @@
+// The page `bloodborne serve` answers `GET /` with. It loads nothing from elsewhere, and every text from
+// the session goes in as text, never as HTML.
+namespace app
+
+const SERVER_PAGE: str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Bloodborne</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  --ground: #0b0c12; --raised: #141620; --line: #292c3a; --ink: #e3e1dd; --quiet: #a09c94;
+  --crimson: #e5383b; --brass: #c89b54;
+  --mode: var(--crimson);
+  --prose: "Iowan Old Style", "Palatino Linotype", Palatino, "URW Palladio L", "P052", Georgia, serif;
+  --code: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+/* Brass while the agent only plans, crimson while it may change files. */
+:root[data-mode=plan] { --mode: var(--brass); }
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: grid; grid-template-rows: auto 1fr auto; height: 100dvh;
+  background: var(--ground); color: var(--ink); font: 17px/1.55 var(--prose);
+}
+button, textarea { font: inherit; color: inherit; }
+button { background: none; border: 1px solid var(--line); border-radius: 4px; padding: .3rem .9rem; cursor: pointer; }
+button:hover:enabled { border-color: var(--quiet); }
+button:disabled { color: var(--quiet); opacity: .55; cursor: default; }
+:focus-visible { outline: 2px solid var(--brass); outline-offset: 2px; }
+.column { width: 100%; max-width: 46rem; margin: 0 auto; padding: 0 1.25rem; }
+
+header { border-bottom: 1px solid var(--line); }
+header .column { display: flex; flex-wrap: wrap; align-items: baseline; gap: .1rem 1.1rem; padding-block: .7rem; }
+h1 { margin: 0; font-size: 1.15rem; font-weight: 600; }
+.fact { color: var(--quiet); font-size: .88rem; }
+.link { margin-left: auto; }
+.link.bad { color: var(--crimson); }
+
+main { overflow-y: auto; }
+.log { padding-block: 1.5rem 2rem; }
+.log > * { margin: 0 0 1.15rem; overflow-wrap: anywhere; }
+.empty { color: var(--quiet); max-width: 34rem; margin-top: 18vh; }
+.user { border-left: 3px solid var(--brass); padding: .1rem 0 .1rem 1rem; white-space: pre-wrap; }
+.user img { display: block; max-width: 100%; max-height: 18rem; margin-top: .5rem; border-radius: 4px; }
+.text { white-space: pre-wrap; }
+.text pre, .tool pre, .thinking div { white-space: pre-wrap; margin: 0; }
+.text pre { background: var(--raised); border-radius: 4px; padding: .7rem .9rem; margin: .5rem 0; font: 13.5px/1.5 var(--code); }
+.text code { font: .84em var(--code); color: var(--brass); }
+.thinking { color: var(--quiet); font-style: italic; }
+summary { cursor: pointer; }
+.tool { font: 13.5px/1.5 var(--code); border: 1px solid var(--line); border-radius: 4px; }
+.tool summary { display: flex; gap: .8rem; padding: .45rem .8rem; list-style: none; }
+.tool summary::-webkit-details-marker { display: none; }
+.tool b { font-weight: 600; color: var(--brass); }
+.tool .what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool .state { color: var(--quiet); }
+.tool.failed .state { color: var(--crimson); }
+.tool pre { max-height: 24rem; overflow: auto; padding: .6rem .8rem; border-top: 1px solid var(--line); color: var(--quiet); font: inherit; }
+.notice { color: var(--quiet); font-size: .92rem; white-space: pre-wrap; }
+.notice.bad { color: var(--crimson); }
+
+footer { border-top: 1px solid var(--line); background: var(--raised); }
+footer .column { padding-block: .8rem 1rem; }
+.todos { list-style: none; margin: 0 0 .8rem; padding: 0; font-size: .92rem; max-height: 9.5rem; overflow-y: auto; }
+.todos li { display: flex; gap: .6rem; }
+.todos .mark { font: .84em/1.85 var(--code); color: var(--quiet); }
+.todos .in_progress .mark { color: var(--mode); }
+.todos .completed, .todos .cancelled { color: var(--quiet); }
+.todos .cancelled .what { text-decoration: line-through; }
+.write { border-left: 3px solid var(--mode); background: var(--ground); transition: border-color .25s; }
+textarea {
+  display: block; width: 100%; min-height: 3.4rem; max-height: 40vh; resize: none; border: 0;
+  background: none; padding: .7rem .9rem; caret-color: var(--mode);
+}
+textarea::placeholder { color: var(--quiet); opacity: 1; }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin-top: .7rem; }
+.modes { display: flex; }
+.modes button:first-child { border-radius: 4px 0 0 4px; }
+.modes button:last-child { border-radius: 0 4px 4px 0; border-left: 0; }
+.modes [aria-pressed=true] { background: var(--mode); border-color: var(--mode); color: var(--ground); font-weight: 600; }
+.hint { flex: 1; min-width: 8rem; color: var(--quiet); font-size: .88rem; }
+.hint.bad { color: var(--crimson); }
+.send:enabled { border-color: var(--mode); }
+@media (max-width: 34rem) { .hint { order: 1; flex-basis: 100%; } .modes { margin-right: auto; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<header><div class="column">
+  <h1 id="project">Bloodborne</h1>
+  <span class="fact" id="branch"></span>
+  <span class="fact" id="model"></span>
+  <span class="fact link" id="link" role="status">Connecting</span>
+</div></header>
+<main id="main" tabindex="-1"><div class="column log" id="log" aria-live="polite"></div></main>
+<footer><div class="column">
+  <ul class="todos" id="todos" aria-label="Todo list" hidden></ul>
+  <form id="form">
+    <div class="write"><textarea id="prompt" rows="2" aria-label="Message to the agent" placeholder="What should change?" autofocus></textarea></div>
+    <div class="actions">
+      <div class="modes" role="group" aria-label="Agent mode">
+        <button type="button" id="plan" aria-pressed="false">Plan</button>
+        <button type="button" id="build" aria-pressed="false">Build</button>
+      </div>
+      <span class="hint" id="hint" role="status"></span>
+      <button type="button" id="abort" disabled>Abort</button>
+      <button type="submit" class="send" id="send">Send</button>
+    </div>
+  </form>
+</div></footer>
+<script>
+'use strict';
+const at = id => document.getElementById(id);
+const make = (tag, name, text) => {
+  const node = document.createElement(tag);
+  if (name) node.className = name;
+  if (text !== undefined) node.textContent = text;
+  return node;
+};
+const token = new URLSearchParams(location.search).get('token');
+const path = name => token ? name + '?token=' + encodeURIComponent(token) : name;
+const main = at('main'), log = at('log'), prompt = at('prompt');
+const EMPTY = 'No messages yet. Describe a change below. In Plan mode the agent reads the project and proposes; in Build mode it edits files and runs commands.';
+let busy = false, ended = false, waiting = 0;
+let reply = null;
+let tools = new Map();
+
+// New lines stay in view unless the reader scrolled up.
+function add(node) {
+  const follow = main.scrollHeight - main.scrollTop - main.clientHeight < 80;
+  if (node) {
+    const empty = log.querySelector('.empty');
+    if (empty) empty.remove();
+    log.append(node);
+  }
+  if (follow) main.scrollTop = main.scrollHeight;
+  return node;
+}
+const say = (text, bad) => add(make('p', bad ? 'notice bad' : 'notice', text));
+function hint(text, bad) { at('hint').textContent = text; at('hint').className = bad ? 'hint bad' : 'hint'; }
+function link(text, bad) { at('link').textContent = text; at('link').className = bad ? 'fact link bad' : 'fact link'; }
+
+// Code fences, inline code, bold and headings. Everything else reads well as it is written.
+function prose(text) {
+  const box = make('div', 'text');
+  text.split(/^```[^\n]*\n?/m).forEach((part, i) => {
+    if (i % 2) return box.append(make('pre', '', part.replace(/\n$/, '')));
+    for (const piece of part.trim().split(/(`[^`\n]+`|\*\*[^*\n]+\*\*|^#{1,6} [^\n]+)/m)) {
+      if (/^`[^`]+`$/.test(piece)) box.append(make('code', '', piece.slice(1, -1)));
+      else if (/^\*\*[^*]+\*\*$/.test(piece)) box.append(make('strong', '', piece.slice(2, -2)));
+      else if (/^#{1,6} /.test(piece)) box.append(make('strong', '', piece.replace(/^#+ /, '')));
+      else box.append(piece);
+    }
+  });
+  return box;
+}
+
+function draw(target) {
+  const parts = [];
+  for (const block of target.blocks) {
+    if (!block || !block.text.trim()) continue;
+    if (block.kind === 'text') { parts.push(prose(block.text)); continue; }
+    const thinking = make('details', 'thinking');
+    thinking.open = target.open === true;
+    thinking.append(make('summary', '', 'Thinking'), make('div', '', block.text.trim()));
+    thinking.addEventListener('toggle', () => { target.open = thinking.open; });
+    parts.push(thinking);
+  }
+  target.node.replaceChildren(...parts);
+  target.node.hidden = parts.length === 0;
+  target.drawing = false;
+  add();
+}
+function startReply() {
+  reply = { node: make('div'), blocks: [], drawing: false };
+  reply.node.hidden = true;
+  log.append(reply.node);
+}
+function extend(index, kind, text) {
+  if (!reply) startReply();
+  const target = reply;
+  const block = target.blocks[index] || (target.blocks[index] = { kind, text: '' });
+  block.text += text;
+  if (!target.drawing) { target.drawing = true; requestAnimationFrame(() => { if (target.drawing) draw(target); }); }
+}
+
+const textOf = content => (content || []).filter(b => b.type === 'text').map(b => b.text).join('\n');
+function describe(args) {
+  if (!args || typeof args !== 'object') return '';
+  const main = args.command || args.path || args.pattern || args.query || args.url || args.description;
+  return typeof main === 'string' ? main : Object.keys(args).length ? JSON.stringify(args) : '';
+}
+function tool(id, name, args) {
+  let t = tools.get(id);
+  if (!t) {
+    const node = make('details', 'tool'), line = make('summary');
+    t = { node, what: make('span', 'what'), state: make('span', 'state', 'running'), output: make('pre') };
+    line.append(make('b', '', name), t.what, t.state);
+    node.append(line, t.output);
+    tools.set(id, t);
+    add(node);
+  }
+  if (args) t.what.textContent = describe(args);
+  return t;
+}
+function finish(t, output, failed, state) {
+  t.output.textContent = output || 'No output';
+  t.state.textContent = state || (failed ? 'failed' : 'done');
+  t.node.classList.toggle('failed', failed);
+  add();
+}
+
+function show(m) {
+  if (m.role === 'user') {
+    const node = make('div', 'user', typeof m.content === 'string' ? m.content : textOf(m.content));
+    for (const b of Array.isArray(m.content) ? m.content : []) {
+      if (b.type !== 'image') continue;
+      const image = make('img');
+      image.src = 'data:' + b.mimeType + ';base64,' + b.data;
+      image.alt = 'Attached image';
+      node.append(image);
+    }
+    add(node);
+  } else if (m.role === 'assistant') {
+    if (!reply) startReply();
+    reply.blocks = (m.content || []).map(b => b.type === 'text' ? { kind: 'text', text: b.text }
+      : b.type === 'thinking' ? { kind: 'thinking', text: b.thinking || '' } : null);
+    draw(reply);
+    if (!reply.node.childNodes.length) reply.node.remove();
+    reply = null;
+    for (const b of m.content || []) if (b.type === 'toolCall') tool(b.id, b.name, b.arguments);
+    if (m.stopReason === 'aborted') say('Aborted');
+    else if (m.errorMessage) say(m.errorMessage, true);
+  } else if (m.role === 'toolResult') {
+    finish(tool(m.toolCallId, m.toolName), textOf(m.content), m.isError);
+  } else if (m.role === 'bashExecution') {
+    const running = [...tools].filter(([id, t]) => id.startsWith('shell-') && t.state.textContent === 'running').pop();
+    const failed = m.cancelled || (m.exitCode || 0) !== 0;
+    finish(running ? running[1] : tool('run-' + tools.size, 'bash', { command: m.command }), m.output, failed,
+      m.cancelled ? 'aborted' : failed ? 'exit code ' + m.exitCode : 'done');
+  } else if (m.summary) {
+    say('Earlier messages were summarized:\n' + m.summary);
+  }
+}
+
+function rebuild(messages) {
+  log.replaceChildren(make('p', 'empty', EMPTY));
+  reply = null;
+  tools = new Map();
+  messages.forEach(show);
+  if (!busy) for (const t of tools.values()) if (t.state.textContent === 'running') t.state.textContent = 'interrupted';
+  main.scrollTop = main.scrollHeight;
+}
+
+function setStatus(s) {
+  busy = s.busy;
+  const folder = s.cwd.split('/').filter(Boolean).pop() || s.cwd;
+  at('project').textContent = s.sessionName || folder;
+  at('project').title = s.cwd;
+  at('branch').textContent = s.gitBranch ? 'on ' + s.gitBranch : '';
+  at('model').textContent = s.model ? (s.model.name || s.model.id) + (s.thinkingLevel === 'off' ? '' : ', ' + s.thinkingLevel + ' thinking') : 'No model available';
+  document.title = (busy ? 'Working: ' : '') + folder + ' - Bloodborne';
+  document.documentElement.dataset.mode = s.agentMode;
+  for (const mode of ['plan', 'build']) at(mode).setAttribute('aria-pressed', String(s.agentMode === mode));
+  at('abort').disabled = !busy;
+  prompt.placeholder = busy ? 'Add something for the running agent' : 'What should change?';
+  link(busy ? 'Working' : 'Ready');
+}
+
+const MARKS = { completed: '[x]', in_progress: '[*]', cancelled: '[-]' };
+function setTodos(items) {
+  at('todos').hidden = items.length === 0;
+  at('todos').replaceChildren(...items.map(item => {
+    const line = make('li', item.status);
+    line.append(make('span', 'mark', MARKS[item.status] || '[ ]'), make('span', 'what', item.content));
+    return line;
+  }));
+}
+
+function receive(e) {
+  switch (e.type) {
+    case 'status': setStatus(e); break;
+    case 'todos_updated': setTodos(e.todos); break;
+    case 'reset': rebuild(e.messages); break;
+    case 'message_start': if (e.message.role === 'assistant') startReply(); break;
+    case 'message_update': {
+      const d = e.assistantMessageEvent;
+      if (d.type === 'text_delta') extend(d.contentIndex, 'text', d.delta);
+      if (d.type === 'thinking_delta') extend(d.contentIndex, 'thinking', d.delta);
+      break;
+    }
+    case 'message_end': show(e.message); break;
+    case 'tool_execution_start': tool(e.toolCallId, e.toolName, e.args); break;
+    case 'tool_execution_update': tool(e.toolCallId, e.toolName).output.textContent = textOf(e.partialResult.content); break;
+    case 'tool_execution_end': finish(tool(e.toolCallId, e.toolName), textOf(e.result.content), e.isError); break;
+    case 'shell_result': show(e.run); break;
+    case 'queue_update': {
+      waiting = e.steering.length + e.followUp.length;
+      hint(waiting ? (waiting === 1 ? '1 message waits' : waiting + ' messages wait') + ' for the agent' : '');
+      break;
+    }
+    case 'auto_retry_start': say('The model did not answer: ' + e.errorMessage + '\nTrying again in ' + Math.ceil(e.delayMs / 1000) + ' s, attempt ' + e.attempt + ' of ' + e.maxAttempts + '.'); break;
+    case 'compaction_start': say('Summarizing earlier messages'); break;
+    case 'compaction_end':
+      if (e.result && e.result.summary) say('Earlier messages were summarized:\n' + e.result.summary);
+      else if (e.errorMessage) say(e.errorMessage, true);
+      break;
+    case 'notice': say(e.text, e.isError); break;
+    case 'closed': ended = true; at('abort').disabled = at('send').disabled = true; link('The session has ended', true); break;
+  }
+}
+
+function connect() {
+  const source = new EventSource(path('/events'));
+  source.onmessage = m => {
+    receive(JSON.parse(m.data));
+    if (ended) source.close();
+  };
+  source.onerror = async () => {
+    if (ended) return;
+    link('Connection lost, trying again', true);
+    if (source.readyState !== EventSource.CLOSED) return;
+    // The browser gave up because the server refused. Only a plain request can tell why.
+    try {
+      const answer = await fetch(path('/state'));
+      if (answer.status === 401) return link('This server needs its token: open the page as /?token=...', true);
+      if (answer.status === 403) return link((await answer.json()).error, true);
+    } catch { }
+    setTimeout(connect, 3000);
+  };
+}
+
+async function command(body) {
+  try {
+    const answer = await fetch(path('/command'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (answer.ok) { if (!waiting) hint(''); return true; }
+    hint((await answer.json()).error, true);
+  } catch { hint('Not sent: the server cannot be reached.', true); }
+  return false;
+}
+
+function fit() { prompt.style.height = 'auto'; prompt.style.height = prompt.scrollHeight + 'px'; }
+prompt.addEventListener('input', fit);
+prompt.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); at('form').requestSubmit(); }
+});
+at('form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const message = prompt.value;
+  if (!message.trim() || at('send').disabled) return;
+  at('send').disabled = true;
+  if (await command({ type: busy ? 'steer' : 'prompt', message })) {
+    if (prompt.value === message) prompt.value = '';
+    fit();
+    main.scrollTop = main.scrollHeight;
+  }
+  at('send').disabled = ended;
+});
+at('abort').addEventListener('click', () => command({ type: 'abort' }));
+for (const mode of ['plan', 'build']) at(mode).addEventListener('click', async () => {
+  if (await command({ type: 'set_agent_mode', mode }) && busy) hint('The mode changes when the agent is done.');
+});
+connect();
+</script>
+</body>
+</html>
+"#

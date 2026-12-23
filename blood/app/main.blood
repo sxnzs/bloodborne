@@ -23,16 +23,13 @@ pub fn main() -> u8 needs {
         return 1
     }
     let place = here(a)
-    if a.mcp_args is .Some(sub) {
-        let notices: Vec<str> = []
-        let loaded = try load_settings(sources_of(a, place), place.cwd, mut notices)
-        let trusted = match loaded { .Ok((_, t)) => t is .Yes, .Err(_) => false }
+    if a.mcp_args is .Some(_) || a.doctor || a.attach_url is .Some(_) {
         let env: Map<str, str> = Map.new()
         for (k, v) in std.sys.Env.vars() { env.insert(k.clone(), v.clone()) }
         if ai.wants_native_transport(env) {
-            return provide { NativeByAddress, wire.Abort.Never } { run_mcp_command(sub, place, trusted) }
+            return provide { Detach.Flag, NativeByAddress, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } { run_beside(a, place) }
         }
-        return provide { ai.Transport.Curl, wire.Abort.Never } { run_mcp_command(sub, place, trusted) }
+        return provide { Detach.Flag, ai.Transport.Curl, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } { run_beside(a, place) }
     }
     if a.export is .Some(input) {
         let out: str = a.messages.get_cloned(0) ?? ""
@@ -100,6 +97,33 @@ pub fn main() -> u8 needs {
     }
 }
 
+// The commands that start no engine of their own.
+priv fn run_beside(a: Args, place: Place) -> u8
+    needs {
+        ai.Transport, wire.Abort, Detach, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+    if a.doctor { return run_doctor(a, place) }
+    if a.mcp_args is .Some(sub) {
+        let notices: Vec<str> = []
+        let loaded = try load_settings(sources_of(a, place), place.cwd, mut notices)
+        let trusted = match loaded { .Ok((_, t)) => t is .Yes, .Err(_) => false }
+        return run_mcp_command(sub, place, trusted)
+    }
+    let single = is_single(a)
+    let read = try first_prompts(a, place, single)
+    match read {
+        .Ok(prompts) => {
+            let token = a.attach_token.clone() ?? (std.sys.Env.var(TOKEN_VARIABLE) ?? "")
+            run_attach(a, place, Remote { url: a.attach_url.clone() ?? "", token }, single, prompts)
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Error: ${e.reason}")
+            1
+        }
+    }
+}
+
 priv fn allow_mcp_patterns(tools: Option<Vec<str>>) -> Option<Vec<str>> {
     let .Some(list) = tools else { return .None }
     let has_mcp = false
@@ -116,7 +140,7 @@ priv fn run_with_mcp(
 ) -> u8
     needs {
         agent.Host, agent.Pause, agent.Trash, agent.Sharer, wire.Abort, ai.Transport, wire.Provider, wire.Accounts, wire.Toolbox, std.tasks.Tasks,
-        std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random,
+        std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Net,
         terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
     if !use_mcp {
@@ -158,31 +182,39 @@ priv fn choose_session(mut a: Args, place: Place) -> bool
 /// What is settled before the engine and its layers exist.
 priv struct Begun {
     prepared: Prepared
-    openings: Vec<Opening>
+    prompts: Vec<front.Prompt>
     active: Vec<str>
     /// Answer the prompts and exit, instead of talking to a person.
     single: bool
 }
 
 priv fn begin_run(a: Args, place: Place) -> Begun needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
-    // Text on stdin or a redirected stdout means nobody is there to talk to.
-    let single = a.mode != .Rpc && (a.print || a.mode == .Json || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1))
-    let first: Vec<Opening> = []
-    // In RPC mode stdin carries commands, so it is not read as a prompt.
-    if !a.list_models && a.mode != .Rpc {
-        first = openings(a, piped_text()?, place)?
-        if single && first.is_empty() { fail Refused { reason: "No prompt given. Pass one as an argument or on stdin." } }
-    }
+    let single = is_single(a)
+    let prompts: Vec<front.Prompt> = if a.list_models { [] } else { first_prompts(a, place, single)? }
     let prepared = prepare(a, place)?
     let chosen = tool_names(a, prepared.settings)?
     for w in chosen.warnings { prepared.notices.push(w.clone()) }
-    Begun { prepared, openings: first, active: chosen.active.clone(), single }
+    Begun { prepared, prompts, active: chosen.active.clone(), single }
+}
+
+// Text on stdin or a redirected stdout means nobody is there to talk to.
+priv fn is_single(a: Args) -> bool needs { std.sys.Stdio } {
+    a.mode != .Rpc && !a.serve && (a.print || a.mode == .Json || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1))
+}
+
+priv fn first_prompts(a: Args, place: Place, single: bool) -> Vec<front.Prompt> needs { std.sys.Stdio, std.sys.Fs } fails { Refused } {
+    let prompts: Vec<front.Prompt> = []
+    // In RPC mode stdin carries commands, and a server takes its prompts from its clients.
+    if a.mode == .Rpc || a.serve { return prompts }
+    for o in openings(a, piped_text()?, place)? { prompts.push(front.Prompt { text: o.text.clone(), images: o.images.clone() }) }
+    if single && prompts.is_empty() { fail Refused { reason: "No prompt given. Pass one as an argument or on stdin." } }
+    prompts
 }
 
 priv fn talk_or_say(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, mcp_summary: str, desk: std.sync.Shared<std.sync.Mutex<agent.Desk>>, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>) -> u8
     needs {
         agent.Host, agent.Pause, agent.Trash, agent.Sharer, wire.Abort, wire.Provider, wire.Accounts, wire.Toolbox, std.tasks.Tasks,
-        std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random,
+        std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Net,
         terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
     let code = try talk(a, place, run, all, mcp_summary, desk, commands, events)
@@ -198,7 +230,7 @@ priv fn talk_or_say(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, mcp
 priv fn talk(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, mcp_summary: str, desk: std.sync.Shared<std.sync.Mutex<agent.Desk>>, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>) -> u8
     needs {
         agent.Host, agent.Pause, agent.Trash, agent.Sharer, wire.Abort, wire.Provider, wire.Accounts, wire.Toolbox, std.tasks.Tasks,
-        std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random,
+        std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Net,
         terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } fails { Refused } {
     if a.list_models {
@@ -207,8 +239,6 @@ priv fn talk(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, mcp_summar
         return 0
     }
     let single = run.single
-    let prompts: Vec<front.Prompt> = []
-    for o in run.openings { prompts.push(front.Prompt { text: o.text.clone(), images: o.images.clone() }) }
     let ready = start(a, place, run.prepared.clone(), all)?
     if !mcp_summary.is_empty() {
         if ready.setup.prompt.append.is_empty() {
@@ -221,16 +251,20 @@ priv fn talk(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, mcp_summar
     let header = ready.session.header_text()
     let setup = ready.setup.clone()
     let session = ready.session.clone()
+    if a.serve {
+        run_serve(a, desk, commands, events, setup, session)?
+        return 0
+    }
     let code: u8 = 0
     scope {
         let engine = fork { agent.serve(commands, desk, setup.clone(), session.clone()) }
         code = if single {
             let format: front.PrintFormat = if a.mode == .Json { .Json } else { .Text }
-            front.run_print(commands, events, front.PrintOptions { format, prompts, header: .Some(header), verbose: a.verbose })
+            front.run_print(commands, events, front.PrintOptions { format, prompts: run.prompts.clone(), header: .Some(header), verbose: a.verbose })
         } else if a.mode == .Rpc {
             front.run_rpc(commands, events)
         } else {
-            front.run_interactive(commands, events, screen_options(a, place, ready, prompts))
+            front.run_interactive(commands, events, screen_options(a, place, ready, run.prompts))
         }
         std.tasks.Task.join_ok(move engine)
     }

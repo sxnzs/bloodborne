@@ -3,14 +3,36 @@ namespace app
 
 /// The options for the interactive mode.
 pub fn screen_options(a: Args, place: Place, ready: Ready, prompts: Vec<front.Prompt>) -> front.InteractiveOptions {
+    let options = display_options(a, place, ready.settings, prompts)
+    options.cwd = ready.setup.cwd.clone()
+    options.theme_files = theme_files(ready.setup.resources)
+    // `quietStartup` is true, false or "header", which keeps the header and hides the details.
     let c = std.json.Cursor.new(ready.settings.raw)
+    let quiet = c.bool_or("quietStartup", false) ?? false
+    let header_only = (c.str_or("quietStartup", "") ?? "") == "header"
+    options.show_header = a.verbose || !quiet
+    if a.verbose || (!quiet && !header_only) { options.details = startup_details(ready.setup) }
+    options
+}
+
+/// The options for the interactive mode on a server's session. How it looks is up to this side.
+pub fn attached_options(a: Args, place: Place, status: wire.Status, prompts: Vec<front.Prompt>) -> front.InteractiveOptions needs { std.sys.Fs } fails { Refused } {
+    let notices: Vec<str> = []
+    let (settings, _) = load_settings(sources_of(a, place), place.cwd, mut notices)?
+    let options = display_options(a, place, settings, prompts)
+    options.cwd = status.cwd.clone()
+    options.theme_files = front.themes_in(place.agent_dir)
+    options
+}
+
+priv fn display_options(a: Args, place: Place, settings: agent.Settings, prompts: Vec<front.Prompt>) -> front.InteractiveOptions {
+    let c = std.json.Cursor.new(settings.raw)
     let terminal_part = object_at(c, "terminal")
     let t = std.json.Cursor.new(terminal_part)
     let mode = a.tui_mode.clone() ?? (c.str_or("tuiMode", "") ?? "")
-    let options = front.InteractiveOptions {
-        cwd: ready.setup.cwd.clone(), home: place.home.clone(), agent_dir: place.agent_dir.clone(),
-        theme: a.use_theme.clone() ?? ready.settings.theme.clone(),
-        theme_files: theme_files(ready.setup.resources),
+    front.InteractiveOptions {
+        cwd: place.cwd.clone(), home: place.home.clone(), agent_dir: place.agent_dir.clone(),
+        theme: a.use_theme.clone() ?? settings.theme.clone(),
         external_editor: c.str_or("externalEditor", "") ?? "",
         double_escape: c.str_or("doubleEscapeAction", "") ?? "",
         regular: mode == "regular",
@@ -19,12 +41,6 @@ pub fn screen_options(a: Args, place: Place, ready: Ready, prompts: Vec<front.Pr
         image_width: t.u64_or("imageWidthCells", 60) ?? 60,
         prompts: prompts.clone(),
     }
-    // `quietStartup` is true, false or "header", which keeps the header and hides the details.
-    let quiet = c.bool_or("quietStartup", false) ?? false
-    let header_only = (c.str_or("quietStartup", "") ?? "") == "header"
-    options.show_header = a.verbose || !quiet
-    if a.verbose || (!quiet && !header_only) { options.details = startup_details(ready.setup) }
-    options
 }
 
 // `false` is the setting's off switch.

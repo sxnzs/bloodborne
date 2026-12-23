@@ -1,0 +1,161 @@
+// `bloodborne doctor`: checks what the program needs to run, without starting a session or a server.
+namespace app
+
+/// How one thing the program uses was found.
+@derive(Copy, Eq)
+pub enum CheckState { Ok, Warn, Missing }
+
+/// One line of the report.
+pub struct Check {
+    pub state: CheckState
+    pub text: str
+    /// Nothing works without it, so the exit code says so too.
+    pub required: bool = false
+}
+
+const BLOOD_TOOLS: [str; 5] = ["bgrep", "bfd", "bdu", "bjq", "bawk"]
+
+/// Prints the report. The exit code is 1 when something required is missing.
+pub fn run_doctor(a: Args, place: Place) -> u8
+    needs { ai.Transport, wire.Abort, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let checks: Vec<Check> = [Check { state: .Ok, text: "bloodborne $VERSION" }, transport_check()]
+    let agent_dir = agent_dir_check(place)
+    let notices: Vec<str> = []
+    let loaded = try load_settings(sources_of(a, place), place.cwd, mut notices)
+    let (settings, trusted) = match loaded {
+        .Ok((found, trust)) => (found.clone(), trust is .Yes),
+        .Err(e) => {
+            notices.push(e.reason.clone())
+            (agent.settings_from("{}", "{}"), false)
+        }
+    }
+    let setup = tool_setup(place, place.cwd, settings)
+    for c in tool_checks(setup) { checks.push(c.clone()) }
+    checks.push(shell_check(setup))
+    checks.push(gh_check())
+    checks.push(agent_dir)
+    if notices.is_empty() { checks.push(Check { state: .Ok, text: "settings: read without problems" }) }
+    for text in notices { checks.push(Check { state: .Warn, text: "settings: $text" }) }
+    for c in model_checks(a, place, settings) { checks.push(c.clone()) }
+    for c in mcp_checks(place, trusted) { checks.push(c.clone()) }
+    say("${report_text(checks)}\n")
+    exit_code(checks)
+}
+
+/// The report, one line for each check.
+pub fn report_text(checks: Vec<Check>) -> str {
+    let lines: Vec<str> = []
+    for c in checks {
+        let mark: str = match c.state { .Ok => "[ok]", .Warn => "[warn]", .Missing => "[missing]" }
+        lines.push("$mark ${c.text}")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// 1 when something required is missing.
+pub fn exit_code(checks: Vec<Check>) -> u8 {
+    for c in checks { if c.required && c.state == .Missing { return 1 } }
+    0
+}
+
+/// What carries HTTPS: curl, unless the environment opts in to Blood's own TLS.
+pub fn transport_check() -> Check needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOODBORNE_TRANSPORT") == .Some("native") {
+        return Check { state: .Ok, text: "HTTPS transport: native TLS (BLOODBORNE_TRANSPORT=native)", required: true }
+    }
+    if std.sys.which(ai.CURL, .BinaryOnly) is .Some(_) { return Check { state: .Ok, text: "HTTPS transport: ${ai.CURL}", required: true } }
+    Check { state: .Missing, text: "HTTPS transport: ${ai.CURL} is not an executable. Install curl, or set BLOODBORNE_TRANSPORT=native", required: true }
+}
+
+/// The Blood CLI tools. They only ever run from the tool directory, so one that is elsewhere on PATH is not found.
+pub fn tool_checks(setup: tools.Setup) -> Vec<Check> needs { std.sys.Env, std.sys.Fs } {
+    let found = try tools.tool_directory(setup)
+    let dir = match found {
+        .Ok(path) => path.clone(),
+        .Err(e) => return [Check { state: .Missing, text: "Blood tools: ${e.message}" }],
+    }
+    let out: Vec<Check> = []
+    for name in BLOOD_TOOLS {
+        let path = "$dir/$name"
+        if std.sys.which(path, .BinaryOnly) is .Some(_) {
+            out.push(Check { state: .Ok, text: "$name: $path" })
+        } else if std.sys.which(name, .BinaryOnly) is .Some(other) {
+            let folder = std.path.parent(other) ?? "/"
+            out.push(Check { state: .Warn, text: "$name: found at $other, but it is only run from $dir. Set BLOODBORNE_BIN_DIR=$folder to use it" })
+        } else {
+            out.push(Check { state: .Missing, text: "$name: not in $dir, so the $name tool will fail" })
+        }
+    }
+    out
+}
+
+/// The shell that runs bash commands.
+pub fn shell_check(setup: tools.Setup) -> Check needs { std.sys.Env, std.sys.Fs } {
+    let found = try tools.resolve_shell(setup)
+    let shell = match found {
+        .Ok(path) => path.clone(),
+        .Err(e) => return Check { state: .Missing, text: "shell: ${e.message}" },
+    }
+    if std.sys.which(shell, .BinaryOnly) is .None { return Check { state: .Missing, text: "shell: $shell is not an executable" } }
+    if shell == "/bin/sh" && setup.shell.is_empty() { return Check { state: .Warn, text: "shell: /bin/sh, because bash was not found" } }
+    Check { state: .Ok, text: "shell: $shell" }
+}
+
+priv fn gh_check() -> Check needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.which("gh", .BinaryOnly) is .Some(path) { return Check { state: .Ok, text: "gh: $path" } }
+    Check { state: .Warn, text: "gh: not on PATH. Only /share needs it" }
+}
+
+/// The agent directory. A new installation has none until something is saved there.
+pub fn agent_dir_check(place: Place) -> Check needs { std.sys.Fs } {
+    let dir = place.agent_dir.clone()
+    let listed = try std.sys.Fs.list(dir)
+    match listed {
+        .Ok(_) => Check { state: .Ok, text: "agent directory: $dir", required: true },
+        .Err(e) => if e.kind == .NotFound {
+            Check { state: .Warn, text: "agent directory: $dir does not exist yet. It is created when something is saved", required: true }
+        } else {
+            Check { state: .Missing, text: "agent directory: $dir cannot be read: ${e.kind.message()}", required: true }
+        },
+    }
+}
+
+priv fn model_checks(a: Args, place: Place, settings: agent.Settings) -> Vec<Check>
+    needs { ai.Transport, wire.Abort, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let notices: Vec<str> = []
+    let configured = try provider_config(a, place, settings, mut notices)
+    let config = match move configured {
+        .Ok(c) => c,
+        .Err(e) => return [Check { state: .Warn, text: "models: ${e.reason}" }],
+    }
+    let models = provide { ai.Provider.Live(config) } { wire.Provider.models() }
+    let out: Vec<Check> = []
+    for text in notices { out.push(Check { state: .Warn, text: "models: $text" }) }
+    out.push(models_check(models))
+    out
+}
+
+/// How many models have credentials, and whose they are.
+pub fn models_check(models: Vec<wire.Model>) -> Check {
+    if models.is_empty() { return Check { state: .Warn, text: "models: none. Set a provider's API key in the environment, or sign in with /login" } }
+    let providers: Vec<str> = []
+    for m in models { if !providers.contains(m.provider) { providers.push(m.provider.clone()) } }
+    Check { state: .Ok, text: "models: ${models.len()} from ${counted(providers.len(), "provider")} (${std.text.join(providers, ", ")})" }
+}
+
+/// The configured MCP servers. None of them is started.
+pub fn mcp_checks(place: Place, trusted: bool) -> Vec<Check> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let env: Map<str, str> = Map.new()
+    for (name, value) in std.sys.Env.vars() { env.insert(name.clone(), value.clone()) }
+    let loaded = mcp.load_mcp_config(place.agent_dir, place.cwd, place.home, trusted, env)
+    let out: Vec<Check> = []
+    for text in loaded.errors { out.push(Check { state: .Warn, text: "MCP: $text" }) }
+    if loaded.servers.is_empty() && !out.is_empty() { return out }
+    let off: u64 = 0
+    for s in loaded.servers { if !s.enabled { off += 1 } }
+    let disabled: str = if off > 0 { ", $off disabled" } else { "" }
+    out.push(Check { state: .Ok, text: "MCP: ${counted(loaded.servers.len(), "server")} configured$disabled" })
+    out
+}
+
+priv fn counted(n: u64, noun: str) -> str { if n == 1 { "1 $noun" } else { "$n ${noun}s" } }
