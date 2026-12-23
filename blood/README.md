@@ -7,21 +7,54 @@ A native port of [Pi](https://pi.dev) v1.9.1 ([`earendil-works/pi`](https://gith
 | Package | Holds | Ported from |
 | --- | --- | --- |
 | `wire` | Shared types and the service contracts between packages. No I/O. | `packages/ai/src/types.ts`, `packages/agent/src/types.ts` |
-| `oauth` | Shared OAuth helpers: PKCE, device code, callback validation, redirect handling | `packages/ai/src/utils/oauth` |
+| `oauth` | Shared OAuth helpers: PKCE, device code, callback validation, redirect handling | `packages/ai/src/auth/oauth` |
 | `ai` | HTTP transport, SSE, provider adapters, model catalog, credentials, retry, and the `webfetch` and `websearch` tools | `packages/ai/src` |
-| `mcp` | MCP client (stdio and Streamable HTTP), config loader, exposure rules, `tool_search`, resources, `wire.Toolbox` layer | `packages/coding-agent/src/core/mcp` |
+| `mcp` | MCP client (stdio and Streamable HTTP), config loader, exposure rules, `tool_search`, resources, `wire.Toolbox` layer | `packages/mcp/src`, `packages/coding-agent/src/extensions/mcp` |
 | `tools` | `read`, `write`, `edit`, `bash`, the five Blood CLI tools, Scout, and the opt-in Hunt Mode VM tool | `packages/coding-agent/src/core/tools`, `src/extensions/codemode/blood-*.ts` |
 | `agent` | Agent loop, turn policy, sessions, compaction, settings, prompts, skills, and the `task` and todo tools | `packages/agent/src`, `packages/coding-agent/src/core` |
 | `vm` | The bounded VM behind Hunt Mode (`--tools +blood`): lexer, checker, bytecode, interpreter | `compiler/src` |
 | `front` | Terminal UI and the print, JSON and RPC modes | `packages/tui/src`, `packages/coding-agent/src/modes` |
-| `catalog` | The build step that packs the model data into `ai/catalog_data.blood` | `packages/ai/scripts` |
+| `catalog` | The build step that packs the model data into `ai/models/catalog_data.blood` | `packages/ai/scripts` |
 | `app` | `main`: argument parsing and wiring | `packages/coding-agent/src/main.ts`, `src/cli` |
 
-Dependencies go one way: `app` uses everything, and every other package uses only `wire`. `wire` defines what they exchange:
+Dependencies go one way. `wire` and `vm` depend on no other package here. `oauth`, `agent` and `front` use only `wire`; `tools` uses `wire` and `vm`; `ai` uses `wire` and `oauth`; `mcp` uses `wire` and `ai`, for its HTTP transport; `catalog` uses `ai`. `front/harness` drives `front` in a terminal, for tests. `app` joins the rest. `wire` defines what they exchange:
 
 - `ai` implements `wire.Provider`. `tools` implements `wire.Toolbox`.
 - `agent` needs both. It reads `wire.Command` from one channel and writes `wire.Event` to another.
 - `front` sends commands and draws events. It never calls a provider or a tool.
+
+## Layout
+
+The folders follow Pi, so a file here is found where its TypeScript counterpart is. A folder inside a package is only a place: its files keep the package's namespace, and moving one between folders changes no code. Tests sit beside the file they test.
+
+| To change | Look in | Pi's counterpart |
+| --- | --- | --- |
+| One provider's requests or stream | `ai/api/<provider>` | `packages/ai/src/api` |
+| Credentials, `auth.json` | `ai/auth` | `packages/ai/src/auth` |
+| A provider's sign-in | `ai/auth/oauth` | `packages/ai/src/auth/oauth` |
+| The model list, `models.json`, `--model` | `ai/models` | `packages/ai/src/models.ts`, `coding-agent/src/core/model-*.ts` |
+| How requests travel: `curl`, native TLS, SSE | `ai/transport` | none |
+| `webfetch`, `websearch` | `ai/tools` | none |
+| The agent loop and turn policy | `agent/loop` | `packages/agent/src` |
+| The engine around the loop: commands, queues, retry, recovery | `agent/harness` | `coding-agent/src/core/agent-session*.ts`, `packages/durable/src/harness` |
+| Session files, forks, the tree | `agent/session` | `coding-agent/src/core/session-manager.ts`, `packages/durable/src/session` |
+| Compaction and what the model sees | `agent/compaction` | `coding-agent/src/core/compaction` |
+| Settings and project trust | `agent/settings` | `coding-agent/src/core/settings-*.ts`, `trust-manager.ts` |
+| The system prompt, skills, templates, instruction files | `agent/resources` | `coding-agent/src/core/resource-loader.ts`, `skills.ts` |
+| `/export` and `/share` | `agent/export_html` | `coding-agent/src/core/export-html` |
+| Plan mode, `task`, the todo tools | `agent/tools` | none |
+| `read`, `write`, `edit`, `bash` | `tools` | `coding-agent/src/core/tools` |
+| The Blood CLI tools, Scout, Hunt Mode | `tools/cli` | `coding-agent/src/extensions/codemode` |
+| `claude`, `codex` and the other hand-off tools | `tools/hand_off` | none |
+| MCP servers, their transports and sign-in | `mcp`, `mcp/transports`, `mcp/oauth` | `packages/mcp/src` |
+| `tool_search` | `mcp/tool_search` | `coding-agent/src/extensions/tool-search` |
+| The interactive screen, its parts and themes | `front/modes/interactive`, `components`, `theme` | `coding-agent/src/modes/interactive` |
+| Print, JSON and RPC modes | `front/modes/print`, `front/modes/rpc` | `coding-agent/src/modes` |
+| Drawing: styled text, keys, pictures, markdown | `front/tui` | `packages/tui/src` |
+| Command line options and subcommands | `app/cli` | `coding-agent/src/cli` |
+| `serve`, `attach` and the web page | `app/server` | none |
+
+The fakes the agent's tests share are in `agent/testing`, as `packages/durable/src/testing` has them.
 
 ## Decisions
 
@@ -57,7 +90,7 @@ Package a release archive with `SHA256SUMS` from the repository root with `scrip
 
 The model catalog is inside the binary. A folder of model data replaces it: the one in `BLOODBORNE_DATA_DIR`, else `data` beside the binary. After the model data changes, pack it again from this directory:
 
-    blood run catalog.main -- ../packages/ai/src/providers/data ai/catalog_data.blood
+    blood run catalog.main -- ../packages/ai/src/providers/data ai/models/catalog_data.blood
 
 It does not need Node, Rust or `bloodc`. `--tools +blood` uses the VM in this directory, not the Rust one.
 
