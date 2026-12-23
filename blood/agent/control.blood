@@ -1,0 +1,127 @@
+// Commands about the setup itself: settings, trust, reloading, and switching resources on and off.
+namespace agent
+
+/// Changes one setting, saves it and applies it to this session.
+priv fn change_setting(mut e: Engine, desk: std.sync.Shared<std.sync.Mutex<Desk>>, key: str, value: str, project: bool) needs { Host, Pause, std.sys.Clock, std.sys.Fs } {
+    if save_setting(e, key, value, project) { refresh_settings(mut e, desk) }
+    Host.emit(settings_event(e.setup.settings))
+}
+
+/// Saves a setting in the user's or the project's file. A refusal is reported.
+priv fn save_setting(e: Engine, key: str, value: str, project: bool) -> bool needs { Host, Pause, std.sys.Clock, std.sys.Fs } {
+    if project && is_global_only(key) { return refuse("$key can only be set for all projects") }
+    if project && !e.setup.trusted { return refuse("This project is not trusted, so its settings are not used") }
+    let done = try write_setting(e.setup.sources.settings_path(e.setup.cwd, project), key, value)
+    if done is .Err(err) { return refuse(err.reason) }
+    true
+}
+
+priv fn refuse(text: str) -> bool needs { Host } {
+    complain(text)
+    false
+}
+
+// Reads both files again. Returns false if the trust file is damaged, and then nothing changes.
+priv fn refresh_settings(mut e: Engine, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> bool needs { Host, std.sys.Fs } {
+    let notices: Vec<str> = []
+    let read = try e.setup.sources.load_settings(e.setup.cwd, mut notices)
+    match move read {
+        .Err(err) => return refuse(err.reason),
+        .Ok((settings, trust)) => {
+            e.setup.trusted = trust is .Yes
+            apply_settings(mut e, desk, settings)
+        }
+    }
+    for n in notices { complain(n) }
+    true
+}
+
+// What the user switched for this run stays, unless that very setting changed.
+priv fn apply_settings(mut e: Engine, desk: std.sync.Shared<std.sync.Mutex<Desk>>, next: Settings) {
+    let old = e.setup.settings.clone()
+    let retrying = e.core.retry.enabled
+    e.core.retry = next.retry
+    if next.retry.enabled == old.retry.enabled { e.core.retry.enabled = retrying }
+    let (provider, id) = (e.core.model.provider.clone(), e.core.model.id.clone())
+    e.core.compaction = next.compaction_for(provider, id)
+    if e.core.compaction.enabled != old.compaction_for(provider, id).enabled { e.auto_compaction = .None }
+    if e.auto_compaction is .Some(on) { e.core.compaction.enabled = on }
+    let (steering_all, follow_up_all) = queue_modes(desk)
+    set_queue_modes(desk,
+        if next.steering_all != old.steering_all { next.steering_all } else { steering_all },
+        if next.follow_up_all != old.follow_up_all { next.follow_up_all } else { follow_up_all })
+    e.setup.settings = next.clone()
+}
+
+/// Reads settings and resources again and tells the front end about all of them.
+priv fn reload(mut e: Engine, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { Host, std.sys.Fs } {
+    if !refresh_settings(mut e, desk) { return }
+    let notices: Vec<str> = []
+    let found = e.setup.sources.load(e.setup.settings, e.setup.cwd, e.setup.trusted, mut notices)
+    e.setup.prompt = found.prompt.clone()
+    e.setup.templates = found.templates.clone()
+    e.setup.resources = found.list.clone()
+    Host.emit(slash_commands(e.setup))
+    Host.emit(settings_event(e.setup.settings))
+    Host.emit(.Resources(found.list.clone()))
+    for n in notices { complain(n) }
+}
+
+/// The slash commands the core expands.
+priv fn slash_commands(setup: Setup) -> wire.Event {
+    let out: Vec<wire.SlashCommand> = []
+    for t in setup.templates { out.push(wire.SlashCommand { name: t.name.clone(), description: t.description.clone(), path: .Some(t.path.clone()) }) }
+    if setup.settings.skill_commands {
+        for s in setup.prompt.skills { out.push(wire.SlashCommand { name: "skill:${s.name}", description: s.description.clone(), source: "skill", path: .Some(s.path.clone()) }) }
+    }
+    .SlashCommands(out)
+}
+
+/// Decides trust for the project, for this run or for good, and loads what that allows.
+priv fn decide_trust(mut e: Engine, desk: std.sync.Shared<std.sync.Mutex<Desk>>, trusted: bool, remember: bool) needs { Host, Pause, std.sys.Clock, std.sys.Fs } {
+    if remember {
+        let saved = try save_trust(std.path.join(e.setup.sources.agent_dir, "trust.json"), e.setup.cwd, trusted)
+        if saved is .Err(err) { complain(err.reason) }
+    }
+    e.setup.sources.trust = .Some(trusted)
+    reload(mut e, desk)
+}
+
+/// Switches a listed resource on or off in the user's or the project's settings.
+priv fn switch_resource(mut e: Engine, desk: std.sync.Shared<std.sync.Mutex<Desk>>, kind: str, path: str, on: bool, project: bool) needs { Host, Pause, std.sys.Clock, std.sys.Fs } {
+    let key = match kind {
+        "skill" => "skills",
+        "prompt" => "prompts",
+        "theme" => "themes",
+        "extension" => "extensions",
+        _ => return complain("Unknown kind of resource: $kind"),
+    }
+    let found: Option<wire.ResourceInfo> = .None
+    for r in e.setup.resources { if r.kind == kind && r.path == path { found = .Some(r.clone()) } }
+    let .Some(item) = found else { return complain("No $kind found at $path") }
+    if item.project && !project { return complain("A project's $kind can only be switched in the project's settings") }
+    let switches = e.setup.sources.switches(e.setup.settings, key, e.setup.cwd, project)
+    // Skills in an `.agents` folder are named from that folder.
+    if item.project == project && path.contains("/.agents/") { switches.base = "${path.split("/.agents/")[0]}/.agents" }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for entry in switches.with(path, on) { w.str(entry) }
+    w.end_array()
+    if save_setting(e, key, w.finish(), project) { reload(mut e, desk) }
+}
+
+/// Keeps the model scope for later sessions. An empty scope removes the setting.
+priv fn save_scope(mut e: Engine, desk: std.sync.Shared<std.sync.Mutex<Desk>>, ids: Vec<str>) needs { Host, Pause, std.sys.Clock, std.sys.Fs } {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for id in ids { w.str(id) }
+    w.end_array()
+    let value = if ids.is_empty() { "null" } else { w.finish() }
+    if save_setting(e, "enabledModels", value, false) { let _ = refresh_settings(mut e, desk) }
+}
+
+/// The merged settings on one line, however the files are laid out.
+priv fn settings_event(s: Settings) -> wire.Event {
+    let v = std.json.Value.parse(s.raw) ?? return .Settings { json: "{}" }
+    .Settings { json: v.encode() }
+}

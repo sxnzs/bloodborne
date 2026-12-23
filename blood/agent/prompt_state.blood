@@ -1,0 +1,112 @@
+// The prompt a session has declared so far, replayed from its system messages.
+namespace agent
+
+/// A named piece of text: a prompt section, or a tool with its declaration as raw JSON.
+pub struct Named {
+    pub name: str
+    pub text: str
+}
+
+/// The prompt and tools in force at the end of a branch.
+pub struct PromptState {
+    pub content: Vec<str> = []
+    pub sections: Vec<Named> = []
+    pub tools: Vec<Named> = []
+}
+
+/// Replays the system messages of the context, starting from the latest compaction's checkpoint.
+pub fn Session.prompt_state(s: Session) -> PromptState {
+    let out = PromptState {}
+    let entries = s.context_entries(s.branch())
+    for at in 0..entries.len() {
+        let e = s.entries[entries[at]].clone()
+        let key = match e.kind {
+            .System => "message",
+            .Compaction(c) => if at == 0 && c.has_system { "systemMessage" } else { continue },
+            _ => continue,
+        }
+        // A broken system message adds what was read before the fault.
+        let _ = try replay_entry(mut out, e.line, key)
+    }
+    out
+}
+
+priv fn replay_entry(mut out: PromptState, line: str, key: str) fails { std.json.Bad } {
+    replay(mut out, std.json.Cursor.new(line).field(key)?)?
+}
+
+priv fn replay(mut out: PromptState, m: std.json.Cursor) fails { std.json.Bad } {
+    let text = content_text(content_of(m)?, "\n")
+    if !text.is_empty() { out.content.push(text) }
+    if m.opt_field("sections")? is .Some(found) {
+        let fields = found
+        while fields.next_field()? is .Some(f) {
+            let name = f.key_str()?
+            if f.value.kind()? is .Str { put_named(mut out.sections, name, f.value.as_str()?) } else { drop_named(mut out.sections, name) }
+        }
+    }
+    if m.opt_field("toolsRemoved")? is .Some(found) {
+        let items = found
+        while items.next_elem()? is .Some(t) { drop_named(mut out.tools, t.field("name")?.as_str()?) }
+    }
+    if m.opt_field("toolsAdded")? is .Some(found) {
+        let items = found
+        while items.next_elem()? is .Some(t) { put_named(mut out.tools, t.field("name")?.as_str()?, std.text.from_utf8_lossy(t.raw()?)) }
+    }
+}
+
+/// Sets a name in place, or adds it at the end.
+priv fn put_named(mut list: Vec<Named>, name: str, text: str) {
+    for i in 0..list.len() {
+        if list[i].name == name {
+            list[i].text = text.clone()
+            return
+        }
+    }
+    list.push(Named { name: name.clone(), text: text.clone() })
+}
+
+priv fn drop_named(mut list: Vec<Named>, name: str) { list.retain { n => n.name != name } }
+
+/// The prompt as one text.
+pub fn PromptState.text(p: PromptState) -> str {
+    let parts: Vec<str> = []
+    if !p.content.is_empty() { parts.push(std.text.join(p.content, "\n\n")) }
+    for s in p.sections {
+        if !s.text.is_empty() { parts.push(s.text.clone()) }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// The estimated size of the prompt and its tool declarations.
+pub fn PromptState.tokens(p: PromptState) -> u64 {
+    let chars = utf16_len(std.text.join(p.content, "\n\n"))
+    for s in p.sections { chars += utf16_len(s.text) }
+    if !p.tools.is_empty() {
+        chars += 1
+        for t in p.tools { chars += utf16_len(t.text) + 1 }
+    }
+    (chars + 3) / 4
+}
+
+/// The whole prompt as one system message, for a compaction to carry. Nothing if it is empty.
+pub fn PromptState.checkpoint(p: PromptState, at_ms: u64) -> Option<str> {
+    if p.content.is_empty() && p.sections.is_empty() && p.tools.is_empty() { return .None }
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("role", "system")
+        w.field_str("content", std.text.join(p.content, "\n\n"))
+        if !p.sections.is_empty() {
+            w.field_object("sections") { mut w =>
+                for s in p.sections { w.field_str(s.name, s.text) }
+            }
+        }
+        if !p.tools.is_empty() {
+            w.field_array("toolsAdded") { mut w =>
+                for t in p.tools { w.raw(t.text) ?? w.null() }
+            }
+        }
+        w.field_u64("timestamp", at_ms)
+    }
+    .Some(w.finish())
+}

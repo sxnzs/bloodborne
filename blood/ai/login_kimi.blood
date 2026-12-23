@@ -1,0 +1,100 @@
+// Signing in to Kimi Code with a device code, under the Kimi Code CLI's public client id. The requests
+// name bloodborne.
+namespace ai
+
+const KIMI_CLIENT_ID: str = "17e5f671-d194-4dfb-9706-5516cb48c098"
+const KIMI_GRANT: str = "urn:ietf:params:oauth:grant-type:device_code"
+const KIMI_REFRESH_RETRIES: u64 = 3
+
+priv fn kimi_token(json: std.json.Value, operation: str) -> std.Result<OAuthToken, str> needs { std.sys.Clock } {
+    let access = word(json, "access_token", "")
+    let refresh = word(json, "refresh_token", "")
+    let lifetime = seconds_in(json, "expires_in")
+    if access.is_empty() || refresh.is_empty() || lifetime.is_none() {
+        return .Err("Kimi Code token $operation response is missing fields")
+    }
+    .Ok(OAuthToken { access, refresh, expires: expiry_after(lifetime ?? 0.0) })
+}
+
+priv fn kimi_refresh(hosts: OAuthHosts, refresh: str) -> std.Result<OAuthToken, str>
+    needs { Transport, wire.Abort, std.sys.Clock } {
+    let url = "${hosts.kimi}/api/oauth/token"
+    let fields: Vec<(str, str)> = [
+        ("client_id", KIMI_CLIENT_ID), ("grant_type", "refresh_token"), ("refresh_token", refresh.clone()),
+    ]
+    let last = "Kimi Code token refresh failed"
+    for attempt in 0..KIMI_REFRESH_RETRIES + 1 {
+        if attempt > 0 { std.sys.Clock.sleep(std.time.millis(1000 << (attempt - 1).to_i64())) }
+        if wire.Abort.requested() { return .Err("Kimi Code token refresh aborted") }
+        let answer = oauth_form(url, fields)
+        let reply = match answer {
+            .Ok(reply) => reply.clone(),
+            .Err(why) => {
+                last = why.clone()
+                continue
+            }
+        }
+        if reply_ok(reply) { return kimi_token(reply.json, "refresh") }
+        if reply.status == 401 || reply.status == 403 || word(reply.json, "error", "") == "invalid_grant" {
+            let why = said(child_only(reply.json, "error_description"), [refresh.clone()])
+            return .Err("Kimi Code token refresh unauthorized (status ${reply.status})$why")
+        }
+        last = "Kimi Code token refresh failed with status ${reply.status}${said(reply.json, [refresh.clone()])}"
+        if reply.status != 429 && reply.status < 500 { break }
+    }
+    .Err(last)
+}
+
+priv fn child_only(json: std.json.Value, key: str) -> std.json.Value {
+    let value = child(json, key)
+    if value.is_null() { return std.json.object().finish() }
+    with_credential(std.json.object().finish(), key, .Some(value))
+}
+
+priv fn kimi_login(hosts: OAuthHosts, show: wire.LoginStep -> (), reply: () -> wire.LoginReply)
+    -> std.Result<OAuthToken, str> needs { Transport, wire.Abort, std.sys.Clock } {
+    let started = oauth_form("${hosts.kimi}/api/oauth/device_authorization", [("client_id", KIMI_CLIENT_ID)])?
+    if !reply_ok(started) {
+        return .Err("Kimi Code device authorization failed with status ${started.status}${said(started.json, [])}")
+    }
+    let device = word(started.json, "device_code", "")
+    let user_code = word(started.json, "user_code", "")
+    let plain = oauth.trusted_http_url(word(started.json, "verification_uri", ""))
+    let complete = oauth.trusted_http_url(word(started.json, "verification_uri_complete", ""))
+    let invalid = "Invalid Kimi Code device authorization response"
+    if device.is_empty() || user_code.is_empty() || plain.is_none() { return .Err(invalid) }
+    let .Some(url) = complete else { return .Err(invalid) }
+    show_code(show, url, user_code)
+    let timing = oauth.DeviceCodeTiming {
+        interval_seconds: .Some(seconds_in(started.json, "interval") ?? 5.0),
+        expires_in_seconds: .Some(seconds_in(started.json, "expires_in") ?? 900.0),
+        wait_before_first_poll: true,
+    }
+    let token_url = "${hosts.kimi}/api/oauth/token"
+    let granted = await_device(timing, reply, || kimi_poll(token_url, device))?
+    kimi_token(granted, "poll")
+}
+
+priv fn kimi_poll(url: str, device: str) -> oauth.DevicePoll needs { Transport } {
+    let answer = oauth_form(url, [("client_id", KIMI_CLIENT_ID), ("device_code", device.clone()), ("grant_type", KIMI_GRANT)])
+    let reply = match answer {
+        .Ok(reply) => reply.clone(),
+        .Err(why) => return .Failed { message: why.clone() },
+    }
+    if reply.status >= 500 {
+        let why = said(reply.json, [device.clone()])
+        return .Failed { message: "Kimi Code device token request failed with status ${reply.status}$why" }
+    }
+    if reply_ok(reply) && child(reply.json, "access_token").is_str() {
+        return .Complete { value: reply.json.encode() }
+    }
+    let error = word(reply.json, "error", "")
+    if error == "authorization_pending" { return .Pending }
+    if error == "slow_down" { return .SlowDown { interval_seconds: seconds_in(reply.json, "interval") } }
+    if error == "expired_token" {
+        return .Failed { message: "Kimi Code device authorization expired. Please restart login." }
+    }
+    if error == "access_denied" { return .Failed { message: "Kimi Code login was denied." } }
+    let why = said(reply.json, [device.clone()])
+    .Failed { message: "Kimi Code device token request failed (status ${reply.status})$why" }
+}

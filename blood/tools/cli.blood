@@ -1,0 +1,178 @@
+// The five Blood CLI tools: `bgrep`, `bfd`, `bdu`, `bjq` and `bawk`, run directly from the Blood
+// binary directory.
+namespace tools
+
+pub const CLI_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"args\"],\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Literal CLI arguments. No shell quoting or pipes. Use --help for options.\"},\"stdin\":{\"type\":\"string\",\"description\":\"Optional text input, at most 1 MiB.\"},\"timeout\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":60,\"description\":\"Seconds, default 60.\"}}}"
+
+priv const DEFAULT_SECONDS: u64 = 60
+priv const MAX_STDIN_BYTES: u64 = 1048576
+priv const MAX_CAPTURE_BYTES: u64 = 4194304
+/// After the command exits, how long something still holding its output is waited for.
+priv const CLI_EXIT_GRACE_NS: u64 = 200000000
+priv const CLI_POLL_NS: u64 = 5000000
+
+/// What one Blood command produced.
+pub struct CliResult {
+    /// Standard error then standard output, cut to 2000 lines or 50 KiB.
+    pub output: str
+    pub exit_code: u64
+    pub truncated: bool = false
+    pub is_error: bool = false
+}
+
+// How waiting for a command ended.
+priv enum CliEnd {
+    Exited { code: u64 }
+    Aborted
+    Killed
+    Overflow { stream: str }
+}
+
+/// The description the model sees for a Blood CLI tool.
+pub fn cli_description(name: str) -> str {
+    match name {
+        "bgrep" => "Search text with Blood bgrep (ripgrep syntax). Include a path or stdin. Exit 1 = no matches. Example: [\"-n\",\"TODO\",\".\"].",
+        "bfd" => "Find files/dirs with Blood bfd (fd syntax, no exec). Supports --tracked for Git index. Example: [\"-e\",\"ts\",\".\",\"src\"].",
+        "bdu" => "Measure disk usage with Blood bdu (non-interactive). Example: [\"--top\",\"10\",\"--by-ext\",\".\"].",
+        "bjq" => "Query JSON/NDJSON files or stdin with Blood bjq (jq syntax). Example: [\"-r\",\".name\",\"package.json\"].",
+        "bawk" => "Process files or stdin with safe Blood bawk (AWK -safe). Example: [\"{print $$1}\",\"data.txt\"].",
+        _ => "",
+    }
+}
+
+/// The absolute directory holding the Blood binaries: `BLOODBORNE_BIN_DIR`, else `~/.local/bin`.
+pub fn tool_directory(setup: Setup) -> str fails { Refusal } {
+    let dir = if setup.bin_dir != "" { setup.bin_dir.clone() } else { "${setup.home}/.local/bin" }
+    if !dir.starts_with("/") { fail Refusal { message: "BLOODBORNE_BIN_DIR must be an absolute path" } }
+    dir
+}
+
+/// Runs a Blood CLI tool call.
+pub fn cli_tool(setup: Setup, name: str, args: std.json.Value) -> wire.ToolOutcome
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
+    let seconds = match num_arg(args, "timeout") {
+        .Some(n) => n.to_u64(),
+        .None => DEFAULT_SECONDS,
+    }
+    let stdin = opt_str_arg(args, "stdin") ?? ""
+    let result = run_blood_cli(setup, name, str_list_arg(args, "args"), stdin, seconds)?
+    let message = if result.output != "" {
+        result.output.clone()
+    } else if is_no_match(name, result) {
+        "No matches"
+    } else if result.is_error {
+        "$name exited ${result.exit_code}"
+    } else {
+        "(no output)"
+    }
+    if result.truncated { message.push("\n[Output truncated at 2000 lines or 50 KiB. Narrow the query.]") }
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_bool("truncated", result.truncated)
+        w.field_u64("exitCode", result.exit_code)
+    }
+    wire.ToolOutcome { content: [.Text { text: message }], details: w.finish(), is_error: result.is_error }
+}
+
+/// `bgrep` found nothing: exit 1 with no output at all.
+pub fn is_no_match(name: str, result: CliResult) -> bool {
+    name == "bgrep" && result.exit_code == 1 && result.output == ""
+}
+
+/// Runs the binary `name` on the model's arguments after the flag restrictions, with no shell and
+/// an empty environment.
+pub fn run_blood_cli(setup: Setup, name: str, args: Vec<str>, stdin: str, seconds: u64) -> CliResult
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
+    let argv = command_args(name, args)?
+    if stdin.len > MAX_STDIN_BYTES { fail Refusal { message: "Blood stdin exceeds 1 MiB" } }
+    let directory = tool_directory(setup)?
+    let program = "$directory/$name"
+    check_abort()?
+    let spawned = try spawn_bare(program, argv, setup.cwd)
+    let child = match move spawned {
+        .Ok(child) => child,
+        .Err(error) => { fail spawn_refusal(program, error.kind) }
+    }
+    let pipes = Pipes {}
+    pipes.input.push_bytes(std.bytes.of_str(stdin).view_of())
+    let ended = await_command(mut child, mut pipes, std.sys.Clock.now() + seconds * 1000000000)
+    std.sys.IoChild.abort(move child)
+    let code = match ended {
+        .Exited { code } => code,
+        .Aborted => { fail Refusal { message: "Operation aborted" } }
+        .Killed => { fail command_failed(program, argv, pipes) }
+        .Overflow { stream } => { fail Refusal { message: "$stream maxBuffer length exceeded" } }
+    }
+    shape_result(name, code, pipes)
+}
+
+priv fn await_command(mut child: std.sys.IoChild, mut pipes: Pipes, deadline: u64) -> CliEnd
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } {
+    let exited: Option<u64> = .None
+    let exited_at: u64 = 0
+    let input_open = true
+    loop {
+        if wire.Abort.requested() { return .Aborted }
+        if std.sys.Clock.now() >= deadline { return .Killed }
+        feed(mut child, mut pipes)
+        // Closing tells a command that reads standard input that there is no more.
+        if input_open && (!pipes.writable || pipes.sent == pipes.input.len()) {
+            std.sys.IoChild.close_stdin(mut child)
+            input_open = false
+        }
+        drain(mut child, mut pipes, CLI_POLL_NS)
+        if pipes.out.len() > MAX_CAPTURE_BYTES { return .Overflow { stream: "stdout" } }
+        if pipes.err.len() > MAX_CAPTURE_BYTES { return .Overflow { stream: "stderr" } }
+        if exited.is_none() {
+            let status = try child.try_wait()
+            match status {
+                .Ok(state) => {
+                    if state is .Some(exit) {
+                        match exit {
+                            .Code(code) => { exited = .Some(code.to_u64()) }
+                            .Signal(signal) => { return .Killed }
+                            .Unknown => { return .Killed }
+                        }
+                        exited_at = std.sys.Clock.now()
+                    }
+                }
+                .Err(error) => { return .Killed }
+            }
+        }
+        if exited is .Some(code) {
+            let done = !pipes.out_open && !pipes.err_open
+            if done || std.sys.Clock.now() - exited_at >= CLI_EXIT_GRACE_NS { return .Exited { code } }
+        }
+    }
+    .Killed
+}
+
+priv fn spawn_refusal(program: str, kind: std.sys.IoKind) -> Refusal {
+    if kind is .NotFound {
+        return Refusal { message: "Blood binary not found: $program (check BLOODBORNE_BIN_DIR or ~/.local/bin)" }
+    }
+    Refusal { message: fs_message(kind, "spawn", program) }
+}
+
+priv fn command_failed(program: str, argv: Vec<str>, pipes: Pipes) -> Refusal {
+    let line = std.text.join(argv, " ")
+    let stderr = std.text.from_utf8_lossy(pipes.err.view_of())
+    Refusal { message: "Command failed: $program $line\n$stderr" }
+}
+
+priv fn shape_result(name: str, code: u64, pipes: Pipes) -> CliResult {
+    let stdout = std.text.from_utf8_lossy(pipes.out.view_of())
+    let stderr = std.text.from_utf8_lossy(pipes.err.view_of())
+    let empty = name == "bgrep" && code == 1 && stderr == "" && stdout == ""
+    let joined = if stderr == "" {
+        stdout.clone()
+    } else {
+        let head = stderr.trim_end()
+        "$head\n$stdout"
+    }
+    let cut = truncate_head(joined, MAX_LINES, MAX_BYTES)
+    CliResult {
+        output: cut.content.clone(), exit_code: code, truncated: cut.truncated(),
+        is_error: code != 0 && !empty,
+    }
+}

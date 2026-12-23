@@ -1,0 +1,80 @@
+// The turn policy: pure scheduling decisions with no provider, tool or queue access.
+namespace agent
+
+/// What to do with a finished response.
+@derive(Copy, Eq)
+pub enum ResponseAction { Halt, Finish, Truncate, Dispatch }
+
+/// What a finish hook asked for. `NoHook` means it had no opinion.
+@derive(Copy, Eq)
+pub enum Hook { NoHook, Continue, End }
+
+/// One read of a message queue. Reading consumes input, so an unread queue is not an empty one.
+@derive(Copy, Eq)
+pub enum Seen { Unread, Empty, Waiting }
+
+/// The next step after a turn.
+@derive(Copy, Eq)
+pub enum NextStep { Steering, FollowUp, Turn, End }
+
+/// How one batch of tool calls runs.
+@derive(Copy, Eq)
+pub enum Execution { Sequential, Parallel }
+
+/// The state of a pending system message.
+@derive(Copy, Eq)
+pub enum Pending { Absent, Clean, Dirty }
+
+/// How to declare a tool change.
+@derive(Copy, Eq)
+pub enum Declaration { Keep, Insert, Replace }
+
+/// Where a resumed run takes its first message from.
+@derive(Copy, Eq)
+pub enum ResumeFrom { Context, Steering, FollowUp, Reject }
+
+/// Decides what a finished response leads to.
+pub fn after_response(stop: wire.StopReason, calls: bool) -> ResponseAction {
+    if stop is .Error | .Aborted { return .Halt }
+    if !calls { return .Finish }
+    if stop is .Length { .Truncate } else { .Dispatch }
+}
+
+/// Whether a batch leaves work for the model. It settles only when every call asked to terminate.
+pub fn batch_wants_more(terminates: [bool]) -> bool {
+    for t in terminates {
+        if !t { return true }
+    }
+    terminates.len() == 0
+}
+
+/// Picks the next step from what has been observed so far.
+pub fn schedule(hook: Hook, more: bool, steering: Seen, follow_up: Seen) -> NextStep {
+    if hook is .End { return .End }
+    if steering is .Unread { return .Steering }
+    if more || steering is .Waiting { return .Turn }
+    if follow_up is .Unread { return .FollowUp }
+    if follow_up is .Waiting || hook is .Continue { .Turn } else { .End }
+}
+
+/// Whether to read the steering queue again after preparing a turn. A batch already in hand
+/// must not be joined by a second one in one-at-a-time mode.
+pub fn repoll(pending: bool) -> bool { !pending }
+
+/// Runs a batch sequentially when the setting or any tool in it asks for that.
+pub fn execution(global_sequential: bool, tool_sequential: bool) -> Execution {
+    if global_sequential || tool_sequential { .Sequential } else { .Parallel }
+}
+
+/// Decides how a tool change reaches the transcript.
+pub fn declaration(pending: Pending, changed: bool) -> Declaration {
+    if !changed && !(pending is .Dirty) { return .Keep }
+    if pending is .Absent { .Insert } else { .Replace }
+}
+
+/// Decides what a resumed run starts from.
+pub fn resume_from(assistant_tail: bool, steering: bool, follow_up: bool) -> ResumeFrom {
+    if !assistant_tail { return .Context }
+    if steering { return .Steering }
+    if follow_up { .FollowUp } else { .Reject }
+}

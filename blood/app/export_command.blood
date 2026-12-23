@@ -1,0 +1,18 @@
+// `--export`: the HTML page of a session file, without starting a session.
+namespace app
+
+/// Writes the page and reports where. The session file is only read. The page has the dark theme's colors.
+pub fn export_file(input: str, out: str, place: Place) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let theme = front.export_theme(front.builtin_theme(true))
+    let written = try agent.export_file_html(input, out, place.cwd, place.home, theme)
+    match written {
+        .Ok(path) => {
+            say("Exported to: $path\n")
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Error: ${e.text}")
+            1
+        }
+    }
+}

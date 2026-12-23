@@ -1,0 +1,214 @@
+// The RPC protocol: command lines and events in, records and core commands out.
+namespace front
+
+priv fn rpc_model(id: str, reasoning: bool) -> wire.Model {
+    wire.Model { id: id.clone(), name: id.clone(), api: "a", provider: "p", base_url: "u", reasoning, images: true, context_window: 1000 }
+}
+
+priv fn rpc_started() -> RpcSession {
+    let rpc = RpcSession {}
+    let _ = rpc.event(.Status(wire.Status {
+        cwd: "/w", model: .Some(rpc_model("alpha", true)), thinking: .Low, session_id: "s1", context_tokens: 250,
+    }), 0)
+    rpc
+}
+
+// The only record of a step, as JSON.
+priv fn one(step: RpcStep) -> std.json.Value fails { std.json.Bad } {
+    if step.out.len() != 1 { return .Null }
+    std.json.Value.parse(step.out[0])?
+}
+
+priv fn field(value: std.json.Value, path: str) -> std.json.Value {
+    let at = value.clone()
+    for name in std.text.split(path, ".") { at = at.get(name) ?? .Null }
+    at
+}
+
+priv fn string_at(value: std.json.Value, path: str) -> str {
+    let found = field(value, path)
+    let text: str = found.as_str() ?? ""
+    text.clone()
+}
+
+priv fn number_at(value: std.json.Value, path: str) -> u64 {
+    field(value, path).as_u64() ?? 0
+}
+
+priv fn kinds(commands: Vec<wire.Command>) -> Vec<str> {
+    let out: Vec<str> = []
+    for command in commands {
+        out.push(match command.clone() {
+            .Prompt { text, .. } => "prompt $text",
+            .Steer { text, .. } => "steer $text",
+            .FollowUp { text, .. } => "follow_up $text",
+            .Abort => "abort",
+            .Quit => "quit",
+            .NewSession => "new",
+            .Resume { path } => "resume $path",
+            .SetModel { id, .. } => "model $id",
+            .SetThinking(level) => "thinking ${level.name()}",
+            .ListModels => "list_models",
+            .Shell { line, hidden } => "shell $line $hidden",
+            .Compact { instructions } => "compact $instructions",
+            _ => "other",
+        })
+    }
+    out
+}
+
+priv fn settle_run(mut rpc: RpcSession) -> RpcStep { rpc.event(.Settled { aborted: false }, 0) }
+
+test "a prompt starts, then needs a streaming behavior while running" {
+    let rpc = rpc_started()
+    let first = rpc.line("{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"hi\"}\r")
+    assert kinds(first.send) == ["prompt hi"]
+    assert first.out == ["{\"id\":\"1\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"started\"}}"]
+    let refused = rpc.line("{\"type\":\"prompt\",\"message\":\"more\"}")
+    assert refused.send.is_empty()
+    assert string_at(one(refused)?, "error").starts_with("Agent is already processing.")
+    let queued = rpc.line("{\"type\":\"prompt\",\"message\":\"more\",\"streamingBehavior\":\"followUp\"}")
+    assert kinds(queued.send) == ["follow_up more"]
+    assert string_at(one(queued)?, "data.disposition") == "queued"
+}
+
+test "bad input gets a parse or unknown-command response" {
+    let rpc = rpc_started()
+    assert string_at(one(rpc.line("{oops"))?, "command") == "parse"
+    assert string_at(one(rpc.line("{\"type\":\"dance\"}"))?, "error") == "Unknown command: dance"
+    assert string_at(one(rpc.line("{\"type\":\"clear_queue\"}"))?, "error") == "clear_queue is not available in this build"
+    assert string_at(one(rpc.line("{\"type\":\"prompt\"}"))?, "error") == "prompt requires a string message"
+    assert rpc.line("   ").out.is_empty()
+}
+
+test "model commands wait for the list" {
+    let rpc = rpc_started()
+    let asked = rpc.line("{\"id\":\"m\",\"type\":\"set_model\",\"provider\":\"p\",\"modelId\":\"beta\"}")
+    assert asked.out.is_empty() && kinds(asked.send) == ["list_models"]
+    let answered = rpc.event(.Models([rpc_model("alpha", true), rpc_model("beta", false)]), 0)
+    assert kinds(answered.send) == ["model beta"]
+    let response = one(answered)?
+    assert string_at(response, "id") == "m" && string_at(response, "data.baseUrl") == "u"
+    let _ = rpc.line("{\"type\":\"set_model\",\"provider\":\"p\",\"modelId\":\"gone\"}")
+    assert string_at(one(rpc.event(.Models([rpc_model("alpha", true)]), 0))?, "error") == "Model not found: p/gone"
+    let _ = rpc.line("{\"type\":\"cycle_model\"}")
+    let only = rpc.event(.Models([rpc_model("alpha", true)]), 0)
+    assert only.out == ["{\"type\":\"response\",\"command\":\"cycle_model\",\"success\":true,\"data\":null}"]
+}
+
+test "thinking levels set, cycle and list" {
+    let rpc = rpc_started()
+    let cycled = rpc.line("{\"type\":\"cycle_thinking_level\"}")
+    assert kinds(cycled.send) == ["thinking medium"] && string_at(one(cycled)?, "data.level") == "medium"
+    assert field(one(rpc.line("{\"type\":\"get_available_thinking_levels\"}"))?, "data.levels").len() == 5
+    assert string_at(one(rpc.line("{\"type\":\"set_thinking_level\",\"level\":\"loud\"}"))?, "error") == "Unknown thinking level: loud"
+    assert kinds(rpc.line("{\"type\":\"set_thinking_level\",\"level\":\"off\"}").send) == ["thinking off"]
+}
+
+test "state, messages, stats and the last text come from the events" {
+    let rpc = rpc_started()
+    let reply = wire.AssistantMessage {
+        content: [.Text { text: " done " }, .Call(wire.ToolCall { id: "c", name: "bash", args: "{}" })],
+        api: "a", provider: "p", model: "alpha",
+    }
+    let _ = rpc.event(.MessageEnd(.User { content: [.Text { text: "q" }], at_ms: 1 }), 0)
+    let _ = rpc.event(.MessageEnd(.Assistant(reply)), 0)
+    let state = one(rpc.line("{\"type\":\"get_state\"}"))?
+    assert string_at(state, "data.thinkingLevel") == "low" && string_at(state, "data.sessionId") == "s1"
+    assert number_at(state, "data.messageCount") == 2 && string_at(state, "data.model.id") == "alpha"
+    assert field(one(rpc.line("{\"type\":\"get_messages\"}"))?, "data.messages").len() == 2
+    assert string_at(one(rpc.line("{\"type\":\"get_last_assistant_text\"}"))?, "data.text") == "done"
+    let stats = one(rpc.line("{\"type\":\"get_session_stats\"}"))?
+    assert number_at(stats, "data.toolCalls") == 1 && number_at(stats, "data.contextUsage.tokens") == 250
+}
+
+test "a new session aborts a run and answers on reset or on an error" {
+    let rpc = rpc_started()
+    let _ = rpc.line("{\"type\":\"prompt\",\"message\":\"hi\"}")
+    let step = rpc.line("{\"id\":\"n\",\"type\":\"new_session\"}")
+    assert kinds(step.send) == ["abort", "new"] && step.out.is_empty()
+    let done = rpc.event(.Reset { messages: [] }, 0)
+    assert done.out == ["{\"id\":\"n\",\"type\":\"response\",\"command\":\"new_session\",\"success\":true,\"data\":{\"cancelled\":false}}"]
+    let _ = rpc.line("{\"type\":\"switch_session\",\"sessionPath\":\"/gone\"}")
+    let failed = rpc.event(.Notice { text: "No such session", is_error: true }, 0)
+    assert string_at(one(failed)?, "error") == "No such session"
+}
+
+test "abort answers once the run has settled" {
+    let rpc = rpc_started()
+    assert rpc.line("{\"type\":\"abort\"}").out.len() == 1
+    let _ = rpc.line("{\"type\":\"prompt\",\"message\":\"hi\"}")
+    assert rpc.line("{\"type\":\"abort\"}").out.is_empty()
+    let settled = settle_run(mut rpc)
+    assert string_at(std.json.Value.parse(settled.out[settled.out.len() - 1])?, "command") == "abort"
+}
+
+test "bash answers with the output and exit code of its own run" {
+    let rpc = rpc_started()
+    let step = rpc.line("{\"id\":\"b\",\"type\":\"bash\",\"command\":\"false\",\"excludeFromContext\":true}")
+    assert kinds(step.send) == ["shell false true"]
+    let _ = rpc.event(.ToolStart(wire.ToolCall { id: "shell-1a2b", name: "bash", args: "{}" }), 0)
+    let _ = rpc.event(.ToolEnd(wire.ToolResult {
+        call_id: "shell-1a2b", tool: "bash", is_error: true,
+        content: [.Text { text: "oops\n\nCommand exited with code 3" }],
+    }), 0)
+    let settled = settle_run(mut rpc)
+    let response = std.json.Value.parse(settled.out[settled.out.len() - 1])?
+    assert string_at(response, "command") == "bash" && number_at(response, "data.exitCode") == 3
+    assert string_at(response, "data.output").starts_with("oops")
+}
+
+test "a command queued behind a run is answered by its own run" {
+    let rpc = rpc_started()
+    let _ = rpc.line("{\"type\":\"prompt\",\"message\":\"hi\"}")
+    let _ = rpc.line("{\"id\":\"b\",\"type\":\"bash\",\"command\":\"ls\"}")
+    assert settle_run(mut rpc).out.len() == 1
+    let _ = rpc.event(.ToolStart(wire.ToolCall { id: "shell-1", name: "bash", args: "{}" }), 0)
+    let _ = rpc.event(.ToolEnd(wire.ToolResult { call_id: "shell-1", tool: "bash", content: [.Text { text: "x" }] }), 0)
+    let done = settle_run(mut rpc)
+    let response = std.json.Value.parse(done.out[done.out.len() - 1])?
+    assert string_at(response, "data.output") == "x" && number_at(response, "data.exitCode") == 0
+}
+
+test "an automatic compaction answers no request" {
+    let rpc = rpc_started()
+    let _ = rpc.line("{\"type\":\"prompt\",\"message\":\"hi\"}")
+    let _ = rpc.line("{\"type\":\"compact\"}")
+    let _ = rpc.event(.CompactionStart { reason: "threshold" }, 0)
+    assert rpc.event(.CompactionEnd { summary: .Some("auto"), error: .None }, 0).out.len() == 1
+    assert settle_run(mut rpc).out.len() == 1
+    let _ = rpc.event(.CompactionStart { reason: "manual" }, 0)
+    let done = rpc.event(.CompactionEnd { summary: .Some("mine"), error: .None }, 0)
+    assert string_at(std.json.Value.parse(done.out[done.out.len() - 1])?, "data.summary") == "mine"
+}
+
+test "compaction answers with the summary or the failure" {
+    let rpc = rpc_started()
+    let _ = rpc.line("{\"type\":\"compact\",\"customInstructions\":\"short\"}")
+    let _ = rpc.event(.CompactionStart { reason: "manual" }, 0)
+    let done = rpc.event(.CompactionEnd { summary: .Some("sum"), error: .None }, 0)
+    assert string_at(std.json.Value.parse(done.out[done.out.len() - 1])?, "data.summary") == "sum"
+    let _ = settle_run(mut rpc)
+    let _ = rpc.line("{\"type\":\"compact\"}")
+    let _ = rpc.event(.Notice { text: "No model", is_error: true }, 0)
+    let failed = settle_run(mut rpc)
+    assert string_at(std.json.Value.parse(failed.out[failed.out.len() - 1])?, "error") == "No model"
+}
+
+test "the end of input quits only when nothing is left to do" {
+    let rpc = rpc_started()
+    let _ = rpc.line("{\"type\":\"prompt\",\"message\":\"hi\"}")
+    assert rpc.end().send.is_empty()
+    assert kinds(settle_run(mut rpc).send) == ["quit"]
+    assert rpc.event(.Closed, 0).send.is_empty() && rpc.closed
+    let idle = rpc_started()
+    assert kinds(idle.end().send) == ["quit"]
+}
+
+test "a core that stops fails what was waiting" {
+    let rpc = rpc_started()
+    let _ = rpc.line("{\"type\":\"get_available_models\"}")
+    let closed = rpc.event(.Closed, 0)
+    assert string_at(one(closed)?, "error") == "The agent stopped"
+    assert string_at(one(rpc.line("{\"type\":\"get_state\"}"))?, "error") == "The agent stopped"
+}

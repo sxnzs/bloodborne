@@ -1,0 +1,448 @@
+// The engine: owns one session, serves every command and reports through events.
+namespace agent
+
+/// What the engine needs to know to start.
+pub struct Setup {
+    pub cwd: str
+    pub agent_dir: str
+    /// Where settings and resources come from, to read them again.
+    pub sources: Sources = Sources {}
+    pub trusted: bool = false
+    /// Ask the front end whether to trust the project.
+    pub ask_trust: bool = false
+    pub resources: Vec<wire.ResourceInfo> = []
+    /// The models to cycle through, as "provider/id"; empty for all.
+    pub scoped: Vec<str> = []
+    pub settings: Settings = Settings {}
+    pub prompt: PromptInputs
+    pub templates: Vec<Template> = []
+    /// Where new sessions are stored. Without it sessions stay in memory.
+    pub session_dir: Option<str> = .None
+    pub model: Option<wire.Model> = .None
+    pub thinking: wire.Thinking = .Medium
+    /// Problems to show once the front end listens.
+    pub notices: Vec<str> = []
+}
+
+priv struct Engine {
+    setup: Setup
+    core: Core
+    has_model: bool
+    /// The level the user chose. The core runs at the nearest one the model offers.
+    wanted: wire.Thinking
+    scoped: Vec<str> = []
+    /// What the user chose for this run, over the settings of every model.
+    auto_compaction: Option<bool> = .None
+}
+
+const NO_MODEL: str = "No model selected. Choose one with /model, or set up a provider first."
+
+/// Serves commands until `Quit` or until the command channel closes. The last event is `Closed`.
+pub fn serve(commands: std.sync.Channel<wire.Command>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, move setup: Setup, move session: Session)
+    needs { Host, wire.Provider, wire.Accounts, wire.Toolbox, wire.Abort, Pause, Trash, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let work: std.sync.Channel<wire.Command> = std.sync.Channel.new(0)
+    set_queue_modes(desk, setup.settings.steering_all, setup.settings.follow_up_all)
+    scope {
+        let pump = fork { read_commands(commands, work, desk) }
+        run_jobs(work, desk, setup, session)
+        // The worker can only stop after the pump closed its channel.
+        std.tasks.Task.join_ok(move pump)
+    }
+    std.sync.Channel.release(move work)
+    Host.emit(.Closed)
+}
+
+// Never waits for the worker, so an abort or a steering message gets through while tools run.
+priv fn read_commands(commands: std.sync.Channel<wire.Command>, work: std.sync.Channel<wire.Command>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { Host } {
+    while (try commands.recv()).ok() is .Some(c) {
+        match c {
+            .Abort => ask_abort(desk),
+            .AbortRetry => ask_abort_in(desk, .Retry),
+            .AbortShell => ask_abort_in(desk, .Shell),
+            .LoginInput { value, .. } => push_login_input(desk, value),
+            .LoginCancel => cancel_login(desk),
+            .ClearQueue => {
+                Host.emit(clear_queue(desk))
+                Host.emit(queue_event(desk))
+            }
+            .Quit => {
+                ask_abort(desk)
+                break
+            }
+            .Steer { text, images } => queue_or_send(work, desk, Queued { text: text.clone(), images: images.clone() }, true),
+            .FollowUp { text, images } => queue_or_send(work, desk, Queued { text: text.clone(), images: images.clone() }, false),
+            .Compact { .. } => {
+                // A manual compaction stops the current run and takes its place.
+                ask_abort(desk)
+                hand_over(work, desk, c.clone())
+            }
+            _ => hand_over(work, desk, c.clone()),
+        }
+    }
+    std.sync.Channel.close(work)
+}
+
+priv fn queue_or_send(work: std.sync.Channel<wire.Command>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, message: Queued, steer: bool) needs { Host } {
+    if queue_message(desk, message, steer) { return Host.emit(queue_event(desk)) }
+    hand_over(work, desk, .Prompt { text: message.text.clone(), images: message.images.clone() })
+}
+
+priv fn hand_over(work: std.sync.Channel<wire.Command>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, move c: wire.Command) {
+    job_added(desk)
+    // Only this task closes the channel, so the send cannot fail.
+    let _ = work.send(c)
+}
+
+priv fn run_jobs(work: std.sync.Channel<wire.Command>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, move setup: Setup, move session: Session)
+    needs { Host, wire.Provider, wire.Accounts, wire.Toolbox, wire.Abort, Pause, Trash, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let e = engine_for(setup, session)
+    e.greet(desk)
+    while (try work.recv()).ok() is .Some(c) {
+        e.run_job(c, desk)
+        let aborted = wire.Abort.requested()
+        while job_done(desk) is .Some(next) {
+            Host.emit(queue_event(desk))
+            e.run_job(.Prompt { text: next.text.clone(), images: next.images.clone() }, desk)
+            aborted = wire.Abort.requested()
+        }
+        if c is .Prompt { .. } || c is .Compact { .. } || c is .Shell { .. } || c is .Navigate { .. } { Host.emit(.Settled { aborted }) }
+        e.report(desk, false)
+    }
+}
+
+priv fn Engine.run_job(mut e: Engine, c: wire.Command, desk: std.sync.Shared<std.sync.Mutex<Desk>>)
+    needs { Host, wire.Provider, wire.Accounts, wire.Toolbox, wire.Abort, Pause, Trash, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let done = try e.handle(c, desk)
+    if done is .Err(err) { complain(err.text()) }
+}
+
+priv fn engine_for(move setup: Setup, move session: Session) -> Engine {
+    let has_model = setup.model is .Some(_)
+    let model = setup.model.clone() ?? wire.Model { id: "", name: "", api: "", provider: "", base_url: "" }
+    let core = Core {
+        session,
+        model,
+        thinking: if has_model { model.nearest_level(setup.thinking) } else { setup.thinking },
+        retry: setup.settings.retry,
+    }
+    core.compaction = setup.settings.compaction_for(core.model.provider, core.model.id)
+    let wanted = setup.thinking
+    let scoped = setup.scoped.clone()
+    Engine { setup, core, has_model, wanted, scoped }
+}
+
+priv fn Engine.greet(mut e: Engine, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { Host, std.sys.Fs } {
+    Host.emit(slash_commands(e.setup))
+    if !e.core.session.entries.is_empty() { e.show_session() }
+    e.report(desk, false)
+    for n in e.setup.notices { Host.emit(.Notice { text: n.clone(), is_error: true }) }
+    if e.setup.ask_trust { Host.emit(.TrustRequest { cwd: e.setup.cwd.clone() }) }
+}
+
+priv fn Engine.handle(mut e: Engine, c: wire.Command, desk: std.sync.Shared<std.sync.Mutex<Desk>>)
+    needs { Host, wire.Provider, wire.Accounts, wire.Toolbox, wire.Abort, Pause, Trash, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { SessionError } {
+    match c {
+        .Prompt { text, images } => {
+            if !e.has_model { return complain(NO_MODEL) }
+            e.report(desk, true)
+            let content: Vec<wire.Block> = [.Text { text: e.expanded(text) }]
+            for i in images { content.push(i.clone()) }
+            e.core.prompt = .Some(e.setup.prompt.clone())
+            e.core.declare_prompt()?
+            drive(mut e.core, [.User { content, at_ms: now_ms() }])?
+        }
+        .Compact { instructions } => {
+            if !e.has_model { return complain(NO_MODEL) }
+            e.report(desk, true)
+            let _ = compact_now(mut e.core, instructions)
+        }
+        .Shell { line, hidden } => {
+            e.report(desk, true)
+            set_phase(desk, .Shell)
+            defer set_phase(desk, .Other)
+            e.run_shell(line, hidden)?
+        }
+        .SetModel { provider, id } => e.set_model(provider, id)?,
+        .SetThinking(level) => e.set_thinking(level)?,
+        .NewSession => {
+            e.core.session = Session.start(e.setup.cwd, e.setup.session_dir, new_session_id(), .None)
+            e.show_session()
+        }
+        .Resume { path } => {
+            e.core.session = Session.load(path)?
+            e.adopt_settings()
+            e.show_session()
+        }
+        .Fork { entry_id } => e.fork(entry_id)?,
+        .Clone => {
+            let .Some(leaf) = e.core.session.leaf.clone() else { return complain("Nothing to clone yet") }
+            e.core.session = e.core.session.fork_at(leaf, e.setup.session_dir, new_session_id())?
+            e.show_session()
+        }
+        .ListEntries => Host.emit(.Tree { entries: e.core.session.tree(), leaf: e.core.session.leaf.clone() }),
+        .SetLabel { entry_id, label } => e.core.session.set_label(entry_id, label)?,
+        .RenameSession { path, name } => {
+            if e.core.session.path == .Some(path.clone()) { return e.core.session.rename(name)? }
+            let other = Session.load(path)?
+            other.rename(name)?
+        }
+        .SetName { name } => e.core.session.rename(name)?,
+        .ListSessions { all_dirs } => {
+            let found: Vec<wire.SessionInfo> = []
+            if e.setup.session_dir is .Some(d) { found = sessions_listing(e.setup.agent_dir, d, e.setup.cwd, all_dirs) }
+            Host.emit(.Sessions(found))
+        }
+        .ListModels => Host.emit(.Models(wire.Provider.models())),
+        .SetQueueMode { follow_up, all } => {
+            let (steering_all, follow_up_all) = queue_modes(desk)
+            set_queue_modes(desk, if follow_up { steering_all } else { all }, if follow_up { all } else { follow_up_all })
+        }
+        .SetAutoCompaction(on) => {
+            e.auto_compaction = .Some(on)
+            e.core.compaction.enabled = on
+        }
+        .SetAutoRetry(on) => { e.core.retry.enabled = on }
+        .SetScopedModels { ids, persist } => {
+            e.scoped = ids.clone()
+            if persist { save_scope(mut e, desk, ids) }
+        }
+        // The reader keeps these for itself.
+        .Steer { .. } | .FollowUp { .. } | .ClearQueue | .Abort | .AbortRetry | .AbortShell | .Quit => {}
+        .Navigate { entry_id, summarize, instructions } => {
+            e.report(desk, true)
+            navigate(mut e, entry_id, summarize, instructions)?
+        }
+        .DeleteSession { path } => {
+            if e.core.session.path == .Some(path.clone()) { return complain("Cannot delete the currently active session") }
+            Host.emit(.Notice { text: delete_session(path)?, is_error: false })
+        }
+        .ImportSession { path } => e.import(path),
+        .Export { path, format, theme } => e.export(path, format, theme),
+        .Share => not_yet("Sharing a session"),
+        .GetSettings => Host.emit(settings_event(e.setup.settings)),
+        .SetSetting { key, value, project } => change_setting(mut e, desk, key, value, project),
+        .ListProviders => Host.emit(.Providers(wire.Accounts.providers())),
+        .Login { provider, method } => e.run_login(desk, provider, method),
+        .LoginInput { .. } | .LoginCancel => {},
+        .Logout { provider } => {
+            match wire.Accounts.logout(provider) {
+                .Some(why) => complain(why),
+                .None => {
+                    Host.emit(.Notice { text: "Logged out of $provider", is_error: false })
+                    Host.emit(.Models(wire.Provider.models()))
+                    Host.emit(.Providers(wire.Accounts.providers()))
+                }
+            }
+        }
+        .ListResources => Host.emit(.Resources(e.setup.resources.clone())),
+        .SetResource { kind, path, enabled, project } => switch_resource(mut e, desk, kind, path, enabled, project),
+        .Trust { trusted, remember } => decide_trust(mut e, desk, trusted, remember),
+        .Reload => reload(mut e, desk),
+    }
+}
+
+priv fn Engine.run_login(e: Engine, desk: std.sync.Shared<std.sync.Mutex<Desk>>, provider: str, method: str)
+    needs { Host, wire.Provider, wire.Accounts } {
+    begin_login(desk)
+    defer end_login(desk)
+    let next_id = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move next_id)
+    let error = wire.Accounts.login(
+        provider,
+        method,
+        |step| {
+            let n = std.sync.Shared.with_mutex(next_id) { mut c =>
+                c += 1
+                c
+            }
+            Host.emit(.LoginPrompt {
+                request_id: "login-$n",
+                message: step.message.clone(),
+                url: step.url.clone(),
+                code: step.code.clone(),
+                wants_input: step.wants_input,
+                secret: step.secret,
+            })
+        },
+        || poll_login_reply(desk),
+    )
+    Host.emit(.LoginDone { provider: provider.clone(), error: error.clone() })
+    if error.is_none() {
+        Host.emit(.Models(wire.Provider.models()))
+        Host.emit(.Providers(wire.Accounts.providers()))
+    }
+}
+
+priv fn Engine.export(e: Engine, path: str, format: str, theme: wire.ExportTheme) needs { Host, wire.Toolbox, std.sys.Clock, std.sys.Fs } {
+    let base = e.setup.sources.cwd.clone()
+    let home = e.setup.sources.home.clone()
+    let written = try {
+        if format == "jsonl" {
+            export_session_jsonl(e.core.session, path, base, home)?
+        } else {
+            let state = ExportState { system: e.core.system.clone(), tools: wire.Toolbox.specs() }
+            export_session_html(e.core.session, path, base, home, state, theme)?
+        }
+    }
+    match written {
+        .Ok(location) => Host.emit(.Exported { location: location.clone() }),
+        .Err(problem) => {
+            let reason = problem.text.clone()
+            complain("Failed to export session: $reason")
+        }
+    }
+}
+
+// The copy takes the place of the session in use, as resuming it would.
+priv fn Engine.import(mut e: Engine, path: str) needs { Host, wire.Provider, std.sys.Fs } {
+    let .Some(dir) = e.setup.session_dir else { return complain("Failed to import session: sessions are not saved in this run") }
+    let imported = try import_session(path, dir, e.setup.sources.cwd, e.setup.sources.home)
+    match imported {
+        .Ok(session) => {
+            let stored = session.header.cwd.clone()
+            e.core.session = session.clone()
+            e.adopt_settings()
+            e.show_session()
+            if !stored.is_empty() && !is_dir(stored) {
+                let here = e.setup.cwd.clone()
+                complain("Stored session working directory does not exist: $stored. Continuing in $here")
+            }
+            Host.emit(.Notice { text: "Session imported from: $path", is_error: false })
+        }
+        .Err(problem) => {
+            let reason = problem.text.clone()
+            complain("Failed to import session: $reason")
+        }
+    }
+}
+
+// A command without an answer would leave the front end waiting.
+priv fn not_yet(what: str) needs { Host } { complain("$what is not available yet") }
+
+priv fn complain(text: str) needs { Host } { Host.emit(.Notice { text: text.clone(), is_error: true }) }
+
+priv fn Engine.expanded(e: Engine, text: str) -> str needs { std.sys.Fs } {
+    let first = if e.setup.settings.skill_commands { expand_skill(text, e.setup.prompt.skills) } else { text.clone() }
+    if first == text { expand_template(text, e.setup.templates) } else { first }
+}
+
+priv fn Engine.set_model(mut e: Engine, provider: str, id: str) needs { Host, wire.Provider, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    for m in wire.Provider.models() {
+        if m.provider != provider || m.id != id { continue }
+        let _ = e.core.session.append("model_change") { mut w =>
+            w.field_str("provider", provider)
+            w.field_str("modelId", id)
+        }?
+        e.use_model(m)
+        return
+    }
+    complain("Model $provider/$id not found")
+}
+
+priv fn Engine.use_model(mut e: Engine, m: wire.Model) {
+    e.core.model = m.clone()
+    e.core.compaction = e.setup.settings.compaction_for(m.provider, m.id)
+    if e.auto_compaction is .Some(on) { e.core.compaction.enabled = on }
+    e.has_model = true
+    e.core.thinking = m.nearest_level(e.wanted)
+}
+
+priv fn Engine.set_thinking(mut e: Engine, level: wire.Thinking) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    e.wanted = level
+    let next = if e.has_model { e.core.model.nearest_level(level) } else { level }
+    if e.core.thinking == next { return }
+    e.core.thinking = next
+    let _ = e.core.session.append("thinking_level_change") { mut w => w.field_str("thinkingLevel", next.name()) }?
+}
+
+// A resumed session goes on with the model and level it was using, if that model is still available.
+priv fn Engine.adopt_settings(mut e: Engine) needs { Host, wire.Provider } {
+    let used = e.core.session.branch_settings()
+    if used.thinking is .Some(name) {
+        if wire.thinking_from(name) is .Some(level) {
+            e.wanted = level
+            e.core.thinking = if e.has_model { e.core.model.nearest_level(level) } else { level }
+        }
+    }
+    let .Some(id) = used.model else { return }
+    let provider = used.provider ?? ""
+    if e.has_model && e.core.model.provider == provider && e.core.model.id == id { return }
+    for m in wire.Provider.models() {
+        if m.provider == provider && m.id == id { return e.use_model(m) }
+    }
+    complain("Could not restore model $provider/$id")
+}
+
+// Forking from a user message leaves that message out, so it can be written again.
+priv fn Engine.fork(mut e: Engine, id: str) needs { Host, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    let .Some(entry) = e.core.session.entry(id) else { fail .NoEntry { id: id.clone() } }
+    let target: Option<str> = .Some(id.clone())
+    let left_out: Option<str> = .None
+    if entry.kind is .Chat(.User { content, .. }) {
+        target = entry.parent.clone()
+        left_out = .Some(content_text(content, "\n"))
+    }
+    if target is .Some(leaf) {
+        e.core.session = e.core.session.fork_at(leaf, e.setup.session_dir, new_session_id())?
+    } else {
+        e.core.session = Session.start(e.setup.cwd, e.setup.session_dir, new_session_id(), e.core.session.path)
+    }
+    e.show_session()
+    if left_out is .Some(text) { Host.emit(.Draft { text }) }
+}
+
+priv fn Engine.show_session(e: Engine) needs { Host } { Host.emit(.Reset { messages: e.core.session.shown_messages() }) }
+
+// The command runs through the shell tool, so its limits and its display are the same.
+priv fn Engine.run_shell(mut e: Engine, line: str, hidden: bool) needs { Host, wire.Toolbox, std.sys.Clock, std.sys.Fs, std.sys.Random, wire.Abort } fails { SessionError } {
+    let w = std.json.Writer.new()
+    w.object() { mut w => w.field_str("command", line) }
+    let call = wire.ToolCall { id: "shell-${random_hex(4)}", name: "bash", args: w.finish() }
+    Host.emit(.ToolStart(call.clone()))
+    let ran = run_one(call, e.core.tool_context())
+    let run = wire.ShellRun {
+        command: line.clone(),
+        output: without_exit_note(content_text(ran.result.content, "\n"), ran.exit_code ?? 0),
+        exit_code: ran.exit_code,
+        cancelled: wire.Abort.requested(),
+        truncated: ran.full_output_path is .Some(_),
+        full_output_path: ran.full_output_path.clone(),
+        hidden,
+        at_ms: now_ms(),
+    }
+    let _ = e.core.keep(.Shell(run.clone()))?
+    Host.emit(.ShellResult(run))
+}
+
+// The tool ends a failed command's output with its exit code. The session keeps that code in a field.
+priv fn without_exit_note(output: str, code: i64) -> str {
+    let note = "\n\nCommand exited with code $code"
+    if code != 0 && output.ends_with(note) { output[0..output.len() - note.len()].clone() } else { output.clone() }
+}
+
+priv fn Engine.report(e: Engine, desk: std.sync.Shared<std.sync.Mutex<Desk>>, busy: bool) needs { Host, std.sys.Fs } {
+    let s = e.core.session.clone()
+    let usage = wire.Usage {}
+    for entry in s.entries {
+        if entry.kind is .Chat(.Assistant(a)) { usage = add_usage(usage, a.usage) }
+    }
+    let (steering_all, follow_up_all) = queue_modes(desk)
+    Host.emit(.Status(wire.Status {
+        cwd: e.setup.cwd.clone(),
+        git_branch: git_branch(e.setup.cwd),
+        model: if e.has_model { .Some(e.core.model.clone()) } else { .None },
+        thinking: e.core.thinking,
+        session_id: s.header.id.clone(),
+        session_path: s.path.clone(),
+        session_name: s.name(),
+        usage,
+        context_tokens: s.estimate(s.project()).tokens,
+        queued: queued(desk),
+        steering_all,
+        follow_up_all,
+        scoped: e.scoped.clone(),
+        auto_compaction: e.core.compaction.enabled,
+        busy,
+    }))
+}

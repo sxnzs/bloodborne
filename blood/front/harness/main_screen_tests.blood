@@ -1,0 +1,101 @@
+// The regular mode's writer against a terminal emulator: what ends up on screen and in scrollback.
+namespace front_harness
+
+priv fn numbered(from: u64, to: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    for i in from..to { rows.push("line $i") }
+    rows
+}
+
+priv fn show(mut term: vt.Terminal, mut screen: front.Scrollback, rows: Vec<str>) {
+    let cursor: Option<(u64, u64)> = .None
+    let bytes = screen.update(rows, cursor, term.cols(), term.rows())
+    term.feed_str(bytes)
+}
+
+// Scrollback and screen as one list of rows, without the empty ones at the end.
+priv fn all_rows(term: vt.Terminal) -> str {
+    let rows: Vec<str> = []
+    for i in 0..term.scrollback_len() { rows.push(term.scrollback_row_text(i).trim_end()) }
+    for i in 0..term.rows() { rows.push(term.row_text(i).trim_end()) }
+    let last: u64 = 0
+    for i in 0..rows.len() {
+        if !rows[i].is_empty() { last = i + 1 }
+    }
+    let out: str = ""
+    for i in 0..last {
+        out.push(rows[i])
+        out.push("|")
+    }
+    out
+}
+
+priv fn expected(rows: Vec<str>) -> str {
+    let out: str = ""
+    for row in rows {
+        out.push(row)
+        out.push("|")
+    }
+    out
+}
+
+test "rows past the screen go to scrollback once, and appending adds only the new ones" {
+    let term = vt.Terminal.new(5, 20)
+    let screen = front.Scrollback.new()
+    term.feed_str("$ bloodborne\r\n")
+    show(mut term, mut screen, numbered(0, 3))
+    assert all_rows(term) == "$$ bloodborne|line 0|line 1|line 2|"
+    show(mut term, mut screen, numbered(0, 9))
+    assert all_rows(term) == "$$ bloodborne|${expected(numbered(0, 9))}"
+    assert term.scrollback_len() == 5
+}
+
+test "a changed row on screen is rewritten in place" {
+    let term = vt.Terminal.new(5, 20)
+    let screen = front.Scrollback.new()
+    show(mut term, mut screen, numbered(0, 8))
+    let rows = numbered(0, 8)
+    rows[6] = "changed"
+    show(mut term, mut screen, rows)
+    assert all_rows(term) == expected(rows)
+    // Fewer rows than before blank the leftovers.
+    let fewer = numbered(0, 6)
+    show(mut term, mut screen, fewer)
+    assert all_rows(term) == expected(fewer)
+}
+
+test "a change above the screen clears and writes everything again" {
+    let term = vt.Terminal.new(5, 20)
+    let screen = front.Scrollback.new()
+    show(mut term, mut screen, numbered(0, 12))
+    let rows = numbered(0, 12)
+    rows[1] = "changed"
+    show(mut term, mut screen, rows)
+    assert all_rows(term) == expected(rows)
+    // After something else printed on the screen, the next update starts over.
+    term.feed_str("editor was here\r\n")
+    screen.reset()
+    show(mut term, mut screen, rows)
+    assert all_rows(term) == expected(rows)
+}
+
+test "the cursor goes where the editor is, and the saved position is below the content" {
+    let term = vt.Terminal.new(6, 20)
+    let screen = front.Scrollback.new()
+    let bytes = screen.update(numbered(0, 4), .Some((3, 1)), 20, 6)
+    term.feed_str(bytes)
+    assert term.cursor().row == 1
+    assert term.cursor().col == 3
+    // The host leaves by restoring the saved position and moving down one line.
+    term.feed_str("\x1b8\r\nshell")
+    assert term.row_text(4).trim_end() == "shell"
+}
+
+test "an encoded row carries no escape of its own and fits the width" {
+    let term = vt.Terminal.new(4, 10)
+    let theme = front.builtin_theme(true)
+    let row = front.Line { spans: [front.Span { text: "a\x1b]0;HIJACKED\x07bcdefghijklmnop" }] }
+    term.feed_str(front.encode_row(theme, .Truecolor, row, 10))
+    assert term.title() != "HIJACKED"
+    assert term.row_text(1).trim_end() == ""
+}

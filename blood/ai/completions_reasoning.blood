@@ -1,0 +1,77 @@
+// Reasoning a Chat Completions host wants back, and how a thinking signature stores it. The
+// stored formats are the ones sessions already hold: a field name or a `reasoning_details`
+// array.
+namespace ai
+
+/// What to replay for one assistant message.
+pub enum Replay {
+    Nothing,
+    /// Put the reasoning text back in this message member.
+    Field { name: str },
+    /// A `reasoning_details` array.
+    Details { json: str },
+}
+
+/// Whether `name` is a delta member that carries reasoning text.
+pub fn is_reasoning_field(name: str) -> bool {
+    name == "reasoning_content" || name == "reasoning" || name == "reasoning_text"
+}
+
+/// The replay data of one assistant message.
+pub fn reasoning_replay(content: Vec<wire.Block>) -> Replay {
+    let field: Replay = .Nothing
+    let first_with_text = true
+    let legacy: Vec<str> = []
+    for b in content {
+        if b is .Thinking { text, signature, .. } {
+            let decoded = decode_signature(signature ?? "")
+            if decoded is .Details { .. } { return decoded }
+            if first_with_text && !std.text.trim(text).is_empty() {
+                first_with_text = false
+                if decoded is .Field { .. } { field = decoded.clone() }
+            }
+        }
+        if b is .Call(c) && c.thought_signature is .Some(s) && is_encrypted_detail(s) { legacy.push(s.clone()) }
+    }
+    // Older sessions kept encrypted details on the tool calls.
+    if !legacy.is_empty() { return .Details { json: "[${std.text.join(legacy, ",")}]" } }
+    field
+}
+
+priv fn decode_signature(signature: str) -> Replay {
+    if signature.is_empty() { return .Nothing }
+    if is_reasoning_field(signature) { return .Field { name: signature.clone() } }
+    if signature.starts_with("[") {
+        let list = settings(signature)
+        if list.len() == 0 { return .Nothing }
+        for i in 0..list.len() {
+            let .Some(entry) = list.at_view(i) else { return .Nothing }
+            if detail_kind(entry.clone()).is_empty() { return .Nothing }
+        }
+        return .Details { json: signature.clone() }
+    }
+    .Nothing
+}
+
+/// The `type` of a well-formed `reasoning_details` entry, "" for anything else.
+pub fn detail_kind(entry: std.json.Value) -> str {
+    let kind = word(entry, "type", "")
+    let payload = if kind == "reasoning.summary" {
+        "summary"
+    } else if kind == "reasoning.encrypted" {
+        "data"
+    } else if kind == "reasoning.text" {
+        "text"
+    } else {
+        return ""
+    }
+    let .Some(found) = entry.get_view(payload) else { return "" }
+    if !found.is_str() { return "" }
+    kind
+}
+
+priv fn is_encrypted_detail(json: str) -> bool {
+    if !json.starts_with("{") { return false }
+    let entry = settings(json)
+    detail_kind(entry) == "reasoning.encrypted" && !word(entry, "id", "").is_empty() && !word(entry, "data", "").is_empty()
+}

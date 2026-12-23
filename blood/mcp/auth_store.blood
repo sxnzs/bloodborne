@@ -1,0 +1,201 @@
+// `mcp-auth.json`: the OAuth state of every server, and the locks that keep processes out of each
+// other's way.
+namespace mcp
+
+const AUTH_FILE: str = "mcp-auth.json"
+// How long to wait for another process's refresh, and for its short writes.
+const REFRESH_WAIT_MS: u64 = 25_000
+const WRITE_WAIT_MS: u64 = 5_000
+
+/// The credential file in the agent directory. It holds secrets and only its owner may read it.
+pub struct AuthStore {
+    pub dir: str
+}
+
+/// Why the file could not be used. The message never holds file contents.
+pub struct StoreError {
+    pub message: str
+}
+
+/// Another process holds the refresh lock for the whole wait.
+pub struct LockBusy {}
+
+/// A held lock. Release it, or the process exit does.
+pub struct FileLock {
+    fd: std.os.Fd
+}
+
+pub fn FileLock.release(move lock: FileLock) needs { std.sys.Fs } {
+    let FileLock { fd } = lock
+    // Closing the descriptor drops the lock.
+    std.sys.Fs.close_quiet(move fd)
+}
+
+// Servers sharing a URL keep separate accounts; older versions keyed by the URL alone.
+priv fn state_keys(name: str, server_url: str) -> (str, str) {
+    let url = server_url.clone()
+    let parsed = try std.url.parse(server_url)
+    if parsed is .Ok(found) { url = found.href() }
+    ("mcp__${name.replace("-", "_")}|$url", url)
+}
+
+priv fn take_lock(path: str, wait_ms: u64) -> FileLock needs { std.sys.Fs, std.sys.Clock } fails { StoreError, LockBusy } {
+    let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600u32)
+    let fd = match move opened {
+        .Ok(fd) => fd,
+        .Err(e) => fail StoreError { message: "Cannot open $path: ${e.kind}" },
+    }
+    let started = std.sys.Clock.now()
+    loop {
+        let locked = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+        if locked.is_ok() { break }
+        if (std.sys.Clock.now() - started) / 1_000_000 >= wait_ms {
+            std.sys.Fs.close_quiet(move fd)
+            fail LockBusy {}
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    FileLock { fd }
+}
+
+priv fn prepare_dir(dir: str) needs { std.sys.Fs } fails { StoreError } {
+    let there = try std.sys.Fs.stat(dir)
+    if there.is_ok() { return }
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { kind, .. } => fail StoreError { message: "Cannot create $dir: $kind" }
+    }
+}
+
+/// Locks one server's token refresh, so two processes never spend the same rotating refresh token.
+pub fn AuthStore.lock_refresh(store: AuthStore, name: str, server_url: str) -> FileLock
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError, LockBusy } {
+    prepare_dir(store.dir)?
+    let (key, _) = state_keys(name, server_url)
+    let digest = std.crypto.sha256(std.bytes.of_str(key).view_of())
+    let hash = std.enc.hex_str(digest[0..8])
+    take_lock("${store.dir}/mcp-auth-refresh-$hash", REFRESH_WAIT_MS)?
+}
+
+priv fn file_lock(store: AuthStore) -> FileLock needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    prepare_dir(store.dir)?
+    let path = "${store.dir}/$AUTH_FILE.lock"
+    try { take_lock(path, WRITE_WAIT_MS)? } catch {
+        StoreError { message } => fail StoreError { message: message.clone() }
+        LockBusy { .. } => fail StoreError { message: "Another process holds $path" }
+    }
+}
+
+// The entries of the file, in order. A file that cannot be understood is left alone, not overwritten.
+priv fn read_states(path: str) -> Vec<(str, std.json.Value)> needs { std.sys.Fs } fails { StoreError } {
+    let there = try std.sys.Fs.stat(path)
+    if there is .Err(e) {
+        if e.kind is .NotFound { return [] }
+    }
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = read else { fail StoreError { message: "Cannot read $path" } }
+    if std.text.trim(text).is_empty() { return [] }
+    let parsed = try std.json.Value.parse(text)
+    let .Ok(root) = move parsed else { fail StoreError { message: "$path is not valid JSON" } }
+    let out: Vec<(str, std.json.Value)> = []
+    if root is .Object { keys, values } {
+        for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) }
+    }
+    out
+}
+
+priv fn write_states(path: str, states: Vec<(str, std.json.Value)>)
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let body = "{"
+    for i in 0..states.len() {
+        if i > 0 { body.push(",") }
+        let (name, value) = states[i].clone()
+        body.push(std.json.Value.Str { value: name }.encode())
+        body.push(":")
+        body.push(value.encode())
+    }
+    body.push("}")
+    let laid_out: Option<str> = try std.json.format_pretty(body)
+    let pretty = laid_out ?? body.clone()
+    pretty.push("\n")
+    replace_private(path, pretty)?
+}
+
+// Writes a sibling file only the owner can read and renames it over the target.
+priv fn replace_private(path: str, text: str) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let temp = "$path.${std.sys.Clock.now()}.tmp"
+    let written = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600u32)?
+        let put = try std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())
+        std.sys.Fs.close_quiet(move fd)
+        put?
+        std.sys.Fs.rename(temp, path)?
+    }
+    if written is .Err(e) {
+        let removed = try std.sys.Fs.remove(temp)
+        let note = if removed.is_ok() { "" } else { " (a temporary file may remain)" }
+        fail StoreError { message: "Cannot write $path: ${e.kind}$note" }
+    }
+}
+
+priv fn entry_at(states: Vec<(str, std.json.Value)>, key: str) -> Option<u64> {
+    for i in 0..states.len() {
+        let (name, _) = states[i].clone()
+        if name == key { return .Some(i) }
+    }
+    .None
+}
+
+/// A server's stored state as JSON. The first server to load state keyed by URL alone takes it over.
+pub fn AuthStore.load(store: AuthStore, name: str, server_url: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let lock = file_lock(store)?
+    defer FileLock.release(move lock)
+    let path = "${store.dir}/$AUTH_FILE"
+    let states = read_states(path)?
+    let (key, legacy) = state_keys(name, server_url)
+    if entry_at(states, key) is .Some(at) {
+        let (_, value) = states[at].clone()
+        return .Some(value.encode())
+    }
+    let .Some(old) = entry_at(states, legacy) else { return .None }
+    let (_, value) = states[old].clone()
+    states[old] = (key, value.clone())
+    write_states(path, states)?
+    .Some(value.encode())
+}
+
+/// Replaces a server's state. `state_json` must be a JSON value.
+pub fn AuthStore.save(store: AuthStore, name: str, server_url: str, state_json: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let parsed = try std.json.Value.parse(state_json)
+    let .Ok(value) = move parsed else { fail StoreError { message: "Refusing to store state that is not JSON" } }
+    let lock = file_lock(store)?
+    defer FileLock.release(move lock)
+    let path = "${store.dir}/$AUTH_FILE"
+    let states = read_states(path)?
+    let (key, _) = state_keys(name, server_url)
+    if entry_at(states, key) is .Some(at) {
+        states[at] = (key.clone(), value.clone())
+    } else {
+        states.push((key.clone(), value.clone()))
+    }
+    write_states(path, states)?
+}
+
+/// Signs a server out. Answers whether credentials were stored, also under the older key it would take over.
+pub fn AuthStore.remove(store: AuthStore, name: str, server_url: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let lock = file_lock(store)?
+    defer FileLock.release(move lock)
+    let path = "${store.dir}/$AUTH_FILE"
+    let states = read_states(path)?
+    let (key, legacy) = state_keys(name, server_url)
+    let found: Option<u64> = if entry_at(states, key) is .Some(at) { .Some(at) } else { entry_at(states, legacy) }
+    let .Some(at) = found else { return false }
+    let kept: Vec<(str, std.json.Value)> = []
+    for i in 0..states.len() {
+        if i != at { kept.push(states[i].clone()) }
+    }
+    write_states(path, kept)?
+    true
+}

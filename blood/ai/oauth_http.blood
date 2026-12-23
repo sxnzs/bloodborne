@@ -1,0 +1,131 @@
+// Requests to an authorization server, and reading what they answer without repeating secrets.
+namespace ai
+
+const OAUTH_REPLY_LIMIT: u64 = 262_144
+const OAUTH_IDLE_MS: u64 = 30_000
+const OAUTH_AGENT: str = "bloodborne"
+
+/// The authorization servers, and the port the registered redirect URIs name.
+pub struct OAuthHosts {
+    pub openai: str = "https://auth.openai.com",
+    pub openrouter: str = "https://openrouter.ai",
+    pub xai: str = "https://auth.x.ai",
+    pub kimi: str = "https://auth.kimi.com",
+    pub meta: str = "https://auth.meta.com",
+    pub meta_api: str = "https://api.meta.ai",
+    pub callback_port: u16 = 1455,
+}
+
+/// The hosts for an environment. Only Kimi's can be moved, by the variables the TypeScript build reads.
+pub fn oauth_hosts(env: Map<str, str>) -> OAuthHosts {
+    let hosts = OAuthHosts {}
+    let given = env_value(env, "KIMI_CODE_OAUTH_HOST")
+    let kimi: str = if given.is_empty() { env_value(env, "KIMI_OAUTH_HOST") } else { given.clone() }
+    if !kimi.is_empty() {
+        let end = kimi.len()
+        while end > 0 && kimi.byte(end - 1) == '/' { end -= 1 }
+        hosts.kimi = kimi[0..end].clone()
+    }
+    hosts
+}
+
+// One answer of an authorization server; `json` is null when the body is not a JSON object.
+priv struct TokenReply {
+    status: u16,
+    json: std.json.Value,
+}
+
+priv fn reply_ok(reply: TokenReply) -> bool {
+    reply.status >= 200 && reply.status < 300
+}
+
+// POSTs `body`. The error never holds the body or a header.
+priv fn oauth_post(url: str, content_type: str, extra: Vec<Header>, body: str)
+    -> std.Result<TokenReply, str> needs { Transport } {
+    let headers: Vec<Header> = [
+        Header { name: "accept", value: "application/json" },
+        Header { name: "content-type", value: content_type.clone() },
+        Header { name: "user-agent", value: OAUTH_AGENT },
+    ]
+    for h in extra { set_header(mut headers, h.name, h.value) }
+    let status: u16 = 0
+    let text = std.bytes.Bytes.new()
+    let lost = ""
+    try {
+        Transport.send(HttpCall { url: url.clone(), headers, body: body.clone(), idle_ms: OAUTH_IDLE_MS }) { got =>
+            match got {
+                .Head { status: code, .. } => status = code,
+                .Chunk { bytes } => if text.len() < OAUTH_REPLY_LIMIT { text.push_bytes(bytes.view_of()) },
+            }
+            true
+        }?
+    } catch {
+        TransportError.Aborted => { lost = "Login cancelled" }
+        TransportError.Network { detail } => { lost = "Connection error: $detail" }
+    }
+    if !lost.is_empty() { return .Err(lost) }
+    let parsed = try std.json.Value.parse(std.text.from_utf8_lossy(text.view_of()))
+    let json = match parsed {
+        .Ok(value) => if value.is_object() { value.clone() } else { std.json.Value.Null },
+        .Err(_) => std.json.Value.Null,
+    }
+    .Ok(TokenReply { status, json })
+}
+
+priv fn oauth_form(url: str, fields: Vec<(str, str)>) -> std.Result<TokenReply, str> needs { Transport } {
+    oauth_post(url, "application/x-www-form-urlencoded", [], form_body(fields))
+}
+
+priv fn oauth_json(url: str, fields: Vec<(str, str)>) -> std.Result<TokenReply, str> needs { Transport } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for (name, value) in fields { w.field_str(name, value) }
+    w.end_object()
+    oauth_post(url, "application/json", [], w.finish())
+}
+
+priv fn form_body(fields: Vec<(str, str)>) -> str {
+    let out = ""
+    for (name, value) in fields {
+        if !out.is_empty() { out.push("&") }
+        std.url.encode_form(mut out, name)
+        out.push("=")
+        std.url.encode_form(mut out, value)
+    }
+    out
+}
+
+/// `base` with `fields` as its query.
+priv fn with_params(base: str, fields: Vec<(str, str)>) -> str {
+    "$base?${form_body(fields)}"
+}
+
+// ": what the server said", from the first field that says something, with `secrets` blanked.
+priv fn said(json: std.json.Value, secrets: Vec<str>) -> str {
+    for name in ["error_description", "detail", "message", "error"] {
+        let value = child(json, name)
+        let text: str = if value.is_str() { value.as_str() ?? "" } else { word(value, "message", "") }
+        let trimmed = std.text.trim(text)
+        if trimmed.is_empty() { continue }
+        for secret in secrets {
+            if !secret.is_empty() { trimmed = std.text.replace(trimmed, secret, "[redacted]") }
+        }
+        return ": ${clipped(trimmed)}"
+    }
+    ""
+}
+
+// The member `key` as a positive number of seconds.
+priv fn seconds_in(json: std.json.Value, key: str) -> Option<f64> {
+    let value = child(json, key).as_f64() ?? 0.0
+    if value > 0.0 && std.f64.is_finite(value) { .Some(value) } else { .None }
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+// `now` plus `seconds`, without overflowing on a server's absurd lifetime.
+priv fn expiry_after(seconds: f64) -> i64 needs { std.sys.Clock } {
+    now_ms() + (std.f64.min(seconds, 1_000_000_000.0) * 1000.0).to_i64()
+}

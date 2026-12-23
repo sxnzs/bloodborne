@@ -1,0 +1,64 @@
+// Upgrading old session files: version 1 and 2 lines become version 3 and unknown text survives.
+namespace agent
+
+priv const HEAD_V1: str = r#"{"type":"session","id":"sess-1","timestamp":"2025-01-01T00:00:00Z","cwd":"/tmp"}"#
+priv const UPGRADED: str = r#"{"type":"session","id":"sess-1","timestamp":"2025-01-01T00:00:00Z","cwd":"/tmp","version":3}"#
+priv const USER_V1: str = r#"{"type":"message","timestamp":"2025-01-01T00:00:01Z","message":{"role":"user","content":"hi","timestamp":1}}"#
+
+priv fn user_as(id: str, parent: str) -> str {
+    let body: view str = USER_V1[0..USER_V1.len() - 1]
+    "$body,\"id\":\"$id\",\"parentId\":$parent}"
+}
+
+test "version 1 entries gain counted ids and parent links" {
+    let got = migrate_lines([HEAD_V1, USER_V1, USER_V1], 1)
+    assert got == [UPGRADED, user_as("00000000", "null"), user_as("00000001", "\"00000000\"")]
+    assert migrate_lines([HEAD_V1, USER_V1, USER_V1], 1) == got
+}
+
+test "a version 2 file keeps its ids and renames hook messages" {
+    let header = r#"{"type":"session","version":2,"id":"v2","timestamp":"2026-01-01T00:00:00Z","cwd":"/p"}"#
+    let hook = r#"{"type":"message","id":"abc","parentId":null,"message":{"role":"hookMessage","content":"x","extra":{"kept":  true}}}"#
+    let custom = r#"{"type":"custom",  "id":"c1","parentId":"abc","data":{"a":  1}}"#
+    let got = migrate_lines([header, hook, custom.clone()], 2)
+    assert got[0] == r#"{"type":"session","version":3,"id":"v2","timestamp":"2026-01-01T00:00:00Z","cwd":"/p"}"#
+    assert got[1] == r#"{"type":"message","id":"abc","parentId":null,"message":{"role":"custom","content":"x","extra":{"kept":  true}}}"#
+    assert got[2] == custom
+}
+
+test "a version 1 hook message gets links and becomes custom" {
+    let hook = r#"{"type":"message","message":{"role":"hookMessage","content":"x"}}"#
+    let got = migrate_lines([HEAD_V1, hook], 1)
+    assert got[1] == r#"{"type":"message","message":{"role":"custom","content":"x"},"id":"00000000","parentId":null}"#
+}
+
+test "a compaction's kept index becomes the id of that entry" {
+    let comp = r#"{"type":"compaction","summary":"S","firstKeptEntryIndex":1,"tokensBefore":50}"#
+    let got = migrate_lines([HEAD_V1, USER_V1, comp], 1)
+    assert got[2] == r#"{"type":"compaction","summary":"S","tokensBefore":50,"id":"00000001","parentId":"00000000","firstKeptEntryId":"00000000"}"#
+}
+
+// What the TypeScript makes of the index: the header keeps the old link, itself is its own id,
+// a later entry leaves no link, and an index past the end keeps the old one.
+test "a compaction index that is not an earlier entry" {
+    let at_header = r#"{"type":"compaction","firstKeptEntryId":"old","firstKeptEntryIndex":0}"#
+    assert migrate_lines([HEAD_V1, at_header], 1)[1] == r#"{"type":"compaction","firstKeptEntryId":"old","id":"00000000","parentId":null}"#
+    let at_self = r#"{"type":"compaction","firstKeptEntryIndex":1}"#
+    assert migrate_lines([HEAD_V1, at_self], 1)[1] == r#"{"type":"compaction","id":"00000000","parentId":null,"firstKeptEntryId":"00000000"}"#
+    let later = r#"{"type":"compaction","firstKeptEntryIndex":2,"firstKeptEntryId":"old"}"#
+    assert migrate_lines([HEAD_V1, later, USER_V1], 1)[1] == r#"{"type":"compaction","id":"00000000","parentId":null}"#
+    let past = r#"{"type":"compaction","firstKeptEntryIndex":9,"firstKeptEntryId":"old"}"#
+    assert migrate_lines([HEAD_V1, past], 1)[1] == r#"{"type":"compaction","firstKeptEntryId":"old","id":"00000000","parentId":null}"#
+}
+
+test "unknown entry types keep their fields and get links" {
+    let odd = r#"{"type":"from_the_future","odd":[1,  2]}"#
+    assert migrate_lines([HEAD_V1, odd], 1)[1] == r#"{"type":"from_the_future","odd":[1,  2],"id":"00000000","parentId":null}"#
+}
+
+test "lines that are not JSON objects stay, and neither count nor link" {
+    let cut = r#"{"type":"message","mess"#
+    let comp = r#"{"type":"compaction","firstKeptEntryIndex":1}"#
+    let got = migrate_lines([HEAD_V1, "", cut.clone(), "[1]", USER_V1, comp], 1)
+    assert got == [UPGRADED, "", cut, "[1]", user_as("00000000", "null"), r#"{"type":"compaction","id":"00000001","parentId":"00000000","firstKeptEntryId":"00000000"}"#]
+}

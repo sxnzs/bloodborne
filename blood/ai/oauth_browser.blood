@@ -1,0 +1,88 @@
+// The browser half of a sign-in: show a link, then take the redirect from the loopback server or from a
+// pasted address. The user may well be signing in on another device.
+namespace ai
+
+const BROWSER_WAIT_MS: u64 = 300_000
+const PASTE_POLL_MS: i64 = 20
+
+// The line to treat as the pasted redirect URL; "" cancels.
+priv fn pasted_line(reply: () -> wire.LoginReply, complete: str -> str) -> Option<str> {
+    match reply() {
+        .Waiting => .None,
+        .Cancelled => .Some(""),
+        .Input { value } => {
+            let line = std.text.trim(value)
+            .Some(if line.is_empty() { "" } else { complete(line) })
+        }
+    }
+}
+
+priv fn show_link(show: wire.LoginStep -> (), message: str, link: str) {
+    show(wire.LoginStep { message: message.clone(), url: .Some(link.clone()), wants_input: true })
+}
+
+const PASTE_HINT: str = "Open this link and sign in. If the browser is on another machine, paste the address it ends on here."
+
+// Without the callback server the browser ends on an error page, whose address still carries the code.
+priv fn busy_hint(port: u16) -> str {
+    "Port $port is in use (another sign-in or the Codex CLI). Open this link, sign in, then paste the address the browser ends on, even if it shows an error."
+}
+
+// Waits for a pasted redirect URL alone.
+priv fn pasted_only(state: str, redirect: str, reply: () -> wire.LoginReply, complete: str -> str)
+    -> std.Result<oauth.AuthorizationResponse, str> needs { wire.Abort, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    loop {
+        if wire.Abort.requested() { return .Err("Login cancelled") }
+        if pasted_line(reply, complete) is .Some(line) {
+            if line.is_empty() { return .Err("Login cancelled") }
+            let read = try oauth.response_from_redirect_url(line, state, redirect)
+            return match read {
+                .Ok(response) => .Ok(response.clone()),
+                .Err(refusal) => .Err(refusal.message.clone()),
+            }
+        }
+        if (std.sys.Clock.now() - started) / 1_000_000 >= BROWSER_WAIT_MS { return .Err("Sign-in timed out") }
+        std.sys.Clock.sleep(std.time.millis(PASTE_POLL_MS))
+    }
+    .Err("Login cancelled")
+}
+
+// A sign-in that checks `state`: listens on `port`, shows `link(redirect)` and answers the redirect URI
+// with the response. `redirect(port)` builds the URI the authorization server is given.
+priv fn browser_sign_in(
+    port: u16, path: str, state: str, redirect: u16 -> str, link: str -> str,
+    show: wire.LoginStep -> (), reply: () -> wire.LoginReply, complete: (str, str) -> str,
+) -> std.Result<(str, oauth.AuthorizationResponse), str> needs { wire.Abort, std.sys.Net, std.sys.Clock } {
+    let opened = try oauth.CallbackServer.listen("127.0.0.1", port)
+    match move opened {
+        .Ok(server) => {
+            let uri = redirect(server.port)
+            show_link(show, PASTE_HINT, link(uri))
+            let answered = try server.await_response([path.clone()], state, uri, BROWSER_WAIT_MS,
+                || pasted_line(reply, |line| complete(line, uri)))
+            match answered {
+                .Ok(response) => .Ok((uri, response.clone())),
+                .Err(refusal) => .Err(refusal.message.clone()),
+            }
+        }
+        .Err(_) => {
+            let uri = redirect(port)
+            show_link(show, busy_hint(port), link(uri))
+            let response = pasted_only(state, uri, reply, |line| complete(line, uri))?
+            .Ok((uri, response))
+        }
+    }
+}
+
+// A new PKCE pair and `state`.
+priv fn new_attempt() -> std.Result<(oauth.Pkce, str), str> needs { std.sys.Random } {
+    let made = try {
+        let pkce = oauth.new_pkce()?
+        (pkce, oauth.new_state()?)
+    }
+    match made {
+        .Ok(pair) => .Ok(pair.clone()),
+        .Err(_) => .Err("No random bytes for the sign-in"),
+    }
+}

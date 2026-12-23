@@ -1,0 +1,59 @@
+// Failure classes against real provider texts taken from the TypeScript tests and comments.
+namespace agent
+
+priv fn failed(text: str) -> wire.AssistantMessage {
+    wire.AssistantMessage { api: "x", provider: "p", model: "m", stop: .Error, error: .Some(text.clone()) }
+}
+
+test "every pattern compiles" {
+    let options = regex.PcreOptions { case_insensitive: true, need_captures: false }
+    for p in OVERFLOW { let _ = regex.compile_pcre_with(p, options)? }
+    for p in NOT_OVERFLOW { let _ = regex.compile_pcre_with(p, options)? }
+    for p in LASTING { let _ = regex.compile_pcre_with(p, options)? }
+    for p in PASSING { let _ = regex.compile_pcre_with(p, options)? }
+}
+
+test "overflow texts" {
+    let yes: Vec<str> = [
+        "prompt is too long: 213462 tokens > 200000 maximum",
+        "413 {\"error\":{\"type\":\"request_too_large\",\"message\":\"Request exceeds the maximum size\"}}",
+        "Your input exceeds the context window of this model",
+        "Input length (265330) exceeds model's maximum context length (262144).",
+        "github-copilot API error (413): {\"message\":\"failed to parse request\",\"code\":\"\"}",
+        "Prompt has 5,000 tokens, but the configured context size is 4,096 tokens",
+    ]
+    for t in yes { assert is_overflow(failed(t), 0) }
+    let no: Vec<str> = [
+        "Throttling error: Too many tokens, please wait before trying again.",
+        "my_request_too_large_id",
+        "rate limit: too many tokens",
+        "500 mentions 413 in the body",
+    ]
+    for t in no { assert !is_overflow(failed(t), 0) }
+}
+
+test "cerebras sends no body" {
+    assert overflow_text("400 status code (no body)", "cerebras")
+    assert !overflow_text("400 status code (no body)", "openai")
+}
+
+test "usage alone can show an overflow" {
+    let m = wire.AssistantMessage { api: "x", provider: "p", model: "m", stop: .Stop, usage: wire.Usage { input: 90, cache_read: 20 } }
+    assert is_overflow(m, 100) && !is_overflow(m, 110)
+    m.stop = .Length
+    assert is_overflow(m, 111)
+    m.usage.output = 1
+    assert !is_overflow(m, 100) && is_recoverable_length(m, 2) && !is_recoverable_length(m, 1)
+}
+
+test "retryable texts" {
+    let yes: Vec<str> = ["overloaded_error", "HTTP 503", "read ECONNRESET", "fetch failed", "429 slow down", "Connection closed."]
+    for t in yes { assert is_retryable(failed(t)) }
+    let no: Vec<str> = ["429 insufficient_quota", "id a503b", "Invalid API key", "{\"code\":\"1308\"} 429", ""]
+    for t in no { assert !is_retryable(failed(t)) }
+}
+
+test "retry waits double up to the cap" {
+    let p = RetryPolicy {}
+    assert p.delay_ms(1) == 2000 && p.delay_ms(3) == 8000 && p.delay_ms(6) == 60000 && p.delay_ms(500) == 60000
+}

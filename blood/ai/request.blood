@@ -1,0 +1,142 @@
+// What every request builder takes besides the model and the transcript, and the output budget.
+namespace ai
+
+/// Credentials and settings for one request.
+pub struct Options {
+    /// API key; "" when the headers carry the credential.
+    pub api_key: str = "",
+    /// Headers from the catalog, models.json and the credential. Applied last, so they win.
+    pub headers: Vec<Header> = [],
+    pub retention: wire.CacheRetention = .Short,
+    /// Who is calling: `User-Agent` and attribution. Applied first, so anything overrides them.
+    pub identity: Vec<Header> = [],
+    /// Extra body members from the model's sampling parameters, a JSON object.
+    pub sampling: str = "{}",
+}
+
+/// Thinking budget in tokens for models that take one.
+pub fn thinking_budget(level: wire.Thinking) -> u64 {
+    match level {
+        .Off => 0,
+        .Minimal => 1024,
+        .Low => 2048,
+        .Medium => 8192,
+        .High | .XHigh | .Max => 16384,
+    }
+}
+
+const SAFETY_TOKENS: u64 = 4096
+// Kept free for the answer before the proportional margin is given up.
+const ROOMY_OUTPUT: u64 = 32768
+
+/// The output limit to send: the model's or the request's, shrunk so that input plus output
+/// stays inside the context window even if the input is counted higher than estimated.
+pub fn output_limit(req: wire.Request, model: wire.Model) -> u64 {
+    let wanted = req.max_tokens ?? model.max_tokens
+    if model.context_window == 0 { return std.num.max(1, wanted) }
+    let used = estimate_tokens(req)
+    let margin = std.num.max(SAFETY_TOKENS, (used * 15 + 99) / 100)
+    let room = room_after(model.context_window, used + margin)
+    if room < ROOMY_OUTPUT {
+        room = std.num.min(ROOMY_OUTPUT, room_after(model.context_window, used + SAFETY_TOKENS))
+    }
+    std.num.min(wanted, std.num.max(1, room))
+}
+
+priv fn room_after(window: u64, used: u64) -> u64 {
+    if window > used { window - used } else { 0 }
+}
+
+/// About how many tokens the request holds: the last reported usage plus what came after it,
+/// else 3.5 characters a token over everything.
+pub fn estimate_tokens(req: wire.Request) -> u64 {
+    let latest = 0u64
+    let anchor = req.messages.len()
+    let reported = 0u64
+    for i in 0..req.messages.len() {
+        let m = req.messages[i].clone()
+        if m is .Assistant(a) && a.at_ms >= latest && a.stop != .Error && a.stop != .Aborted {
+            let total = usage_total(a.usage)
+            if total > 0 {
+                anchor = i
+                reported = total
+            }
+        }
+        latest = std.num.max(latest, sent_at(m))
+    }
+    let from = if anchor == req.messages.len() { 0 } else { anchor + 1 }
+    let tokens = reported
+    if from == 0 { tokens += tokens_of(req.system.len()) + tool_tokens(req.tools) }
+    for i in from..req.messages.len() { tokens += tokens_of(message_chars(req.messages[i])) }
+    tokens
+}
+
+priv fn usage_total(u: wire.Usage) -> u64 {
+    if u.total > 0 { u.total } else { u.input + u.output + u.cache_read + u.cache_write }
+}
+
+priv fn tokens_of(chars: u64) -> u64 {
+    (chars * 2 + 6) / 7
+}
+
+// As long as the TypeScript build's `JSON.stringify` of the tool list, so both leave the same
+// room for the answer.
+priv fn tool_tokens(tools: Vec<wire.ToolSpec>) -> u64 {
+    if tools.is_empty() { return 0 }
+    let chars = tools.len() + 1
+    for t in tools {
+        // `{"name":`, `,"description":`, `,"parameters":` and `}`.
+        chars += 38 + units(quoted(t.name)) + units(quoted(t.description)) + units(compact_json(t.schema))
+    }
+    tokens_of(chars)
+}
+
+priv fn compact_json(text: str) -> str {
+    let parsed = try std.json.Value.parse(text)
+    let .Ok(value) = parsed else { return text.clone() }
+    value.encode()
+}
+
+// The length JavaScript reports: UTF-16 code units.
+priv fn units(text: str) -> u64 {
+    let n = std.text.char_count(text)
+    for i in 0..text.len() {
+        if text.byte(i) >= 0xF0 { n += 1 }
+    }
+    n
+}
+
+priv fn sent_at(m: wire.Message) -> u64 {
+    match m {
+        .System { at_ms, .. } => at_ms,
+        .User { at_ms, .. } => at_ms,
+        .Assistant(a) => a.at_ms,
+        .ToolResult(r) => r.at_ms,
+        .Shell(run) => run.at_ms,
+        .Summary(s) => s.at_ms,
+    }
+}
+
+priv fn message_chars(m: wire.Message) -> u64 {
+    match m {
+        .System { text, .. } => text.len(),
+        .User { content, .. } => block_chars(content),
+        .Assistant(a) => block_chars(a.content),
+        .ToolResult(r) => block_chars(r.content),
+        // These never reach a request.
+        .Shell(_) | .Summary(_) => 0,
+    }
+}
+
+priv fn block_chars(blocks: Vec<wire.Block>) -> u64 {
+    let chars = 0u64
+    for b in blocks {
+        chars += match b {
+            .Text { text, .. } => text.len(),
+            .Thinking { text, .. } => text.len(),
+            .Image { .. } => 4800,
+            .Call(c) => c.name.len() + c.args.len(),
+        }
+    }
+    chars
+}

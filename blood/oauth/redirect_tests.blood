@@ -1,0 +1,72 @@
+// Pasted redirect URLs and the wait for a sign-in's answer.
+namespace oauth
+
+const REDIRECT: str = "http://127.0.0.1:4100/callback"
+
+priv fn pasted(input: str) -> str {
+    let read = try response_from_redirect_url(input, "s1", REDIRECT)
+    match read {
+        .Ok(response) => "code ${response.code} iss ${response.iss ?? "-"}",
+        .Err(refusal) => refusal.message.clone(),
+    }
+}
+
+test "a pasted redirect URL gives the code" {
+    assert pasted("  $REDIRECT?code=abc&state=s1\n") == "code abc iss -"
+    assert pasted("$REDIRECT?state=s1&code=a%2Fb&iss=https%3A%2F%2Fas.example") == "code a/b iss https://as.example"
+}
+
+test "a pasted URL from elsewhere or with an error is refused" {
+    let mismatch = "The redirect URL does not match this sign-in's redirect URI"
+    assert pasted("not a url") == "Expected the full redirect URL from the browser address bar"
+    assert pasted("http://127.0.0.1:4101/callback?code=c&state=s1") == mismatch
+    assert pasted("http://localhost:4100/callback?code=c&state=s1") == mismatch
+    assert pasted("$REDIRECT/abc?code=c&state=s1") == mismatch
+    assert pasted("$REDIRECT?error=access_denied&state=s1") == "access_denied"
+    assert pasted("$REDIRECT?code=c&state=s2") == "The redirect URL belongs to a different sign-in"
+    assert pasted("$REDIRECT?state=s1") == "The redirect URL does not contain an authorization code"
+}
+
+// One wait on a fresh server; the wait closes it.
+priv fn waited(timeout_ms: u64, line: Option<str>) -> str needs { std.sys.Net, std.sys.Clock, wire.Abort } {
+    let opened = try CallbackServer.listen("127.0.0.1", 0)
+    let server = match move opened {
+        .Ok(server) => server,
+        .Err(_) => return "cannot listen",
+    }
+    let answered = try server.await_response(["/callback"], "s1", REDIRECT, timeout_ms, || line.clone())
+    match answered {
+        .Ok(response) => "code ${response.code}",
+        .Err(refusal) => refusal.message.clone(),
+    }
+}
+
+test "waiting ends with a pasted line, a cancel or the deadline" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        assert waited(10_000, .Some("$REDIRECT?code=q&state=s1")) == "code q"
+        assert waited(10_000, .Some("  ")) == "Sign-in cancelled"
+        assert waited(1, .None) == "OAuth callback timed out"
+    }
+}
+
+// The same wait for a server that returns no `state`.
+priv fn waited_on_path(line: str) -> str needs { std.sys.Net, std.sys.Clock, wire.Abort } {
+    let opened = try CallbackServer.listen("127.0.0.1", 0)
+    let server = match move opened {
+        .Ok(server) => server,
+        .Err(_) => return "cannot listen",
+    }
+    let answered = try server.await_path_response(REDIRECT, 10_000, || .Some(line.clone()))
+    match answered {
+        .Ok(response) => "code ${response.code} extra ${query_value(response.query, "client_id") ?? "-"}",
+        .Err(refusal) => refusal.message.clone(),
+    }
+}
+
+test "without a state only the redirect path tells the response apart" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        assert waited_on_path("$REDIRECT?code=q&client_id=c1") == "code q extra c1"
+        assert waited_on_path("$REDIRECT/other?code=q") == "The redirect URL does not match this sign-in's redirect URI"
+        assert waited_on_path("$REDIRECT?error=access_denied") == "access_denied"
+    }
+}

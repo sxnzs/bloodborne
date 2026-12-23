@@ -1,0 +1,196 @@
+// A scripted core: it answers commands with the events a real one would send, hostile text included.
+namespace front_harness
+
+priv fn models() -> Vec<wire.Model> {
+    [
+        wire.Model { id: "claude-sonnet-test", name: "Sonnet", api: "anthropic-messages", provider: "anthropic", base_url: "", reasoning: true, images: true, context_window: 200000, max_tokens: 8000 },
+        wire.Model { id: "gpt-test", name: "GPT", api: "openai-completions", provider: "openai", base_url: "", reasoning: false, images: false, context_window: 128000, max_tokens: 4000 },
+    ]
+}
+
+priv struct State {
+    cwd: str
+    model: u64 = 0
+    thinking: wire.Thinking = .Medium
+    busy: bool = false
+    steering: Vec<str> = []
+    follow_up: Vec<str> = []
+    used: u64 = 0
+    /// Commands that arrived during a run and wait for it to end.
+    later: Vec<wire.Command> = []
+    script: Script
+}
+
+priv fn status(state: State) -> wire.Status {
+    let list = models()
+    wire.Status {
+        cwd: state.cwd.clone(), model: .Some(list[state.model].clone()), thinking: state.thinking, session_id: "demo-session",
+        usage: wire.Usage { input: state.used * 1200, output: state.used * 340, total: state.used * 1540 },
+        context_tokens: state.used * 9000, queued: state.steering.len() + state.follow_up.len(), busy: state.busy,
+    }
+}
+
+priv fn send(events: std.sync.Channel<wire.Event>, move event: wire.Event) {
+    let _ = events.send(move event)
+}
+
+priv fn assistant(content: Vec<wire.Block>, stop: wire.StopReason) -> wire.AssistantMessage {
+    wire.AssistantMessage { content: content.clone(), api: "a", provider: "p", model: "m", stop }
+}
+
+priv fn pause(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+priv fn send_queue(events: std.sync.Channel<wire.Event>, state: State) {
+    send(events, .Queue { steering: state.steering.clone(), follow_up: state.follow_up.clone() })
+}
+
+// True when an abort came in while streaming.
+priv fn aborted(commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>, mut state: State) -> bool {
+    loop {
+        let found = commands.try_recv()
+        let .Ok(command) = found else { return false }
+        match command {
+            .Abort => return true,
+            .Steer { text, .. } => {
+                state.steering.push(text.clone())
+                send_queue(events, state)
+            }
+            .FollowUp { text, .. } => {
+                state.follow_up.push(text.clone())
+                send_queue(events, state)
+            }
+            .ClearQueue => {
+                send(events, .Dequeued { steering: state.steering.clone(), follow_up: state.follow_up.clone() })
+                state.steering = []
+                state.follow_up = []
+                send_queue(events, state)
+            }
+            _ => state.later.push(command.clone()),
+        }
+    }
+}
+
+priv fn run_prompt(commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>, mut state: State, text: str) needs { std.sys.Clock } {
+    state.busy = true
+    send(events, .AgentStart)
+    send(events, .Status(status(state)))
+    let user: wire.Message = .User { content: [.Text { text: text.clone() }], at_ms: 1 }
+    send(events, .MessageStart(user.clone()))
+    send(events, .MessageEnd(user))
+    if text == "panic" {
+        pause(200)
+        assert text != "panic"
+    }
+    send(events, .MessageStart(.Assistant(assistant([], .Stop))))
+    send(events, .MessageDelta(.Thinking { index: 0, text: "Planning the answer." }))
+    let steps: u64 = if text == "slow" { 200 } else { 6 }
+    let said: str = ""
+    for i in 0..steps {
+        pause(60)
+        if aborted(commands, events, mut state) {
+            let partial = assistant([.Text { text: said }], .Aborted)
+            send(events, .MessageEnd(.Assistant(partial)))
+            state.busy = false
+            send(events, .Status(status(state)))
+            send(events, .Settled { aborted: true })
+            return
+        }
+        let piece = "word$i "
+        said.push(piece)
+        send(events, .MessageDelta(.Text { index: 1, text: piece }))
+    }
+    let body = "## Result\n\n**Done.** Streamed `$text` in _markdown_.\n\n- first item\n- second item\n\n```rust\nfn main() { let x = 1; } // comment\n```\n"
+    let call = wire.ToolCall { id: "c${state.used}", name: "bash", args: "{\"command\":\"printf evil\"}" }
+    let reply = assistant([.Thinking { text: "Planning the answer." }, .Text { text: body }, .Call(call.clone())], .ToolUse)
+    send(events, .MessageEnd(.Assistant(reply)))
+    send(events, .ToolStart(call.clone()))
+    let output: str = ""
+    for i in 0..8 {
+        pause(40)
+        output.push("line $i of output \x1b]0;HIJACKED\x07\x1b[2J\x1b[31mred\x1b[0m\n")
+        send(events, .ToolUpdate { call_id: call.id.clone(), tool: "bash", output: output.clone() })
+    }
+    send(events, .ToolEnd(wire.ToolResult { call_id: call.id.clone(), tool: "bash", content: [.Text { text: output }] }))
+    let edit = wire.ToolCall { id: "e${state.used}", name: "edit", args: "{\"path\":\"src/main.rs\"}" }
+    send(events, .ToolStart(edit.clone()))
+    send(events, .ToolEnd(wire.ToolResult {
+        call_id: edit.id.clone(), tool: "edit", content: [.Text { text: "ok" }],
+        details: "{\"diff\":\" 1 fn main() {\\n-2     let x = 1;\\n+2     let x = 2;\\n 3 }\"}",
+    }))
+    if text == "picture" { send_picture(events, state) }
+    send(events, .TurnStart)
+    let last = assistant([.Text { text: "Finished \x1b[5mblink\x1b[0m end." }], .Stop)
+    send(events, .MessageStart(.Assistant(assistant([], .Stop))))
+    send(events, .MessageEnd(.Assistant(last)))
+    send(events, .AgentEnd { will_retry: false })
+    state.busy = false
+    state.used += 1
+    send(events, .Status(status(state)))
+    send(events, .Settled { aborted: false })
+}
+
+// A 40x10 PNG header, enough for the front end to size and send it.
+priv const PICTURE: str = "iVBORw0KGgoAAAANSUhEUgAAACgAAAAK"
+
+priv fn send_picture(events: std.sync.Channel<wire.Event>, state: State) {
+    let call = wire.ToolCall { id: "p${state.used}", name: "read", args: "{\"path\":\"shot.png\"}" }
+    send(events, .ToolStart(call.clone()))
+    send(events, .ToolEnd(wire.ToolResult { call_id: call.id.clone(), tool: "read", content: [.Image { data: PICTURE, mime: "image/png" }] }))
+}
+
+// The same events the real core sends for a command typed with `!`.
+priv fn run_shell(events: std.sync.Channel<wire.Event>, mut state: State, line: str, hidden: bool) {
+    let call = wire.ToolCall { id: "shell-1", name: "bash", args: "{\"command\":\"scripted\"}" }
+    send(events, .ToolStart(call.clone()))
+    let output = "ran $line ($hidden)"
+    // A line with "fail" in it ends with code 3, as the real core would report it.
+    let code: i64 = if line.contains("fail") { 3 } else { 0 }
+    send(events, .ToolEnd(wire.ToolResult { call_id: call.id.clone(), tool: "bash", content: [.Text { text: output.clone() }], is_error: code != 0 }))
+    send(events, .ShellResult(wire.ShellRun { command: line.clone(), output, exit_code: .Some(code), hidden }))
+    send(events, .Settled { aborted: false })
+}
+
+priv fn engine(commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>, cwd: str) needs { std.sys.Clock } {
+    let state = State { cwd: cwd.clone(), script: new_script() }
+    send(events, .Status(status(state)))
+    send(events, .SlashCommands([wire.SlashCommand { name: "skill:review", description: "Review the change" }]))
+    loop {
+        let command: wire.Command = if state.later.is_empty() {
+            commands.recv() catch { std.sync.ChannelClosed => .Quit }
+        } else {
+            state.later.remove(0) catch { std.NotFound { .. } => .Quit }
+        }
+        match command {
+            .Prompt { text, images: _ } => run_prompt(commands, events, mut state, text),
+            .Shell { line, hidden } => run_shell(events, mut state, line, hidden),
+            .ListModels => send(events, .Models(models())),
+            .Resume { path } => {
+                let note = "resumed $path"
+                send(events, .Reset { messages: [.User { content: [.Text { text: note }], at_ms: 0 }] })
+            }
+            .SetModel { provider: _, id } => {
+                let list = models()
+                for i in 0..list.len() {
+                    if list[i].id == id { state.model = i }
+                }
+                send(events, .Status(status(state)))
+            }
+            .SetThinking(level) => {
+                state.thinking = level
+                send(events, .Status(status(state)))
+            }
+            .Compact { instructions: _ } => {
+                send(events, .CompactionStart { reason: "manual" })
+                pause(400)
+                send(events, .CompactionEnd { summary: .Some("Short summary."), error: .None })
+                send(events, .Settled { aborted: false })
+            }
+            .NewSession => send(events, .Reset { messages: [] }),
+            .Quit => {
+                send(events, .Closed)
+                return
+            }
+            other => screen_command(events, mut state.script, other),
+        }
+    }
+}

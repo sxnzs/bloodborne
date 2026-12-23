@@ -1,0 +1,62 @@
+// Instruction files for the prompt: AGENTS.md and its relatives, from the agent directory and every folder down to the project.
+namespace agent
+
+/// One instruction file.
+pub struct ContextFile {
+    pub path: str
+    pub text: str
+}
+
+const NAMES: [str; 5] = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]
+
+/// The first instruction file in `dir`.
+pub fn context_file_in(dir: str) -> Option<ContextFile> needs { std.sys.Fs } {
+    for name in NAMES {
+        let path = std.path.join(dir, name)
+        if !is_file(path) { continue }
+        if (try std.sys.Fs.read(path)).ok() is .Some(bytes) {
+            return .Some(ContextFile { path, text: without_bom(std.text.from_utf8_lossy(bytes)) })
+        }
+    }
+    .None
+}
+
+/// Every instruction file for `cwd`: the user's own first, then from the root down to `cwd`.
+pub fn context_files(cwd: str, agent_dir: str) -> Vec<ContextFile> needs { std.sys.Fs } {
+    let out: Vec<ContextFile> = []
+    if context_file_in(agent_dir) is .Some(f) { out.push(f.clone()) }
+    let shadowed = shadowed_dir(cwd)
+    let dirs = with_parents(cwd)
+    dirs.reverse()
+    for dir in dirs {
+        if dir == agent_dir { continue }
+        if shadowed is .Some(s) {
+            if (std.sys.Fs.resolve(dir) ?? dir.clone()) == s { continue }
+        }
+        if context_file_in(dir) is .Some(f) { out.push(f.clone()) }
+    }
+    out
+}
+
+// A git worktree inside its main checkout has its own copy of the instructions. The main copy is
+// the same file at another commit, so it is left out. Returns the main checkout's folder.
+priv fn shadowed_dir(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in with_parents(cwd) {
+        let git = std.path.join(dir, ".git")
+        if is_dir(git) { return .None }
+        if !is_file(git) { continue }
+        let link = std.text.from_utf8_lossy(std.sys.Fs.read(git) ?? []).trim()
+        if !link.starts_with("gitdir: ") { return .None }
+        let .Some(cut) = (try link.find("/.git/worktrees/")).ok() else { return .None }
+        let main = link[8..cut].clone()
+        let root = std.sys.Fs.resolve(dir) ?? dir.clone()
+        if !root.starts_with("$main/") { return .None }
+        let .Some(own) = context_file_in(dir) else { return .None }
+        // Only the file of the same name is a copy.
+        let .Some(theirs) = context_file_in(main) else { return .None }
+        let mine = std.path.file_name(own.path) ?? ""
+        let other = std.path.file_name(theirs.path) ?? ""
+        return if mine == other { .Some(main) } else { .None }
+    }
+    .None
+}

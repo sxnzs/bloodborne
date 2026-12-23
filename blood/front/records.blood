@@ -1,0 +1,410 @@
+// Core events as the JSONL records JSON mode and RPC mode share (packages/coding-agent/docs/json.md).
+namespace front
+
+priv struct OpenBlock {
+    index: u64
+    thinking: bool
+    text: str
+}
+
+priv struct OpenCall {
+    index: u64
+    id: str
+    name: str
+    args: str
+}
+
+priv struct RunningTool {
+    call_id: str
+    name: str
+    args: str
+    started_ms: u64
+}
+
+/// The state needed to turn deltas and tool events into records.
+pub struct RecordStream {
+    priv blocks: Vec<OpenBlock> = []
+    priv calls: Vec<OpenCall> = []
+    priv tools: Vec<RunningTool> = []
+    /// Messages of the current low-level run, for `agent_end`.
+    priv run: Vec<str> = []
+    priv usage: wire.Usage = wire.Usage {}
+    priv attempt: u64 = 0
+    priv retry_error: str = ""
+    priv compaction: str = ""
+    priv name: Option<str> = .None
+    priv thinking: Option<wire.Thinking> = .None
+}
+
+/// A fresh stream.
+pub fn RecordStream.new() -> RecordStream { RecordStream {} }
+
+/// The first record of JSON mode.
+pub fn session_header(id: str, timestamp: str, cwd: str) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("type", "session")
+        w.field_u64("version", 3)
+        w.field_str("id", id)
+        w.field_str("timestamp", timestamp)
+        w.field_str("cwd", cwd)
+    }
+    w.finish()
+}
+
+/// The records for one event, in order. `now_ms` is a monotonic clock for tool durations.
+pub fn RecordStream.encode(mut stream: RecordStream, event: wire.Event, now_ms: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    match event {
+        .AgentStart => {
+            stream.run = []
+            out.push(bare("agent_start"))
+        }
+        .AgentEnd { will_retry } => out.push(agent_end(stream.run, will_retry)),
+        .Settled { aborted } => {
+            let w = std.json.Writer.new()
+            w.object() { mut w =>
+                w.field_str("type", "agent_settled")
+                w.field_bool("aborted", aborted)
+            }
+            out.push(w.finish())
+        }
+        .TurnStart => out.push(bare("turn_start")),
+        .TurnEnd { message, results } => out.push(turn_end(message, results)),
+        .MessageStart(message) => start_records(mut stream, message, mut out),
+        .MessageDelta(delta) => delta_records(mut stream, delta, mut out),
+        .MessageEnd(message) => end_records(mut stream, message, mut out),
+        .ToolStart(call) => {
+            stream.tools.push(RunningTool {
+                call_id: call.id.clone(), name: call.name.clone(), args: call.args.clone(), started_ms: now_ms,
+            })
+            out.push(tool_start(call))
+        }
+        .ToolUpdate { call_id, tool, output } => out.push(tool_update(stream, call_id, tool, output)),
+        .ToolEnd(result) => out.push(tool_end(mut stream, result, now_ms)),
+        .RetryStart { attempt, max, delay_ms, error } => {
+            stream.attempt = attempt
+            stream.retry_error = error.clone()
+            let w = std.json.Writer.new()
+            w.object() { mut w =>
+                w.field_str("type", "auto_retry_start")
+                w.field_u64("attempt", attempt)
+                w.field_u64("maxAttempts", max)
+                w.field_u64("delayMs", delay_ms)
+                w.field_str("errorMessage", error)
+            }
+            out.push(w.finish())
+        }
+        .RetryEnd { ok } => {
+            let w = std.json.Writer.new()
+            w.object() { mut w =>
+                w.field_str("type", "auto_retry_end")
+                w.field_bool("success", ok)
+                w.field_u64("attempt", stream.attempt)
+                if !ok { w.field_str("finalError", stream.retry_error) }
+            }
+            out.push(w.finish())
+        }
+        .CompactionStart { reason } => {
+            stream.compaction = reason.clone()
+            let w = std.json.Writer.new()
+            w.object() { mut w =>
+                w.field_str("type", "compaction_start")
+                w.field_str("reason", reason)
+            }
+            out.push(w.finish())
+        }
+        .CompactionEnd { summary, error, aborted, will_retry } => out.push(compaction_record(stream.compaction, summary, error, aborted, will_retry)),
+        .Status(status) => status_records(mut stream, status, mut out),
+        .Sessions(_) => {},
+        .Models(_) => {},
+        .SlashCommands(_) => {},
+        .Reset { messages: _ } => {},
+        .Notice { text: _, is_error: _ } => {},
+        .ShellResult(_) | .Queue { .. } | .Dequeued { .. } | .Tree { .. } | .Draft { .. } | .Exported { .. } => {},
+        .Settings { .. } | .Providers(_) | .LoginPrompt { .. } | .LoginDone { .. } | .Resources(_) | .TrustRequest { .. } => {},
+        .Closed => {},
+    }
+    out
+}
+
+priv fn bare(kind: str) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w => w.field_str("type", kind) }
+    w.finish()
+}
+
+// Text produced by the codec is already JSON; a value that is not becomes null.
+priv fn put_json(mut w: std.json.Writer, json: str) {
+    try { w.raw(json)? } catch { std.json.Bad { .. } => w.null() }
+}
+
+priv fn put_list(mut w: std.json.Writer, name: str, items: Vec<str>) {
+    w.field_array(name) { mut w =>
+        for item in items { put_json(mut w, item) }
+    }
+}
+
+priv fn agent_end(run: Vec<str>, will_retry: bool) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("type", "agent_end")
+        put_list(mut w, "messages", run)
+        w.field_bool("willRetry", will_retry)
+    }
+    w.finish()
+}
+
+priv fn turn_end(message: wire.AssistantMessage, results: Vec<wire.ToolResult>) -> str {
+    let encoded: Vec<str> = []
+    for result in results { encoded.push(result.to_json()) }
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("type", "turn_end")
+        w.key("message")
+        put_json(mut w, message.to_json())
+        put_list(mut w, "toolResults", encoded)
+    }
+    w.finish()
+}
+
+priv fn message_record(kind: str, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("type", kind)
+        w.key("message")
+        put_json(mut w, message)
+    }
+    w.finish()
+}
+
+// A partial assistant message has no stop reason yet, which the codec cannot express.
+priv fn pending_json(message: wire.AssistantMessage) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("role", "assistant")
+        w.field_array("content") { mut w =>
+            for block in message.content { put_json(mut w, block.to_json()) }
+        }
+        w.field_str("api", message.api)
+        w.field_str("provider", message.provider)
+        w.field_str("model", message.model)
+        if message.response_id is .Some(id) { w.field_str("responseId", id) }
+        w.key("usage")
+        put_json(mut w, message.usage.to_json())
+        w.field_str("stopReason", "pending")
+        w.field_u64("timestamp", message.at_ms)
+    }
+    w.finish()
+}
+
+priv fn start_records(mut stream: RecordStream, message: wire.Message, mut out: Vec<str>) {
+    if message is .Assistant(assistant) {
+        stream.blocks = []
+        stream.calls = []
+        stream.usage = assistant.usage
+        out.push(message_record("message_start", pending_json(assistant)))
+    } else {
+        out.push(message_record("message_start", message.to_json()))
+    }
+}
+
+priv fn end_records(mut stream: RecordStream, message: wire.Message, mut out: Vec<str>) {
+    if message is .Assistant(assistant) {
+        // Blocks the provider never closed still end before the message does.
+        for i in 0..assistant.content.len() { end_block(mut stream, i, mut out) }
+    }
+    let json = message.to_json()
+    stream.run.push(json.clone())
+    out.push(message_record("message_end", json))
+}
+
+priv fn update(stream: RecordStream, kind: str, index: u64, extra: (mut std.json.Writer) -> ()) -> str {
+    let usage = stream.usage.to_json()
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("type", "message_update")
+        w.key("usage")
+        put_json(mut w, usage)
+        w.field_object("assistantMessageEvent") { mut w =>
+            w.field_str("type", kind)
+            w.field_u64("contentIndex", index)
+            extra(mut w)
+        }
+    }
+    w.finish()
+}
+
+priv fn delta_records(mut stream: RecordStream, delta: wire.Delta, mut out: Vec<str>) {
+    match delta {
+        // The message_start record already reported the stream.
+        .Start => {},
+        .Text { index, text } => text_delta(mut stream, index, text, false, mut out),
+        .Thinking { index, text } => text_delta(mut stream, index, text, true, mut out),
+        .CallStart { index, id, name } => {
+            stream.calls.push(OpenCall { index, id: id.clone(), name: name.clone(), args: "" })
+            out.push(update(stream, "toolcall_start", index) { mut w =>
+                w.field_str("id", id)
+                w.field_str("toolName", name)
+            })
+        }
+        .CallArgs { index, json } => {
+            for call in mut stream.calls {
+                if call.index == index { call.args.push(json) }
+            }
+            out.push(update(stream, "toolcall_delta", index) { mut w => w.field_str("delta", json) })
+        }
+        .BlockEnd { index } => end_block(mut stream, index, mut out),
+    }
+}
+
+priv fn text_delta(mut stream: RecordStream, index: u64, text: str, thinking: bool, mut out: Vec<str>) {
+    let open = false
+    for block in mut stream.blocks {
+        if block.index == index {
+            block.text.push(text)
+            open = true
+        }
+    }
+    let kind: str = if thinking { "thinking" } else { "text" }
+    if !open {
+        stream.blocks.push(OpenBlock { index, thinking, text: text.clone() })
+        out.push(update(stream, "${kind}_start", index) { mut _w => })
+    }
+    out.push(update(stream, "${kind}_delta", index) { mut w => w.field_str("delta", text) })
+}
+
+// Ends the block at `index` if it is still open.
+priv fn end_block(mut stream: RecordStream, index: u64, mut out: Vec<str>) {
+    for i in 0..stream.blocks.len() {
+        if stream.blocks[i].index == index {
+            let kind: str = if stream.blocks[i].thinking { "thinking_end" } else { "text_end" }
+            let content = stream.blocks[i].text.clone()
+            out.push(update(stream, kind, index) { mut w => w.field_str("content", content) })
+            let _ = try stream.blocks.remove(i)
+            return
+        }
+    }
+    for i in 0..stream.calls.len() {
+        if stream.calls[i].index == index {
+            let call = wire.ToolCall {
+                id: stream.calls[i].id.clone(),
+                name: stream.calls[i].name.clone(),
+                args: stream.calls[i].args.clone(),
+            }
+            let block: wire.Block = .Call(call)
+            let json = block.to_json()
+            out.push(update(stream, "toolcall_end", index) { mut w =>
+                w.key("toolCall")
+                put_json(mut w, json)
+            })
+            let _ = try stream.calls.remove(i)
+            return
+        }
+    }
+}
+
+priv fn put_args(mut w: std.json.Writer, args: str) {
+    w.key("args")
+    let valid = (try std.json.Value.parse(args)).is_ok()
+    put_json(mut w, if valid { args } else { "{}" })
+}
+
+priv fn tool_start(call: wire.ToolCall) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("type", "tool_execution_start")
+        w.field_str("toolCallId", call.id)
+        w.field_str("toolName", call.name)
+        put_args(mut w, call.args)
+    }
+    w.finish()
+}
+
+priv fn tool_update(stream: RecordStream, call_id: str, tool: str, output: str) -> str {
+    let args: str = "{}"
+    for running in stream.tools {
+        if running.call_id == call_id { args = running.args.clone() }
+    }
+    let block: wire.Block = .Text { text: output.clone() }
+    let text = block.to_json()
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("type", "tool_execution_update")
+        w.field_str("toolCallId", call_id)
+        w.field_str("toolName", tool)
+        put_args(mut w, args)
+        w.field_object("partialResult") { mut w =>
+            w.field_array("content") { mut w => put_json(mut w, text) }
+            w.field_object("details") { mut _w => }
+        }
+    }
+    w.finish()
+}
+
+priv fn tool_end(mut stream: RecordStream, result: wire.ToolResult, now_ms: u64) -> str {
+    let duration: Option<u64> = .None
+    for i in 0..stream.tools.len() {
+        if stream.tools[i].call_id == result.call_id {
+            duration = .Some(now_ms.saturating_sub(stream.tools[i].started_ms))
+            let _ = try stream.tools.remove(i)
+            break
+        }
+    }
+    let content: Vec<str> = []
+    for block in result.content { content.push(block.to_json()) }
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("type", "tool_execution_end")
+        w.field_str("toolCallId", result.call_id)
+        w.field_str("toolName", result.tool)
+        w.field_object("result") { mut w =>
+            put_list(mut w, "content", content)
+            if result.details != "null" {
+                w.key("details")
+                put_json(mut w, result.details)
+            }
+        }
+        w.field_bool("isError", result.is_error)
+        if duration is .Some(ms) { w.field_u64("durationMs", ms) }
+    }
+    w.finish()
+}
+
+priv fn compaction_record(reason: str, summary: Option<str>, error: Option<str>, aborted: bool, will_retry: bool) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("type", "compaction_end")
+        w.field_str("reason", reason)
+        if summary is .Some(text) {
+            w.field_object("result") { mut w => w.field_str("summary", text) }
+        }
+        w.field_bool("aborted", aborted)
+        w.field_bool("willRetry", will_retry)
+        if error is .Some(text) { w.field_str("errorMessage", text) }
+    }
+    w.finish()
+}
+
+// Name and thinking level changes are events; the first status only sets the baseline.
+priv fn status_records(mut stream: RecordStream, status: wire.Status, mut out: Vec<str>) {
+    if stream.thinking is .Some(before) && before != status.thinking {
+        let level = status.thinking.name()
+        let w = std.json.Writer.new()
+        w.object() { mut w =>
+            w.field_str("type", "thinking_level_changed")
+            w.field_str("level", level)
+        }
+        out.push(w.finish())
+    }
+    if stream.thinking is .Some(_) && stream.name != status.session_name {
+        let w = std.json.Writer.new()
+        w.object() { mut w =>
+            w.field_str("type", "session_info_changed")
+            if status.session_name is .Some(name) { w.field_str("name", name) }
+        }
+        out.push(w.finish())
+    }
+    stream.thinking = .Some(status.thinking)
+    stream.name = status.session_name.clone()
+}

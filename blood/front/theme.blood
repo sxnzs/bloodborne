@@ -1,0 +1,178 @@
+// Themes: the documented theme JSON format resolved into one terminal color per role.
+namespace front
+
+priv const THEME_ROLES: [Tok; 56] = [
+    .Accent, .Border, .BorderAccent, .BorderMuted, .Success, .Error, .Warning, .Muted, .Dim, .Text,
+    .ThinkingText, .ScrollbarTrack, .ScrollbarThumb, .SelectedBg, .SearchMatchBg, .SearchMatchText,
+    .UserMessageBg, .UserMessageText, .CustomMessageBg, .CustomMessageText, .CustomMessageLabel,
+    .ToolPendingBg, .ToolSuccessBg, .ToolErrorBg, .ToolTitle, .ToolOutput, .MdHeading, .MdLink,
+    .MdLinkUrl, .MdCode, .MdCodeBlock, .MdCodeBlockBorder, .MdQuote, .MdQuoteBorder, .MdHr,
+    .MdListBullet, .ToolDiffAdded, .ToolDiffRemoved, .ToolDiffContext, .SyntaxComment, .SyntaxKeyword,
+    .SyntaxFunction, .SyntaxVariable, .SyntaxString, .SyntaxNumber, .SyntaxType, .SyntaxOperator,
+    .SyntaxPunctuation, .ThinkingOff, .ThinkingMinimal, .ThinkingLow, .ThinkingMedium, .ThinkingHigh,
+    .ThinkingXhigh, .ThinkingMax, .BashMode,
+]
+
+// Position in the palette and the name theme files use.
+priv fn role(t: Tok) -> (u64, str) {
+    match t {
+        .Accent => (0, "accent"),
+        .Border => (1, "border"),
+        .BorderAccent => (2, "borderAccent"),
+        .BorderMuted => (3, "borderMuted"),
+        .Success => (4, "success"),
+        .Error => (5, "error"),
+        .Warning => (6, "warning"),
+        .Muted => (7, "muted"),
+        .Dim => (8, "dim"),
+        .Text => (9, "text"),
+        .ThinkingText => (10, "thinkingText"),
+        .ScrollbarTrack => (11, "scrollbarTrack"),
+        .ScrollbarThumb => (12, "scrollbarThumb"),
+        .SelectedBg => (13, "selectedBg"),
+        .SearchMatchBg => (14, "searchMatchBg"),
+        .SearchMatchText => (15, "searchMatchText"),
+        .UserMessageBg => (16, "userMessageBg"),
+        .UserMessageText => (17, "userMessageText"),
+        .CustomMessageBg => (18, "customMessageBg"),
+        .CustomMessageText => (19, "customMessageText"),
+        .CustomMessageLabel => (20, "customMessageLabel"),
+        .ToolPendingBg => (21, "toolPendingBg"),
+        .ToolSuccessBg => (22, "toolSuccessBg"),
+        .ToolErrorBg => (23, "toolErrorBg"),
+        .ToolTitle => (24, "toolTitle"),
+        .ToolOutput => (25, "toolOutput"),
+        .MdHeading => (26, "mdHeading"),
+        .MdLink => (27, "mdLink"),
+        .MdLinkUrl => (28, "mdLinkUrl"),
+        .MdCode => (29, "mdCode"),
+        .MdCodeBlock => (30, "mdCodeBlock"),
+        .MdCodeBlockBorder => (31, "mdCodeBlockBorder"),
+        .MdQuote => (32, "mdQuote"),
+        .MdQuoteBorder => (33, "mdQuoteBorder"),
+        .MdHr => (34, "mdHr"),
+        .MdListBullet => (35, "mdListBullet"),
+        .ToolDiffAdded => (36, "toolDiffAdded"),
+        .ToolDiffRemoved => (37, "toolDiffRemoved"),
+        .ToolDiffContext => (38, "toolDiffContext"),
+        .SyntaxComment => (39, "syntaxComment"),
+        .SyntaxKeyword => (40, "syntaxKeyword"),
+        .SyntaxFunction => (41, "syntaxFunction"),
+        .SyntaxVariable => (42, "syntaxVariable"),
+        .SyntaxString => (43, "syntaxString"),
+        .SyntaxNumber => (44, "syntaxNumber"),
+        .SyntaxType => (45, "syntaxType"),
+        .SyntaxOperator => (46, "syntaxOperator"),
+        .SyntaxPunctuation => (47, "syntaxPunctuation"),
+        .ThinkingOff => (48, "thinkingOff"),
+        .ThinkingMinimal => (49, "thinkingMinimal"),
+        .ThinkingLow => (50, "thinkingLow"),
+        .ThinkingMedium => (51, "thinkingMedium"),
+        .ThinkingHigh => (52, "thinkingHigh"),
+        .ThinkingXhigh => (53, "thinkingXhigh"),
+        .ThinkingMax => (54, "thinkingMax"),
+        .BashMode => (55, "bashMode"),
+        .Plain => (56, ""),
+    }
+}
+
+// The role an omitted optional color borrows from.
+priv fn role_fallback(t: Tok) -> Option<Tok> {
+    if t == .ScrollbarTrack { return .Some(.Muted) }
+    if t == .ScrollbarThumb { return .Some(.Text) }
+    if t == .SearchMatchBg { return .Some(.SelectedBg) }
+    if t == .SearchMatchText { return .Some(.Text) }
+    if t == .ThinkingMax { return .Some(.ThinkingXhigh) }
+    .None
+}
+
+/// Why a theme document was refused.
+pub struct ThemeError { pub text: str }
+
+/// A resolved theme: a name and a color for every role.
+pub struct Theme {
+    pub name: str
+    pub dark: bool
+    priv colors: Vec<terminal.Color>
+    /// The page, card and info backgrounds an HTML export uses; `.Default` where the theme names none.
+    priv export: [terminal.Color; 3] = [.Default, .Default, .Default]
+}
+
+/// The color of a role; `.Plain` is the terminal's own color.
+pub fn Theme.color(theme: Theme, t: Tok) -> terminal.Color {
+    theme.colors.get_cloned(role(t).0) ?? .Default
+}
+
+/// The built-in theme for a dark or light terminal.
+pub fn builtin_theme(dark: bool) -> Theme {
+    let text = if dark { DARK_THEME } else { LIGHT_THEME }
+    theme_from_json(text) catch { ThemeError { .. } => plain_theme() }
+}
+
+// Every role left to the terminal, so a broken built-in cannot stop the program.
+priv fn plain_theme() -> Theme {
+    let colors: Vec<terminal.Color> = []
+    for _t in THEME_ROLES { colors.push(.Default) }
+    Theme { name: "plain", dark: true, colors }
+}
+
+/// Reads one theme document. Messages name the offending entry.
+pub fn theme_from_json(text: str) -> Theme fails { ThemeError } {
+    let doc = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail ThemeError { text: "not valid JSON" } }
+    let name: str = member(doc, "name").as_str() ?? ""
+    if name.is_empty() || name.contains("/") {
+        fail ThemeError { text: "theme needs a name without \"/\"" }
+    }
+    let vars = member(doc, "vars")
+    let colors = member(doc, "colors")
+    if !colors.is_object() { fail ThemeError { text: "theme needs a \"colors\" object" } }
+    let missing: Vec<str> = []
+    let resolved: Vec<terminal.Color> = []
+    for t in THEME_ROLES {
+        let key = role(t).1
+        let value = member(colors, key)
+        if value.is_null() {
+            if role_fallback(t) is .Some(other) {
+                resolved.push(resolve_color(member(colors, role(other).1), vars, role(other).1)?)
+            } else {
+                missing.push(key.clone())
+                resolved.push(.Default)
+            }
+        } else {
+            resolved.push(resolve_color(value, vars, key)?)
+        }
+    }
+    if !missing.is_empty() {
+        let list = std.text.join(missing, ", ")
+        fail ThemeError { text: "Missing required color tokens: $list" }
+    }
+    let dark = (member(doc, "appearance").as_str() ?? "dark") != "light"
+    let section = member(doc, "export")
+    let backgrounds: [terminal.Color; 3] = [.Default, .Default, .Default]
+    for (i, key) in [(0u64, "pageBg"), (1u64, "cardBg"), (2u64, "infoBg")] {
+        // A color this cannot read is left to the export to derive.
+        backgrounds[i] = resolve_color(member(section, key), vars, key) catch { ThemeError { .. } => .Default }
+    }
+    Theme { name: name.clone(), dark, colors: resolved, export: backgrounds }
+}
+
+priv fn member(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+// Follows variable references; a missing or circular one makes the theme invalid.
+priv fn resolve_color(value: std.json.Value, vars: std.json.Value, key: str) -> terminal.Color fails { ThemeError } {
+    let current = value.clone()
+    for _hop in 0..32 {
+        if current.as_u64() is .Some(index) {
+            if index > 255 { fail ThemeError { text: "$key: color index must be 0 to 255" } }
+            return .Palette { idx: index.to_u8() }
+        }
+        let .Some(text) = current.as_str() else { fail ThemeError { text: "$key: not a color" } }
+        if color_from(text) is .Some(color) { return color }
+        let next = member(vars, text)
+        if next.is_null() { fail ThemeError { text: "$key: unknown color or variable \"$text\"" } }
+        current = next.clone()
+    }
+    fail ThemeError { text: "$key: circular variable reference" }
+}

@@ -1,0 +1,179 @@
+// The loopback HTTP server a browser is redirected to at the end of a sign-in.
+namespace mcp
+
+/// The authorization response of a sign-in.
+pub struct AuthorizationResponse {
+    pub code: str
+    pub state: str
+    /// The issuer parameter (RFC 9207), when the server sent one.
+    pub iss: Option<str> = .None
+}
+
+/// Why a response was not accepted, in words for the user.
+pub struct SignInRefused {
+    pub message: str
+}
+
+/// How one request to the callback server is answered and what it means for the sign-in.
+pub struct CallbackReply {
+    pub status: u16
+    pub body: str
+    /// `.None` when the request is not the awaited response and the wait goes on.
+    pub outcome: Option<std.Result<AuthorizationResponse, str>> = .None
+}
+
+const DONE_PAGE: str = "Authorization complete. You may close this window."
+const MAX_REQUEST_BYTES: u64 = 16_384
+
+/// Judges one request target. `paths` receive callbacks; `expected_path` is the one this sign-in asked
+/// for, so a server-specific redirect URI keeps authorization servers apart (RFC 9700 section 4.4.2.2).
+pub fn judge_callback(target: str, paths: Vec<str>, state: str, expected_path: str) -> CallbackReply {
+    let found: Option<u64> = try target.find("?")
+    let split = found ?? target.len()
+    let path = target[0..split]
+    let query = if split < target.len() { target[split + 1..target.len()] } else { "" }
+    if !paths.contains(path) { return CallbackReply { status: 404, body: "Not found" } }
+    if query_value(query, "state") != .Some(state.clone()) {
+        return CallbackReply { status: 400, body: "Invalid or expired OAuth state" }
+    }
+    if path != expected_path {
+        return refused(400, "Unexpected redirect URI", "The authorization response arrived on another redirect URI")
+    }
+    if query_value(query, "error") is .Some(error) {
+        let description = query_value(query, "error_description") ?? error.clone()
+        let page = "Authorization failed. You may close this window.\n\n$description"
+        return refused(200, page, description)
+    }
+    let .Some(code) = query_value(query, "code") else {
+        return refused(400, "Missing authorization code", "OAuth callback did not include an authorization code")
+    }
+    let response = AuthorizationResponse { code, state: state.clone(), iss: query_value(query, "iss") }
+    CallbackReply { status: 200, body: DONE_PAGE, outcome: .Some(.Ok(response)) }
+}
+
+priv fn refused(status: u16, body: str, why: str) -> CallbackReply {
+    CallbackReply { status, body: body.clone(), outcome: .Some(.Err(why.clone())) }
+}
+
+/// The first value of `key` in a query string, form decoded. An empty value counts as absent.
+pub fn query_value(query: str, key: str) -> Option<str> {
+    for pair in query.split("&") {
+        let found: Option<u64> = try pair.find("=")
+        let equals = found ?? pair.len()
+        if form_decode(pair[0..equals]) != key { continue }
+        if equals >= pair.len() { return .None }
+        let value = form_decode(pair[equals + 1..pair.len()])
+        return if value.is_empty() { .None } else { .Some(value) }
+    }
+    .None
+}
+
+priv fn form_decode(text: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, text)
+    out
+}
+
+/// A listening callback server. Close it with `CallbackServer.close` when the sign-in ends.
+pub struct CallbackServer {
+    fd: std.os.Fd
+    pub port: u16
+}
+
+/// Listens on loopback only: `::1` when asked for, else 127.0.0.1. Port 0 picks a free one.
+pub fn CallbackServer.listen(host: str, port: u16) -> CallbackServer needs { std.sys.Net } fails { std.sys.IoError } {
+    let address = if host == "::1" {
+        std.sys.SocketAddr.localhost_v6(port)
+    } else {
+        std.sys.SocketAddr.localhost(port)
+    }
+    let fd = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+    let ready = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.local_port(fd)?
+    }
+    match ready {
+        .Ok(bound) => CallbackServer { fd, port: bound },
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+}
+
+pub fn CallbackServer.close(move server: CallbackServer) needs { std.sys.Net } {
+    let CallbackServer { fd, .. } = server
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Serves every connection that is waiting, without blocking for a silent one longer than `patience_ms`.
+/// Returns the outcome of the awaited response once a request delivered it.
+pub fn CallbackServer.serve_waiting(
+    server: CallbackServer, paths: Vec<str>, state: str, expected_path: str, patience_ms: u64,
+) -> Option<std.Result<AuthorizationResponse, str>> needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let accepted = try std.sys.Net.accept_nonblocking(server.fd)
+        let client = match move accepted {
+            .Ok(fd) => fd,
+            // Nobody is waiting, or the connection went away before it was taken.
+            .Err(_) => return .None,
+        }
+        let outcome = serve_one(client, paths, state, expected_path, patience_ms)
+        std.sys.Net.close_quiet(move client)
+        if outcome.is_some() { return outcome }
+    }
+    .None
+}
+
+priv fn serve_one(
+    client: std.os.Fd, paths: Vec<str>, state: str, expected_path: str, patience_ms: u64,
+) -> Option<std.Result<AuthorizationResponse, str>> needs { std.sys.Net, std.sys.Clock } {
+    let .Some(target) = read_target(client, patience_ms) else { return .None }
+    let reply = judge_callback(target, paths, state, expected_path)
+    send_reply(client, reply.status, reply.body)
+    reply.outcome.clone()
+}
+
+// The request target of the first line, once the head has arrived. A browser may open spare
+// connections that never send anything; those are dropped after `patience_ms`.
+priv fn read_target(client: std.os.Fd, patience_ms: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    if (try std.sys.Net.set_nonblocking(client, true)).is_err() { return .None }
+    let started = std.sys.Clock.now()
+    let seen = std.bytes.Bytes.new()
+    loop {
+        let read = try std.sys.Net.recv_upto(client, mut seen, MAX_REQUEST_BYTES)
+        let waiting = match read {
+            .Ok(n) => {
+                if n == 0 { return .None }
+                false
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return .None }
+                true
+            }
+        }
+        let text = std.text.from_utf8_lossy(seen.view_of())
+        if text.contains("\r\n\r\n") { return target_of(text) }
+        if seen.len() >= MAX_REQUEST_BYTES { return .None }
+        if (std.sys.Clock.now() - started) / 1_000_000 >= patience_ms { return .None }
+        if waiting { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    .None
+}
+
+priv fn target_of(head: str) -> Option<str> {
+    let end: Option<u64> = try head.find("\r\n")
+    let line = head[0..end ?? head.len()].clone()
+    let parts = line.split(" ")
+    if parts.len() < 3 || !parts[1].starts_with("/") { return .None }
+    .Some(parts[1].clone())
+}
+
+priv fn send_reply(client: std.os.Fd, status: u16, body: str) needs { std.sys.Net } {
+    let reason = if status == 200 { "OK" } else if status == 404 { "Not Found" } else { "Bad Request" }
+    let text = "HTTP/1.1 $status $reason\r\ncontent-type: text/plain; charset=utf-8\r\ncache-control: no-store\r\n"
+    text.push("content-length: ${body.len()}\r\nconnection: close\r\n\r\n$body")
+    // The browser may have left already; the sign-in does not depend on it reading the page.
+    let sent = try std.sys.Net.send(client, std.bytes.of_str(text).view_of())
+    if sent.is_err() { return }
+}

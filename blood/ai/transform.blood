@@ -1,0 +1,282 @@
+// Makes a transcript one that the target model will accept, whoever wrote it.
+namespace ai
+
+const USER_IMAGE_LEFT_OUT: str = "(image omitted: model does not support images)"
+const TOOL_IMAGE_LEFT_OUT: str = "(tool image omitted: model does not support images)"
+
+/// How an API wants the tool call ids of another model rewritten.
+@derive(Copy, Eq)
+pub enum IdRule {
+    Keep,
+    /// `[a-zA-Z0-9_-]`, at most 64.
+    Anthropic,
+    /// Chat Completions: at most 40, with Responses `call|item` ids folded into one.
+    Completions,
+    /// `call_id|item_id` as the Responses API stores them.
+    Responses,
+    /// Google, for the models that take ids at all.
+    Google,
+}
+
+/// The transcript as `model` should see it: other models' private reasoning dropped, call ids
+/// rewritten by `rule`, failed turns skipped and every tool call answered.
+pub fn transform_messages(messages: Vec<wire.Message>, model: wire.Model, rule: IdRule) -> Vec<wire.Message> {
+    answer_every_call(adapt_to_model(messages, model, rule))
+}
+
+/// Whether `m` came from exactly this model, so its signatures can be replayed.
+pub fn same_model(m: wire.AssistantMessage, model: wire.Model) -> bool {
+    m.provider == model.provider && m.api == model.api && m.model == model.id
+}
+
+priv fn adapt_to_model(messages: Vec<wire.Message>, model: wire.Model, rule: IdRule) -> Vec<wire.Message> {
+    let ids: Map<str, str> = Map.new()
+    let out: Vec<wire.Message> = []
+    for m in messages {
+        match m {
+            .System { .. } => out.push(m.clone()),
+            .User { content, at_ms } => {
+                let blocks = if model.images { content.clone() } else { without_images(content, USER_IMAGE_LEFT_OUT) }
+                out.push(.User { content: blocks, at_ms })
+            }
+            .ToolResult(r) => {
+                let next = r.clone()
+                if !model.images { next.content = without_images(r.content, TOOL_IMAGE_LEFT_OUT) }
+                if ids.get_view(r.call_id) is .Some(id) { next.call_id = id.to_owned() }
+                out.push(.ToolResult(next))
+            }
+            .Assistant(a) => out.push(.Assistant(adapt_assistant(a, model, rule, mut ids))),
+            // The core turns these into user messages first.
+            .Shell(_) | .Summary(_) => {}
+        }
+    }
+    out
+}
+
+/// `blocks` with each run of images replaced by one note.
+pub fn without_images(blocks: Vec<wire.Block>, note: str) -> Vec<wire.Block> {
+    let out: Vec<wire.Block> = []
+    let noted = false
+    for b in blocks {
+        if b is .Image { .. } {
+            if !noted { out.push(.Text { text: note.clone() }) }
+            noted = true
+            continue
+        }
+        noted = b is .Text { text, .. } && text == note
+        out.push(b.clone())
+    }
+    out
+}
+
+priv fn adapt_assistant(
+    a: wire.AssistantMessage,
+    model: wire.Model,
+    rule: IdRule,
+    mut ids: Map<str, str>,
+) -> wire.AssistantMessage {
+    let same = same_model(a, model)
+    let content: Vec<wire.Block> = []
+    for b in a.content {
+        match b {
+            .Thinking { text, signature, redacted } => {
+                // Signatures only hold for the model that made them, and readable reasoning sent
+                // as text would look to another model like part of the reply.
+                if !same { continue }
+                let signed = signature is .Some(s) && !s.is_empty()
+                if redacted || signed || !std.text.trim(text).is_empty() { content.push(b.clone()) }
+            }
+            .Text { text, .. } => {
+                if same { content.push(b.clone()) } else { content.push(.Text { text: text.clone() }) }
+            }
+            .Call(c) => {
+                if same {
+                    content.push(b.clone())
+                    continue
+                }
+                let id = rewrite_id(c.id, rule, model, a)
+                if id != c.id { ids.insert(c.id.clone(), id.clone()) }
+                content.push(.Call(wire.ToolCall { id, name: c.name.clone(), args: c.args.clone() }))
+            }
+            .Image { .. } => content.push(b.clone()),
+        }
+    }
+    let next = a.clone()
+    next.content = content
+    next
+}
+
+priv fn rewrite_id(id: str, rule: IdRule, model: wire.Model, source: wire.AssistantMessage) -> str {
+    match rule {
+        .Keep => id.clone(),
+        .Anthropic => safe_id(id, 64),
+        .Completions => completions_id(id, model),
+        .Responses => responses_id(id, model, source),
+        .Google => if google_takes_ids(model.id) { safe_id(id, 64) } else { id.clone() },
+    }
+}
+
+/// Replaces what is not `[a-zA-Z0-9_-]` with `_` and cuts to `limit`.
+pub fn safe_id(id: str, limit: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..id.len() {
+        if out.len() == limit { break }
+        let c = id.byte(i)
+        // A character outside ASCII becomes one `_`, not one per byte.
+        if c >= 128 && c < 192 { continue }
+        let keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        out.push_byte(if keep { c } else { '_' })
+    }
+    out.into_str_lossy()
+}
+
+// Chat Completions needs distinct ids of at most 40 characters; Responses ids are far longer.
+priv fn completions_id(id: str, model: wire.Model) -> str {
+    let found: Option<u64> = try id.find("|")
+    if found is .Some(bar) {
+        let call = safe_id(id[0..bar], id.len())
+        let item = safe_id(id[bar + 1..], id.len())
+        let combined = if item.is_empty() { call.clone() } else { "${call}_$item" }
+        if combined.len() <= 40 { return combined }
+        let full = short_hash(id)
+        let hash = full[0..std.num.min(8, full.len())]
+        let head = std.num.min(call.len(), 40 - hash.len() - 1)
+        return "${call[0..head]}_$hash"
+    }
+    if model.provider == "openai" && id.len() > 40 && id.byte(40) < 128 { return id[0..40].clone() }
+    id.clone()
+}
+
+priv fn responses_id(id: str, model: wire.Model, source: wire.AssistantMessage) -> str {
+    let ours = model.provider == "openai" || model.provider == "openai-codex" || model.provider == "opencode"
+        || model.provider == "azure"
+    let found: Option<u64> = try id.find("|")
+    let .Some(bar) = found else { return id_part(id) }
+    if !ours { return id_part(id) }
+    let rest = id[bar + 1..]
+    let next: Option<u64> = try rest.find("|")
+    let item = rest[0..next ?? rest.len()]
+    let foreign = source.provider != model.provider || source.api != model.api
+    let item_id = if foreign { "fc_${short_hash(item)}" } else { id_part(item) }
+    // The API requires item ids of function calls to start with "fc".
+    if !item_id.starts_with("fc_") { item_id = id_part("fc_$item_id") }
+    "${id_part(id[0..bar])}|$item_id"
+}
+
+priv fn id_part(part: str) -> str {
+    let clean = safe_id(part, 64)
+    let end = clean.len()
+    while end > 0 && clean.byte(end - 1) == '_' { end -= 1 }
+    clean[0..end].clone()
+}
+
+/// Whether Google takes tool call ids for this model: Claude, gpt-oss and Gemini 3 up.
+pub fn google_takes_ids(model_id: str) -> bool {
+    model_id.starts_with("claude-") || model_id.starts_with("gpt-oss-") || gemini_major(model_id) >= 3
+}
+
+/// The major version in a Gemini model id, 0 when it is not one. Some hosts prefix the id.
+pub fn gemini_major(model_id: str) -> u64 {
+    let id = lower(model_id)
+    let found: Option<u64> = try id.find("gemini-")
+    let .Some(at) = found else { return 0 }
+    let from = at + 7
+    if id[from..].starts_with("live-") { from += 5 }
+    let major = 0u64
+    while from < id.len() && id.byte(from) >= '0' && id.byte(from) <= '9' && major < 1000 {
+        major = major * 10 + (id.byte(from) - '0').to_u64()
+        from += 1
+    }
+    major
+}
+
+/// `text` with ASCII letters in lower case.
+pub fn lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() { out.push_byte(std.text.ascii_lower(text.byte(i))) }
+    out.into_str_lossy()
+}
+
+/// The short stable hash the TypeScript version puts in rewritten ids.
+@overflow(wrap)
+pub fn short_hash(text: str) -> str {
+    let h1: u32 = 0xdeadbeef
+    let h2: u32 = 0x41c6ce57
+    for i in 0..text.len() {
+        let c = text.byte(i).to_u32()
+        h1 = (h1 ^ c) * 2654435761
+        h2 = (h2 ^ c) * 1597334677
+    }
+    h1 = (h1 ^ (h1 >> 16)) * 2246822507 ^ (h2 ^ (h2 >> 13)) * 3266489909
+    h2 = (h2 ^ (h2 >> 16)) * 2246822507 ^ (h1 ^ (h1 >> 13)) * 3266489909
+    "${base36(h2)}${base36(h1)}"
+}
+
+priv fn base36(n: u32) -> str {
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let out = ""
+    let rest = n.to_u64()
+    loop {
+        let d = rest % 36
+        out = "${digits[d..d + 1]}$out"
+        rest /= 36
+        if rest == 0 { break }
+    }
+    out
+}
+
+priv struct Pending {
+    calls: Vec<wire.ToolCall> = [],
+    answered: Vec<str> = [],
+    // System messages that arrived between a call and its result.
+    held: Vec<wire.Message> = [],
+}
+
+// An API refuses a tool call without a result, and a result must directly follow its call.
+priv fn answer_every_call(messages: Vec<wire.Message>) -> Vec<wire.Message> {
+    let pending = Pending {}
+    let out: Vec<wire.Message> = []
+    for m in messages {
+        match m {
+            .Assistant(a) => {
+                close_calls(mut pending, mut out)
+                // A turn that failed part way is not replayed: the model retries from before it.
+                if a.stop == .Error || a.stop == .Aborted { continue }
+                for b in a.content {
+                    if b is .Call(c) { pending.calls.push(c.clone()) }
+                }
+                out.push(m.clone())
+            }
+            .ToolResult(r) => {
+                pending.answered.push(r.call_id.clone())
+                out.push(m.clone())
+            }
+            .System { .. } => {
+                if pending.calls.is_empty() { out.push(m.clone()) } else { pending.held.push(m.clone()) }
+            }
+            .User { .. } => {
+                close_calls(mut pending, mut out)
+                out.push(m.clone())
+            }
+            .Shell(_) | .Summary(_) => {}
+        }
+    }
+    close_calls(mut pending, mut out)
+    out
+}
+
+priv fn close_calls(mut pending: Pending, mut out: Vec<wire.Message>) {
+    for c in pending.calls {
+        if pending.answered.contains(c.id) { continue }
+        out.push(.ToolResult(wire.ToolResult {
+            call_id: c.id.clone(),
+            tool: c.name.clone(),
+            content: [.Text { text: "No result provided" }],
+            is_error: true,
+        }))
+    }
+    for m in pending.held { out.push(m.clone()) }
+    pending.calls.clear()
+    pending.answered.clear()
+    pending.held.clear()
+}

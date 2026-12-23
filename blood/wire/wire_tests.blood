@@ -1,0 +1,44 @@
+// Compile-time and runtime checks that the service contracts can be implemented and called.
+namespace wire
+
+priv layer EchoProvider: Provider {
+    fn stream(req: Request, on: Delta -> ()) -> AssistantMessage {
+        on(.Start)
+        on(.Text { index: 0, text: req.system.clone() })
+        AssistantMessage {
+            content: [.Text { text: req.system.clone() }],
+            api: "echo",
+            provider: "echo",
+            model: req.model.id.clone(),
+        }
+    }
+    fn models() -> Vec<Model> { [] }
+}
+
+test "a provider streams deltas into a capturing callback" {
+    let req = Request {
+        model: Model { id: "m", name: "M", api: "echo", provider: "echo", base_url: "" },
+        system: "hi",
+        messages: [],
+    }
+    let seen: str = ""
+    provide { EchoProvider } {
+        let done = Provider.stream(req) { d => if d is .Text { text, .. } { seen.push(text) } }
+        assert done.stop == .Stop
+        assert done.model == "m"
+    }
+    assert seen == "hi"
+}
+
+test "events cross threads through a channel" {
+    provide { std.tasks.PoolTasks } {
+        let ch: std.sync.Channel<Event> = std.sync.Channel.new(4)
+        scope {
+            let t = fork { ch.send(.Notice { text: "x", is_error: false }) }
+            let got = ch.recv() ?? .Closed
+            assert got is .Notice { text: "x", .. }
+            let _ = t.join()
+        }
+        std.sync.Channel.release(move ch)
+    }
+}

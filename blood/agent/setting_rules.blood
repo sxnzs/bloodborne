@@ -1,0 +1,189 @@
+// Which values each settings key accepts, after packages/coding-agent/src/core/settings-schema.ts.
+namespace agent
+
+/// What a setting may hold.
+pub enum Rule {
+    Text
+    Switch
+    /// One of the words, separated by spaces.
+    Word { words: str }
+    /// `false`, `true` if `on` is allowed, or one of the words.
+    SwitchOr { words: str, on: bool }
+    /// A number of at least 0, or one of the words if there are any.
+    Number { words: str, whole: bool }
+    Texts { min: u64 }
+    /// 0 or 1.
+    Bit
+    Packages
+    /// An object whose known fields have rules of their own.
+    Group
+    /// An object from any name to values of one kind.
+    TextMap
+    LevelMap
+    OverrideMap
+}
+
+const LEVELS: str = "off minimal low medium high xhigh max"
+
+/// The rule for a key, written with dots for nested keys, or nothing for a key this program does not know.
+pub fn rule_for(key: str) -> Option<Rule> {
+    match key {
+        "$$schema" | "lastChangelogVersion" | "defaultProvider" | "defaultModel" | "theme" | "externalEditor" | "shellPath" => .Some(.Text),
+        "shellCommandPrefix" | "trackingId" | "deviceId" | "sessionDir" | "httpProxy" | "markdown.codeBlockIndent" => .Some(.Text),
+        "radiusIntroShown" | "hideThinkingBlock" | "collapseChangelog" | "enableAnalytics" | "enableSkillCommands" => .Some(.Switch),
+        "showHardwareCursor" | "fullscreenCopyOnSelect" | "compaction.enabled" | "branchSummary.skipPrompt" | "retry.enabled" => .Some(.Switch),
+        "terminal.showImages" | "terminal.clearOnShrink" | "terminal.showTerminalProgress" => .Some(.Switch),
+        "images.autoResize" | "images.blockImages" | "warnings.anthropicExtraUsage" => .Some(.Switch),
+        "notices.cacheMisses" | "notices.cacheWarming" | "notices.compactionCosts" | "notices.reasoningDrops" => .Some(.Switch),
+        "terminal.hyperlinks" | "terminal.trueColor" => .Some(.SwitchOr { words: "auto", on: true }),
+        "terminal.images" => .Some(.SwitchOr { words: "kitty iterm2 auto", on: false }),
+        "quietStartup" => .Some(.SwitchOr { words: "header", on: true }),
+        "outputPad" => .Some(.Bit),
+        "editorPaddingX" | "autocompleteMaxVisible" | "terminal.imageWidthCells" => .Some(.Number { words: "", whole: false }),
+        "fullscreenWheelScrollLines" => .Some(.Number { words: "auto", whole: false }),
+        "httpIdleTimeoutMs" | "websocketConnectTimeoutMs" => .Some(.Number { words: "disabled", whole: false }),
+        "compaction.reserveTokens" | "compaction.keepRecentTokens" | "branchSummary.reserveTokens" => .Some(.Number { words: "", whole: true }),
+        "retry.maxRetries" | "retry.baseDelayMs" | "retry.maxAgentDelayMs" | "retry.maxDelayMs" => .Some(.Number { words: "", whole: false }),
+        "retry.provider.timeoutMs" | "retry.provider.maxRetries" | "retry.provider.maxRetryDelayMs" => .Some(.Number { words: "", whole: false }),
+        "thinkingBudgets.minimal" | "thinkingBudgets.low" | "thinkingBudgets.medium" | "thinkingBudgets.high" => .Some(.Number { words: "", whole: false }),
+        "codemode.inlineBudget" => .Some(.Number { words: "", whole: false }),
+        "extensions" | "prompts" | "themes" | "skills" | "enabledModels" | "defaultTools" | "npmCommand" => .Some(.Texts { min: 0 }),
+        "selfUpdateCommand" => .Some(.Texts { min: 1 }),
+        "packages" => .Some(.Packages),
+        "extensionChangelogVersions" => .Some(.TextMap),
+        "modelThinkingLevels" => .Some(.LevelMap),
+        "compaction.modelOverrides" => .Some(.OverrideMap),
+        "compaction" | "branchSummary" | "retry" | "retry.provider" | "terminal" | "images" => .Some(.Group),
+        "thinkingBudgets" | "markdown" | "warnings" | "notices" | "codemode" => .Some(.Group),
+        _ => word_rule(key),
+    }
+}
+
+priv fn word_rule(key: str) -> Option<Rule> {
+    let words = match key {
+        "defaultThinkingLevel" => LEVELS,
+        "transport" => "auto sse websocket websocket-cached",
+        "sessionShareDestination" => "auto gist radius",
+        "steeringMode" | "followUpMode" => "all one-at-a-time",
+        "defaultProjectTrust" => "ask always never",
+        "doubleEscapeAction" => "fork tree none",
+        "treeFilterMode" => "default no-tools user-only labeled-only all",
+        "cacheWarming" => "off streaming idle",
+        "tuiMode" => "regular fullscreen",
+        "fullscreenExitOutput" => "transcript resume-hint",
+        "fullscreenScrollbar" => "auto always hidden",
+        "markdown.mermaid" => "off final streaming",
+        "codemode.mode" => "on only",
+        _ => return .None,
+    }
+    .Some(.Word { words })
+}
+
+/// Keys that only the user's own file may set, because a project must not decide them.
+pub fn is_global_only(key: str) -> bool {
+    key == "defaultProjectTrust" || key == "deviceId" || key == "cacheWarming" || key == "httpProxy"
+}
+
+/// What is wrong with `v` as the value of `key`, or nothing.
+pub fn setting_problem(key: str, v: std.json.Value) -> Option<str> {
+    let .Some(rule) = rule_for(key) else { return .Some("Unknown setting: $key") }
+    if rule is .Group { return group_problem(key, v) }
+    if accepts(rule, v) { .None } else { .Some("$key must be ${wanted(rule)}") }
+}
+
+priv fn accepts(rule: Rule, v: std.json.Value) -> bool {
+    match rule {
+        .Text => v.is_str(),
+        .Switch => v.is_bool(),
+        .Word { words } => is_word(v, words),
+        .SwitchOr { words, on } => if v.as_bool() is .Some(yes) { on || !yes } else { is_word(v, words) },
+        .Number { words, whole } => if v.as_f64() is .Some(n) { n >= 0.0 && (!whole || v.as_u64() is .Some(_)) } else { is_word(v, words) },
+        .Bit => v.as_u64() is .Some(n) && n < 2,
+        .Texts { min } => is_texts(v) && v.len() >= min,
+        .Packages => {
+            if !v.is_array() { return false }
+            for i in 0..v.len() { if v.at_view(i) is .Some(p) { if !is_package(p) { return false } } }
+            true
+        }
+        .TextMap | .LevelMap | .OverrideMap => {
+            if !v.is_object() { return false }
+            for name in field_names(v) { if v.get_view(name) is .Some(x) { if !map_value_ok(rule, x) { return false } } }
+            true
+        }
+        .Group => v.is_object(),
+    }
+}
+
+priv fn map_value_ok(rule: Rule, v: std.json.Value) -> bool {
+    if rule is .TextMap { return v.is_str() }
+    if rule is .LevelMap { return is_word(v, LEVELS) }
+    if !v.is_object() { return false }
+    for name in ["reserveTokens", "keepRecentTokens"] {
+        if v.get_view(name) is .Some(n) { if n.as_u64() is .None { return false } }
+    }
+    true
+}
+
+priv fn wanted(rule: Rule) -> str {
+    match rule {
+        .Text => "a string",
+        .Switch => "true or false",
+        .Word { words } => "one of ${words.replace(" ", ", ")}",
+        .SwitchOr { words, on } => "${if on { "true, " } else { "" }}false, ${words.replace(" ", ", ")}",
+        .Number { words, whole } => "a ${if whole { "whole " } else { "" }}number of at least 0${if words.is_empty() { "" } else { " or $words" }}",
+        .Bit => "0 or 1",
+        .Texts { min } => if min == 0 { "a list of strings" } else { "a list of at least $min string" },
+        .Packages => "a list of package sources",
+        .TextMap => "an object of strings",
+        .LevelMap => "an object of thinking levels",
+        .OverrideMap => "an object of token limits by model",
+        .Group => "an object",
+    }
+}
+
+// Unknown fields are kept, as a file may come from a newer version.
+priv fn group_problem(key: str, v: std.json.Value) -> Option<str> {
+    if !v.is_object() { return .Some("$key must be an object") }
+    for name in field_names(v) {
+        if rule_for("$key.$name") is .None { continue }
+        let .Some(value) = v.get_view(name) else { continue }
+        if setting_problem("$key.$name", value) is .Some(problem) { return .Some(problem.clone()) }
+    }
+    .None
+}
+
+/// The keys of an object, in order. Anything else has none.
+pub fn field_names(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let _ = try push_names(mut out, v.encode())
+    out
+}
+
+priv fn push_names(mut out: Vec<str>, raw: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(raw)
+    while c.next_field()? is .Some(f) { out.push(f.key_str()?) }
+}
+
+priv fn is_word(v: std.json.Value, words: str) -> bool {
+    let .Some(text) = v.as_str() else { return false }
+    for w in words.split(" ") { if w == text && !w.is_empty() { return true } }
+    false
+}
+
+priv fn is_texts(v: std.json.Value) -> bool {
+    if !v.is_array() { return false }
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { if !x.is_str() { return false } } }
+    true
+}
+
+// A source, or an object that names one and may limit what is taken from it.
+priv fn is_package(v: std.json.Value) -> bool {
+    if v.is_str() { return true }
+    let .Some(source) = v.get_view("source") else { return false }
+    if !source.is_str() { return false }
+    if v.get_view("autoload") is .Some(on) { if !on.is_bool() { return false } }
+    for kind in ["extensions", "skills", "prompts", "themes"] {
+        if v.get_view(kind) is .Some(list) { if !is_texts(list) { return false } }
+    }
+    true
+}

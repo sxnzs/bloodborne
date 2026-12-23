@@ -1,0 +1,262 @@
+// Turning what the user typed for `--model` into one model. Candidates are collected before a
+// provider is chosen, so catalog order never decides the provider.
+namespace ai
+
+/// What a trailing `:<suffix>` means when the whole text matches no model.
+@derive(Copy, Eq)
+pub enum Suffix {
+    /// Part of the id.
+    Kept,
+    /// A thinking level is parsed; any other suffix stays part of the id.
+    Strict,
+    /// Like strict, but another suffix is dropped with a warning.
+    Lenient,
+}
+
+pub enum Reference {
+    Found { at: u64, thinking: Option<wire.Thinking>, warning: str },
+    Ambiguous { candidates: Vec<u64>, usable: u64, thinking: Option<wire.Thinking>, warning: str },
+    Missing,
+}
+
+/// Resolves a bare id or `provider/id`, optionally followed by `:<thinking>`. `usable` holds the
+/// providers with credentials and only breaks ties, so one match resolves without any.
+/// `fuzzy` also matches parts of ids and names.
+pub fn resolve_reference(
+    models: Vec<wire.Model>,
+    text: str,
+    provider: str,
+    suffix: Suffix,
+    fuzzy: bool,
+    usable: Set<str>,
+) -> Reference {
+    let typed = std.text.trim(text)
+    if typed.is_empty() { return .Missing }
+    let pool: Vec<u64> = []
+    for i in 0..models.len() {
+        if provider.is_empty() || lower(models[i].provider) == lower(provider) { pool.push(i) }
+    }
+    resolve_text(models, pool, typed, suffix, fuzzy, usable)
+}
+
+priv fn resolve_text(
+    models: Vec<wire.Model>,
+    pool: Vec<u64>,
+    text: str,
+    suffix: Suffix,
+    fuzzy: bool,
+    usable: Set<str>,
+) -> Reference {
+    let exact = select_reference(models, pool, text, fuzzy, usable)
+    if !(exact is .Missing) { return exact }
+    if fuzzy {
+        let close = select_fuzzy(models, fuzzy_matches(models, pool, text), usable)
+        if !(close is .Missing) { return close }
+    }
+    if suffix == .Kept { return .Missing }
+    let (base, level) = split_thinking(text)
+    if level is .Some(_) {
+        return with_thinking(resolve_text(models, pool, base, suffix, fuzzy, usable), level, "")
+    }
+    // Keep an unknown suffix and fail, rather than resolve a different model.
+    if suffix == .Strict { return .Missing }
+    let .Some(colon) = last_index(text, ':') else { return .Missing }
+    let warning = "Invalid thinking level \"${text[colon + 1..]}\" in pattern \"$text\". Using default instead."
+    with_thinking(resolve_text(models, pool, text[0..colon].clone(), suffix, fuzzy, usable), .None, warning)
+}
+
+// A thinking level found further in is dropped when something already warned.
+priv fn with_thinking(inner: Reference, level: Option<wire.Thinking>, warning: str) -> Reference {
+    match inner {
+        .Missing => .Missing,
+        .Found { at, warning: earlier, .. } => {
+            let said = if warning.is_empty() { earlier.clone() } else { warning.clone() }
+            let thinking: Option<wire.Thinking> = if said.is_empty() { level } else { .None }
+            .Found { at, thinking, warning: said }
+        }
+        .Ambiguous { candidates, usable, warning: earlier, .. } => {
+            let said = if warning.is_empty() { earlier.clone() } else { warning.clone() }
+            let thinking: Option<wire.Thinking> = if said.is_empty() { level } else { .None }
+            .Ambiguous { candidates: candidates.clone(), usable, thinking, warning: said }
+        }
+    }
+}
+
+priv fn found_at(at: u64) -> Reference {
+    .Found { at, thinking: .None, warning: "" }
+}
+
+priv fn last_index(text: str, byte: u8) -> Option<u64> {
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == byte { return .Some(i) }
+    }
+    .None
+}
+
+/// Splits a trailing `:<level>` off, when it names a thinking level.
+pub fn split_thinking(text: str) -> (str, Option<wire.Thinking>) {
+    let .Some(colon) = last_index(text, ':') else { return (text.clone(), .None) }
+    let .Some(level) = wire.thinking_from(text[colon + 1..].clone()) else { return (text.clone(), .None) }
+    (text[0..colon].clone(), .Some(level))
+}
+
+// `provider/rest`, matched against the providers present; ids may themselves hold "/".
+priv fn split_provider(models: Vec<wire.Model>, pool: Vec<u64>, text: str) -> Option<(str, str)> {
+    let lowered = lower(text)
+    let best: Option<(str, str)> = .None
+    let best_len = 0u64
+    for i in pool {
+        let provider = models[i].provider.clone()
+        let prefix = lower(std.text.trim(provider))
+        if prefix.is_empty() || (best is .Some(_) && best_len >= provider.len()) { continue }
+        if prefix.len() > lowered.len() { continue }
+        let found: Option<u64> = try lowered[prefix.len()..].find("/")
+        let .Some(offset) = found else { continue }
+        let slash = prefix.len() + offset
+        if std.text.trim(lowered[0..slash].clone()) != prefix { continue }
+        let rest = std.text.trim(text[slash + 1..].clone())
+        if rest.is_empty() { continue }
+        best_len = provider.len()
+        best = .Some((provider, rest))
+    }
+    best
+}
+
+// The whole text may also be a model id on another provider (`zai/glm-5` on a gateway). The named
+// provider wins when usable; otherwise a sole usable raw match does.
+priv fn select_reference(
+    models: Vec<wire.Model>,
+    pool: Vec<u64>,
+    text: str,
+    fuzzy: bool,
+    usable: Set<str>,
+) -> Reference {
+    let lowered = lower(text)
+    let raw: Vec<u64> = []
+    for i in pool {
+        if lower(models[i].id) == lowered { raw.push(i) }
+    }
+    let named: Option<u64> = .None
+    if split_provider(models, pool, text) is .Some(split) {
+        let (provider, rest) = split
+        named = named_match(models, pool, raw, provider, rest, fuzzy)
+    }
+    let others: Vec<u64> = []
+    for i in raw {
+        if !(named is .Some(n) && n == i) { others.push(i) }
+    }
+    let candidates: Vec<u64> = []
+    if named is .Some(n) { candidates.push(n) }
+    for i in others { candidates.push(i) }
+    if candidates.is_empty() { return .Missing }
+    if one_provider(models, candidates) { return found_at(candidates[0]) }
+    if named is .Some(n) && usable.contains(models[n].provider) { return found_at(n) }
+    let ready: Vec<u64> = []
+    for i in others {
+        if usable.contains(models[i].provider) { ready.push(i) }
+    }
+    if ready.len() == 1 { return found_at(ready[0]) }
+    if ready.is_empty() && named is .Some(n) { return found_at(n) }
+    .Ambiguous { candidates, usable: ready.len(), thinking: .None, warning: "" }
+}
+
+// The named provider's own literal id beats its fuzzy matches.
+priv fn named_match(
+    models: Vec<wire.Model>,
+    pool: Vec<u64>,
+    raw: Vec<u64>,
+    provider: str,
+    rest: str,
+    fuzzy: bool,
+) -> Option<u64> {
+    let theirs: Vec<u64> = []
+    for i in pool {
+        if models[i].provider == provider { theirs.push(i) }
+    }
+    let wanted = lower(rest)
+    for i in theirs {
+        if lower(models[i].id) == wanted { return .Some(i) }
+    }
+    for i in raw {
+        if models[i].provider == provider { return .Some(i) }
+    }
+    if !fuzzy { return .None }
+    best_match(models, fuzzy_matches(models, theirs, rest))
+}
+
+priv fn one_provider(models: Vec<wire.Model>, at: Vec<u64>) -> bool {
+    for i in at {
+        if models[i].provider != models[at[0]].provider { return false }
+    }
+    true
+}
+
+priv fn fuzzy_matches(models: Vec<wire.Model>, pool: Vec<u64>, text: str) -> Vec<u64> {
+    let wanted = lower(text)
+    let out: Vec<u64> = []
+    for i in pool {
+        if lower(models[i].id).contains(wanted) || lower(models[i].name).contains(wanted) { out.push(i) }
+    }
+    out
+}
+
+priv fn select_fuzzy(models: Vec<wire.Model>, matches: Vec<u64>, usable: Set<str>) -> Reference {
+    if matches.is_empty() { return .Missing }
+    let ready: Vec<u64> = []
+    if !one_provider(models, matches) {
+        for i in matches {
+            if usable.contains(models[i].provider) { ready.push(i) }
+        }
+    }
+    let pool = if ready.is_empty() { matches.clone() } else { ready.clone() }
+    let .Some(best) = best_match(models, pool) else { return .Missing }
+    // The same id on several providers would otherwise be decided by catalog order.
+    let tied: Vec<u64> = []
+    for i in pool {
+        if models[i].id == models[best].id { tied.push(i) }
+    }
+    if one_provider(models, tied) { return found_at(best) }
+    let count = if ready.is_empty() { 0u64 } else { tied.len() }
+    .Ambiguous { candidates: tied, usable: count, thinking: .None, warning: "" }
+}
+
+// Aliases (`claude-sonnet-4-5`) before dated ids, then the highest id.
+priv fn best_match(models: Vec<wire.Model>, matches: Vec<u64>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in matches {
+        let .Some(held) = best else {
+            best = .Some(i)
+            continue
+        }
+        let new_alias = is_alias(models[i].id)
+        let old_alias = is_alias(models[held].id)
+        if (new_alias && !old_alias) || (new_alias == old_alias && comes_after(models[i].id, models[held].id)) {
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+priv fn is_alias(id: str) -> bool {
+    if id.ends_with("-latest") { return true }
+    let n = id.len()
+    if n < 9 || id.byte(n - 9) != '-' { return true }
+    for i in n - 8..n {
+        let c = id.byte(i)
+        if c < '0' || c > '9' { return true }
+    }
+    false
+}
+
+// Dictionary order, ignoring case first.
+priv fn comes_after(a: str, b: str) -> bool {
+    let x = lower(a)
+    let y = lower(b)
+    let n = std.num.min(x.len(), y.len())
+    for i in 0..n {
+        if x.byte(i) != y.byte(i) { return x.byte(i) > y.byte(i) }
+    }
+    x.len() > y.len()
+}

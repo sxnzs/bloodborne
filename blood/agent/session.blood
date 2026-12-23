@@ -1,0 +1,350 @@
+// One session: its entries, the leaf, and appends that keep memory and file in step.
+namespace agent
+
+const FORMAT_VERSION: u64 = 3
+
+/// The first line of a session file.
+pub struct Header {
+    pub id: str
+    pub at_ms: u64
+    pub cwd: str
+    pub parent_session: Option<str> = .None
+    /// The format version of the line the header was read from.
+    pub version: u64 = FORMAT_VERSION
+}
+
+/// A loaded or new session. Without `path` it lives in memory only.
+pub struct Session {
+    pub header: Header
+    pub path: Option<str> = .None
+    pub entries: Vec<Entry> = []
+    pub leaf: Option<str> = .None
+    priv header_line: str
+    priv by_id: Map<str, u64> = Map.new<str, u64>()
+    /// Whether the file holds everything in `entries`. A new session has no file until it has a conversation.
+    priv flushed: bool = false
+}
+
+/// Why a session could not be read or changed.
+pub enum SessionError {
+    NotASession { path: str }
+    NoEntry { id: str }
+    CannotFork { path: str }
+    Io { path: str, reason: str }
+}
+
+/// The text shown to the user.
+pub fn SessionError.text(e: SessionError) -> str {
+    match e {
+        .NotASession { path } => "Session file is not a valid pi session: $path",
+        .NoEntry { id } => "Entry $id not found",
+        .CannotFork { path } => "Cannot fork: source session file is empty or invalid: $path",
+        .Io { path, reason } => "$path: $reason",
+    }
+}
+
+/// Writes a header line.
+pub fn Header.to_line(h: Header) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("type", "session")
+        w.field_u64("version", FORMAT_VERSION)
+        w.field_str("id", h.id)
+        w.field_str("timestamp", ms_to_iso(h.at_ms))
+        w.field_str("cwd", h.cwd)
+        if h.parent_session is .Some(p) { w.field_str("parentSession", p) }
+    }
+    w.finish()
+}
+
+/// The file name for a session created at `at_ms`.
+pub fn session_file_name(at_ms: u64, id: str) -> str {
+    let stamp = ms_to_iso(at_ms).replace(":", "-").replace(".", "-")
+    "${stamp}_$id.jsonl"
+}
+
+/// Whether `id` may name a session: letters, digits, `.`, `_` and `-`, with a letter or digit at each end.
+pub fn valid_session_id(id: str) -> bool {
+    if id.is_empty() || !alnum(id.byte(0)) || !alnum(id.byte(id.len() - 1)) { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(alnum(b) || b == '.' || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+priv fn alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Starts an empty session. With `dir` it will be saved there once it has a conversation.
+pub fn Session.start(cwd: str, dir: Option<str>, id: str, parent: Option<str>) -> Session needs { std.sys.Clock } {
+    let at_ms = now_ms()
+    let header = Header { id: id.clone(), at_ms, cwd: cwd.clone(), parent_session: parent.clone() }
+    let path: Option<str> = .None
+    if dir is .Some(d) { path = .Some(std.path.join(d, session_file_name(at_ms, id))) }
+    let header_line = header.to_line()
+    Session { header, path, header_line }
+}
+
+/// Opens a session file to continue it. A file of an older version is upgraded on disk, all of it or
+/// none of it. A missing final newline is repaired, so the next append starts a line.
+pub fn Session.load(path: str) -> Session needs { std.sys.Fs } fails { SessionError } {
+    let (s, upgraded) = read_session(path)?
+    if upgraded is .Some(text) {
+        replace_file(path, text)?
+        return s
+    }
+    let bytes = std.sys.Fs.read(path) ?? []
+    if bytes.len() > 0 && bytes[bytes.len() - 1] != 10 { append_text(path, "\n")? }
+    s
+}
+
+/// Reads a session file without touching it. Lines that are not JSON are skipped.
+pub fn Session.read(path: str) -> Session needs { std.sys.Fs } fails { SessionError } {
+    let (s, _) = read_session(path)?
+    s
+}
+
+// The session, and for a file of an older version the text it should become.
+priv fn read_session(path: str) -> (Session, Option<str>) needs { std.sys.Fs } fails { SessionError } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), reason: kind.message() } }
+    let text = std.text.from_utf8_lossy(bytes)
+    let lines = text.split("\n")
+    let first: u64 = 0
+    while first < lines.len() && !is_json(lines[first].trim()) { first += 1 }
+    if first == lines.len() { fail .NotASession { path: path.clone() } }
+    let version = header_from(lines[first].trim(), path)?.version
+    let upgraded: Option<str> = .None
+    if version < FORMAT_VERSION {
+        lines = migrate_lines(lines, version)
+        let whole = std.text.join(lines, "\n")
+        if !whole.ends_with("\n") { whole.push("\n") }
+        upgraded = .Some(whole)
+    }
+    let header_line = lines[first].trim()
+    let header = header_from(header_line, path)?
+    let s = Session { header, path: .Some(path.clone()), header_line, flushed: true }
+    for i in first + 1..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || !is_json(line) { continue }
+        if (try entry_from_line(line)).ok() is .Some(e) { remember(mut s, e.clone()) }
+    }
+    (s, upgraded)
+}
+
+priv fn discard_file(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+// Writes `text` over the file at `path` so that a crash leaves either the old file or the new one. A
+// link stays a link: the file it points to is replaced.
+priv fn replace_file(path: str, text: str) needs { std.sys.Fs } fails { SessionError } {
+    try {
+        let target = std.sys.Fs.resolve(path)?
+        let mode: u32 = (std.sys.Fs.stat(target)?.mode & 511).to_u32()
+        let (a, b) = std.sys.Fs.temp_seed(target)
+        // The name does not end in `.jsonl`, so a leftover is never listed as a session.
+        let temp = "$target.$a-$b.tmp"
+        errdefer discard_file(temp)
+        {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, mode)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, text)?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        std.sys.Fs.rename(temp, target)?
+    } catch { std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), reason: kind.message() } }
+}
+
+priv fn is_json(line: str) -> bool { (try std.json.Value.parse(line)).is_ok() }
+
+/// The session's first line, as it is stored.
+pub fn Session.header_text(s: Session) -> str { s.header_line.clone() }
+
+/// Reads a header line, refusing files that are not sessions.
+pub fn header_from(line: str, path: str) -> Header fails { SessionError } {
+    let c = std.json.Cursor.new(line)
+    let kind = c.str_or("type", "") ?? ""
+    let id = c.str_or("id", "") ?? ""
+    if kind != "session" || id.is_empty() { fail .NotASession { path: path.clone() } }
+    Header {
+        id,
+        version: c.u64_or("version", 1) ?? 1,
+        at_ms: iso_to_ms(c.str_or("timestamp", "") ?? "") ?? 0,
+        cwd: c.str_or("cwd", "") ?? "",
+        parent_session: c.opt_str("parentSession") ?? .None,
+    }
+}
+
+/// Adds an entry in memory only and makes it the leaf.
+priv fn remember(mut s: Session, move e: Entry) {
+    s.leaf = .Some(e.id.clone())
+    s.by_id.insert(e.id.clone(), s.entries.len())
+    s.entries.push(e)
+}
+
+/// The entry called `id`.
+pub fn Session.entry(s: Session, id: str) -> Option<view Entry> {
+    let .Some(i) = s.by_id.lookup(id) else { return .None }
+    s.entries.get_view(i)
+}
+
+/// Positions in `entries` from the root to the leaf.
+pub fn Session.branch(s: Session) -> Vec<u64> {
+    let .Some(leaf) = s.leaf else { return [] }
+    s.path_to(leaf)
+}
+
+/// Positions in `entries` from the root to `id`.
+pub fn Session.path_to(s: Session, id: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let next = s.by_id.lookup(id)
+    // A damaged file can hold a parent loop, so the walk is bounded by the entry count.
+    while next is .Some(i) && out.len() < s.entries.len() {
+        out.push(i)
+        next = if s.entries[i].parent is .Some(p) { s.by_id.lookup(p) } else { .None }
+    }
+    out.reverse()
+    out
+}
+
+/// The session's display name: the latest one set, unless it was cleared.
+pub fn Session.name(s: Session) -> Option<str> {
+    let i = s.entries.len()
+    while i > 0 {
+        i -= 1
+        if s.entries[i].kind is .Name { name } { return name.clone() }
+    }
+    .None
+}
+
+/// Whether the session has a user or assistant message, which is when it is worth a file.
+pub fn Session.has_conversation(s: Session) -> bool {
+    for e in s.entries {
+        if e.kind is .Chat(.User { .. }) || e.is_assistant() { return true }
+    }
+    false
+}
+
+/// Appends an entry under the leaf and returns its id. `body` writes the fields after the common ones.
+/// If the write fails, the entry is not kept either.
+pub fn Session.append(mut s: Session, kind: str, body: (mut std.json.Writer) -> ()) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    let id = s.fresh_id()
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("type", kind)
+        w.field_str("id", id)
+        if s.leaf is .Some(p) { w.field_str("parentId", p) } else { w.field_null("parentId") }
+        w.field_str("timestamp", ms_to_iso(now_ms()))
+        body(mut w)
+    }
+    let line = w.finish()
+    let entry = try { entry_from_line(line)? } catch { std.json.Bad { .. } => fail .NoEntry { id: id.clone() } }
+    let before = s.leaf.clone()
+    remember(mut s, entry)
+    let written = try s.persist(line)
+    if written is .Err(e) {
+        s.entries.truncate(s.entries.len() - 1)
+        let _ = s.by_id.remove(id)
+        s.leaf = before
+        fail e.clone()
+    }
+    id
+}
+
+priv fn Session.persist(mut s: Session, line: str) needs { std.sys.Fs } fails { SessionError } {
+    let .Some(path) = s.path else { return }
+    if s.flushed {
+        append_text(path, "$line\n")?
+        return
+    }
+    s.save_if_conversation()?
+}
+
+/// Writes the whole session to its new file once there is a conversation to keep.
+pub fn Session.save_if_conversation(mut s: Session) needs { std.sys.Fs } fails { SessionError } {
+    let .Some(path) = s.path else { return }
+    if s.flushed || !s.has_conversation() { return }
+    write_new(path, s.whole_text())?
+    s.flushed = true
+}
+
+/// The session as its file holds it: the header line, then every entry line.
+pub fn Session.whole_text(s: Session) -> str {
+    let out = "${s.header_line}\n"
+    for e in s.entries {
+        out.push(e.line)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn append_text(path: str, text: str) needs { std.sys.Fs } fails { SessionError } {
+    try { write_with(path, .Append, text)? } catch { std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), reason: kind.message() } }
+}
+
+// `CreateNew` refuses to replace a file another process made under the same name.
+priv fn write_new(path: str, text: str) needs { std.sys.Fs } fails { SessionError } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        write_with(path, .CreateNew, text)?
+    } catch { std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), reason: kind.message() } }
+}
+
+priv fn write_with(path: str, how: std.sys.OpenHow, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, how)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+priv fn Session.fresh_id(s: Session) -> str needs { std.sys.Clock, std.sys.Random } {
+    for _ in 0u64..100 {
+        let id = random_hex(4)
+        if !s.by_id.contains(id) { return id }
+    }
+    // The random source is stuck. Counting up still finds an id nobody has used.
+    let n = s.entries.len()
+    while s.by_id.contains(hex8(n)) { n += 1 }
+    hex8(n)
+}
+
+priv fn hex8(n: u64) -> str {
+    let out: str = ""
+    for i in 0u64..8 {
+        let digit = (n >> (28 - i * 4)) & 15
+        out.push(HEX[digit..digit + 1])
+    }
+    out
+}
+
+const HEX: str = "0123456789abcdef"
+
+priv fn random_hex(bytes: u64) -> str needs { std.sys.Clock, std.sys.Random } {
+    let out: str = ""
+    let raw = std.sys.Random.bytes(bytes) ?? std.rand.stream_bytes(std.sys.Clock.now(), bytes)
+    for b in raw {
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 15).to_u64()
+        out.push(HEX[hi..hi + 1])
+        out.push(HEX[lo..lo + 1])
+    }
+    out
+}
+
+/// A new time-ordered session id (UUID version 7).
+pub fn new_session_id() -> str needs { std.sys.Clock, std.sys.Random } {
+    // Ten bytes: the first two give the 12 bit field and the other eight the 62 bit field.
+    let hex = random_hex(10)
+    let a = hex_value(hex[0..3])
+    let b = hex_value(hex[4..20]) & std.uuid.LOW_BITS
+    std.Uuid.v7_from(now_ms() & 0xFFFFFFFFFFFF, a, b).text()
+}
+
+priv fn hex_value(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u8 = if b >= 'a' { b - 'a' + 10 } else { b - '0' }
+        n = n * 16 + d.to_u64()
+    }
+    n
+}

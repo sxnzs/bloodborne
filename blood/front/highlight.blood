@@ -1,0 +1,81 @@
+// Syntax highlighting of code lines in the theme's syntax colors.
+namespace front
+
+/// Highlights whole code, one line per source line. Unknown languages stay in `base`.
+pub fn highlight(code: str, language: str, base: Tok) -> Vec<Line> {
+    let lexer = syntax.start(language)
+    let lines: Vec<Line> = []
+    for source in std.text.split(safe(code), "\n") {
+        let text = source.clone()
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, text, mut spans)
+        let out = Line {}
+        let at: u64 = 0
+        for span in spans {
+            if span.start > at { out.add(text[at..span.start].clone(), base) }
+            out.add(text[span.start..span.end].clone(), tone_color(span.tone, base))
+            at = span.end
+        }
+        if at < text.len() { out.add(text[at..].clone(), base) }
+        lines.push(move out)
+    }
+    lines
+}
+
+priv fn tone_color(tone: syntax.Tone, base: Tok) -> Tok {
+    match tone {
+        .Plain | .Space | .Info => base,
+        .Keyword => .SyntaxKeyword,
+        .StringLit => .SyntaxString,
+        .Comment => .SyntaxComment,
+        .Number | .Constant => .SyntaxNumber,
+        .Type => .SyntaxType,
+        .Function => .SyntaxFunction,
+        .Property | .Parameter | .Variable => .SyntaxVariable,
+        .Operator => .SyntaxOperator,
+        .Punctuation => .SyntaxPunctuation,
+        .Addition => .ToolDiffAdded,
+        .Deletion => .ToolDiffRemoved,
+    }
+}
+
+/// The highlighting language of a file name, empty when unknown.
+pub fn language_of_path(path: str) -> str {
+    let parts = std.text.split(path, "/")
+    if parts.is_empty() { return "" }
+    let name = std.text.lower(parts[parts.len() - 1])
+    let pieces = std.text.split(name, ".")
+    let extension = pieces[pieces.len() - 1].clone()
+    match extension {
+        "ts" | "tsx" => "typescript",
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "py" => "python",
+        "rb" => "ruby",
+        "rs" => "rust",
+        "go" => "go",
+        "java" => "java",
+        "kt" => "kotlin",
+        "swift" => "swift",
+        "nix" => "nix",
+        "blood" => "blood",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" => "cpp",
+        "cs" => "csharp",
+        "php" => "php",
+        "sh" | "bash" | "zsh" => "bash",
+        "fish" => "fish",
+        "sql" => "sql",
+        "html" | "htm" => "html",
+        "css" | "scss" | "less" => "css",
+        "json" => "json",
+        "yaml" | "yml" => "yaml",
+        "toml" => "toml",
+        "xml" => "xml",
+        "md" | "markdown" => "markdown",
+        "dockerfile" => "dockerfile",
+        "makefile" => "makefile",
+        "lua" => "lua",
+        "zig" => "zig",
+        _ => "",
+    }
+}

@@ -1,0 +1,39 @@
+// What the host tells the toolbox once, when it is set up.
+namespace tools
+
+/// Settings and places every tool reads. Nothing here changes while tools run.
+pub struct Setup {
+    /// Absolute directory relative paths resolve against.
+    pub cwd: str
+    pub home: str = ""
+    /// Where full bash output is saved.
+    pub tmp_dir: str = "/tmp"
+    /// Directory holding the Blood CLI binaries; "" means `~/.local/bin`.
+    pub bin_dir: str = ""
+    /// The `shellPath` setting; "" means /bin/bash, then bash or sh from PATH.
+    pub shell: str = ""
+    /// Lines run before every bash command.
+    pub command_prefix: str = ""
+    /// The environment of bash commands, as "NAME=value"; see `shell_environment`.
+    pub shell_env: Vec<str> = []
+    /// Shrink large images before they are sent to a model.
+    pub resize_images: bool = true
+    /// `BLOODBORNE_COMPACT=1`: while `blood` is on, leave the CLI tools it covers out of requests.
+    pub compact: bool = false
+    /// The model of the conversation if it cannot see images, else "". Set for each call.
+    pub blind_model: str = ""
+}
+
+/// `setup` for a call made in the conversation `c`: bash commands can read which one it is.
+pub fn Setup.within(setup: Setup, c: wire.ToolContext) -> Setup {
+    let out = setup.clone()
+    out.blind_model = if c.images { "" } else { c.model.clone() }
+    if !c.session_id.is_empty() { out.shell_env.push("PI_SESSION_ID=${c.session_id}") }
+    if c.session_path is .Some(path) { out.shell_env.push("PI_SESSION_FILE=$path") }
+    if !c.model.is_empty() {
+        out.shell_env.push("PI_PROVIDER=${c.provider}")
+        out.shell_env.push("PI_MODEL=${c.model}")
+    }
+    out.shell_env.push("PI_REASONING_LEVEL=${c.thinking.name()}")
+    out
+}

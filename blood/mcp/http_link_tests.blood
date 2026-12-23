@@ -1,0 +1,240 @@
+// The HTTP link against a scripted transport: headers, replies, failures and resumption.
+namespace mcp
+
+/// One canned answer. `pieces` arrive as separate body chunks.
+priv struct Canned {
+    status: u16 = 200
+    headers: Vec<ai.Header> = []
+    pieces: Vec<str> = []
+    /// The connection breaks after the pieces.
+    drops: bool = false
+}
+
+/// What the fake server will say and what it was told.
+priv struct Wire {
+    script: Vec<Canned> = []
+    calls: Vec<str> = []
+    heard: Vec<str> = []
+}
+
+priv layer Scripted(wires: std.sync.Shared<std.sync.Mutex<Wire>>): ai.Transport {
+    fn send(call: ai.HttpCall, on: ai.Received -> bool) fails { ai.TransportError } {
+        play(wires, call, on)?
+    }
+}
+
+priv fn play(wires: std.sync.Shared<std.sync.Mutex<Wire>>, call: ai.HttpCall, on: ai.Received -> bool)
+    fails { ai.TransportError } {
+    let seen = "${call.method}"
+    for h in call.headers { seen.push(" ${h.name}=${h.value};") }
+    seen.push(" ${call.body}")
+    let next = std.sync.Shared.with_mutex(wires) { mut w =>
+        w.calls.push(seen.clone())
+        let taken = try w.script.remove(0)
+        taken.ok()
+    }
+    let .Some(canned) = next else { fail .Network { detail: "no answer scripted" } }
+    let headers: Vec<ai.Header> = []
+    for h in canned.headers { headers.push(ai.Header { name: h.name.clone(), value: h.value.clone() }) }
+    if !on(.Head { status: canned.status, headers }) { return }
+    for piece in canned.pieces {
+        if !on(.Chunk { bytes: std.bytes.of_str(piece).view_of().to_vec() }) { return }
+    }
+    if canned.drops { fail .Network { detail: "connection reset" } }
+}
+
+priv fn kind(value: str) -> Vec<ai.Header> { [ai.Header { name: "Content-Type", value: value.clone() }] }
+
+priv fn events(pieces: Vec<str>) -> Canned { Canned { headers: kind("text/event-stream"), pieces: pieces.clone() } }
+
+priv fn json_reply(body: str) -> Canned { Canned { headers: kind("application/json; charset=utf-8"), pieces: [body.clone()] } }
+
+priv fn with_session(id: str) -> Vec<ai.Header> {
+    let headers = kind("application/json")
+    headers.push(ai.Header { name: "mcp-session-id", value: id.clone() })
+    headers
+}
+
+priv fn server_link() -> HttpLink {
+    HttpLink {
+        url: "http://127.0.0.1:1/mcp", headers: [ai.Header { name: "X-Key", value: "k1" }],
+        reconnect_initial_ms: 1,
+    }
+}
+
+// Sends one request and returns how it ended; messages holding "result" or "error" answer it.
+priv fn ask(mut link: HttpLink, wires: std.sync.Shared<std.sync.Mutex<Wire>>) -> str
+    needs { ai.Transport, std.sys.Clock, wire.Abort } {
+    let tried = try link.request("{\"id\":1}", "1", [], 5_000) { message =>
+        note_heard(wires, message)
+        if message.contains("\"result\"") || message.contains("\"error\"") {
+            .Answered
+        } else if message.contains("\"ping\"") {
+            .Respond { message: "pong" }
+        } else {
+            .Progressed
+        }
+    }
+    match tried {
+        .Ok(_done) => "ok",
+        .Err(failure) => failure.describe(5_000),
+    }
+}
+
+priv fn joined(lines: Vec<str>) -> str {
+    let out = ""
+    for line in lines {
+        if !out.is_empty() { out.push("\n") }
+        out.push(line)
+    }
+    out
+}
+
+priv fn note_heard(wires: std.sync.Shared<std.sync.Mutex<Wire>>, message: str) {
+    std.sync.Shared.with_mutex(wires) { mut w => w.heard.push(message.clone()) }
+}
+
+priv fn calls_of(wires: std.sync.Shared<std.sync.Mutex<Wire>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(wires) { mut w => w.calls.clone() }
+}
+
+priv fn heard_of(wires: std.sync.Shared<std.sync.Mutex<Wire>>) -> str {
+    std.sync.Shared.with_mutex(wires) { mut w => joined(w.heard.clone()) }
+}
+
+test "a JSON reply is delivered and the session id is kept and sent back" {
+    let first = Canned {
+        headers: with_session("S9"),
+        pieces: ["{\"id\":1,", "\"result\":{}}"],
+    }
+    let wires = std.sync.Shared.new_mutex(Wire { script: [first, json_reply("[{\"result\":2},{\"result\":3}]")] })
+    defer std.sync.Shared.release_mutex(move wires)
+    provide { std.sys.Host, wire.Abort.Never, Scripted(wires) } {
+        let link = server_link()
+        link.token = .Some("T")
+        assert ask(mut link, wires) == "ok"
+        link.use_protocol("2025-11-25")
+        assert ask(mut link, wires) == "ok"
+    }
+    assert heard_of(wires) == "{\"id\":1,\"result\":{}}\n{\"result\":2}\n{\"result\":3}"
+    let calls = calls_of(wires)
+    assert calls[0] == "POST X-Key=k1; accept=application/json, text/event-stream; content-type=application/json; Authorization=Bearer T; {\"id\":1}"
+    assert calls[1].contains("Mcp-Session-Id=S9; MCP-Protocol-Version=2025-11-25; Authorization=Bearer T;")
+}
+
+test "a server request on the stream is answered while it stays open" {
+    let stream = events(["data: {\"method\":\"ping\"}\n\n", "data: {\"result\":1}\n\ndata: {\"result\":2}\n\n"])
+    let wires = std.sync.Shared.new_mutex(Wire { script: [stream, Canned { status: 202 }] })
+    defer std.sync.Shared.release_mutex(move wires)
+    provide { std.sys.Host, wire.Abort.Never, Scripted(wires) } {
+        let link = server_link()
+        assert ask(mut link, wires) == "ok"
+    }
+    let calls = calls_of(wires)
+    assert calls.len() == 2
+    assert calls[1].ends_with(" pong")
+}
+
+test "a stream that ends early is resumed with the last event id" {
+    let cut = Canned { headers: kind("text/event-stream"), pieces: ["id: e1\ndata: {\"note\":1}\n\n"], drops: true }
+    let wires = std.sync.Shared.new_mutex(Wire {
+        script: [cut, Canned { status: 503 }, events(["data: {\"result\":1}\n\n"])],
+    })
+    defer std.sync.Shared.release_mutex(move wires)
+    provide { std.sys.Host, wire.Abort.Never, Scripted(wires) } {
+        let link = server_link()
+        assert ask(mut link, wires) == "ok"
+    }
+    let calls = calls_of(wires)
+    assert calls.len() == 3
+    assert calls[1].starts_with("GET ") && calls[1].contains("last-event-id=e1;")
+    assert calls[2].starts_with("GET ")
+}
+
+test "a stream without ids, or on the stateless revision, is not resumed" {
+    let plain = events(["data: {\"note\":1}\n\n"])
+    let numbered = events(["id: e1\ndata: {\"note\":1}\n\n"])
+    let wires = std.sync.Shared.new_mutex(Wire { script: [plain, numbered] })
+    defer std.sync.Shared.release_mutex(move wires)
+    provide { std.sys.Host, wire.Abort.Never, Scripted(wires) } {
+        let link = server_link()
+        assert ask(mut link, wires) == "MCP response stream failed: stream ended without a response"
+        link.use_protocol(STATELESS_VERSION)
+        assert ask(mut link, wires) == "MCP response stream failed: stream ended without a response"
+    }
+    assert calls_of(wires).len() == 2
+}
+
+test "failures carry the TypeScript wording" {
+    let challenge: Vec<ai.Header> = [ai.Header { name: "www-authenticate", value: "Bearer error=\"insufficient_scope\", scope=\"a\"" }]
+    let long = std.text.repeat("x", 600)
+    let wires = std.sync.Shared.new_mutex(Wire {
+        script: [
+            Canned { status: 401 }, Canned { status: 403, headers: challenge }, Canned { status: 403, pieces: ["no"] },
+            Canned { status: 500, pieces: [long] }, Canned { status: 202 },
+            Canned { headers: kind("text/html"), pieces: ["<p>"] }, Canned { pieces: ["x"] },
+        ],
+    })
+    defer std.sync.Shared.release_mutex(move wires)
+    provide { std.sys.Host, wire.Abort.Never, Scripted(wires) } {
+        let link = server_link()
+        assert ask(mut link, wires) == "MCP server requires authentication"
+        assert ask(mut link, wires) == "MCP server requires authentication"
+        assert ask(mut link, wires) == "MCP HTTP request failed with status 403: no"
+        let cut = std.text.repeat("x", 497)
+        assert ask(mut link, wires) == "MCP HTTP request failed with status 500: $cut..."
+        assert ask(mut link, wires) == "MCP server accepted the request without a response"
+        assert ask(mut link, wires) == "Unsupported MCP response content type: text/html"
+        assert ask(mut link, wires) == "Unsupported MCP response content type: missing"
+    }
+}
+
+test "404 ends a session only when there is one" {
+    let wires = std.sync.Shared.new_mutex(Wire { script: [Canned { status: 404 }, Canned { status: 404 }] })
+    defer std.sync.Shared.release_mutex(move wires)
+    provide { std.sys.Host, wire.Abort.Never, Scripted(wires) } {
+        let link = server_link()
+        assert ask(mut link, wires) == "MCP HTTP request failed with status 404"
+        link.session_id = .Some("S")
+        assert ask(mut link, wires) == "MCP session expired"
+    }
+}
+
+test "the stateless revision reads a JSON-RPC error out of a 4xx body" {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32020,\"message\":\"old\"}}"
+    let wires = std.sync.Shared.new_mutex(Wire { script: [Canned { status: 400, pieces: [body] }] })
+    defer std.sync.Shared.release_mutex(move wires)
+    provide { std.sys.Host, wire.Abort.Never, Scripted(wires) } {
+        let link = server_link()
+        link.use_protocol(STATELESS_VERSION)
+        assert ask(mut link, wires) == "ok"
+    }
+    assert heard_of(wires) == "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32020,\"message\":\"old\"}}"
+}
+
+test "messages and events over the limit are refused" {
+    let wires = std.sync.Shared.new_mutex(Wire {
+        script: [json_reply("{\"result\":\"long long\"}"), events(["data: long long long\n\n"])],
+    })
+    defer std.sync.Shared.release_mutex(move wires)
+    provide { std.sys.Host, wire.Abort.Never, Scripted(wires) } {
+        let link = server_link()
+        link.max_bytes = 8
+        assert ask(mut link, wires) == "MCP JSON response exceeds 8 bytes"
+        assert ask(mut link, wires) == "MCP SSE event exceeds 8 bytes"
+    }
+}
+
+test "closing deletes the session once" {
+    let wires = std.sync.Shared.new_mutex(Wire { script: [Canned { status: 200 }] })
+    defer std.sync.Shared.release_mutex(move wires)
+    provide { std.sys.Host, wire.Abort.Never, Scripted(wires) } {
+        let link = server_link()
+        link.session_id = .Some("S")
+        link.close()
+        link.close()
+    }
+    let calls = calls_of(wires)
+    assert calls.len() == 1
+    assert calls[0].starts_with("DELETE ") && calls[0].contains("Mcp-Session-Id=S;")
+}

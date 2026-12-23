@@ -1,0 +1,37 @@
+// Which thinking levels a model takes and what the provider calls them.
+namespace ai
+
+/// One entry of a model's thinking map.
+pub enum Mapped {
+    /// No entry: the level goes by its own name.
+    Unset,
+    /// The model refuses this level.
+    Refused,
+    Named { value: str },
+}
+
+/// What the model's thinking map says about `level`.
+pub fn mapped(model: wire.Model, level: wire.Thinking) -> Mapped {
+    let map = settings(model.thinking_map)
+    let .Some(found) = map.get_view(level.name()) else { return .Unset }
+    if found.is_null() { return .Refused }
+    let .Some(value) = found.as_str() else { return .Unset }
+    .Named { value }
+}
+
+/// The provider's word for `level`, or `fallback` when the map has none.
+pub fn effort_name(model: wire.Model, level: wire.Thinking, fallback: str) -> str {
+    match mapped(model, level) {
+        .Named { value } => value.clone(),
+        _ => fallback.clone(),
+    }
+}
+
+/// The level a request is built for. Off is never raised: a model that cannot stop thinking is
+/// left to its own default.
+pub fn request_level(model: wire.Model, level: wire.Thinking) -> wire.Thinking {
+    if level == .Off { .Off } else { clamp_level(model, level) }
+}
+
+/// The nearest level the model offers.
+pub fn clamp_level(model: wire.Model, level: wire.Thinking) -> wire.Thinking { model.nearest_level(level) }

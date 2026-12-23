@@ -1,0 +1,182 @@
+// HTML and JSONL export and import: what reaches the page, where files go and what stays untouched.
+namespace agent
+
+priv const HOSTILE: str = "</script><img src=x onerror=alert(1)>\"'&"
+
+priv const SESSION: str = "{\"type\":\"session\",\"version\":3,\"id\":\"s1\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/w\"}\n"
+
+// The session data of a page, decoded.
+priv fn page_json(page: str) -> str {
+    let open: str = "type=\"application/json\">"
+    let from = (std.text.find(page, open) ?? 0) + open.len()
+    let to = from + (std.text.find(page[from..], "</script>") ?? 0)
+    let bytes = std.enc.base64_decode_vec(page[from..to], .Standard) catch { std.Malformed { .. } => [] }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn spoken(mut s: Session, message: wire.Message) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let json = message.to_json()
+    s.append("message") { mut w =>
+        w.key("message")
+        w.raw(json) ?? w.null()
+    } ?? ""
+}
+
+priv fn talked(mut s: Session) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let _ = spoken(mut s, user_text(HOSTILE, 1))
+    let _ = spoken(mut s, .Assistant(reply("answer")))
+}
+
+test "session text travels as data and never as markup" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = Session.start("/w/$HOSTILE", .Some("/d"), "id", .None)
+        talked(mut s)
+        let state = ExportState { system: HOSTILE, tools: [wire.ToolSpec { name: HOSTILE, description: HOSTILE, schema: "{\"type\":\"object\"}" }] }
+        let page = session_page(s, state, wire.ExportTheme {})
+        assert !page.contains("onerror=alert(1)")
+        assert page.starts_with("<!DOCTYPE html>") && !page.contains("{{SESSION_DATA}}") && !page.contains("{{CSS}}")
+        let data = page_json(page)
+        let doc = std.json.Value.parse(data)?
+        let leaf: str = s.leaf.clone() ?? ""
+        assert doc.is_object() && data.contains("\"leafId\":\"$leaf\",\"systemPrompt\":")
+        assert data.contains(s.entries[0].line) && data.contains("\"systemPrompt\":") && data.contains("\"parameters\":{\"type\":\"object\"}")
+        assert !data.contains("renderedTools")
+    }
+}
+
+test "the page holds the viewer and its libraries, with the dollar sign of the cost" {
+    provide { std.sys.Clock.Fixed } {
+        let page = session_page(Session.start("/w", .None, "id", .None), ExportState {}, wire.ExportTheme {})
+        assert page.contains(r"$${totalCost.toFixed(3)}")
+        assert page.contains(PAGE_JS) && page.contains(MARKED_JS) && page.contains(MARKED_CJK_JS) && page.contains(HIGHLIGHT_JS)
+    }
+}
+
+// The viewer script cannot run here, so these check its text, as the reference's tests do.
+test "the viewer escapes every session value it shows" {
+    for safe in [
+        "sanitizeMarkdownUrl(token.href)", r"^(https?|mailto|tel|ftp)$", r"replace(/[\x00-\x1f\x7f]/g, '')", "escapeHtml(href)",
+        r"escapeHtml(img.mimeType", r";base64,${escapeHtml(img.data || '')}", r"entry-${escapeHtml(entry.id)}",
+        r#"data-entry-id="${escapeHtml(entryId)}""#, r"${escapeHtml(msg.toolName || 'tool')}", r"${escapeHtml(msg.role)}",
+        r"${escapeHtml(entry.modelId)}", r"${escapeHtml(entry.thinkingLevel)}", r"${escapeHtml(entry.type)}",
+        r"${escapeHtml(globalStats.models.join(', ') || 'unknown')}",
+        // Not escaped by the reference.
+        r"(exit ${escapeHtml(msg.exitCode)})", r"Compacted from ${escapeHtml(entry.tokensBefore.toLocaleString())} tokens",
+    ] {
+        assert PAGE_JS.contains(safe)
+    }
+    for raw in [r"${msg.exitCode}", r"${entry.tokensBefore.toLocaleString()}", r"[${msg.role}]", r"[model: ${entry.modelId}]", r"${img.mimeType}"] {
+        assert !PAGE_JS.contains(raw)
+    }
+}
+
+test "the viewer lays out skill blocks and system messages and keeps output lines" {
+    for part in [
+        "parseSkillBlock", "skillBlock.userMessage", "skill-invocation", "hasUserContent", "safeMarkedParse(skillBlock.content)",
+        "tree-role-skill", "function describeSystemUpdate", "renderSystemPromptBlock('System Prompt', text)",
+    ] {
+        assert PAGE_JS.contains(part)
+    }
+    assert PAGE_CSS.contains(".ansi-line") && PAGE_CSS.contains("white-space: pre;") && PAGE_CSS.contains("white-space: pre-wrap;")
+}
+
+test "a very long chain of entries exports" {
+    let lines: Vec<str> = [SESSION[0..SESSION.len() - 1].clone()]
+    for i in 0u64..20_000 {
+        let parent: str = if i == 0 { "null" } else { "\"e${i - 1}\"" }
+        lines.push("{\"type\":\"message\",\"id\":\"e$i\",\"parentId\":$parent,\"message\":{\"role\":\"user\",\"content\":\"x\",\"timestamp\":1}}")
+    }
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/deep.jsonl", std.text.join(lines, "\n"))?
+        let path = export_file_html("/deep.jsonl", "/out.html", "/", "/h", wire.ExportTheme {})?
+        assert path == "/out.html" && page_json(std.sys.Fs.read_text(path)?).contains("\"leafId\":\"e19999\"")
+        assert std.sys.Fs.read_text("/deep.jsonl")? == std.text.join(lines, "\n")
+    }
+}
+
+test "the theme colors the page and dark and light bases give backgrounds" {
+    let dark = export_css(wire.ExportTheme { colors: [wire.ThemeColor { name: "userMessageBg", value: "#343541" }] })
+    assert dark.contains("--userMessageBg: #343541;") && dark.contains("--body-bg: rgb(36, 37, 46);")
+    assert dark.contains("--container-bg: rgb(44, 45, 55);") && dark.contains("--info-bg: rgb(72, 68, 65);")
+    let light = export_css(wire.ExportTheme { colors: [wire.ThemeColor { name: "userMessageBg", value: "#e8e8e8" }] })
+    assert light.contains("--body-bg: rgb(223, 223, 223);") && light.contains("--container-bg: #e8e8e8;")
+    assert light.contains("--info-bg: rgb(242, 237, 212);")
+    let given = export_css(wire.ExportTheme { page_bg: .Some("#010203"), card_bg: .Some("#040506"), info_bg: .Some("#070809") })
+    assert given.contains("--body-bg: #010203;") && given.contains("--exportInfoBg: #070809;") && !given.contains("{{")
+}
+
+test "results with escape codes of tools without a layout are converted" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = Session.start("/w", .Some("/d"), "id", .None)
+        let asked = reply("")
+        asked.content = [.Call(wire.ToolCall { id: "c1", name: "paint", args: "{\"a\":\"<b>\"}" })]
+        let _ = spoken(mut s, .Assistant(asked))
+        let shown: str = "\n\u{001b}[31mone\u{001b}[0m\ntwo\n\u{001b}[0m\n"
+        let _ = spoken(mut s, .ToolResult(wire.ToolResult { call_id: "c1", tool: "paint", content: [.Text { text: shown.clone() }] }))
+        let _ = spoken(mut s, .ToolResult(wire.ToolResult { call_id: "c2", tool: "bash", content: [.Text { text: shown }] }))
+        let rendered: str = rendered_tools(s) ?? ""
+        assert std.json.Value.parse(rendered)?.is_object() && !rendered.contains("\"c2\"")
+        assert rendered.contains("\"resultHtmlExpanded\":\"<div class=\\\"ansi-line\\\"><span style=\\\"color:#800000\\\">one</span></div><div class=\\\"ansi-line\\\">two</div>\"")
+        assert rendered.contains("paint") && rendered.contains("&lt;b&gt;") && !rendered.contains("<b>")
+    }
+}
+
+test "exporting a session that has no file yet says why" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let memory = Session.start("/w", .None, "id", .None)
+        let saved = Session.start("/w", .Some("/d"), "id", .None)
+        let why: Vec<str> = []
+        for s in [memory, saved] {
+            if (try export_session_html(s, "", "/w", "/h", ExportState {}, wire.ExportTheme {})) is .Err(e) { why.push(e.text.clone()) }
+        }
+        assert why == ["Cannot export in-memory session to HTML", "Nothing to export yet - start a conversation first"]
+        let missing = try export_file_html("no.jsonl", "", "/w", "/h", wire.ExportTheme {})
+        assert missing is .Err(e) && e.text == "File not found: /w/no.jsonl"
+    }
+}
+
+test "the default page name comes from the session file and lands where the program started" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/one.jsonl", SESSION)?
+        assert export_file_html("one.jsonl", "", "/w", "/h", wire.ExportTheme {})? == "bloodborne-session-one.html"
+        assert std.sys.Fs.read_text("/w/bloodborne-session-one.html")?.starts_with("<!DOCTYPE html>")
+    }
+}
+
+test "a branch is written as a session of its own with a straight chain" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = Session.start("/w", .None, "sid", .Some("/parent"))
+        let first = spoken(mut s, user_text("one", 1))
+        let _ = spoken(mut s, user_text("left", 2))
+        s.leaf = .Some(first.clone())
+        let kept = spoken(mut s, user_text("right", 3))
+        let path = export_session_jsonl(s, "out/x.jsonl", "/w", "/h")?
+        assert path == "/w/out/x.jsonl"
+        let text = std.sys.Fs.read_text(path)?
+        let lines = text.split("\n")
+        assert lines.len() == 4 && text.ends_with("\n") && !text.contains("left") && !text.contains("parentSession")
+        assert lines[0].contains("\"version\":3") && lines[0].contains("\"id\":\"sid\"")
+        assert lines[1].contains("\"parentId\":null") && lines[2].contains("\"id\":\"$kept\"") && lines[2].contains("\"parentId\":\"$first\"")
+        let back = Session.read(path)?
+        assert back.messages().len() == 2
+    }
+}
+
+test "importing copies into the session folder under a free name and leaves the source" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/in")?
+        let old: str = "{\"type\":\"session\",\"id\":\"q\",\"cwd\":\"/w\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":1}}\n"
+        std.sys.write_text("/in/a.jsonl", old)?
+        std.sys.write_text("/in/b.jsonl", "not a session\n")?
+        let first = import_session("a.jsonl", "/s", "/in", "/h")?
+        let second = import_session("/in/a.jsonl", "/s", "/in", "/h")?
+        assert first.path == .Some("/s/a.jsonl") && second.path == .Some("/s/a-1.jsonl") && second.header.version == 3
+        assert import_session("/s/a.jsonl", "/s", "/in", "/h")?.path == .Some("/s/a.jsonl")
+        assert std.sys.Fs.read_text("/in/a.jsonl")? == old
+        assert (try import_session("/in/b.jsonl", "/s", "/in", "/h")) is .Err(_)
+        assert std.sys.Fs.list("/s")?.len() == 2
+        let gone = try import_session("/in/none", "/s", "/in", "/h")
+        assert gone is .Err(e) && e.text == "File not found: /in/none"
+    }
+}

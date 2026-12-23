@@ -1,0 +1,105 @@
+// Event-stream framing against messages the AWS SDK's codec encoded (@smithy/core/event-streams).
+namespace ai
+
+// The empty message of the AWS test data.
+priv const FRAME_EMPTY: str = "000000100000000005c248eb7d98c8ff"
+
+// One header of every type, among them two text headers, and a payload with non-ASCII text.
+priv const FRAME_TYPED: str = "000000920000006f13e9d7d00379657300026e6f01016202fe017303fffe016904fffffffe0362696e0600030001ff0d3a6d6573736167652d747970650700056576656e740174080000018bcfe5680002696409000102030405060708090a0b0c0d0e0f0b3a6576656e742d747970650700086d657461646174617b226f6b223a2268c3a96c6c6f20e29c93227d0c480425"
+
+priv const FRAME_START: str = "000000760000005296d5fade0b3a6576656e742d7479706507000c6d65737361676553746172740d3a636f6e74656e742d747970650700106170706c69636174696f6e2f6a736f6e0d3a6d6573736167652d747970650700056576656e747b22726f6c65223a22617373697374616e74227d6fa8c599"
+
+priv fn frame_bytes(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let digits = "0123456789abcdef"
+    loop (i: u64 = 0) {
+        if i + 1 >= hex.len() { break }
+        let high: Option<u64> = try digits.find(hex[i..i + 1])
+        let low: Option<u64> = try digits.find(hex[i + 1..i + 2])
+        out.push(((high ?? 0) * 16 + (low ?? 0)).to_u8())
+        continue(i + 2)
+    }
+    out
+}
+
+// Feeds `bytes` in pieces of `size` and describes what came out: each message's headers and
+// payload, then why the stream stopped, if it did.
+priv fn frame_read(bytes: Vec<u8>, size: u64) -> str {
+    let stream = AwsEventStream {}
+    let out = ""
+    let at = 0u64
+    while at < bytes.len() {
+        let end = std.num.min(at + size, bytes.len())
+        stream.push(bytes.view_of()[at..end])
+        at = end
+        try {
+            while stream.next()? is .Some(frame) { out.push(frame_text(frame)) }
+        } catch {
+            AwsFrameError { detail } => return "${out}error: $detail"
+        }
+    }
+    if stream.cut_short() { out.push("cut short") }
+    out
+}
+
+priv fn frame_text(frame: AwsFrame) -> str {
+    let out = ""
+    for h in frame.headers { out.push("${h.name}=${h.value};") }
+    "$out${frame.payload}\n"
+}
+
+test "messages read the same however the bytes are split" {
+    let bytes = frame_bytes(FRAME_START)
+    bytes.append_move(frame_bytes(FRAME_TYPED))
+    bytes.append_move(frame_bytes(FRAME_EMPTY))
+    let want = ":event-type=messageStart;:content-type=application/json;:message-type=event;{\"role\":\"assistant\"}\n"
+    let whole = frame_read(bytes, bytes.len())
+    assert whole == "$want:message-type=event;:event-type=metadata;{\"ok\":\"héllo ✓\"}\n\n"
+    for size in [1u64, 2, 3, 7, 11, 12, 13, 118, 119] { assert frame_read(bytes, size) == whole }
+}
+
+test "a changed byte fails the checksum that covers it" {
+    let prelude = frame_bytes(FRAME_START)
+    prelude[3] = prelude[3] ^ 1
+    assert frame_read(prelude, prelude.len()).starts_with("error: The prelude checksum specified in the message (")
+    let payload = frame_bytes(FRAME_START)
+    let at = payload.len() - 6
+    payload[at] = payload[at] ^ 1
+    let said = frame_read(payload, payload.len())
+    assert said.starts_with("error: The message checksum (") && said.ends_with(") did not match the expected value of 1873331609")
+}
+
+test "a stream that stops inside a message is cut short" {
+    let bytes = frame_bytes(FRAME_START)
+    for length in [1u64, 11, 12, 117] {
+        assert frame_read(bytes.view_of()[0..length].to_vec(), 500) == "cut short"
+    }
+}
+
+// `lengths` as a prelude: the two length fields and their checksum.
+priv fn frame_prelude(lengths: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(frame_bytes(lengths).view_of())
+    out.push_u32_be(std.hash.crc32(out.view_of()))
+    out.into_vec()
+}
+
+test "a length no message can have is refused before the body arrives" {
+    // 15 bytes in all, and 17 MiB in all.
+    let short = frame_prelude("0000000f00000000")
+    let huge = frame_prelude("0110000000000000")
+    assert frame_read(short, 12) == "error: Provided message too short to accommodate event stream message overhead"
+    assert frame_read(huge, 12) == "error: Event stream message of 17825792 bytes is too large"
+}
+
+test "a header that runs past its block is refused" {
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be(20)
+    frame.push_u32_be(4)
+    frame.push_u32_be(std.hash.crc32(frame.view_of()))
+    // A name of five bytes in a block of four.
+    frame.push_bytes(b"\x05abc")
+    frame.push_u32_be(std.hash.crc32(frame.view_of()))
+    let bytes = frame.into_vec()
+    assert frame_read(bytes, bytes.len()) == "error: Malformed event stream message header"
+}

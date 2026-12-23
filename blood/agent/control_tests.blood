@@ -1,0 +1,128 @@
+// Commands about the setup, sent through the served engine or run on a small project in memory.
+namespace agent
+
+priv fn settings_shown(s: Served) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in s.events { if e is .Settings { json } { out.push(json.clone()) } }
+    out
+}
+
+priv fn control_setup() -> Setup {
+    let s = test_setup()
+    s.sources = Sources { cwd: "/w", home: "/h", agent_dir: "/a" }
+    s
+}
+
+test "a setting is saved, applied and shown, and a refused one changes nothing" {
+    let setup = control_setup()
+    setup.sources.trust = .Some(false)
+    let s = served(Stage {}, setup, [
+        .SetSetting { key: "compaction.enabled", value: "false", project: false },
+        .SetSetting { key: "steeringMode", value: "\"all\"", project: false },
+        .SetSetting { key: "steeringMode", value: "3", project: false },
+        .SetSetting { key: "theme", value: "\"x\"", project: true },
+        .GetSettings,
+    ])
+    let shown = settings_shown(s)
+    assert shown.len() == 5 && shown[4] == "{\"compaction\":{\"enabled\":false},\"steeringMode\":\"all\"}"
+    let now = last_status(s)
+    assert !now.auto_compaction && now.steering_all
+    assert notices(s) == "steeringMode must be one of all, one-at-a-time|This project is not trusted, so its settings are not used"
+}
+
+test "a switch made for this run survives an unrelated setting" {
+    let s = served(Stage {}, control_setup(), [.SetAutoCompaction(false), .SetSetting { key: "theme", value: "\"x\"", project: false }])
+    assert !last_status(s).auto_compaction
+}
+
+test "a project may set its own settings once it is trusted" {
+    let s = served(Stage {}, control_setup(), [
+        .Trust { trusted: true, remember: true },
+        .SetSetting { key: "theme", value: "\"mine\"", project: true },
+        .SetSetting { key: "defaultProjectTrust", value: "\"always\"", project: true },
+        .Trust { trusted: false, remember: false },
+    ])
+    let shown = settings_shown(s)
+    assert shown[1] == "{\"theme\":\"mine\"}" && shown[shown.len() - 1] == "{}"
+    assert notices(s) == "defaultProjectTrust can only be set for all projects"
+}
+
+test "the front end is asked about trust when nobody has decided" {
+    let setup = control_setup()
+    setup.ask_trust = true
+    let asked: u64 = 0
+    for e in served(Stage {}, setup, []).events { if e is .TrustRequest { cwd } { if cwd == "/w" { asked += 1 } } }
+    assert asked == 1
+}
+
+test "a saved model scope is written as a setting" {
+    let s = served(Stage {}, control_setup(), [.SetScopedModels { ids: ["p/m"], persist: true }, .GetSettings])
+    assert settings_shown(s) == ["{\"enabledModels\":[\"p/m\"]}"] && last_status(s).scoped == ["p/m"]
+}
+
+priv fn listed_state(r: Resources) -> str {
+    let out: Vec<str> = []
+    for i in r.list { out.push("${i.kind}:${i.name}:${i.source}:${i.enabled}") }
+    std.text.join(out, " ")
+}
+
+priv const SKILL: str = "---\nname: NAME\ndescription: d\n---\nbody"
+
+test "resources are listed with their scope and switched by the settings" {
+    provide { std.sys.MemFs } {
+        put_text("/a/skills/one/SKILL.md", SKILL.replace("NAME", "one"))?
+        put_text("/h/.agents/skills/two/SKILL.md", SKILL.replace("NAME", "two"))?
+        put_text("/w/.pi/prompts/hey.md", "hi")?
+        put_text("/a/prompts/hey.md", "hello")?
+        put_text("/a/themes/sea.json", "{}")?
+        put_text("/a/extensions/x.ts", "")?
+        let from = Sources { cwd: "/w", home: "/h", agent_dir: "/a" }
+        let notes: Vec<str> = []
+        let all = from.load(settings_from("{}", "{}"), "/w", true, mut notes)
+        assert listed_state(all) == "skill:one:user:true skill:two:user:true prompt:hey:user:true prompt:hey:project:true theme:sea:user:true extension:x.ts:user:true"
+        assert all.templates.len() == 1 && all.templates[0].body == "hello"
+        let set = settings_from("{\"skills\":[\"-skills/one\",\"!t*\"],\"prompts\":[\"-prompts/hey.md\"],\"extensions\":[\"-extensions/x.ts\"]}", "{}")
+        let less = from.load(set, "/w", true, mut notes)
+        assert less.prompt.skills.is_empty() && less.templates[0].body == "hi" && less.extension_notice() is .None
+        assert listed_state(less).contains("skill:one:user:false") && listed_state(less).contains("skill:two:user:false")
+        assert from.load(set, "/w", false, mut notes).templates.is_empty() && notes.is_empty()
+    }
+}
+
+test "a switch entry replaces the earlier one and leaves globs and paths alone" {
+    let s = Switches { entries: ["~/more", "!old*", "-skills/one"], base: "/a" }
+    assert s.with("/a/skills/one/SKILL.md", true) == ["~/more", "!old*", "+skills/one/SKILL.md"]
+    assert s.with("/x/two.md", false) == ["~/more", "!old*", "-skills/one", "/x/two.md", "-/x/two.md"]
+    assert s.paths() == ["~/more"]
+    assert !s.allows("/a/skills/one/SKILL.md") && !s.allows("/a/skills/older/SKILL.md") && s.allows("/a/skills/new.md")
+    let wide = Switches { entries: ["!skills/**/{a,b}?.md", "+skills/x/a1.md"], base: "/a" }
+    assert !wide.allows("/a/skills/a1.md") && !wide.allows("/a/skills/y/z/b2.md") && wide.allows("/a/skills/x/a1.md") && wide.allows("/a/skills/c1.md")
+}
+
+test "the branch comes from HEAD, also in a worktree" {
+    provide { std.sys.MemFs } {
+        put_text("/r/.git/HEAD", "ref: refs/heads/feat/x\n")?
+        put_text("/r/sub/f", "")?
+        put_text("/r/.git/worktrees/t/HEAD", "0123abc\n")?
+        put_text("/t/.git", "gitdir: ../r/.git/worktrees/t\n")?
+        assert git_branch("/r/sub") == .Some("feat/x") && git_branch("/t") == .Some("detached") && git_branch("/none") is .None
+    }
+}
+
+test "only session files are deleted" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoTrash } {
+        put_text("/s/a.jsonl", Session.start("/w", .None, "sid", .None).header_text())?
+        put_text("/s/b.jsonl", "private")?
+        assert delete_session("/s/a.jsonl")? == "Session deleted" && !(std.sys.Fs.exists("/s/a.jsonl")?)
+        assert (try delete_session("/s/b.jsonl")).is_err() && std.sys.Fs.exists("/s/b.jsonl")?
+    }
+}
+
+test "the session in use is not deleted" {
+    let s = served(Stage {}, control_setup(), [.DeleteSession { path: test_session_path() }])
+    assert notices(s) == "Cannot delete the currently active session"
+}
+
+priv fn test_session_path() -> str {
+    provide { std.sys.Clock.Fixed } { Session.start("/w", .Some("/a/sessions/--w--"), "sid", .None).path ?? "" }
+}

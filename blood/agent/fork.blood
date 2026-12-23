@@ -1,0 +1,86 @@
+// Forking: a new session that holds one branch of another, with every unknown field kept.
+namespace agent
+
+/// Copies the branch ending at `leaf` into a new session in `dir`. Labels are moved to the end, and
+/// the entries that followed them are chained to the entry before. Without `dir` it stays in memory.
+pub fn Session.fork_at(s: Session, leaf: str, dir: Option<str>, id: str) -> Session needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    let branch = s.path_to(leaf)
+    if branch.is_empty() { fail .NoEntry { id: leaf.clone() } }
+    let out = Session.start(s.header.cwd, dir, id, s.path)
+    let moved = label_successors(s, branch)
+    for i in branch {
+        let e = s.entries[i].clone()
+        if e.kind is .Label { .. } { continue }
+        let kept: Option<str> = .None
+        if e.kind is .Compaction(c) { kept = moved.lookup(c.first_kept) }
+        let line = rechained(e, out.leaf, kept)
+        if (try entry_from_line(line)).ok() is .Some(copy) { remember(mut out, copy.clone()) }
+    }
+    out.save_if_conversation()?
+    for l in s.live_labels() {
+        if out.entry(l.target) is .None { continue }
+        let _ = out.append("label") { mut w =>
+            w.field_str("targetId", l.target)
+            w.field_str("label", l.label)
+        }?
+    }
+    out
+}
+
+/// A label that is still set.
+pub struct LiveLabel {
+    pub target: str
+    pub label: str
+}
+
+/// Every label set in the session and not cleared since, over all branches.
+pub fn Session.live_labels(s: Session) -> Vec<LiveLabel> {
+    let out: Vec<LiveLabel> = []
+    for e in s.entries {
+        let .Label { target, label } = e.kind else { continue }
+        out.retain { l => l.target != target }
+        if label is .Some(text) { out.push(LiveLabel { target: target.clone(), label: text.clone() }) }
+    }
+    out
+}
+
+// A compaction can name a label as its first kept entry. The entry after the label stands in for it.
+priv fn label_successors(s: Session, branch: Vec<u64>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let waiting: Vec<str> = []
+    for i in branch {
+        let e = s.entries[i].clone()
+        if e.kind is .Label { .. } {
+            waiting.push(e.id.clone())
+            continue
+        }
+        for w in waiting { out.insert(w.clone(), e.id.clone()) }
+        waiting.clear()
+    }
+    out
+}
+
+// Rewrites only the links that changed. An entry whose links are right keeps its exact text.
+priv fn rechained(e: Entry, parent: Option<str>, kept: Option<str>) -> str {
+    if e.parent == parent && kept is .None { return e.line.clone() }
+    let w = std.json.Writer.new()
+    let ok = try { copy_with_links(mut w, e.line, parent, kept)? } catch { std.json.Bad { .. } => return e.line.clone() }
+    let _ = ok
+    w.finish()
+}
+
+priv fn copy_with_links(mut w: std.json.Writer, line: str, parent: Option<str>, kept: Option<str>) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    w.begin_object()
+    while c.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if key == "parentId" {
+            if parent is .Some(p) { w.field_str("parentId", p) } else { w.field_null("parentId") }
+        } else if key == "firstKeptEntryId" && kept is .Some(k) {
+            w.field_str("firstKeptEntryId", k)
+        } else {
+            w.field_raw(key, std.text.from_utf8_lossy(f.value.raw()?))?
+        }
+    }
+    w.end_object()
+}

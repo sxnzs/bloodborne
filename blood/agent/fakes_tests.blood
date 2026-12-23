@@ -1,0 +1,212 @@
+// Fakes shared by the agent's tests: a scripted provider, a small toolbox and a host that records events.
+namespace agent
+
+/// What the fakes share with a test.
+priv struct Stage {
+    replies: Vec<wire.AssistantMessage> = []
+    requests: Vec<wire.Request> = []
+    log: Vec<str> = []
+    steering: Vec<Queued> = []
+    follow_up: Vec<Queued> = []
+    ran: Vec<str> = []
+    contexts: Vec<wire.ToolContext> = []
+    /// What each tool run answers; without one it succeeds.
+    outcomes: Vec<wire.ToolOutcome> = []
+    specs: Vec<wire.ToolSpec> = []
+    models: Vec<wire.Model> = []
+    /// Steering that arrives while the tool of this name runs.
+    steer_during: str = ""
+    /// The abort flag goes up once this tool has run.
+    abort_after: str = ""
+    aborted: bool = false
+    waits: Vec<u64> = []
+    /// The abort flag goes up during the first wait.
+    abort_in_wait: bool = false
+    /// Send no `Start` before the reply.
+    silent: bool = false
+    providers: Vec<wire.ProviderInfo> = []
+    login_error: Option<str> = .None
+    logout_error: Option<str> = .None
+    logged_out: Vec<str> = []
+    login_replies: Vec<str> = []
+    ask_login_input: bool = false
+}
+
+priv layer FakeAccounts(stage: std.sync.Shared<std.sync.Mutex<Stage>>): wire.Accounts {
+    fn providers() -> Vec<wire.ProviderInfo> {
+        std.sync.Shared.with_mutex(stage) { mut s => s.providers.clone() }
+    }
+    fn login(provider: str, method: str, show: wire.LoginStep -> (), reply: () -> wire.LoginReply) -> Option<str> {
+        let ask = std.sync.Shared.with_mutex(stage) { mut s => s.ask_login_input }
+        show(wire.LoginStep { message: "Sign in to $provider ($method)", wants_input: ask, secret: ask })
+        if ask {
+            let answer = reply()
+            std.sync.Shared.with_mutex(stage) { mut s =>
+                match answer {
+                    .Input { value } => s.login_replies.push(value.clone()),
+                    .Cancelled => s.login_replies.push("<cancelled>"),
+                    .Waiting => s.login_replies.push("<waiting>"),
+                }
+            }
+        }
+        std.sync.Shared.with_mutex(stage) { mut s => s.login_error.clone() }
+    }
+    fn logout(provider: str) -> Option<str> {
+        std.sync.Shared.with_mutex(stage) { mut s =>
+            s.logged_out.push(provider.clone())
+            s.logout_error.clone()
+        }
+    }
+}
+
+priv layer FakeProvider(stage: std.sync.Shared<std.sync.Mutex<Stage>>): wire.Provider {
+    fn stream(req: wire.Request, on: wire.Delta -> ()) -> wire.AssistantMessage {
+        let silent = std.sync.Shared.with_mutex(stage) { mut s =>
+            s.requests.push(req.clone())
+            s.silent
+        }
+        if !silent {
+            on(.Start)
+            on(.Text { index: 0, text: "d" })
+        }
+        std.sync.Shared.with_mutex(stage) { mut s =>
+            s.replies.remove(0) ?? reply("done")
+        }
+    }
+    fn models() -> Vec<wire.Model> { std.sync.Shared.with_mutex(stage) { mut s => s.models.clone() } }
+}
+
+priv layer FakeTools(stage: std.sync.Shared<std.sync.Mutex<Stage>>): wire.Toolbox {
+    fn specs() -> Vec<wire.ToolSpec> { std.sync.Shared.with_mutex(stage) { mut s => s.specs.clone() } }
+    fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome {
+        on("part")
+        std.sync.Shared.with_mutex(stage) { mut s =>
+            s.ran.push(call.name.clone())
+            if s.steer_during == call.name { s.steering.push(Queued { text: "steered" }) }
+            if s.abort_after == call.name { s.aborted = true }
+            s.contexts.push(context.clone())
+            s.outcomes.remove(0) ?? wire.ToolOutcome { content: [.Text { text: "out ${call.name}" }] }
+        }
+    }
+}
+
+priv layer FakeHost(stage: std.sync.Shared<std.sync.Mutex<Stage>>): Host, wire.Abort, Pause {
+    fn emit(e: wire.Event) {
+        std.sync.Shared.with_mutex(stage) { mut s => s.log.push(event_name(e)) }
+    }
+    fn take_steering() -> Vec<Queued> {
+        std.sync.Shared.with_mutex(stage) { mut s =>
+            let out = s.steering.clone()
+            s.steering.clear()
+            out
+        }
+    }
+    fn take_follow_up() -> Vec<Queued> {
+        std.sync.Shared.with_mutex(stage) { mut s =>
+            let out = s.follow_up.clone()
+            s.follow_up.clear()
+            out
+        }
+    }
+    fn wait(ms: u64) -> bool {
+        std.sync.Shared.with_mutex(stage) { mut s =>
+            s.waits.push(ms)
+            if s.abort_in_wait { s.aborted = true }
+            !s.aborted
+        }
+    }
+    fn requested() -> bool { std.sync.Shared.with_mutex(stage) { mut s => s.aborted } }
+}
+
+/// A short name for an event, so a test can compare a whole run as one line.
+priv fn event_name(e: wire.Event) -> str {
+    match e {
+        .AgentStart => "agent",
+        .AgentEnd { .. } => "agent.",
+        .TurnStart => "turn",
+        .TurnEnd { results, .. } => "turn.${results.len()}",
+        .MessageStart(m) => role_of(m),
+        .MessageEnd(m) => "${role_of(m)}.",
+        .MessageDelta(_) => "delta",
+        .ToolStart(c) => "run ${c.id}",
+        .ToolUpdate { call_id, .. } => "update $call_id",
+        .ToolEnd(r) => "ran ${r.call_id}",
+        .RetryStart { attempt, delay_ms, .. } => "retry $attempt $delay_ms",
+        .RetryEnd { ok } => "retry. $ok",
+        .CompactionStart { reason } => "compact $reason",
+        .CompactionEnd { error, .. } => "compact. ${error ?? "ok"}",
+        _ => "other",
+    }
+}
+
+priv fn role_of(m: wire.Message) -> str {
+    match m {
+        .System { .. } => "system",
+        .User { .. } => "user",
+        .Assistant(_) => "reply",
+        .ToolResult(_) => "result",
+        .Shell(_) => "shell",
+        .Summary(_) => "summary",
+    }
+}
+
+priv fn reply(text: str) -> wire.AssistantMessage {
+    wire.AssistantMessage { content: [.Text { text: text.clone() }], api: "x", provider: "p", model: "m", at_ms: 5 }
+}
+
+/// A response that calls the named tools. Each call's id is its tool's name.
+priv fn calling(names: [str]) -> wire.AssistantMessage {
+    let m = reply("")
+    m.content = []
+    for n in names { m.content.push(.Call(wire.ToolCall { id: n.clone(), name: n.clone(), args: "{}" })) }
+    m.stop = .ToolUse
+    m
+}
+
+priv fn test_model() -> wire.Model {
+    wire.Model { id: "m", name: "M", api: "x", provider: "p", base_url: "", context_window: 100000, max_tokens: 1000 }
+}
+
+priv fn test_core() -> Core needs { std.sys.Clock } {
+    Core { session: Session.start("/w", .None, "id", .None), model: test_model() }
+}
+
+/// A session with `n` exchanges of about 250 tokens each way, on a small model.
+priv fn long_core(n: u64) -> Core needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    let core = test_core()
+    core.model.context_window = 100000
+    core.compaction.keep_recent = 400
+    let text = "word ".repeat(200)
+    for i in 0..n {
+        let _ = core.keep(user_text("q$i $text", 1))?
+        let _ = core.keep(.Assistant(reply("a$i $text")))?
+    }
+    core
+}
+
+/// Drives one prompt through retries and recovery, on a session with `history` exchanges.
+priv fn play_all(move stage: Stage, history: u64) -> Stage fails { SessionError } {
+    let shared = std.sync.Shared.new_mutex(stage)
+    defer std.sync.Shared.release_mutex(move shared)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+        provide { FakeProvider(shared), FakeTools(shared), FakeHost(shared) } {
+            let core = long_core(history)?
+            drive(mut core, [user_text("hi", 1)])?
+        }
+    }
+    std.sync.Shared.with_mutex(shared) { mut s => s.clone() }
+}
+
+/// Runs one prompt against `stage` and returns what happened.
+priv fn play(move stage: Stage, sequential: bool) -> Stage fails { SessionError } {
+    let shared = std.sync.Shared.new_mutex(stage)
+    defer std.sync.Shared.release_mutex(move shared)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+        provide { FakeProvider(shared), FakeTools(shared), FakeHost(shared) } {
+            let core = test_core()
+            core.sequential_tools = sequential
+            let _ = run_agent(mut core, [user_text("hi", 1)], true)?
+        }
+    }
+    std.sync.Shared.with_mutex(shared) { mut s => s.clone() }
+}

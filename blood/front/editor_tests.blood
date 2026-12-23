@@ -1,0 +1,141 @@
+// Editing, undo, kill ring, history, pastes and row layout.
+namespace front
+
+priv fn typed(text: str) -> Editor {
+    let editor = Editor.new()
+    for part in std.text.split(text, " ") {
+        if !editor.is_empty() { editor.insert(" ") }
+        editor.insert(part)
+    }
+    editor
+}
+
+test "undo takes back a word at a time" {
+    let editor = Editor.new()
+    for key in ["h", "i", " ", "y", "o"] { editor.insert(key) }
+    assert editor.text == "hi yo"
+    editor.undo()
+    assert editor.text == "hi"
+    editor.undo()
+    assert editor.text == ""
+    editor.undo()
+    assert editor.text == ""
+}
+
+test "cursor movement and deletion keep graphemes whole" {
+    let editor = typed("aé👩‍💻")
+    editor.backspace()
+    assert editor.text == "aé"
+    editor.left()
+    assert editor.cursor == 1
+    editor.delete()
+    assert editor.text == "a"
+}
+
+test "word movement stops at punctuation and crosses lines" {
+    let editor = typed("foo.bar  baz")
+    editor.word_left()
+    assert editor.cursor == 9
+    editor.word_left()
+    assert editor.cursor == 4
+    editor.word_left()
+    assert editor.cursor == 3
+    editor.word_left()
+    assert editor.cursor == 0
+    editor.word_right()
+    assert editor.cursor == 3
+    editor.end()
+    editor.newline()
+    editor.word_left()
+    assert editor.cursor == 12
+}
+
+test "kills join in the ring and yank returns them" {
+    let editor = typed("one two three")
+    editor.delete_word_back()
+    editor.delete_word_back()
+    assert editor.text == "one "
+    editor.yank()
+    assert editor.text == "one two three"
+    editor.home()
+    editor.delete_to_line_end()
+    assert editor.text == ""
+    editor.yank()
+    assert editor.text == "one two three"
+    editor.yank_pop()
+    assert editor.text == "two three"
+}
+
+test "delete to line start at a line start joins lines" {
+    let editor = typed("ab")
+    editor.newline()
+    editor.insert("cd")
+    editor.home()
+    editor.delete_to_line_start()
+    assert editor.text == "abcd"
+}
+
+test "history walks back and returns to the draft" {
+    let editor = Editor.new()
+    editor.add_history("first")
+    editor.add_history("second")
+    editor.add_history("second")
+    editor.insert("draft")
+    editor.up(80)
+    assert editor.text == "draft" && editor.cursor == 0
+    editor.up(80)
+    assert editor.text == "second"
+    editor.up(80)
+    assert editor.text == "first"
+    editor.up(80)
+    assert editor.text == "first"
+    editor.down(80)
+    assert editor.text == "second"
+    editor.down(80)
+    assert editor.text == "draft"
+}
+
+test "a large paste is a marker until submit and deletes as one unit" {
+    let editor = Editor.new()
+    let big = "line\r\n".repeat(12)
+    editor.paste(big)
+    assert editor.text == "[paste #1 +13 lines]"
+    assert editor.expanded() == "line\n".repeat(12)
+    editor.left()
+    assert editor.cursor == 0
+    editor.end()
+    editor.backspace()
+    assert editor.text == ""
+    editor.paste("x".repeat(1001))
+    assert editor.text == "[paste #2 1001 chars]"
+}
+
+test "pastes lose escape sequences and controls" {
+    let editor = Editor.new()
+    editor.paste("a\x1b[31mred\x1b[0m\x07\tb")
+    assert editor.text == "ared    b"
+}
+
+test "a pasted path after a word gets a space" {
+    let editor = typed("see")
+    editor.paste("/tmp/x")
+    assert editor.text == "see /tmp/x"
+}
+
+test "rows wrap at word boundaries and place the cursor" {
+    let rows = layout_rows("hello world\nbye", 8)
+    assert rows.len() == 3
+    assert rows[0].start == 0 && rows[1].start == 6 && rows[2].start == 12
+    let (row, column) = cursor_at("hello world\nbye", rows, 8)
+    assert row == 1 && column == 2
+    assert layout_rows("", 8).len() == 1
+    assert layout_rows("a\n", 8).len() == 2
+}
+
+test "up and down keep the column inside wrapped text" {
+    let editor = typed("hello world")
+    editor.up(8)
+    assert editor.cursor == 5
+    editor.down(8)
+    assert editor.cursor == 11
+}

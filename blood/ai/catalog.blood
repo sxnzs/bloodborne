@@ -1,0 +1,176 @@
+// The model catalog: the generated model data plus the user's models.json.
+namespace ai
+
+/// One catalog model with what `wire.Model` does not carry.
+pub struct Entry {
+    pub model: wire.Model,
+    /// Headers from the catalog, sent as written.
+    pub headers: Vec<Header> = [],
+    /// Headers from models.json, still to be resolved as config values.
+    pub configured: Vec<Header> = [],
+    pub tiers: Vec<Tier> = [],
+    pub sampling: str = "{}",
+    pub sampling_by_level: str = "{}",
+}
+
+/// What models.json says about a provider's requests.
+pub struct ProviderSetup {
+    pub api_key: str = "",
+    pub headers: Vec<Header> = [],
+    pub auth_header: bool = false,
+}
+
+pub struct Catalog {
+    pub entries: Vec<Entry> = [],
+    pub setups: Map<str, ProviderSetup> = Map.new(),
+    /// Why models.json was ignored, or "".
+    pub error: str = "",
+}
+
+// Never loaded, from the model data or from models.json. The first is not ours to offer; the
+// second answers only to requests that claim to come from an editor.
+const SKIPPED_PROVIDERS: [str; 2] = ["google-ai-ultra", "github-copilot"]
+
+/// Where the models come from.
+pub struct CatalogFiles {
+    /// A folder of model data to use instead of the data in the program.
+    pub data_dir: Option<str> = .None,
+    /// The user's models.json, which may be absent.
+    pub models_json: str = "",
+}
+
+/// Loads the model data, then applies models.json. A broken models.json is reported in `error` and ignored.
+pub fn load_catalog(files: CatalogFiles) -> Catalog needs { std.sys.Fs } fails { BadData } {
+    let data = if files.data_dir is .Some(dir) { data_from(dir)? } else { unpack_catalog(PACKED_CATALOG)? }
+    let models: Vec<std.json.Value> = []
+    for f in data.files { add_data_file(mut models, f.json) }
+    let config = read_models_json(files.models_json)
+    let error = config.error.clone()
+    if error.is_empty() {
+        match apply_models_json(models, config.providers) {
+            .Ok(merged) => return catalog_of(merged.clone(), config.providers),
+            .Err(problem) => error = problem.clone(),
+        }
+    }
+    let out = catalog_of(models, .Null)
+    out.error = error
+    out
+}
+
+priv fn data_from(dir: str) -> ModelData needs { std.sys.Fs } fails { BadData } {
+    try { read_data_folder(dir)? } catch { std.sys.IoError { path, kind, .. } => fail BadData { reason: "$path: ${kind.message()}" } }
+}
+
+priv fn skipped_provider(name: str) -> bool {
+    for skipped in SKIPPED_PROVIDERS {
+        if name == skipped { return true }
+    }
+    false
+}
+
+// A data file is `{ api: { "chat:<id>": model } }`.
+priv fn add_data_file(mut out: Vec<std.json.Value>, text: str) {
+    for (_, group) in members(settings(text)) {
+        for (key, model) in members(group) {
+            if key.starts_with("chat:") { out.push(model.clone()) }
+        }
+    }
+}
+
+priv fn catalog_of(models: Vec<std.json.Value>, providers: std.json.Value) -> Catalog {
+    let out = Catalog {}
+    for (name, config) in members(providers) {
+        out.setups.insert(name.clone(), setup_of(config))
+    }
+    for raw in models {
+        let entry = entry_of(raw)
+        if skipped_provider(entry.model.provider) { continue }
+        entry.configured = model_headers(providers, entry.model.provider, entry.model.id)
+        out.entries.push(entry)
+    }
+    out
+}
+
+priv fn setup_of(config: std.json.Value) -> ProviderSetup {
+    ProviderSetup {
+        api_key: word(config, "apiKey", ""),
+        headers: headers_of(child(config, "headers")),
+        auth_header: flag(config, "authHeader", false),
+    }
+}
+
+/// The string members of an object as headers.
+pub fn headers_of(value: std.json.Value) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for (name, text) in members(value) {
+        if text.as_str() is .Some(said) { out.push(Header { name: name.clone(), value: said.clone() }) }
+    }
+    out
+}
+
+priv fn entry_of(raw: std.json.Value) -> Entry {
+    let cost = child(raw, "cost")
+    let input = child(raw, "input")
+    let images = false
+    for i in 0..input.len() {
+        if input.at_view(i) is .Some(kind) && kind.to_owned().as_str() is .Some(s) && s == "image" { images = true }
+    }
+    let map = child(raw, "thinkingLevelMap")
+    let compat = child(raw, "compat")
+    let sampling = child(raw, "samplingParams")
+    let by_level = child(raw, "samplingParamsByThinkingLevel")
+    Entry {
+        model: wire.Model {
+            id: word(raw, "id", ""),
+            name: word(raw, "name", ""),
+            api: word(raw, "api", ""),
+            provider: word(raw, "provider", ""),
+            base_url: word(raw, "baseUrl", ""),
+            reasoning: flag(raw, "reasoning", false),
+            images,
+            context_window: number(raw, "contextWindow", 0.0).to_u64(),
+            max_tokens: number(raw, "maxTokens", 0.0).to_u64(),
+            price: price_from(cost),
+            thinking_map: object_or_empty(map),
+            compat: object_or_empty(compat),
+        },
+        headers: headers_of(child(raw, "headers")),
+        tiers: tiers_of(child(cost, "tiers")),
+        sampling: object_or_empty(sampling),
+        sampling_by_level: object_or_empty(by_level),
+    }
+}
+
+priv fn object_or_empty(value: std.json.Value) -> str {
+    if value.is_object() { value.encode() } else { "{}" }
+}
+
+priv fn tiers_of(tiers: std.json.Value) -> Vec<Tier> {
+    let out: Vec<Tier> = []
+    for i in 0..tiers.len() {
+        let .Some(found) = tiers.at_view(i) else { continue }
+        let tier = found.to_owned()
+        out.push(Tier { above: number(tier, "inputTokensAbove", 0.0).to_u64(), price: price_from(tier) })
+    }
+    out
+}
+
+/// The body members a request at `level` adds: the model's, then the level's.
+pub fn sampling_for(entry: Entry, level: wire.Thinking) -> str {
+    merge_members(entry.sampling, child(settings(entry.sampling_by_level), level.name()).encode())
+}
+
+/// The entry for `provider/id`.
+pub fn Catalog.find(c: Catalog, provider: str, id: str) -> Option<u64> {
+    for i in 0..c.entries.len() {
+        if c.entries[i].model.provider == provider && c.entries[i].model.id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Every model, for resolving what the user typed.
+pub fn Catalog.models(c: Catalog) -> Vec<wire.Model> {
+    let out: Vec<wire.Model> = []
+    for e in c.entries { out.push(e.model.clone()) }
+    out
+}

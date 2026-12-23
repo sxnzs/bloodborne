@@ -1,0 +1,55 @@
+// Which shell runs bash commands, and with what environment.
+namespace tools
+
+/// The environment bash commands get: `vars` without the session variables of an outer agent, with
+/// `bin_dir` first on PATH.
+pub fn shell_environment(vars: Vec<(str, str)>, bin_dir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let has_path = false
+    for (name, value) in vars {
+        if is_session_variable(name) { continue }
+        if name == "PATH" {
+            has_path = true
+            let path = with_first_entry(value, bin_dir)
+            out.push("PATH=$path")
+        } else {
+            out.push("$name=$value")
+        }
+    }
+    if !has_path && bin_dir != "" { out.push("PATH=$bin_dir") }
+    out
+}
+
+/// The `shellPath` setting, else /bin/bash, else bash or sh found on PATH.
+pub fn resolve_shell(setup: Setup) -> str needs { std.sys.Fs } fails { Refusal } {
+    if setup.shell != "" {
+        if !path_exists(setup.shell) {
+            let shell = setup.shell
+            fail Refusal { message: "Custom shell path not found: $shell" }
+        }
+        return setup.shell.clone()
+    }
+    if path_exists("/bin/bash") { return "/bin/bash" }
+    for entry in setup.shell_env {
+        if !entry.starts_with("PATH=") { continue }
+        let listed = entry[5u64..entry.len].clone()
+        for dir in listed.split(":") {
+            if dir != "" && path_exists("$dir/bash") { return "$dir/bash" }
+        }
+    }
+    "/bin/sh"
+}
+
+priv fn is_session_variable(name: str) -> bool {
+    name == "PI_SESSION_ID" || name == "PI_SESSION_FILE" || name == "PI_PROVIDER" || name == "PI_MODEL"
+        || name == "PI_REASONING_LEVEL"
+}
+
+priv fn with_first_entry(path: str, entry: str) -> str {
+    if entry == "" { return path.clone() }
+    if path == "" { return entry.clone() }
+    for part in path.split(":") {
+        if part == entry { return path.clone() }
+    }
+    "$entry:$path"
+}

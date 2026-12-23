@@ -1,0 +1,48 @@
+// Signing in to OpenRouter: a public PKCE flow with no client id that ends in a lasting API key.
+namespace ai
+
+priv fn openrouter_login(hosts: OAuthHosts, show: wire.LoginStep -> (), reply: () -> wire.LoginReply)
+    -> std.Result<OAuthToken, str>
+    needs { Transport, wire.Abort, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let (pkce, secret) = new_attempt()?
+    let opened = try oauth.CallbackServer.listen("127.0.0.1", 0)
+    let server = match move opened {
+        .Ok(server) => server,
+        .Err(e) => return .Err("Cannot listen for the sign-in: ${e.kind.message()}"),
+    }
+    // OpenRouter returns no `state`; the random path keeps stray requests from completing the sign-in.
+    let redirect = "http://127.0.0.1:${server.port}/oauth/callback/$secret"
+    let link = with_params("${hosts.openrouter}/auth", [
+        ("callback_url", redirect.clone()), ("code_challenge", pkce.challenge.clone()), ("code_challenge_method", "S256"),
+    ])
+    show_link(show, PASTE_HINT, link)
+    let answered = try server.await_path_response(redirect, BROWSER_WAIT_MS,
+        || pasted_line(reply, |line| openrouter_pasted(line, redirect)))
+    let code: str = match answered {
+        .Ok(response) => response.code.clone(),
+        .Err(refusal) => return .Err(refusal.message.clone()),
+    }
+    openrouter_exchange(hosts, code, pkce.verifier)
+}
+
+// A query holding `code=` or the code alone may be pasted instead of the whole address.
+priv fn openrouter_pasted(line: str, redirect: str) -> str {
+    if line.contains("://") { return line.clone() }
+    let code: str = if line.contains("code=") { oauth.query_value(line, "code") ?? "" } else { line.clone() }
+    with_params(redirect, [("code", code)])
+}
+
+priv fn openrouter_exchange(hosts: OAuthHosts, code: str, verifier: str) -> std.Result<OAuthToken, str>
+    needs { Transport } {
+    let reply = oauth_json("${hosts.openrouter}/api/v1/auth/keys", [
+        ("code", code.clone()), ("code_verifier", verifier.clone()), ("code_challenge_method", "S256"),
+    ])?
+    if !reply_ok(reply) {
+        let why = said(reply.json, [code.clone(), verifier.clone()])
+        return .Err("OpenRouter OAuth key exchange failed (HTTP ${reply.status})$why")
+    }
+    if !reply.json.is_object() { return .Err("OpenRouter OAuth returned invalid JSON") }
+    let key = word(reply.json, "key", "")
+    if key.is_empty() { return .Err("OpenRouter OAuth response carries no \"key\"") }
+    .Ok(OAuthToken { access: key, refresh: "", expires: NO_ISSUED_EXPIRY })
+}

@@ -1,0 +1,170 @@
+// What front ends and tools are promised by the wire contract, checked through the served engine and the loop.
+namespace agent
+
+priv fn event_kinds(s: Served) -> str {
+    let out: Vec<str> = []
+    for e in s.events {
+        match e {
+            .Draft { text } => out.push("draft:$text"),
+            .Tree { entries, leaf } => out.push("tree:${entries.len()}:${leaf is .Some(_)}"),
+            .ShellResult(run) => out.push("shell:${run.command}:${run.output}:${run.exit_code ?? -1}:${run.truncated}"),
+            .Dequeued { steering, follow_up } => out.push("back:${std.text.join(steering, ",")}/${std.text.join(follow_up, ",")}"),
+            _ => {}
+        }
+    }
+    std.text.join(out, "|")
+}
+
+priv fn last_status(s: Served) -> wire.Status {
+    let last = wire.Status { cwd: "" }
+    for e in s.events { if e is .Status(now) { last = now.clone() } }
+    last
+}
+
+test "taking back the queue empties it and returns the texts in order" {
+    let desk = std.sync.Shared.new_mutex(Desk {})
+    defer std.sync.Shared.release_mutex(move desk)
+    job_added(desk)
+    assert queue_message(desk, Queued { text: "a" }, true) && queue_message(desk, Queued { text: "b" }, true)
+    assert queue_message(desk, Queued { text: "c" }, false)
+    assert queue_event(desk) is .Queue { steering, follow_up } && steering.len() == 2 && follow_up.len() == 1
+    assert clear_queue(desk) is .Dequeued { steering: first, follow_up: later } && first == ["a", "b"] && later == ["c"]
+    assert queued(desk) == 0
+}
+
+test "a narrow abort only works in its own phase" {
+    let desk = std.sync.Shared.new_mutex(Desk {})
+    defer std.sync.Shared.release_mutex(move desk)
+    provide { DeskAbort(desk) } {
+        job_added(desk)
+        ask_abort_in(desk, .Shell)
+        assert !wire.Abort.requested()
+        set_phase(desk, .Shell)
+        ask_abort_in(desk, .Retry)
+        assert !wire.Abort.requested()
+        ask_abort_in(desk, .Shell)
+        assert wire.Abort.requested()
+    }
+}
+
+test "a queued message keeps its images" {
+    let picture: wire.Block = .Image { data: "AA==", mime: "image/png" }
+    let s = play(Stage { replies: [reply("one")], follow_up: [Queued { text: "look", images: [picture] }] }, false)?
+    let sent = s.requests[1].messages.clone()
+    assert sent[sent.len() - 1] is .User { content, .. } && content.len() == 2 && content[1] is .Image { .. }
+}
+
+test "one sequential tool makes its whole batch sequential" {
+    let slow = wire.ToolSpec { name: "b", description: "", schema: "{}", mode: .Sequential }
+    let s = play(Stage { replies: [calling(["a", "b"])], specs: [slow] }, false)?
+    assert line(s).contains("run a,update a,ran a,result,result.,run b")
+    let together = play(Stage { replies: [calling(["a", "b"])] }, false)?
+    assert line(together).contains("run a,run b,")
+}
+
+test "the agent stops after a batch only when every call asks for it" {
+    let stop = wire.ToolOutcome { terminate: true }
+    let all = play(Stage { replies: [calling(["a", "b"])], outcomes: [stop.clone(), stop.clone()] }, false)?
+    assert all.requests.len() == 1
+    let some = play(Stage { replies: [calling(["a", "b"])], outcomes: [stop, wire.ToolOutcome {}] }, false)?
+    assert some.requests.len() == 2
+}
+
+test "tools are told which conversation and model they run for" {
+    let s = served(Stage { replies: [calling(["a"])] }, test_setup(), [.Prompt { text: "go", images: [] }])
+    let c = s.stage.contexts[0].clone()
+    assert c.session_id == "sid" && c.session_path is .Some(_) && c.provider == "p" && c.model == "m" && !c.images
+}
+
+test "the level follows what each model offers and returns with the one that has it" {
+    let few = test_model()
+    few.id = "few"
+    few.reasoning = true
+    few.thinking_map = r#"{"off":null,"minimal":null,"medium":null,"high":null}"#
+    let many = test_model()
+    many.reasoning = true
+    let setup = test_setup()
+    setup.model = .Some(many.clone())
+    setup.thinking = .High
+    let s = served(Stage { models: [few, many] }, setup, [
+        .Prompt { text: "a", images: [] },
+        .SetModel { provider: "p", id: "few" },
+        .Prompt { text: "b", images: [] },
+        .SetThinking(.Off),
+        .Prompt { text: "c", images: [] },
+        .SetModel { provider: "p", id: "m" },
+        .Prompt { text: "d", images: [] },
+    ])
+    let sent: Vec<str> = []
+    for r in s.stage.requests { sent.push(r.thinking.name()) }
+    assert std.text.join(sent, ",") == "high,low,low,off"
+}
+
+test "a shell line reports its exit code apart from its output" {
+    let bad = wire.ToolOutcome { content: [.Text { text: "no\n\nCommand exited with code 3" }], is_error: true, exit_code: .Some(3), full_output_path: .Some("/tmp/all") }
+    let s = served(Stage { outcomes: [bad] }, test_setup(), [.Shell { line: "x", hidden: false }, .Prompt { text: "go", images: [] }])
+    assert event_kinds(s) == "shell:x:no:3:true"
+    assert last_texts(s.stage) == "u:Ran `x`\n```\nno\n```\n\nCommand exited with code 3\n\n[Output truncated. Full output: /tmp/all]|u:go"
+}
+
+test "a clone keeps the messages and the tree lists every entry" {
+    let s = served(Stage {}, test_setup(), [.Prompt { text: "one", images: [] }, .Clone, .ListEntries, .Prompt { text: "two", images: [] }])
+    assert last_texts(s.stage) == "u:one|a|u:two"
+    assert event_kinds(s) == "tree:3:true"
+}
+
+test "forking at a user message hands its text back" {
+    let talk: Vec<wire.Command> = [.Prompt { text: "first", images: [] }, .Prompt { text: "again", images: [] }]
+    // The random source is fixed, so a second run gives its entries the same ids.
+    let id: str = ""
+    for l in served(Stage {}, test_setup(), talk).session.split("\n") {
+        let e = entry_from_line(l) ?? continue
+        if e.kind is .Chat(.User { content, .. }) && content_text(content, "") == "again" { id = e.id.clone() }
+    }
+    assert !id.is_empty()
+    talk.push(.Fork { entry_id: id })
+    talk.push(.Prompt { text: "new", images: [] })
+    let s = served(Stage {}, test_setup(), talk)
+    assert event_kinds(s) == "draft:again" && last_texts(s.stage) == "u:first|a|u:new"
+}
+
+test "labels are set, shown in the tree and removed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let core = test_core()
+        let id = core.keep(user_text("again", 1))?
+        core.session.set_label(id, " mark ")?
+        let tree = core.session.tree()
+        assert tree[0].kind == "user" && tree[0].text == "again" && tree[0].label == .Some("mark")
+        core.session.set_label(id, "")?
+        assert core.session.tree()[0].label is .None
+    }
+}
+
+test "a command the core cannot serve yet says so" {
+    let s = served(Stage {}, test_setup(), [.Share])
+    assert notices(s).split(" is not available yet").len() == 2
+}
+
+test "the switches show in the status" {
+    let s = served(Stage {}, test_setup(), [
+        .SetQueueMode { follow_up: false, all: true }, .SetAutoCompaction(false), .SetScopedModels { ids: ["p/m"], persist: false },
+    ])
+    let now = last_status(s)
+    assert now.steering_all && !now.follow_up_all && !now.auto_compaction && now.scoped == ["p/m"]
+}
+
+test "a summary asks for no cache and a cancelled one says it was cancelled" {
+    let s = play_all(Stage { replies: [reply("sum"), reply("ok")] }, 0)?
+    assert s.requests[0].cache is .None
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let shared = std.sync.Shared.new_mutex(Stage { replies: [reply("sum")] })
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { FakeProvider(shared), FakeHost(shared) } {
+            let core = long_core(6)?
+            assert compact_now(mut core, "")
+            assert core.session.shown_messages()[0] is .Summary(_)
+        }
+        let after = std.sync.Shared.with_mutex(shared) { mut s => s.clone() }
+        assert after.requests[0].cache == .Some(.Off)
+    }
+}

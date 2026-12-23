@@ -1,0 +1,176 @@
+// Streaming command output: a rolling tail to show, line and byte totals, and the full output saved
+// to a private temp file once it no longer fits.
+namespace tools
+
+// Twice what is shown, so whole lines are left after the partial first one is dropped.
+priv const ROLLING_BYTES: u64 = 102400
+
+/// Output received so far.
+pub struct Capture {
+    pub tmp_dir: str
+    pub prefix: str
+    pub raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub tail: str = ""
+    pub tail_at_line_start: bool = true
+    pub raw_bytes: u64 = 0
+    pub text_bytes: u64 = 0
+    pub newlines: u64 = 0
+    pub line_bytes: u64 = 0
+    /// Where the full output is saved, "" while it fits in the answer.
+    pub file: str = ""
+    pub file_error: Option<str> = .None
+}
+
+/// An empty capture that saves overflow as `<tmp_dir>/<prefix>-<random>.log`.
+pub fn new_capture(tmp_dir: str, prefix: str) -> Capture {
+    Capture { tmp_dir: tmp_dir.clone(), prefix: prefix.clone() }
+}
+
+/// Takes the next bytes of output.
+pub fn take_output(mut c: Capture, data: [u8]) needs { std.sys.Fs, std.sys.Random } {
+    if data.len() == 0 { return }
+    c.raw_bytes += data.len()
+    c.pending.push_bytes(data)
+    let complete = complete_prefix(c.pending.view_of())
+    if complete > 0 {
+        let text = std.text.from_utf8_lossy(c.pending.view_of()[0u64..complete])
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(c.pending.view_of()[complete..c.pending.len()])
+        c.pending = rest
+        add_text(mut c, text)
+    }
+    if c.file != "" {
+        append_file(mut c, data)
+    } else {
+        c.raw.push_bytes(data)
+        if overflows(c) { save_full_output(mut c) }
+    }
+}
+
+/// Decodes what is left once the output has ended.
+pub fn end_output(mut c: Capture) needs { std.sys.Fs, std.sys.Random } {
+    if c.pending.len() > 0 {
+        let text = std.text.from_utf8_lossy(c.pending.view_of())
+        c.pending.clear()
+        add_text(mut c, text)
+    }
+    if c.file == "" && overflows(c) { save_full_output(mut c) }
+}
+
+/// Lines so far, counting an unfinished last one.
+pub fn Capture.total_lines(c: Capture) -> u64 {
+    c.newlines + if c.line_bytes > 0 { 1u64 } else { 0u64 }
+}
+
+/// The part to show, with totals for the whole output.
+pub fn Capture.shown(c: Capture) -> Truncation {
+    let retained = if c.tail_at_line_start { c.tail.clone() } else { after_first_line(c.tail) }
+    // Only the end of one over-long line may be left; keep it rather than nothing.
+    let view = if retained.trim() == "" { c.tail.clone() } else { retained }
+    let cut = truncate_tail(view, MAX_LINES, MAX_BYTES)
+    let over = c.total_lines() > MAX_LINES || c.text_bytes > MAX_BYTES
+    let by = if !over { "" } else if cut.by != "" { cut.by } else if c.text_bytes > MAX_BYTES { "bytes" } else { "lines" }
+    Truncation {
+        content: cut.content.clone(), by: by.clone(), total_lines: c.total_lines(),
+        total_bytes: c.text_bytes, output_lines: cut.output_lines, output_bytes: cut.output_bytes,
+        partial_line: cut.partial_line, max_lines: MAX_LINES, max_bytes: MAX_BYTES,
+    }
+}
+
+/// Saves everything received to the temp file, if that has not happened yet.
+pub fn save_full_output(mut c: Capture) needs { std.sys.Fs, std.sys.Random } {
+    if c.file != "" { return }
+    let name = random_hex(8)
+    c.file = "${c.tmp_dir}/${c.prefix}-$name.log"
+    // Output can carry private data, so only the user may read it. CreateNew never follows a link.
+    let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(c.file), .CreateNew, 0o600u32)
+    match move opened {
+        .Ok(fd) => {
+            let wrote = try std.sys.Fs.write_all(fd, c.raw.view_of())
+            if wrote is .Err(error) { fail_file(mut c, error.kind, "write") }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .Err(error) => { c.file_error = .Some(fs_message(error.kind, "open", c.file)) }
+    }
+    c.raw.clear()
+}
+
+/// 16 or so hex digits for a file name.
+pub fn random_hex(bytes: u64) -> str needs { std.sys.Random } {
+    let out = ""
+    let made = try std.sys.Random.bytes(bytes)
+    match made {
+        .Ok(random) => {
+            for byte in random { std.text.push_hex_u64(mut out, byte.to_u64(), 2) }
+        }
+        .Err(errno) => { out.push("0") }
+    }
+    out
+}
+
+priv fn overflows(c: Capture) -> bool {
+    c.raw_bytes > MAX_BYTES || c.text_bytes > MAX_BYTES || c.total_lines() > MAX_LINES
+}
+
+priv fn append_file(mut c: Capture, data: [u8]) needs { std.sys.Fs } {
+    if c.file_error.is_some() { return }
+    let opened = try std.sys.Fs.open(c.file, .Append)
+    match move opened {
+        .Ok(fd) => {
+            let wrote = try std.sys.Fs.write_all(fd, data)
+            if wrote is .Err(error) { fail_file(mut c, error.kind, "write") }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .Err(error) => { fail_file(mut c, error.kind, "open") }
+    }
+}
+
+// A partial file would pass for the full output, so it is removed.
+priv fn fail_file(mut c: Capture, kind: std.sys.IoKind, op: str) needs { std.sys.Fs } {
+    c.file_error = .Some(fs_message(kind, op, c.file))
+    try { std.sys.Fs.remove(c.file)? } catch { std.sys.IoError { .. } => {} }
+}
+
+// How many leading bytes end on a whole character.
+priv fn complete_prefix(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    let back: u64 = 1
+    while back <= 3 && back <= n {
+        let lead = bytes[n - back]
+        if (lead & 0xC0u8) != 0x80u8 {
+            let need: u64 = if lead >= 0xF0u8 { 4 } else if lead >= 0xE0u8 { 3 } else if lead >= 0xC0u8 { 2 } else { 1 }
+            return if need > back { n - back } else { n }
+        }
+        back += 1
+    }
+    n
+}
+
+priv fn add_text(mut c: Capture, text: str) {
+    c.text_bytes += text.len
+    c.tail.push(text)
+    if c.tail.len > ROLLING_BYTES * 2 { trim_tail(mut c) }
+    let last: Option<u64> = .None
+    for i in 0u64..text.len {
+        if text.byte(i) == '\n' {
+            c.newlines += 1
+            last = .Some(i)
+        }
+    }
+    match last {
+        .Some(at) => { c.line_bytes = text.len - at - 1 }
+        .None => { c.line_bytes += text.len }
+    }
+}
+
+priv fn trim_tail(mut c: Capture) {
+    let start = c.tail.len - ROLLING_BYTES
+    while start < c.tail.len && (c.tail.byte(start) & 0xC0u8) == 0x80u8 { start += 1 }
+    c.tail_at_line_start = c.tail.byte(start - 1) == '\n'
+    c.tail = c.tail[start..c.tail.len].clone()
+}
+
+priv fn after_first_line(text: str) -> str {
+    try { text[text.find("\n")? + 1..text.len].clone() } catch { std.NotFound => text.clone() }
+}

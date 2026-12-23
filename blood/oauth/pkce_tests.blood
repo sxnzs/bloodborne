@@ -1,0 +1,16 @@
+// The S256 example of RFC 7636, appendix B, and the shape of fresh values.
+namespace oauth
+
+test "the challenge is the one of RFC 7636 appendix B" {
+    assert pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+test "verifiers and states are fresh and long enough" {
+    provide { std.sys.Host } {
+        let first = new_pkce()?
+        let second = new_pkce()?
+        assert first.verifier.len() == 43 && first.verifier != second.verifier
+        assert first.challenge == pkce_challenge(first.verifier)
+        assert new_state()?.len() == 64 && new_state()? != new_state()?
+    }
+}

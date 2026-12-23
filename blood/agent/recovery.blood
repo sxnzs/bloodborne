@@ -1,0 +1,169 @@
+// What happens around runs: retry a passing fault, make room when the context is full, and go on with queued work.
+namespace agent
+
+const OVERFLOW_AGAIN: str = "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model."
+const LENGTH_AGAIN: str = "Truncated response recovery failed after one compact-and-retry attempt."
+
+/// Answers new messages completely: every retry, recovery and queued message, until nothing is left to do.
+pub fn drive(mut core: Core, prompts: Vec<wire.Message>)
+    needs { Host, wire.Provider, wire.Toolbox, wire.Abort, Pause, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { SessionError } {
+    // The last response may have filled the context, even if the user aborted it.
+    if core.session.last_reply() is .Some(r) { let _ = make_room(mut core, r, true)? }
+    core.recovered = false
+    let end = run_agent(mut core, prompts, true)?
+    while !wire.Abort.requested() {
+        let next = after_run(mut core, end)?
+        if next is .Rest || wire.Abort.requested() { break }
+        if next is .Again {
+            end = run_agent(mut core, [], true)?
+            continue
+        }
+        // A finished response cannot be continued, so the queued messages open the next run.
+        let queued = Host.take_steering()
+        if queued.is_empty() { queued = Host.take_follow_up() }
+        if queued.is_empty() { break }
+        end = run_agent(mut core, as_users(queued), false)?
+    }
+    if core.attempt > 0 {
+        core.attempt = 0
+        Host.emit(.RetryEnd { ok: false })
+    }
+}
+
+/// What to do after a run.
+@derive(Copy, Eq)
+pub enum AfterRun {
+    /// Ask again with the same context.
+    Again
+    /// Send queued messages, if there are any.
+    Queued
+    /// The user aborted.
+    Rest
+}
+
+priv fn after_run(mut core: Core, end: RunEnd) -> AfterRun
+    needs { Host, wire.Provider, wire.Abort, Pause, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    let .Some(message) = end.last else { return .Queued }
+    let reply = Reply { id: end.last_id.clone(), message: message.clone() }
+    if core.can_retry(message) {
+        core.attempt += 1
+        let delay_ms = core.retry.delay_ms(core.attempt)
+        Host.emit(.RetryStart { attempt: core.attempt, max: core.retry.max, delay_ms, error: message.error.clone() ?? "Unknown error" })
+        omit_attempt(mut core, reply)?
+        return if Pause.wait(delay_ms) { .Again } else { .Rest }
+    }
+    if message.stop is .Error && core.attempt > 0 {
+        core.attempt = 0
+        Host.emit(.RetryEnd { ok: false })
+    }
+    if make_room(mut core, reply, false)? { .Again } else { .Queued }
+}
+
+/// Whether a failed response should be asked for again. An overflow is not a passing fault.
+pub fn Core.can_retry(c: Core, m: wire.AssistantMessage) -> bool {
+    c.retry.enabled && c.attempt < c.retry.max && !is_overflow(m, c.model.context_window) && is_retryable(m)
+}
+
+/// A response and the entry that holds it.
+pub struct Reply {
+    pub id: str
+    pub message: wire.AssistantMessage
+}
+
+/// The last response on the branch.
+pub fn Session.last_reply(s: Session) -> Option<Reply> {
+    let branch = s.branch()
+    let i = branch.len()
+    while i > 0 {
+        i -= 1
+        let e = s.entries[branch[i]].clone()
+        if e.kind is .Chat(.Assistant(a)) { return .Some(Reply { id: e.id.clone(), message: a.clone() }) }
+    }
+    .None
+}
+
+/// Compacts if `reply` shows that the context is full. Returns true when the request must be sent again.
+pub fn make_room(mut core: Core, reply: Reply, even_aborted: bool) -> bool
+    needs { Host, wire.Provider, wire.Abort, Pause, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    let m = reply.message.clone()
+    if !core.compaction.enabled || (m.stop is .Aborted && !even_aborted) { return false }
+    let place = core.session.place_of(reply.id)
+    if place.compacted_after { return false }
+    // A failure of another model says nothing about this one.
+    let same_model = m.provider == core.model.provider && m.model == core.model.id
+    let told = m.stop is .Error && is_overflow(m, 0) && !place.omitted
+    let shown = !place.edited_after && is_overflow(m, core.model.context_window)
+    let overflow = same_model && (told || shown)
+    let cut_short = same_model && !place.omitted && is_recoverable_length(m, core.model.max_tokens)
+    if overflow || cut_short {
+        if m.stop is .Stop {
+            let _ = compact_auto(mut core, .Overflow, false)
+            return false
+        }
+        if core.recovered {
+            Host.emit(.CompactionEnd { summary: .None, error: .Some(if overflow { OVERFLOW_AGAIN } else { LENGTH_AGAIN }) })
+            return false
+        }
+        core.recovered = true
+        omit_attempt(mut core, reply)?
+        return compact_auto(mut core, .Overflow, true)
+    }
+    compact_if_full(mut core)
+    false
+}
+
+/// Compacts when the context has passed the threshold.
+pub fn compact_if_full(mut core: Core) needs { Host, wire.Provider, wire.Abort, Pause, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if core.model.context_window == 0 { return }
+    let tokens = core.session.estimate(core.session.project()).tokens
+    if core.compaction.wants(tokens, core.model.context_window) { let _ = compact_auto(mut core, .Threshold, false) }
+}
+
+@derive(Copy)
+priv struct Place {
+    compacted_after: bool = false
+    edited_after: bool = false
+    omitted: bool = false
+}
+
+// What was appended after an entry decides whether its token counts still mean anything.
+priv fn Session.place_of(s: Session, id: str) -> Place {
+    let out = Place {}
+    let after = false
+    for i in s.branch() {
+        let e = s.entries[i].clone()
+        if after {
+            match e.kind {
+                .Compaction(_) => { out.compacted_after = true }
+                .ContextEdit { target, content } => {
+                    out.edited_after = true
+                    if target == id { out.omitted = content is .None }
+                }
+                _ => {}
+            }
+        }
+        if e.id == id { after = true }
+    }
+    out
+}
+
+// The failed attempt stays in the file, but the model no longer sees it or its tool results.
+priv fn omit_attempt(mut core: Core, reply: Reply) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    let targets: Vec<str> = [reply.id.clone()]
+    let after = false
+    for i in core.session.branch() {
+        let e = core.session.entries[i].clone()
+        if after {
+            if e.is_assistant() { break }
+            if e.kind is .Chat(.ToolResult(_)) { targets.push(e.id.clone()) }
+        }
+        if e.id == reply.id { after = true }
+    }
+    for t in targets {
+        let _ = core.session.append("context_edit") { mut w =>
+            w.field_str("targetId", t)
+            w.field_null("replacement")
+        }?
+    }
+}

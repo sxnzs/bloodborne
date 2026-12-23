@@ -1,0 +1,23 @@
+// Waiting between retries in a way the user can interrupt.
+namespace agent
+
+/// Waits, but returns early with false when the user aborts.
+pub shareable service Pause {
+    fn wait(ms: u64) -> bool
+}
+
+const SLICE_MS: u64 = 50
+
+/// Sleeps in short slices and looks for an abort after each.
+pub layer Pause.Live: Pause needs { wire.Abort, std.tasks.Tasks } {
+    fn wait(ms: u64) -> bool {
+        let left = ms
+        while left > 0 {
+            if wire.Abort.requested() { return false }
+            let step = if left < SLICE_MS { left } else { SLICE_MS }
+            if (try std.tasks.sleep(std.time.millis(step.to_i64()))).is_err() { return false }
+            left -= step
+        }
+        !wire.Abort.requested()
+    }
+}

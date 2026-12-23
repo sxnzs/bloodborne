@@ -1,0 +1,186 @@
+// `blood`: one call that runs a bounded Blood program, in process, across the CLI tools and `read`.
+namespace tools
+
+pub const BLOOD_DESCRIPTION: str = "Bounded Blood VM. Allow only tools used. Local: line_count(text)."
+
+pub const BLOOD_SCHEMA: str = r#"{"type":"object","required":["source","allow"],"properties":{"source":{"type":"string","maxLength":65536,"description":"Begin with fn main() needs { Tools, Output } followed by a body in braces."},"allow":{"type":"array","items":{"type":"string","enum":["bgrep","bfd","bdu","bjq","bawk","read"]},"maxItems":6,"uniqueItems":true}}}"#
+
+/// The longest one program may run, tool calls included.
+priv const PROGRAM_SECONDS: u64 = 60
+priv const SECOND_NS: u64 = 1000000000
+priv const TIMED_OUT: str = "The operation was aborted due to timeout"
+
+/// The description offered to the model: the helpers for the tools it can call.
+pub fn blood_description(callable: Vec<str>) -> str {
+    let lines: Vec<str> = [BLOOD_DESCRIPTION.clone()]
+    for name in callable {
+        match name {
+            "bgrep" => {
+                lines.push(r#"bgrep: search(regex,path). Count matching lines with allow ["bgrep"] and source:"#)
+                lines.push(r#"fn main() needs { Tools, Output } { println(count_literal("text", "path")) }"#)
+                lines.push("matches(text,pattern)")
+            }
+            "bfd" => lines.push("bfd: files(pattern,path)"),
+            "bdu" => lines.push("bdu: disk_summary(path) or disk(path) with rankings"),
+            "bawk" => {
+                lines.push("bawk: fields_file(path,program)")
+                lines.push("fields(text,program)")
+            }
+            "bjq" => {
+                lines.push("bjq: json_file(path,filter)")
+                lines.push("json(text,filter)")
+            }
+            "read" => lines.push(r#"read: read_file(path) or read_lines(path,"1","20") (1-based offset, line count)"#),
+            _ => {}
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Runs the program in `source`, which may call the tools named in `allow` that are also `callable`.
+pub fn blood_tool(setup: Setup, args: std.json.Value, callable: Vec<str>) -> wire.ToolOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
+    blood_within(setup, args, callable, PROGRAM_SECONDS)?
+}
+
+/// `blood_tool` with its own time limit.
+pub fn blood_within(setup: Setup, args: std.json.Value, callable: Vec<str>, seconds: u64) -> wire.ToolOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
+    let source = str_arg(args, "source")
+    if source.len() > vm.MAX_SOURCE_BYTES { fail Refusal { message: "Blood source exceeds 64 KiB" } }
+    let allow = str_list_arg(args, "allow")
+    let deadline = std.sys.Clock.now() + seconds * SECOND_NS
+    check_running(deadline)?
+    let run = started(source, allow.clone())?
+    loop {
+        check_running(deadline)?
+        let stepped = try run.resume()
+        match move stepped {
+            .Ok(step) => match move step {
+                .Busy => {}
+                .Done(output) => { return detailed_outcome(output, allow_details(allow)) }
+                .Call(request) => {
+                    let answered = try answer_call(setup, callable, move request, deadline)
+                    // A call cut off by the time limit reports the limit, not how it was cut.
+                    check_running(deadline)?
+                    match move answered {
+                        .Ok(reply) => deliver(mut run, move reply)?,
+                        .Err(refusal) => { fail refusal }
+                    }
+                }
+            },
+            .Err(trap) => { fail Refusal { message: trap.message.clone() } }
+        }
+    }
+}
+
+priv fn check_running(deadline: u64) needs { std.sys.Clock, wire.Abort } fails { Refusal } {
+    check_abort()?
+    if std.sys.Clock.now() >= deadline { fail Refusal { message: TIMED_OUT.clone() } }
+}
+
+/// Compile the program and check everything it can reach against `allow`.
+priv fn started(source: str, move allow: Vec<str>) -> vm.Run fails { Refusal } {
+    let compiled = try vm.compile_tools(source)
+    let program = match move compiled {
+        .Ok(found) => found,
+        .Err(refused) => { fail Refusal { message: refused.message.clone() } }
+    }
+    let ready = try vm.start(move program, "", move allow)
+    match move ready {
+        .Ok(run) => run,
+        .Err(refused) => { fail Refusal { message: refused.message.clone() } }
+    }
+}
+
+priv fn deliver(mut run: vm.Run, move reply: str) fails { Refusal } {
+    let answered = try run.reply(move reply)
+    if answered is .Err(trap) { fail Refusal { message: trap.message.clone() } }
+}
+
+/// The text one tool call of a program gets back.
+priv fn answer_call(setup: Setup, callable: Vec<str>, move request: vm.ToolRequest, deadline: u64) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
+    let vm.ToolRequest { tool, piped, arguments } = request
+    if tool == "read" {
+        if piped { fail Refusal { message: "read does not accept stdin" } }
+        return program_read(setup, callable, arguments)?
+    }
+    let input = ""
+    let rest: Vec<str> = []
+    let first = piped
+    for argument in arguments {
+        if first {
+            input = argument.clone()
+            first = false
+        } else {
+            rest.push(argument.clone())
+        }
+    }
+    let left = deadline - std.sys.Clock.now()
+    let whole = (left + SECOND_NS - 1) / SECOND_NS
+    let seconds = if whole < NESTED_SECONDS { whole } else { NESTED_SECONDS }
+    nested_within(setup, callable, tool, rest, input, seconds)?
+}
+
+/// `read` for a program: the text alone, whole. A cut or non-text result is a failure.
+priv fn program_read(setup: Setup, callable: Vec<str>, arguments: Vec<str>) -> str
+    needs { std.sys.Fs, wire.Abort } fails { Refusal } {
+    check_abort()?
+    if arguments.len() < 1 || arguments.len() > 3 || arguments[0] == "" {
+        fail Refusal { message: "Invalid Blood read request" }
+    }
+    if !callable.contains("read") { fail Refusal { message: "Blood tool not callable: read" } }
+    let offset: Option<u64> = .None
+    let limit: Option<u64> = .None
+    if arguments.len() >= 2 { offset = .Some(positive(arguments[1], "offset")?) }
+    if arguments.len() == 3 { limit = .Some(positive(arguments[2], "limit")?) }
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("path", arguments[0])
+        if offset is .Some(n) { w.field_u64("offset", n) }
+        if limit is .Some(n) { w.field_u64("limit", n) }
+    }
+    let args = decode_args("read", READ_SCHEMA, w.finish())?
+    let (outcome, range) = read_with_range(setup, args)?
+    if outcome.details != "null" {
+        fail Refusal { message: "Truncated Blood read: request a smaller range with read_lines" }
+    }
+    if range is .Some(lines) { return lines.clone() }
+    let text = ""
+    for block in outcome.content {
+        match block {
+            .Text { text: part, .. } => text.push(part),
+            _ => { fail Refusal { message: "read returned non-text content" } }
+        }
+    }
+    text
+}
+
+/// A line number as a program writes it: digits without a leading zero.
+priv fn positive(raw: str, label: str) -> u64 fails { Refusal } {
+    let value: u64 = 0
+    let valid = raw.len() > 0 && raw.byte(0) != '0'
+    for i in 0u64..raw.len() {
+        let byte = raw.byte(i)
+        // Larger values would not survive a JSON number.
+        if byte < '0' || byte > '9' || value > 900719925474099 {
+            valid = false
+            break
+        }
+        value = value * 10 + (byte - '0').to_u64()
+    }
+    if !valid || value > 9007199254740991 { fail Refusal { message: "Invalid Blood read $label: $raw" } }
+    value
+}
+
+priv fn allow_details(allow: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.key("allow")
+        w.array() { mut w =>
+            for name in allow { w.str(name) }
+        }
+    }
+    w.finish()
+}

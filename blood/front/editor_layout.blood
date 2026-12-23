@@ -1,0 +1,83 @@
+// Where the editor's text falls on screen rows, for drawing and vertical movement.
+namespace front
+
+/// The bytes of one screen row of the text, without the line break.
+@derive(Copy)
+pub struct Row {
+    pub start: u64
+    pub end: u64
+}
+
+/// The rows of `text` wrapped to `width` cells. There is always at least one.
+pub fn layout_rows(text: str, width: u64) -> Vec<Row> {
+    let room = if width < 1 { 1 } else { width }
+    let rows: Vec<Row> = []
+    let start: u64 = 0
+    loop {
+        let end = (std.text.find_from(text, "\n", start) catch { std.NotFound { .. } => text.len() })
+        let at = start
+        loop {
+            let cut = ui.tokens.wrap_break_with(text, at, end, room, .Unicode)
+            let next = if cut.next > at { cut.next } else { end }
+            if next >= end {
+                rows.push(Row { start: at, end })
+                break
+            }
+            rows.push(Row { start: at, end: next })
+            at = next
+        }
+        if end >= text.len() { break }
+        start = end + 1
+    }
+    rows
+}
+
+/// The row holding byte `cursor`, and the cell column in it.
+pub fn cursor_at(text: str, rows: Vec<Row>, cursor: u64) -> (u64, u64) {
+    let found: u64 = 0
+    for i in 0..rows.len() {
+        if rows[i].start <= cursor { found = i }
+    }
+    let row = rows[found]
+    let to = if cursor < row.end { cursor } else { row.end }
+    (found, cells(text[row.start..to]))
+}
+
+// The offset in a row closest to column `column`.
+priv fn offset_at(text: str, row: Row, column: u64) -> u64 {
+    let at = row.start
+    let used: u64 = 0
+    while at < row.end {
+        let next = std.text.next_grapheme(text, at)
+        used += cells(text[at..next])
+        if used > column { break }
+        at = next
+    }
+    at
+}
+
+/// Moves the cursor one row up; at the first row, to the start and then into history.
+pub fn Editor.up(mut editor: Editor, width: u64) {
+    let rows = layout_rows(editor.text, width)
+    let (row, column) = cursor_at(editor.text, rows, editor.cursor)
+    if row > 0 {
+        editor.move_to(offset_at(editor.text, rows[row - 1], column))
+    } else if editor.is_empty() || editor.cursor == 0 || editor.is_browsing() {
+        editor.history_back()
+    } else {
+        editor.move_to(0)
+    }
+}
+
+/// Moves the cursor one row down; past the last row, forward in history.
+pub fn Editor.down(mut editor: Editor, width: u64) {
+    let rows = layout_rows(editor.text, width)
+    let (row, column) = cursor_at(editor.text, rows, editor.cursor)
+    if row + 1 < rows.len() {
+        editor.move_to(offset_at(editor.text, rows[row + 1], column))
+    } else if editor.is_browsing() {
+        editor.history_forward()
+    } else {
+        editor.move_to(editor.text.len())
+    }
+}

@@ -1,0 +1,127 @@
+// `blood_scout`: one call that samples where an identifier is defined, used and tested, through
+// `bgrep` and `bfd`.
+namespace tools
+
+pub const SCOUT_DESCRIPTION: str = "Trace an identifier in a directory using bgrep/bfd. Bounded sample with definitions, callers, and tests; filename fallback. Verify before editing."
+
+pub const SCOUT_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"symbol\",\"path\"],\"properties\":{\"symbol\":{\"type\":\"string\",\"pattern\":\"^[A-Za-z_][A-Za-z0-9_]*$$\",\"maxLength\":128},\"path\":{\"type\":\"string\",\"description\":\"Directory, e.g. .\",\"minLength\":1,\"maxLength\":4096,\"pattern\":\"^[^\\\\x00-\\\\x1f]+$$\"}}}"
+
+priv const SKIP_TEST_DIRS: str = "!**/{test,tests,__tests__}/**"
+priv const SKIP_TEST_FILES: str = "!*{.test.,.spec.,_test.,test_}*"
+priv const ONLY_TEST_DIRS: str = "**/{test,tests,__tests__}/**"
+priv const ONLY_TEST_FILES: str = "*{.test.,.spec.,_test.,test_}*"
+pub const NESTED_SECONDS: u64 = 30
+
+/// Whether `blood_scout` can run: it needs both `bgrep` and `bfd` to be callable.
+pub fn scout_callable(callable: Vec<str>) -> bool {
+    callable.contains("bgrep") && callable.contains("bfd")
+}
+
+/// Samples definitions, references and test paths of `symbol` below `path`.
+pub fn scout_tool(setup: Setup, args: std.json.Value, callable: Vec<str>) -> wire.ToolOutcome
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
+    let symbol = str_arg(args, "symbol")
+    let path = str_arg(args, "path")
+    let code = search(setup, callable, ["-F", "-w", "-g", SKIP_TEST_DIRS, "-g", SKIP_TEST_FILES], symbol, path)?
+    let tests = search(setup, callable, ["-F", "-w", "-g", ONLY_TEST_DIRS, "-g", ONLY_TEST_FILES], symbol, path)?
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("symbol", symbol)
+        w.field_str("path", path)
+    }
+    let details = w.finish()
+    if code == "" && tests == "" {
+        let find: Vec<str> = ["--color", "never", "-t", "f", "-F", "-i", "--max-results", "8", "--", symbol, path]
+        let names = nested_args(setup, callable, "bfd", find, "")?
+        let sample = sample_section("Filename matches:", names, 8, 1400)
+        return detailed_outcome("No whole-word hits.\n$sample", details)
+    }
+    let report = "Sample: up to 2 hits/file, 240 columns.\n"
+    if code != "" {
+        let declaration = "\\b(fn|func|function|class|def|type|interface|struct|enum|const|let|var|trait)\\s+$symbol\\b"
+        let flags: Vec<str> = ["-A", "2", "-g", SKIP_TEST_DIRS, "-g", SKIP_TEST_FILES]
+        let definitions = search(setup, callable, flags, declaration, path)?
+        report.push(sample_section("Possible definitions:", definitions, 9, 1400))
+    }
+    report.push(sample_section("References (may include definitions):", code, 8, 1400))
+    report.push(sample_section("Test paths:", tests, 5, 1000))
+    detailed_outcome(report, details)
+}
+
+priv fn search(setup: Setup, callable: Vec<str>, flags: Vec<str>, pattern: str, path: str)
+    -> str needs { std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
+    let args: Vec<str> = [
+        "--no-config", "--color", "never", "--sort", "path", "-H", "-n", "-m", "2", "-M", "240",
+    ]
+    for flag in flags { args.push(flag.clone()) }
+    args.push("--")
+    args.push(pattern.clone())
+    args.push(path.clone())
+    nested_args(setup, callable, "bgrep", args, "")?
+}
+
+/// A Blood CLI call made by another tool: its whole output, "" for no matches. Refuses a tool that
+/// is not callable, cut output and failures.
+pub fn nested_args(setup: Setup, callable: Vec<str>, tool: str, args: Vec<str>, stdin: str) -> str
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
+    nested_within(setup, callable, tool, args, stdin, NESTED_SECONDS)?
+}
+
+/// `nested_args` with its own time limit.
+pub fn nested_within(
+    setup: Setup, callable: Vec<str>, tool: str, args: Vec<str>, stdin: str, seconds: u64,
+) -> str needs { std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
+    if !callable.contains(tool) { fail Refusal { message: "Blood tool not callable: $tool" } }
+    let result = run_blood_cli(setup, tool, args, stdin, seconds)?
+    if result.truncated { fail Refusal { message: "Truncated output: $tool" } }
+    if is_no_match(tool, result) { return "" }
+    if result.is_error {
+        let head = first_chars(result.output, 512)
+        fail Refusal { message: "$tool: $head" }
+    }
+    result.output.clone()
+}
+
+priv fn first_chars(text: str, count: u64) -> str {
+    if text.len <= count { return text.clone() }
+    let end = count
+    while end > 0 && (text.byte(end) & 0xC0u8) == 0x80u8 { end -= 1 }
+    text[0u64..end].clone()
+}
+
+/// `data` under `title`, clipped to `max_lines` lines and `max_bytes` bytes without splitting a
+/// character; "" when there is no data.
+pub fn sample_section(title: str, data: str, max_lines: u64, max_bytes: u64) -> str {
+    if data == "" { return "" }
+    let end: u64 = 0
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < data.len && at < max_bytes && count < max_lines {
+        if data.byte(at) == '\n' {
+            end = at + 1
+            count += 1
+        }
+        at += 1
+    }
+    if at == data.len {
+        let newline = if end != at { "\n" } else { "" }
+        return "$title\n$data$newline"
+    }
+    let preview = if end > 0 {
+        data[0u64..end].clone()
+    } else {
+        let head = first_chars(data, max_bytes)
+        "$head...\n"
+    }
+    let total = line_count(data)
+    "$title\n$preview[sample clipped; $total lines returned by tool]\n"
+}
+
+priv fn line_count(text: str) -> u64 {
+    if text.len == 0 { return 0 }
+    let count: u64 = 0
+    for i in 0u64..text.len {
+        if text.byte(i) == '\n' { count += 1 }
+    }
+    if text.byte(text.len - 1) == '\n' { count } else { count + 1 }
+}

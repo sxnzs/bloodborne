@@ -1,0 +1,30 @@
+// Running a helper program in the background of the interface and collecting what it prints.
+namespace front
+
+priv const OUTPUT_LIMIT: u64 = 50 * 1024 * 1024
+
+/// The standard output of a program that ended with status 0. None when it could not be started,
+/// failed, ran past `timeout_ns` or printed more than the limit. It runs in its own process group
+/// from `/`, so that a clipboard daemon it leaves behind is not stopped with the interface.
+pub fn program_output(program: str, args: [str], timeout_ns: u64) -> Option<std.bytes.Bytes> needs { std.sys.Process, std.sys.Clock } {
+    let command = std.sys.command(program)
+    for arg in args { std.sys.arg(mut command, arg.clone()) }
+    command.cwd = "/"
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options) catch { std.sys.IoError { .. } => return .None }
+    let out = std.bytes.Bytes.with_capacity(65536)
+    let until = std.sys.Clock.now() + timeout_ns
+    let ended = false
+    while !ended && std.sys.Clock.now() < until && out.len() <= OUTPUT_LIMIT {
+        let count: u64 = child.read_stdout_within(mut out, until.saturating_sub(std.sys.Clock.now())) catch { std.sys.IoError { .. } => break }
+        ended = count == 0
+    }
+    let found: Option<std.sys.Exit> = if ended { child.wait_within(until.saturating_sub(std.sys.Clock.now())) ?? .None } else { .None }
+    if found is .None {
+        child.abort()
+        return .None
+    }
+    let status: Option<std.sys.Output> = try child.close()
+    let ok = if status is .Some(output) { if output.status is .Code { code } { code == 0 } else { false } } else { false }
+    if ok { .Some(out) } else { .None }
+}

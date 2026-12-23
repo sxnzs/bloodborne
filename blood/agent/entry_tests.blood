@@ -1,0 +1,58 @@
+// Entry parsing: every kind in docs/session-format.md, and lines the agent does not understand.
+namespace agent
+
+priv fn parsed(line: str) -> Entry fails { std.json.Bad } { entry_from_line(line)? }
+
+test "iso text round trips through milliseconds" {
+    assert ms_to_iso(1733234400007) == "2024-12-03T14:00:00.007Z"
+    assert iso_to_ms("2024-12-03T14:00:00.007Z")? == 1733234400007
+}
+
+test "utf16 lengths count astral characters twice" {
+    assert utf16_len("a\u{e9}\u{1F600}") == 4
+    assert utf16_head("a\u{1F600}b", 2) == "a"
+    assert utf16_head("a\u{1F600}b", 3) == "a\u{1F600}"
+}
+
+test "a user message with plain string content" {
+    let e = parsed(r#"{"type":"message","id":"a1","parentId":null,"timestamp":"2024-12-03T14:00:01.000Z","message":{"role":"user","content":"Hello","timestamp":5}}"#)?
+    assert e.parent is .None
+    assert e.starts_turn()
+    let .Some(m) = e.message() else { assert false; return }
+    assert m is .User { at_ms: 5, .. }
+}
+
+test "a shell run reads as user text and hides on request" {
+    let e = parsed(r#"{"type":"message","id":"b","parentId":"a","timestamp":"x","message":{"role":"bashExecution","command":"ls","output":"f","exitCode":2,"cancelled":false,"truncated":true,"fullOutputPath":"/t","timestamp":5}}"#)?
+    assert e.kind is .Shell { hidden: false, .. }
+    if e.kind is .Shell { text, .. } {
+        assert text == "Ran `ls`\n```\nf\n```\n\nCommand exited with code 2\n\n[Output truncated. Full output: /t]"
+    }
+    let h = parsed(r#"{"type":"message","id":"b","parentId":"a","message":{"role":"bashExecution","command":"ls","output":"","excludeFromContext":true}}"#)?
+    assert h.message() is .None
+    assert h.visible()
+}
+
+test "compactions keep their file lists" {
+    let e = parsed(r#"{"type":"compaction","id":"c","parentId":"b","timestamp":"2024-12-03T14:10:00.000Z","summary":"S","firstKeptEntryId":"a","tokensBefore":50,"details":{"readFiles":["r"],"modifiedFiles":["m"]},"systemMessage":{"role":"system","content":""}}"#)?
+    assert e.kind is .Compaction(_)
+    if e.kind is .Compaction(c) {
+        assert c.has_system && c.tokens_before == 50 && c.first_kept == "a"
+        assert c.read_files[0] == "r" && c.modified_files[0] == "m"
+    }
+}
+
+test "context edits tell omission from replacement" {
+    let omit = parsed(r#"{"type":"context_edit","id":"g","parentId":"f","targetId":"c","replacement":null}"#)?
+    assert omit.kind is .ContextEdit { content: .None, .. }
+    let swap = parsed(r#"{"type":"context_edit","id":"g","parentId":"f","targetId":"c","replacement":{"content":"new"}}"#)?
+    assert swap.kind is .ContextEdit { content: .Some(_), .. }
+}
+
+test "unknown and broken entries keep their line" {
+    let odd = r#"{"type":"from_the_future","id":"z","parentId":"y",  "x": [1, 2]}"#
+    assert parsed(odd)?.kind is .Other
+    assert parsed(odd)?.line == odd
+    assert parsed(r#"{"type":"message","id":"q","message":{"role":"nobody"}}"#)?.kind is .Other
+    assert (try parsed("not json")).is_err()
+}

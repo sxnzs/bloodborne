@@ -1,0 +1,30 @@
+// Signing in to providers: what `/login` and `/logout` work on.
+namespace wire
+
+/// One thing a sign-in shows the user: a link or a code to open elsewhere, a question, or progress.
+pub struct LoginStep {
+    pub message: str
+    pub url: Option<str> = .None
+    pub code: Option<str> = .None
+    /// The sign-in accepts a line of input now.
+    pub wants_input: bool = false
+    /// The input must not be echoed.
+    pub secret: bool = false
+}
+
+/// What the user has done since a sign-in last asked.
+pub enum LoginReply {
+    Waiting
+    Input { value: str }
+    Cancelled
+}
+
+/// The providers' credentials.
+pub shareable service Accounts {
+    fn providers() -> Vec<ProviderInfo>
+    /// Signs in and stores the credential; `.Some` says why it did not. `reply` answers without blocking
+    /// and gives each input once.
+    fn login(provider: str, method: str, show: LoginStep -> (), reply: () -> LoginReply) -> Option<str>
+    /// Removes the stored credential; `.Some` says why it could not.
+    fn logout(provider: str) -> Option<str>
+}

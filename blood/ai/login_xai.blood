@@ -1,0 +1,97 @@
+// Signing in to xAI (SuperGrok or X Premium) with a device code, under the Grok CLI's public client id.
+// The requests name bloodborne.
+namespace ai
+
+const XAI_CLIENT_ID: str = "b1a00492-073a-47ea-816f-4c329264a828"
+const XAI_SCOPE: str = "openid profile email offline_access grok-cli:access api:access"
+const XAI_GRANT: str = "urn:ietf:params:oauth:grant-type:device_code"
+const XAI_SKEW_MS: i64 = 300_000
+
+priv fn xai_form(url: str, fields: Vec<(str, str)>) -> std.Result<TokenReply, str> needs { Transport } {
+    let reply = oauth_form(url, fields)?
+    if !reply.json.is_object() { return .Err("xAI OAuth returned invalid JSON (HTTP ${reply.status})") }
+    .Ok(reply.clone())
+}
+
+priv fn xai_failure(action: str, reply: TokenReply, secrets: Vec<str>) -> str {
+    let detail = word(reply.json, "error", "")
+    let described = word(reply.json, "error_description", "")
+    if !described.is_empty() { detail = if detail.is_empty() { described.clone() } else { "$detail: $described" } }
+    for secret in secrets { detail = std.text.replace(detail, secret, "[redacted]") }
+    let tail = if detail.is_empty() { "" } else { ": ${clipped(detail)}" }
+    "xAI OAuth $action failed (HTTP ${reply.status})$tail"
+}
+
+priv fn xai_token(json: std.json.Value, previous: str) -> std.Result<OAuthToken, str> needs { std.sys.Clock } {
+    let access = word(json, "access_token", "")
+    if access.is_empty() { return .Err("Invalid xAI OAuth response field: access_token") }
+    // The refresh token may be left out when it does not change.
+    let kept: str = if json.get_view("refresh_token") is .None { previous.clone() } else { "" }
+    let refresh: str = if kept.is_empty() { word(json, "refresh_token", "") } else { kept }
+    if refresh.is_empty() { return .Err("Invalid xAI OAuth response field: refresh_token") }
+    let lifetime = 3600.0
+    if json.get_view("expires_in") is .Some(_) {
+        let .Some(given) = seconds_in(json, "expires_in") else {
+            return .Err("Invalid xAI OAuth response field: expires_in")
+        }
+        lifetime = given
+    }
+    .Ok(OAuthToken { access, refresh, expires: expiry_after(lifetime) - XAI_SKEW_MS })
+}
+
+priv fn xai_refresh(hosts: OAuthHosts, refresh: str) -> std.Result<OAuthToken, str>
+    needs { Transport, std.sys.Clock } {
+    let reply = xai_form("${hosts.xai}/oauth2/token", [
+        ("grant_type", "refresh_token"), ("client_id", XAI_CLIENT_ID), ("refresh_token", refresh.clone()),
+    ])?
+    if !reply_ok(reply) { return .Err(xai_failure("token refresh", reply, [refresh.clone()])) }
+    xai_token(reply.json, refresh)
+}
+
+priv fn xai_login(hosts: OAuthHosts, show: wire.LoginStep -> (), reply: () -> wire.LoginReply)
+    -> std.Result<OAuthToken, str> needs { Transport, wire.Abort, std.sys.Clock } {
+    let started = xai_form("${hosts.xai}/oauth2/device/code", [
+        ("client_id", XAI_CLIENT_ID), ("scope", XAI_SCOPE), ("referrer", OAUTH_AGENT),
+    ])?
+    if !reply_ok(started) { return .Err(xai_failure("device authorization", started, [])) }
+    for field in ["device_code", "user_code", "verification_uri"] {
+        if word(started.json, field, "").is_empty() { return .Err("Invalid xAI OAuth response field: $field") }
+    }
+    let .Some(lifetime) = seconds_in(started.json, "expires_in") else {
+        return .Err("Invalid xAI OAuth response field: expires_in")
+    }
+    let untrusted = "Untrusted verification URI in xAI OAuth response"
+    let .Some(plain) = https_url(word(started.json, "verification_uri", "")) else { return .Err(untrusted) }
+    let complete = word(started.json, "verification_uri_complete", "")
+    let url = plain.clone()
+    if !complete.is_empty() {
+        let .Some(full) = https_url(complete) else { return .Err(untrusted) }
+        url = full
+    }
+    let device = word(started.json, "device_code", "")
+    show_code(show, url, word(started.json, "user_code", ""))
+    let timing = oauth.DeviceCodeTiming {
+        interval_seconds: seconds_in(started.json, "interval"), expires_in_seconds: .Some(lifetime),
+        wait_before_first_poll: true,
+    }
+    let token_url = "${hosts.xai}/oauth2/token"
+    let granted = await_device(timing, reply, || xai_poll(token_url, device))?
+    xai_token(granted, "")
+}
+
+priv fn xai_poll(url: str, device: str) -> oauth.DevicePoll needs { Transport } {
+    let answer = xai_form(url, [("grant_type", XAI_GRANT), ("client_id", XAI_CLIENT_ID), ("device_code", device.clone())])
+    let reply = match answer {
+        .Ok(reply) => reply.clone(),
+        .Err(why) => return .Failed { message: why.clone() },
+    }
+    if reply_ok(reply) { return .Complete { value: reply.json.encode() } }
+    let error = word(reply.json, "error", "")
+    if error == "authorization_pending" { return .Pending }
+    if error == "slow_down" { return .SlowDown { interval_seconds: seconds_in(reply.json, "interval") } }
+    if error == "access_denied" || error == "authorization_denied" {
+        return .Failed { message: "xAI device authorization was denied" }
+    }
+    if error == "expired_token" { return .Failed { message: "xAI device code expired" } }
+    .Failed { message: xai_failure("device token polling", reply, [device.clone()]) }
+}

@@ -1,0 +1,470 @@
+// The Chat Completions request: headers and body.
+namespace ai
+
+const BRIDGE: str = "I have processed the tool results."
+
+priv struct Part {
+    text: bool,
+    json: str,
+}
+
+priv enum Content {
+    Null,
+    Plain { text: str },
+    Parts { parts: Vec<Part> },
+}
+
+// One message of the request. `extra` holds further members, already JSON.
+priv struct ChatMessage {
+    role: str,
+    content: Content,
+    extra: Map<str, str> = Map.new(),
+}
+
+/// The Chat Completions request for `req`.
+pub fn completions_request(req: wire.Request, model: wire.Model, opts: Options) -> HttpCall {
+    let compat = completions_compat(model)
+    HttpCall {
+        url: "${without_trailing_slash(model.base_url)}/chat/completions",
+        headers: completions_headers(req, model, opts, compat),
+        body: completions_body(req, model, opts, compat),
+    }
+}
+
+priv fn completions_headers(req: wire.Request, model: wire.Model, opts: Options, compat: CompletionsCompat)
+    -> Vec<Header> {
+    let out: Vec<Header> = [
+        Header { name: "content-type", value: "application/json" },
+        Header { name: "accept", value: "application/json" },
+    ]
+    for h in opts.identity { set_header(mut out, h.name, h.value) }
+    if !opts.api_key.is_empty() { set_header(mut out, "authorization", "Bearer ${opts.api_key}") }
+    if opts.retention != .Off && !req.session_id.is_empty() && compat.send_affinity {
+        if compat.affinity_format == "openrouter" {
+            set_header(mut out, "x-session-id", req.session_id)
+        } else {
+            if compat.affinity_format == "openai" { set_header(mut out, "session_id", req.session_id) }
+            set_header(mut out, "x-client-request-id", req.session_id)
+            set_header(mut out, "x-session-affinity", req.session_id)
+        }
+    }
+    for h in opts.headers { set_header(mut out, h.name, h.value) }
+    out
+}
+
+priv fn completions_body(req: wire.Request, model: wire.Model, opts: Options, compat: CompletionsCompat) -> str {
+    let level = request_level(model, req.thinking)
+    let messages = chat_messages(req, model, compat)
+    let tools: Vec<str> = []
+    for t in req.tools { tools.push(chat_tool_json(t, compat)) }
+    let cache = chat_cache(opts.retention, compat)
+    if cache is .Some(mark) { mark_chat_cache(mut messages, mut tools, mark) }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model.id)
+    w.key("messages")
+    put_chat_messages(mut w, messages)
+    w.field_bool("stream", true)
+    put_cache_key(mut w, req, model, opts.retention, compat)
+    if compat.supports_usage_in_streaming {
+        w.key("stream_options")
+        put_raw_json(mut w, "{\"include_usage\":true}")
+    }
+    if compat.supports_store { w.field_bool("store", false) }
+    let limit = output_limit(req, model)
+    if limit > 0 { w.field_u64(compat.max_tokens_field, limit) }
+    if req.temperature is .Some(t) { w.field_f64("temperature", t) }
+    put_chat_tools(mut w, tools, req, compat)
+    if !req.tools.is_empty() { put_tool_choice(mut w, req.tool_choice, true) }
+    if compat.raw.get_view("vllmPriority") is .Some(p) {
+        w.key("priority")
+        put_value(mut w, p.clone())
+    }
+    if model.reasoning {
+        put_chat_thinking(mut w, model, level, compat, limit)
+        put_thinking_budget(mut w, level, compat, limit)
+    }
+    put_routing(mut w, compat)
+    w.end_object()
+    merge_members(w.finish(), opts.sampling)
+}
+
+/// `base` with the members of `extra` added, replacing members of the same name.
+pub fn merge_members(base: str, extra: str) -> str {
+    let more = settings(extra)
+    let std.json.Value.Object { keys, values } = more else { return base.clone() }
+    if keys.len() == 0 { return base.clone() }
+    let std.json.Value.Object { keys: had, values: held } = settings(base) else { return base.clone() }
+    let out = std.json.object()
+    for i in 0..had.len() {
+        if more.get_view(had[i]) is .None { out.push(had[i].clone(), held[i].clone()) }
+    }
+    for i in 0..keys.len() { out.push(keys[i].clone(), values[i].clone()) }
+    out.finish().encode()
+}
+
+priv fn chat_messages(req: wire.Request, model: wire.Model, compat: CompletionsCompat) -> Vec<ChatMessage> {
+    let role = if model.reasoning && compat.supports_developer_role { "developer" } else { "system" }
+    let system = req.system.clone()
+    if !compat.supports_mid_convo_system { fold_system_updates(mut system, req.messages) }
+    let out: Vec<ChatMessage> = []
+    if !system.is_empty() { out.push(ChatMessage { role: role.clone(), content: .Plain { text: system } }) }
+    let messages = transform_messages(req.messages, model, .Completions)
+    let after_results = false
+    let i = 0u64
+    while i < messages.len() {
+        match messages[i] {
+            .System { text, .. } => {
+                if compat.supports_mid_convo_system && !text.is_empty() {
+                    out.push(ChatMessage { role: role.clone(), content: .Plain { text: text.clone() } })
+                }
+                after_results = false
+            }
+            .User { content, .. } => {
+                if compat.requires_assistant_after_tool_result && after_results { out.push(bridge()) }
+                let parts = user_parts(content)
+                if !parts.is_empty() { out.push(ChatMessage { role: "user", content: .Parts { parts } }) }
+                after_results = false
+            }
+            .Assistant(a) => {
+                if chat_assistant(a, model, compat) is .Some(m) { out.push(m.clone()) }
+                after_results = false
+            }
+            .Shell(_) | .Summary(_) => {}
+            .ToolResult(_) => {
+                let (next, images) = put_chat_results(messages, i, model, compat, mut out)
+                after_results = !images
+                i = next
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn bridge() -> ChatMessage {
+    ChatMessage { role: "assistant", content: .Plain { text: BRIDGE } }
+}
+
+priv fn text_part(text: str) -> Part {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+    Part { text: true, json: w.finish() }
+}
+
+priv fn image_part(data: str, mime: str) -> Part {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "image_url")
+    w.key("image_url")
+    w.begin_object()
+    w.field_str("url", "data:$mime;base64,$data")
+    w.end_object()
+    w.end_object()
+    Part { text: false, json: w.finish() }
+}
+
+priv fn user_parts(content: Vec<wire.Block>) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for b in content {
+        match b {
+            .Text { text, .. } => if !text.is_empty() { out.push(text_part(text)) },
+            .Image { data, mime } => out.push(image_part(data, mime)),
+            _ => {}
+        }
+    }
+    out
+}
+
+// Tool results are `tool` messages; their images can only follow in a user message.
+priv fn put_chat_results(
+    messages: Vec<wire.Message>,
+    from: u64,
+    model: wire.Model,
+    compat: CompletionsCompat,
+    mut out: Vec<ChatMessage>,
+) -> (u64, bool) {
+    let images: Vec<Part> = []
+    let i = from
+    while i < messages.len() {
+        let .ToolResult(r) = messages[i].clone() else { break }
+        let text = joined_text(r.content, "\n")
+        let pictures: Vec<Part> = []
+        for b in r.content {
+            if b is .Image { data, mime } { pictures.push(image_part(data, mime)) }
+        }
+        if std.text.trim(text).is_empty() {
+            text = if pictures.is_empty() { "(no tool output)" } else { "(see attached image)" }
+        }
+        let m = ChatMessage { role: "tool", content: .Plain { text } }
+        m.extra.insert("tool_call_id", quoted(r.call_id))
+        if compat.requires_tool_result_name && !r.tool.is_empty() { m.extra.insert("name", quoted(r.tool)) }
+        out.push(m)
+        if model.images {
+            for p in pictures { images.push(p.clone()) }
+        }
+        i += 1
+    }
+    if images.is_empty() { return (i, false) }
+    if compat.requires_assistant_after_tool_result { out.push(bridge()) }
+    let parts: Vec<Part> = [text_part("Attached image(s) from tool result:")]
+    for p in images { parts.push(p.clone()) }
+    out.push(ChatMessage { role: "user", content: .Parts { parts } })
+    (i, true)
+}
+
+/// `text` as a JSON string.
+pub fn quoted(text: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(text)
+    w.finish()
+}
+
+priv fn chat_assistant(a: wire.AssistantMessage, model: wire.Model, compat: CompletionsCompat)
+    -> Option<ChatMessage> {
+    let texts: Vec<str> = []
+    let thoughts: Vec<str> = []
+    let calls: Vec<wire.ToolCall> = []
+    for b in a.content {
+        match b {
+            .Text { text, .. } => if !std.text.trim(text).is_empty() { texts.push(text.clone()) },
+            .Thinking { text, .. } => if !std.text.trim(text).is_empty() { thoughts.push(text.clone()) },
+            .Call(c) => calls.push(c.clone()),
+            .Image { .. } => {}
+        }
+    }
+    let replay = reasoning_replay(a.content)
+    let joined = std.text.join(texts.clone(), "")
+    let content: Content = if !thoughts.is_empty() && compat.requires_thinking_as_text {
+        let parts: Vec<Part> = [text_part(std.text.join(thoughts.clone(), "\n\n"))]
+        for t in texts { parts.push(text_part(t)) }
+        .Parts { parts }
+    } else if !joined.is_empty() {
+        .Plain { text: joined }
+    } else if compat.requires_assistant_after_tool_result || compat.requires_non_null_assistant_content {
+        .Plain { text: "" }
+    } else {
+        .Null
+    }
+    let m = ChatMessage { role: "assistant", content }
+    if !calls.is_empty() { m.extra.insert("tool_calls", chat_calls_json(calls)) }
+    put_replay(mut m, replay, thoughts, model, compat)
+    if compat.requires_reasoning_content && model.reasoning && !m.extra.contains_str("reasoning_content") {
+        m.extra.insert("reasoning_content", "\"\"")
+    }
+    let empty = match m.content {
+        .Null => true,
+        .Plain { text } => text.is_empty(),
+        .Parts { parts } => parts.is_empty(),
+    }
+    // Some providers refuse an assistant message with neither content nor calls.
+    if empty && calls.is_empty() { return .None }
+    .Some(m)
+}
+
+priv fn put_replay(
+    mut m: ChatMessage,
+    replay: Replay,
+    thoughts: Vec<str>,
+    model: wire.Model,
+    compat: CompletionsCompat,
+) {
+    let field = match replay {
+        .Details { json } => {
+            m.extra.insert("reasoning_details", json.clone())
+            ""
+        }
+        .Field { name } => name.clone(),
+        .Nothing => "",
+    }
+    if field.is_empty() || thoughts.is_empty() || compat.requires_thinking_as_text { return }
+    let name = if model.provider == "opencode-go" && field == "reasoning" { "reasoning_content" } else { field }
+    m.extra.insert(name, quoted(std.text.join(thoughts.clone(), "\n")))
+}
+
+priv fn chat_calls_json(calls: Vec<wire.ToolCall>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for c in calls {
+        w.begin_object()
+        w.field_str("id", c.id)
+        w.field_str("type", "function")
+        w.key("function")
+        w.begin_object()
+        w.field_str("name", c.name)
+        w.field_str("arguments", if is_json_object(c.args) { c.args.clone() } else { "{}" })
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn chat_tool_json(tool: wire.ToolSpec, compat: CompletionsCompat) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "function")
+    w.key("function")
+    w.begin_object()
+    w.field_str("name", tool.name)
+    w.field_str("description", tool.description)
+    w.key("parameters")
+    put_object(mut w, tool.schema)
+    if compat.supports_strict_mode { w.field_bool("strict", false) }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn chat_cache(retention: wire.CacheRetention, compat: CompletionsCompat) -> Option<str> {
+    if !compat.anthropic_cache || retention == .Off { return .None }
+    if retention == .Long && compat.supports_long_cache { return .Some("{\"type\":\"ephemeral\",\"ttl\":\"1h\"}") }
+    .Some("{\"type\":\"ephemeral\"}")
+}
+
+// Breakpoints on the system prompt, the last tool and the last text of the conversation.
+priv fn mark_chat_cache(mut messages: Vec<ChatMessage>, mut tools: Vec<str>, mark: str) {
+    for i in 0..messages.len() {
+        if messages[i].role == "system" || messages[i].role == "developer" {
+            let _ = mark_message(mut messages, i, mark)
+            break
+        }
+    }
+    if !tools.is_empty() {
+        let last = tools.len() - 1
+        tools[last] = with_member(tools[last], "cache_control", mark)
+    }
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let role = messages[i].role.clone()
+        if role != "user" && role != "assistant" && role != "tool" { continue }
+        if mark_message(mut messages, i, mark) { break }
+    }
+}
+
+priv fn mark_message(mut messages: Vec<ChatMessage>, at: u64, mark: str) -> bool {
+    match messages[at].content {
+        .Null => false,
+        .Plain { text } => {
+            if text.is_empty() { return false }
+            let part = text_part(text)
+            let parts: Vec<Part> = [Part { text: true, json: with_member(part.json, "cache_control", mark) }]
+            messages[at].content = .Parts { parts }
+            true
+        }
+        .Parts { parts } => {
+            let next = parts.clone()
+            let i = next.len()
+            while i > 0 {
+                i -= 1
+                if next[i].text {
+                    next[i].json = with_member(next[i].json, "cache_control", mark)
+                    messages[at].content = .Parts { parts: next }
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn put_chat_messages(mut w: std.json.Writer, messages: Vec<ChatMessage>) {
+    w.begin_array()
+    for m in messages {
+        w.begin_object()
+        w.field_str("role", m.role)
+        w.key("content")
+        match m.content {
+            .Null => w.null(),
+            .Plain { text } => w.str(text),
+            .Parts { parts } => {
+                w.begin_array()
+                for p in parts { put_raw_json(mut w, p.json) }
+                w.end_array()
+            }
+        }
+        for (name, json) in m.extra.entries() {
+            w.key(name)
+            put_raw_json(mut w, json)
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn put_chat_tools(mut w: std.json.Writer, tools: Vec<str>, req: wire.Request, compat: CompletionsCompat) {
+    if !tools.is_empty() {
+        w.key("tools")
+        w.begin_array()
+        for t in tools { put_raw_json(mut w, t) }
+        w.end_array()
+        if compat.zai_tool_stream { w.field_bool("tool_stream", true) }
+    } else if compat.requires_tools_with_tool_history && has_tool_history(req.messages) {
+        w.key("tools")
+        w.begin_array()
+        w.end_array()
+    }
+}
+
+priv fn has_tool_history(messages: Vec<wire.Message>) -> bool {
+    for m in messages {
+        if m is .ToolResult(_) { return true }
+        if m is .Assistant(a) {
+            for b in a.content {
+                if b is .Call(_) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn put_cache_key(mut w: std.json.Writer, req: wire.Request, model: wire.Model, retention: wire.CacheRetention, compat: CompletionsCompat) {
+    let long = retention == .Long && compat.supports_long_cache
+    let wanted = compat.prompt_cache_key_mode == "enabled"
+        || (compat.prompt_cache_key_mode == "auto" && (model.base_url.contains("api.openai.com") || long))
+    if retention != .Off && wanted && !req.session_id.is_empty() {
+        w.field_str("prompt_cache_key", cache_key(req.session_id))
+    }
+    if long { w.field_str("prompt_cache_retention", "24h") }
+}
+
+/// A session id cut to the 64 characters OpenAI takes as a cache key.
+pub fn cache_key(session_id: str) -> str {
+    let count = 0u64
+    for i in 0..session_id.len() {
+        let c = session_id.byte(i)
+        if c >= 128 && c < 192 { continue }
+        if count == 64 { return session_id[0..i].clone() }
+        count += 1
+    }
+    session_id.clone()
+}
+
+priv fn put_routing(mut w: std.json.Writer, compat: CompletionsCompat) {
+    if compat.raw.get_view("openRouterRouting") is .Some(routing) && !routing.is_null() {
+        w.key("provider")
+        put_value(mut w, routing.clone())
+    }
+    let .Some(found) = compat.raw.get_view("vercelGatewayRouting") else { return }
+    let routing = found.clone()
+    let only = routing.get_view("only") is .Some(_)
+    let order = routing.get_view("order") is .Some(_)
+    if !only && !order { return }
+    w.key("providerOptions")
+    w.begin_object()
+    w.key("gateway")
+    w.begin_object()
+    for name in ["only", "order"] {
+        if routing.get_view(name) is .Some(v) {
+            w.key(name)
+            put_value(mut w, v.clone())
+        }
+    }
+    w.end_object()
+    w.end_object()
+}

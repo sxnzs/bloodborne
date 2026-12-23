@@ -1,0 +1,229 @@
+// The OpenAI Responses event stream.
+namespace ai
+
+/// Applies one event of a Responses stream.
+pub fn responses_event(mut d: Decoder, ev: SseEvent, mut out: Vec<wire.Delta>) {
+    if ev.data.is_empty() || ev.data.starts_with("[DONE]") { return }
+    let parsed = try parse_lenient(ev.data)
+    match parsed {
+        .Ok(event) => apply_response_event(mut d, event.clone(), mut out),
+        .Err(_) => d.reply.fail_with("Could not parse a stream event: ${ev.data}"),
+    }
+}
+
+/// Checks that the response reached a terminal event with every tool call complete.
+pub fn responses_end(mut d: Decoder) {
+    if !d.ended {
+        d.reply.fail_with("OpenAI Responses stream ended before a terminal response event")
+        return
+    }
+    // Arguments of a call that never finished may be cut off or mixed up: refuse to run it.
+    if d.reply.stop is .Some(s) && s == .ToolUse && !d.unfinished.is_empty() {
+        let at = d.unfinished[0]
+        d.reply.fail_with("OpenAI Responses stream completed with an unfinished tool call: ${d.reply.drafts[at].name} (${d.reply.drafts[at].id})")
+    }
+}
+
+priv fn apply_response_event(mut d: Decoder, event: std.json.Value, mut out: Vec<wire.Delta>) {
+    let kind = word(event, "type", "")
+    let key = "o:${child(event, "output_index").as_u64() ?? 0}"
+    if kind == "response.created" {
+        remember_id(mut d, child(event, "response"))
+    } else if kind == "response.output_item.added" {
+        let _ = add_item(mut d, key, child(event, "item"), mut out)
+    } else if kind == "response.reasoning_summary_text.delta" || kind == "response.reasoning_text.delta" {
+        if slot_of(d, key, .Thinking) is .Some(at) { d.reply.add_thinking(at, word(event, "delta", ""), mut out) }
+    } else if kind == "response.reasoning_summary_part.done" {
+        if slot_of(d, key, .Thinking) is .Some(at) { d.reply.add_thinking(at, "\n\n", mut out) }
+    } else if kind == "response.output_text.delta" || kind == "response.refusal.delta" {
+        if slot_of(d, key, .Text) is .Some(at) { d.reply.add_text(at, word(event, "delta", ""), mut out) }
+    } else if kind == "response.function_call_arguments.delta" {
+        if slot_of(d, key, .Call) is .Some(at) { d.reply.add_args(at, word(event, "delta", ""), mut out) }
+    } else if kind == "response.function_call_arguments.done" {
+        if slot_of(d, key, .Call) is .Some(at) { replace_args(mut d, at, word(event, "arguments", ""), mut out) }
+    } else if kind == "response.output_item.done" {
+        item_done(mut d, key, child(event, "item"), mut out)
+    } else if kind == "response.completed" || kind == "response.incomplete" {
+        complete(mut d, child(event, "response"))
+    } else if kind == "error" {
+        d.reply.fail_with("Error Code ${word(event, "code", "null")}: ${word(event, "message", "")}")
+    } else if kind == "response.failed" {
+        d.ended = true
+        failed(mut d, child(event, "response"))
+    }
+}
+
+priv fn remember_id(mut d: Decoder, response: std.json.Value) {
+    let id = word(response, "id", "")
+    if !id.is_empty() { d.reply.response_id = .Some(id) }
+}
+
+priv fn slot_of(d: Decoder, key: str, kind: DraftKind) -> Option<u64> {
+    let .Some(found) = d.slots.get_view(key) else { return .None }
+    let at = found.to_owned()
+    if d.reply.drafts[at].kind != kind { return .None }
+    .Some(at)
+}
+
+priv fn add_item(mut d: Decoder, key: str, item: std.json.Value, mut out: Vec<wire.Delta>) -> Option<u64> {
+    let kind = word(item, "type", "")
+    let at = if kind == "reasoning" {
+        d.reply.open(Draft { kind: .Thinking })
+    } else if kind == "message" {
+        final_answer(mut d, item)
+        d.reply.open(Draft { kind: .Text })
+    } else if kind == "function_call" {
+        let id = "${word(item, "call_id", "")}|${word(item, "id", "")}"
+        let block = d.reply.open_call(id, word(item, "name", ""), mut out)
+        d.reply.drafts[block].initial_args = word(item, "arguments", "")
+        d.unfinished.push(block)
+        block
+    } else {
+        return .None
+    }
+    d.slots.insert(key.clone(), at)
+    .Some(at)
+}
+
+// A message in the final phase means the turn is over, even before the terminal event.
+priv fn final_answer(mut d: Decoder, item: std.json.Value) {
+    if word(item, "type", "") == "message" && word(item, "phase", "") == "final_answer" { d.reply.stop = .Some(.Stop) }
+}
+
+// The full arguments can differ from what streamed; report only a longer tail as a delta.
+priv fn replace_args(mut d: Decoder, at: u64, full: str, mut out: Vec<wire.Delta>) {
+    if full.is_empty() { return }
+    let had = d.reply.drafts[at].args.clone()
+    if full.starts_with(had) {
+        d.reply.add_args(at, full[had.len()..].clone(), mut out)
+    } else {
+        d.reply.drafts[at].args = full.clone()
+    }
+}
+
+priv fn item_done(mut d: Decoder, key: str, item: std.json.Value, mut out: Vec<wire.Delta>) {
+    final_answer(mut d, item)
+    let kind = word(item, "type", "")
+    let expected: DraftKind = if kind == "reasoning" { .Thinking } else if kind == "function_call" { .Call } else { .Text }
+    let found = slot_of(d, key, expected)
+    if found is .None && d.slots.contains_str(key) { return }
+    let at: u64 = if found is .Some(known) {
+        known
+    } else {
+        let .Some(made) = add_item(mut d, key, item, mut out) else { return }
+        made
+    }
+    if kind == "reasoning" {
+        reasoning_done(mut d, at, item)
+    } else if kind == "message" {
+        text_done(mut d, at, item)
+    } else if kind == "function_call" {
+        replace_args(mut d, at, word(item, "arguments", ""), mut out)
+        d.unfinished.retain(|b| b != at)
+    } else {
+        return
+    }
+    out.push(.BlockEnd { index: at })
+    let _ = d.slots.remove(key)
+}
+
+// The whole reasoning item is kept as the signature, to be replayed as it came.
+priv fn reasoning_done(mut d: Decoder, at: u64, item: std.json.Value) {
+    let text = texts_of(child(item, "summary"), "text")
+    if text.is_empty() { text = texts_of(child(item, "content"), "text") }
+    if !text.is_empty() { d.reply.drafts[at].text = text }
+    d.reply.drafts[at].signature = item.encode()
+    d.slots.insert("r:${word(item, "id", "")}", at)
+}
+
+priv fn texts_of(list: std.json.Value, key: str) -> str {
+    let parts: Vec<str> = []
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(entry) { parts.push(word(entry.to_owned(), key, "")) }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn text_done(mut d: Decoder, at: u64, item: std.json.Value) {
+    let content = child(item, "content")
+    let text = ""
+    for i in 0..content.len() {
+        let .Some(found) = content.at_view(i) else { continue }
+        let part = found.to_owned()
+        text.push(if word(part, "type", "") == "output_text" { word(part, "text", "") } else { word(part, "refusal", "") })
+    }
+    d.reply.drafts[at].text = text
+    let phase = word(item, "phase", "")
+    let id = quoted(word(item, "id", ""))
+    d.reply.drafts[at].signature = if phase.is_empty() {
+        "{\"v\":1,\"id\":$id}"
+    } else {
+        "{\"v\":1,\"id\":$id,\"phase\":${quoted(phase)}}"
+    }
+}
+
+// Azure can leave encrypted reasoning out of the item and send it only with the final response.
+priv fn backfill(mut d: Decoder, output: std.json.Value) {
+    for i in 0..output.len() {
+        let .Some(found) = output.at_view(i) else { continue }
+        let item = found.to_owned()
+        let secret = word(item, "encrypted_content", "")
+        if word(item, "type", "") != "reasoning" || secret.is_empty() { continue }
+        let .Some(slot) = d.slots.get_view("r:${word(item, "id", "")}") else { continue }
+        let at = slot.to_owned()
+        let stored = d.reply.drafts[at].signature.clone()
+        if stored.is_empty() || !word(settings(stored), "encrypted_content", "").is_empty() { continue }
+        d.reply.drafts[at].signature = merge_members(stored, "{\"encrypted_content\":${quoted(secret)}}")
+    }
+}
+
+priv fn usage_count(v: std.json.Value, key: str) -> u64 {
+    child(v, key).as_u64() ?? 0
+}
+
+priv fn complete(mut d: Decoder, response: std.json.Value) {
+    d.ended = true
+    backfill(mut d, child(response, "output"))
+    remember_id(mut d, response)
+    let usage = child(response, "usage")
+    if usage.is_object() {
+        // input_tokens includes the cached and the written tokens.
+        let details = child(usage, "input_tokens_details")
+        let cached = usage_count(details, "cached_tokens")
+        let written = usage_count(details, "cache_write_tokens")
+        let input = usage_count(usage, "input_tokens")
+        d.reply.counts = Counts {
+            input: if input > cached + written { input - cached - written } else { 0 },
+            output: usage_count(usage, "output_tokens"),
+            cache_read: cached,
+            cache_write: written,
+            reasoning: child(child(usage, "output_tokens_details"), "reasoning_tokens").as_u64(),
+            total: usage_count(usage, "total_tokens"),
+        }
+    }
+    let status = word(response, "status", "")
+    let reason = word(child(response, "incomplete_details"), "reason", "")
+    d.reply.error = .None
+    if !status.is_empty() { d.reply.raw_stop = .Some(if reason.is_empty() { status.clone() } else { "$status.$reason" }) }
+    if status == "incomplete" {
+        if reason == "max_output_tokens" {
+            d.reply.stop = .Some(.Length)
+        } else {
+            d.reply.fail_with(if reason.is_empty() { "Response incomplete without a provider reason" } else { "Response incomplete: $reason" })
+        }
+    } else if status == "failed" || status == "cancelled" {
+        d.reply.fail_with("An unknown error occurred")
+    } else {
+        d.reply.stop = .Some(if d.reply.has_call() { .ToolUse } else { .Stop })
+    }
+}
+
+priv fn failed(mut d: Decoder, response: std.json.Value) {
+    let error = child(response, "error")
+    if error.is_object() {
+        d.reply.fail_with("${word(error, "code", "unknown")}: ${word(error, "message", "no message")}")
+        return
+    }
+    let reason = word(child(response, "incomplete_details"), "reason", "")
+    d.reply.fail_with(if reason.is_empty() { "Unknown error (no error details in response)" } else { "incomplete: $reason" })
+}

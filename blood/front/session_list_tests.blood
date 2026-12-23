@@ -1,0 +1,141 @@
+// The session list: threads, scope, search, rename and delete with its question.
+namespace front
+
+priv fn listed_ui(move sessions: Vec<wire.SessionInfo>) -> Ui {
+    let ui = Ui.new("/w", "/home/u", default_keybindings())
+    let none: Vec<Effect> = []
+    open_sessions(mut ui, mut none)
+    ui.now_unix_ms = 7_200_000
+    let _ = ui.event(.Sessions(sessions))
+    ui
+}
+
+priv fn info(id: str, modified_ms: u64, parent: str = "", name: str = "") -> wire.SessionInfo {
+    let out = wire.SessionInfo { path: "/s/$id", id: id.clone(), cwd: "/w", first_prompt: "prompt $id", messages: 3, modified_ms }
+    if !parent.is_empty() { out.parent = .Some("/s/$parent") }
+    if !name.is_empty() { out.name = .Some(name.clone()) }
+    out
+}
+
+priv fn shown(mut ui: Ui, width: u64 = 80, height: u64 = 30) -> str {
+    let cache = Transcript {}
+    let frame = compose(mut ui, mut cache, width, height, 0)
+    assert frame.rows.len() == height
+    for row in frame.rows { assert row.width() <= width }
+    joined(frame.rows)
+}
+
+priv fn key(mut ui: Ui, code: u32, mods: u8 = 0) -> str {
+    let effects = ui.key(.Key { code, mods, kind: terminal.KEY_PRESS, key: code }, Room {}, 0)
+    std.text.join(sent(effects), ",")
+}
+
+test "forks hang under their parents, the busiest thread first" {
+    let ui = listed_ui([info("old", 100), info("busy", 50), info("kid", 900, "busy"), info("grand", 20, "kid")])
+    let screen = shown(mut ui)
+    assert screen.contains("› prompt busy")
+    assert screen.contains("   └─ prompt kid")
+    assert screen.contains("      └─ prompt grand")
+    assert before(screen, "prompt busy", "prompt old")
+}
+
+test "sessions that name each other as parents are all shown" {
+    let ui = listed_ui([info("a", 1, "b"), info("b", 2, "a")])
+    let screen = shown(mut ui)
+    assert screen.contains("prompt a") && screen.contains("prompt b")
+}
+
+test "a row shows the count and the age" {
+    let ui = listed_ui([info("a", 3_600_000)])
+    assert shown(mut ui).contains("3 1h")
+    assert age_text(100_000, 90_000) == "now" && age_text(8 * 86_400_000, 0) == "1w" && age_text(400 * 86_400_000, 0) == "1y"
+}
+
+test "tab asks for every directory and escape closes" {
+    let ui = listed_ui([info("a", 1)])
+    assert key(mut ui, terminal.KEY_TAB) == "list_sessions true"
+    assert shown(mut ui).contains("Loading...")
+    assert key(mut ui, terminal.KEY_ESCAPE) == ""
+    assert ui.screen is .None
+}
+
+test "delete asks first and ignores other keys meanwhile" {
+    let ui = listed_ui([info("a", 2), info("b", 1)])
+    assert key(mut ui, 'd', terminal.MOD_CTRL) == ""
+    assert shown(mut ui).contains("Delete session?")
+    assert key(mut ui, 'x') == ""
+    assert key(mut ui, terminal.KEY_ESCAPE) == ""
+    assert ui.screen is .Some && !shown(mut ui).contains("Delete session?")
+    let _ = key(mut ui, 'd', terminal.MOD_CTRL)
+    assert key(mut ui, terminal.KEY_ENTER) == "delete /s/a,list_sessions false"
+    let _ = ui.event(.Sessions([info("b", 1)]))
+    assert shown(mut ui).contains("Session deleted")
+}
+
+test "the current session cannot be deleted" {
+    let ui = listed_ui([info("a", 2)])
+    let _ = ui.event(.Status(wire.Status { cwd: "/w", session_path: .Some("/s/a") }))
+    let _ = key(mut ui, 'd', terminal.MOD_CTRL)
+    assert shown(mut ui).contains("Cannot delete the currently active session")
+}
+
+test "ctrl+backspace deletes only with an empty search" {
+    let ui = listed_ui([info("a", 2)])
+    let _ = key(mut ui, 'p')
+    let _ = key(mut ui, terminal.KEY_BACKSPACE, terminal.MOD_CTRL)
+    assert !shown(mut ui).contains("Delete session?")
+}
+
+test "rename starts from the name, saves on enter and leaves on escape" {
+    let ui = listed_ui([info("a", 2, "", "draft")])
+    let _ = key(mut ui, 'r', terminal.MOD_CTRL)
+    assert shown(mut ui).contains("Rename Session") && shown(mut ui).contains("> draft")
+    let _ = key(mut ui, terminal.KEY_ESCAPE)
+    assert !shown(mut ui).contains("Rename Session")
+    let _ = key(mut ui, 'r', terminal.MOD_CTRL)
+    let _ = key(mut ui, '2')
+    assert key(mut ui, terminal.KEY_ENTER) == "rename /s/a draft2,list_sessions false"
+}
+
+test "the named filter, sort order and paths change what is shown" {
+    let ui = listed_ui([info("a", 2, "", "keep"), info("b", 1)])
+    let _ = key(mut ui, 'n', terminal.MOD_CTRL)
+    assert !shown(mut ui).contains("prompt b")
+    let _ = key(mut ui, 's', terminal.MOD_CTRL)
+    assert shown(mut ui).contains("Sort: Recent")
+    let _ = key(mut ui, 'p', terminal.MOD_CTRL)
+    assert shown(mut ui).contains("/s/a") && shown(mut ui).contains("path (on)")
+}
+
+test "a new search selects the best match, and a long list scrolls" {
+    let many: Vec<wire.SessionInfo> = []
+    for i in 0..40 { many.push(info("n$i", 100 - i)) }
+    let ui = listed_ui(move many)
+    for _ in 0..15 { let _ = key(mut ui, terminal.KEY_DOWN) }
+    assert shown(mut ui).contains("(16/40)")
+    let _ = key(mut ui, '3')
+    let _ = key(mut ui, '9')
+    assert key(mut ui, terminal.KEY_ENTER) == "resume /s/n39"
+}
+
+test "a narrow short screen keeps the title and the selection in view" {
+    let many: Vec<wire.SessionInfo> = []
+    for i in 0..40 { many.push(info("n$i", 100 - i, "", "a rather long session name number $i")) }
+    let ui = listed_ui(move many)
+    let screen = shown(mut ui, 40, 18)
+    assert screen.contains("Resume Session") && screen.contains("› ")
+}
+
+test "an error answer closes a list that is still waiting" {
+    let ui = Ui.new("/w", "", default_keybindings())
+    let none: Vec<Effect> = []
+    open_sessions(mut ui, mut none)
+    let _ = ui.event(.Notice { text: "Listing sessions is not available yet", is_error: true })
+    assert ui.screen is .None
+}
+
+priv fn before(screen: str, first: str, second: str) -> bool {
+    let a = std.text.find(screen, first) catch { std.NotFound { .. } => return false }
+    let b = std.text.find(screen, second) catch { std.NotFound { .. } => return false }
+    a < b
+}

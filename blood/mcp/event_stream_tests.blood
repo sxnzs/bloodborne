@@ -1,0 +1,58 @@
+// Server-sent event parsing: line endings, split input, ids, retry and the size limit.
+namespace mcp
+
+priv fn events_of(pieces: Vec<str>) -> (EventStream, Vec<ServerEvent>) {
+    let s = EventStream {}
+    let out: Vec<ServerEvent> = []
+    let done = try {
+        for piece in pieces { s.feed(std.bytes.of_str(piece).view_of(), mut out)? }
+        s.finish(mut out)?
+    }
+    assert done.is_ok()
+    (s, out)
+}
+
+test "events end at a blank line in any line ending" {
+    for text in ["data: a\n\ndata: b\n\n", "data: a\r\rdata: b\r\r", "data: a\r\n\r\ndata: b\r\n\r\n"] {
+        let (_, out) = events_of([text.clone()])
+        assert out.len() == 2
+        assert out[0].data == "a" && out[1].data == "b"
+        assert out[0].name == ""
+    }
+}
+
+test "a CRLF split across reads ends one line" {
+    let (_, out) = events_of(["data: a\r", "\ndata: b\r", "\n\r", "\n"])
+    assert out.len() == 1
+    assert out[0].data == "a\nb"
+}
+
+test "data lines join and comments are skipped" {
+    let (_, out) = events_of([": ping\nevent: message\ndata:one\ndata:  two\nda", "ta\n\n"])
+    assert out.len() == 1
+    assert out[0].name == "message"
+    assert out[0].data == "one\n two\n"
+}
+
+test "an id without data is remembered and no event is made" {
+    let (s, out) = events_of(["id: 7\nretry: 250\n\nretry: 9x\n\n"])
+    assert out.len() == 0
+    assert s.last_id == .Some("7")
+    assert s.retry_ms == .Some(250)
+}
+
+test "an unterminated event still counts at the end" {
+    let (_, out) = events_of(["data: tail"])
+    assert out.len() == 1
+    assert out[0].data == "tail"
+}
+
+test "an event over the limit is refused" {
+    let s = EventStream { max_bytes: 8 }
+    let out: Vec<ServerEvent> = []
+    let many = try s.feed(std.bytes.of_str("data: abcd\ndata: efgh\n").view_of(), mut out)
+    assert many.is_err()
+    let long = EventStream { max_bytes: 8 }
+    let endless = try long.feed(std.bytes.of_str("data: abcdefghij").view_of(), mut out)
+    assert endless.is_err()
+}

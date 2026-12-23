@@ -1,0 +1,77 @@
+// Pasted redirect URLs and the wait for a sign-in's answer.
+namespace mcp
+
+const REDIRECT: str = "http://127.0.0.1:4100/callback"
+
+priv fn pasted(input: str) -> str {
+    let read = try response_from_redirect_url(input, "s1", REDIRECT)
+    match read {
+        .Ok(response) => "code ${response.code} iss ${response.iss ?? "-"}",
+        .Err(refusal) => refusal.message.clone(),
+    }
+}
+
+test "a pasted redirect URL gives the code" {
+    assert pasted("  $REDIRECT?code=abc&state=s1\n") == "code abc iss -"
+    assert pasted("$REDIRECT?state=s1&code=a%2Fb&iss=https%3A%2F%2Fas.example") == "code a/b iss https://as.example"
+}
+
+test "a pasted URL from elsewhere or with an error is refused" {
+    let mismatch = "The redirect URL does not match this sign-in's redirect URI"
+    assert pasted("not a url") == "Expected the full redirect URL from the browser address bar"
+    assert pasted("http://127.0.0.1:4101/callback?code=c&state=s1") == mismatch
+    assert pasted("http://localhost:4100/callback?code=c&state=s1") == mismatch
+    assert pasted("$REDIRECT/abc?code=c&state=s1") == mismatch
+    assert pasted("$REDIRECT?error=access_denied&state=s1") == "access_denied"
+    assert pasted("$REDIRECT?code=c&state=s2") == "The redirect URL belongs to a different sign-in"
+    assert pasted("$REDIRECT?state=s1") == "The redirect URL does not contain an authorization code"
+}
+
+priv fn waited(loopback: Loopback, timeout_ms: u64, line: Option<str>) -> str
+    needs { std.sys.Net, std.sys.Clock, wire.Abort } {
+    let answered = try loopback.wait("s1", REDIRECT, timeout_ms, || line.clone())
+    match answered {
+        .Ok(response) => "code ${response.code}",
+        .Err(refusal) => refusal.message.clone(),
+    }
+}
+
+test "waiting ends with a pasted line, a cancel or the time limit" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let done = try {
+            let loopback = Loopback.listen(OAuthSettings {}, .None, "https://mcp.example.com/mcp", .None)?
+            defer Loopback.close(move loopback)
+            assert loopback.redirect_url.starts_with("http://127.0.0.1:")
+            assert loopback.redirect_url.ends_with("/callback")
+            assert waited(loopback, 10_000, .Some("$REDIRECT?code=q&state=s1")) == "code q"
+            assert waited(loopback, 10_000, .Some("  ")) == "Sign-in cancelled"
+            assert waited(loopback, 1, .None) == "OAuth callback timed out"
+        }
+        assert done.is_ok()
+    }
+}
+
+test "a taken preferred port falls back to a free one, a configured one does not" {
+    provide { std.sys.Host } {
+        let done = try {
+            let first = Loopback.listen(OAuthSettings {}, .None, "https://a.example/mcp", .None)?
+            defer Loopback.close(move first)
+            let second = Loopback.listen(OAuthSettings {}, .None, "https://a.example/mcp", .Some(first.redirect_url.clone()))?
+            defer Loopback.close(move second)
+            assert second.redirect_url != first.redirect_url
+            let url = try std.url.parse(first.redirect_url)
+            assert url.is_ok()
+            if url is .Ok(found) {
+                let configured = try Loopback.listen(OAuthSettings { callback_port: found.port }, .None, "https://a.example/mcp", .None)
+                match move configured {
+                    .Ok(opened) => {
+                        opened.close()
+                        assert false
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+        assert done.is_ok()
+    }
+}

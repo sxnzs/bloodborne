@@ -1,0 +1,128 @@
+// Session files of versions 1 and 2: their lines rewritten as version 3, keeping the text of everything else.
+namespace agent
+
+/// One field of an object to write differently: `value` is JSON text, and without it the field is dropped.
+priv struct Change {
+    key: str
+    value: Option<str> = .None
+}
+
+/// The lines of a version 1 or 2 session as version 3, one for each line given. A line that is not a
+/// JSON object stays as it is. New ids are counted, so reading the same file twice gives the same ids.
+pub fn migrate_lines(lines: Vec<str>, version: u64) -> Vec<str> {
+    let objects: u64 = 0
+    for line in lines { if is_object(line) { objects += 1 } }
+    let out: Vec<str> = []
+    // The id of each object so far, by position; the header has none.
+    let ids: Vec<Option<str>> = []
+    let parent: Option<str> = .None
+    let made: u64 = 0
+    for line in lines {
+        if !is_object(line) {
+            out.push(line.clone())
+            continue
+        }
+        let kind = string_field(line, "type")
+        if kind == "session" {
+            out.push(rewritten(line, [Change { key: "version", value: .Some("$FORMAT_VERSION") }]))
+            ids.push(.None)
+            continue
+        }
+        let changes: Vec<Change> = []
+        let id: str = ""
+        if version < 2 {
+            id = hex8(made)
+            made += 1
+            changes.push(Change { key: "id", value: .Some("\"$id\"") })
+            let above: str = "null"
+            if parent is .Some(p) { above = "\"$p\"" }
+            changes.push(Change { key: "parentId", value: .Some(above) })
+            if kind == "compaction" { relink_compaction(line, id, ids, objects, mut changes) }
+        }
+        if kind == "message" {
+            if renamed_hook(line) is .Some(message) { changes.push(Change { key: "message", value: .Some(message.clone()) }) }
+        }
+        if changes.is_empty() {
+            out.push(line.clone())
+            ids.push(.None)
+            continue
+        }
+        out.push(rewritten(line, changes))
+        if version < 2 {
+            ids.push(.Some(id.clone()))
+            parent = .Some(id)
+        } else {
+            ids.push(.None)
+        }
+    }
+    out
+}
+
+priv fn is_object(line: str) -> bool {
+    let .Ok(value) = try std.json.Value.parse(line) else { return false }
+    value.is_object()
+}
+
+priv fn string_field(object: str, key: str) -> str {
+    std.json.Cursor.new(object).str_or(key, "") ?? ""
+}
+
+// Version 1 named the first kept entry by its position among the parsed lines, header included.
+priv fn relink_compaction(line: str, own: str, ids: Vec<Option<str>>, objects: u64, mut changes: Vec<Change>) {
+    let c = std.json.Cursor.new(line)
+    let .Some(index) = c.opt_field("firstKeptEntryIndex") ?? .None else { return }
+    if !((index.kind() ?? .Null) is .Number) { return }
+    changes.push(Change { key: "firstKeptEntryIndex" })
+    let .Ok(n) = try index.as_i64() else { return }
+    if n < 0 || n.to_u64() >= objects { return }
+    let at = n.to_u64()
+    if at > ids.len() {
+        // A later entry had no id yet, which left no link at all.
+        changes.push(Change { key: "firstKeptEntryId" })
+    } else if at == ids.len() {
+        changes.push(Change { key: "firstKeptEntryId", value: .Some("\"$own\"") })
+    } else if ids[at] is .Some(id) {
+        changes.push(Change { key: "firstKeptEntryId", value: .Some("\"$id\"") })
+    }
+}
+
+// Version 3 calls the role `hookMessage` `custom`. Returns the whole message with only that changed.
+priv fn renamed_hook(line: str) -> Option<str> {
+    let c = std.json.Cursor.new(line)
+    let .Some(message) = c.opt_field("message") ?? .None else { return .None }
+    let text = std.text.from_utf8_lossy(message.raw() ?? [])
+    if string_field(text, "role") != "hookMessage" { return .None }
+    .Some(rewritten(text, [Change { key: "role", value: .Some("\"custom\"") }]))
+}
+
+// The object with `changes` applied: a changed field keeps its place, a new one goes to the end.
+priv fn rewritten(object: str, changes: Vec<Change>) -> str {
+    try { rewrite(object, changes)? } catch { std.json.Bad { .. } => object.clone() }
+}
+
+priv fn rewrite(object: str, changes: Vec<Change>) -> str fails { std.json.Bad } {
+    let fields = std.json.Cursor.new(object)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let written: Set<str> = Set.new()
+    while fields.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if change_for(changes, key) is .Some(change) {
+            if change.value is .Some(value) { w.field_raw(key, value)? }
+            written.insert(key)
+        } else {
+            w.field_raw(key, std.text.from_utf8_lossy(f.value.raw()?))?
+        }
+    }
+    for change in changes {
+        if written.contains(change.key) { continue }
+        if change.value is .Some(value) { w.field_raw(change.key, value)? }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn change_for(changes: Vec<Change>, key: str) -> Option<Change> {
+    for change in changes { if change.key == key { return .Some(change.clone()) } }
+    .None
+}

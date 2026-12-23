@@ -1,0 +1,131 @@
+// The view model: what a front end shows, rebuilt from core events alone.
+namespace front
+
+/// Where one tool call is in its life.
+@derive(Copy, Eq)
+pub enum ToolState { Pending, Running, Done, Failed }
+
+/// One tool call with its live output and final result.
+pub struct ToolView {
+    pub call_id: str
+    pub name: str
+    /// Raw JSON arguments, possibly still streaming.
+    pub args: str = ""
+    /// The full output so far, then the text of the result.
+    pub output: str = ""
+    pub pictures: Vec<ToolImage> = []
+    pub details: str = "null"
+    pub state: ToolState = .Pending
+    /// Set for a command the user typed, once it ended.
+    pub shell: Option<ShellEnd> = .None
+}
+
+/// How a command the user typed ended.
+pub struct ShellEnd {
+    pub exit_code: Option<i64> = .None
+    pub cancelled: bool = false
+    pub truncated: bool = false
+    pub full_output_path: Option<str> = .None
+    /// Kept out of the model's context (`!!`).
+    pub hidden: bool = false
+}
+
+/// One piece of an assistant message, at its content position.
+pub enum Part {
+    Text { text: str }
+    Thinking { text: str }
+    /// A tool call or image: drawn elsewhere, kept so that positions stay aligned.
+    Other
+}
+
+/// One assistant response.
+pub struct Reply {
+    pub parts: Vec<Part> = []
+    pub streaming: bool = true
+    pub stop: wire.StopReason = .Stop
+    pub error: str = ""
+}
+
+/// One transcript entry.
+pub enum Entry {
+    User { text: str, images: u64 }
+    Reply(Reply)
+    Tool(ToolView)
+    Summary { text: str }
+    Notice { text: str, is_error: bool }
+    /// A front end warning.
+    Warning { text: str }
+}
+
+/// An entry and how many times it changed, so renderers can cache it.
+pub struct Item {
+    pub rev: u64 = 0
+    pub entry: Entry
+}
+
+/// What the core is doing right now.
+pub enum Activity {
+    Idle
+    Working
+    Retrying { attempt: u64, max: u64, delay_ms: u64, error: str }
+    Compacting { reason: str }
+}
+
+/// A list the core answered with, counted so that a waiting picker sees it arrive.
+pub struct Answer<T> {
+    pub items: Vec<T> = []
+    pub count: u64 = 0
+}
+
+/// Everything a front end knows about the session.
+pub struct View {
+    pub items: Vec<Item> = []
+    pub status: wire.Status
+    pub activity: Activity = .Idle
+    /// Index of the reply that deltas belong to.
+    pub open_reply: Option<u64> = .None
+    pub models: Answer<wire.Model> = Answer<wire.Model> {}
+    pub sessions: Answer<wire.SessionInfo> = Answer<wire.SessionInfo> {}
+    pub commands: Vec<wire.SlashCommand> = []
+    /// Counts transcript replacements, so renderers drop their caches.
+    pub generation: u64 = 0
+    pub closed: bool = false
+    /// The share of the last request's prompt that came from the cache, in tenths of a percent.
+    pub cache_hit: Option<u64> = .None
+}
+
+/// An empty view for a session working in `cwd`.
+pub fn View.new(cwd: str) -> View {
+    View { status: wire.Status { cwd: cwd.clone() } }
+}
+
+/// Whether a run is in progress.
+pub fn View.busy(view: View) -> bool {
+    !(view.activity is .Idle)
+}
+
+/// Adds a local line to the transcript, for front end messages.
+pub fn View.note(mut view: View, text: str, is_error: bool) {
+    view.items.push(Item { entry: .Notice { text: text.clone(), is_error } })
+}
+
+/// Adds a local warning to the transcript.
+pub fn View.warn(mut view: View, text: str) {
+    view.items.push(Item { entry: .Warning { text: text.clone() } })
+}
+
+/// The text of the last assistant response, for `/copy`.
+pub fn View.last_reply_text(view: View) -> Option<str> {
+    let at = view.items.len()
+    while at > 0 {
+        at -= 1
+        if view.items[at].entry is .Reply(reply) {
+            let texts: Vec<str> = []
+            for part in reply.parts {
+                if part is .Text { text } && !text.is_empty() { texts.push(text.clone()) }
+            }
+            if !texts.is_empty() { return .Some(std.text.join(texts, "\n\n")) }
+        }
+    }
+    .None
+}

@@ -1,0 +1,70 @@
+// Cut points, plans, summary text and prompt replay.
+namespace agent
+
+priv fn tool_line(id: str, parent: str, text: str) -> str {
+    "{\"type\":\"message\",\"id\":\"$id\",\"parentId\":\"$parent\",\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"t\",\"toolName\":\"read\",\"content\":[{\"type\":\"text\",\"text\":\"$text\"}],\"isError\":false}}"
+}
+
+priv fn call_line(id: str, parent: str, tool: str, path: str) -> str {
+    "{\"type\":\"message\",\"id\":\"$id\",\"parentId\":\"$parent\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"t\",\"name\":\"$tool\",\"arguments\":{\"path\":\"$path\",\"n\":1}}],\"api\":\"x\",\"provider\":\"p\",\"model\":\"m\",\"stopReason\":\"toolUse\"}}"
+}
+
+test "a cut never lands on a tool result and splits a long turn" {
+    provide { std.sys.Clock.Fixed } {
+        let s = session_of([
+            user_line("u", "", "start"),
+            call_line("c1", "u", "read", "/a"),
+            tool_line("r1", "c1", "x".repeat(400)),
+            call_line("c2", "r1", "edit", "/b"),
+            tool_line("r2", "c2", "y".repeat(400)),
+        ])
+        let .Some(plan) = s.plan(CompactionPolicy { keep_recent: 90 }) else { assert false; return }
+        assert plan.first_kept == "c2" && plan.split
+        assert plan.history.is_empty() && plan.turn_start.len() == 3
+        assert plan.read_files == ["/a"] && plan.modified_files.is_empty()
+    }
+}
+
+test "entries that add nothing stay with the message after them" {
+    provide { std.sys.Clock.Fixed } {
+        let s = session_of([
+            user_line("a", "", "x".repeat(400)),
+            r#"{"type":"model_change","id":"m","parentId":"a","provider":"p","modelId":"m"}"#,
+            user_line("b", "m", "y".repeat(400)),
+        ])
+        let .Some(plan) = s.plan(CompactionPolicy { keep_recent: 50 }) else { assert false; return }
+        // As in the TypeScript, a cut that moved back onto such an entry counts as a split turn.
+        assert plan.first_kept == "m" && plan.split && plan.turn_start.len() == 1
+        assert s.plan(CompactionPolicy { keep_recent: 5000 }) is .None
+    }
+}
+
+test "threshold leaves the reserve free" {
+    let p = CompactionPolicy {}
+    assert !p.wants(83616, 100000) && p.wants(83617, 100000)
+    p.enabled = false
+    assert !p.wants(99999, 100000)
+}
+
+test "a transcript is written as labelled text" {
+    let call = calling(["read"])
+    call.content.push(.Thinking { text: "secret" })
+    let result = wire.ToolResult { call_id: "read", tool: "read", content: [.Text { text: "z".repeat(2100) }] }
+    let text = transcript_text([user_text("hi", 1), .Assistant(call), .ToolResult(result)])
+    assert text.starts_with("[User]: hi\n\n[Assistant tool calls]: read()\n\n[Tool result]: zzz")
+    assert text.ends_with("\n\n[... 100 more characters truncated]") && !text.contains("secret")
+    assert arguments_text(r#"{"path":"/a","n":1}"#) == r#"path="/a", n=1"#
+    assert file_lists(["r"], ["m", "n"]) == "\n\n<read-files>\nr\n</read-files>\n\n<modified-files>\nm\nn\n</modified-files>"
+}
+
+test "system messages replay sections and tools" {
+    provide { std.sys.Clock.Fixed } {
+        let s = session_of([
+            r#"{"type":"message","id":"a","parentId":null,"message":{"role":"system","content":"Base","sections":{"x":"X1","y":"Y"},"toolsAdded":[{"name":"read"},{"name":"edit"}]}}"#,
+            r#"{"type":"message","id":"b","parentId":"a","message":{"role":"system","content":"","sections":{"x":"X2","y":null},"toolsRemoved":[{"name":"read"}]}}"#,
+        ])
+        let p = s.prompt_state()
+        assert p.text() == "Base\n\nX2" && p.tools.len() == 1 && p.tools[0].name == "edit"
+        assert p.checkpoint(7) == .Some(r#"{"role":"system","content":"Base","sections":{"x":"X2"},"toolsAdded":[{"name":"edit"}],"timestamp":7}"#)
+    }
+}

@@ -1,0 +1,97 @@
+// Polling a token endpoint during a device code sign-in (RFC 8628).
+namespace oauth
+
+const MINIMUM_INTERVAL_MS: u64 = 1_000
+// RFC 8628 section 3.2: an authorization server that sends no `interval` means 5 seconds.
+const DEFAULT_INTERVAL_MS: u64 = 5_000
+// RFC 8628 section 3.5: `slow_down` means the interval must grow by 5 seconds.
+const SLOW_DOWN_STEP_MS: u64 = 5_000
+// Longest single sleep, so a cancel is seen quickly.
+const SLICE_MS: u64 = 100
+const CANCELLED: str = "Login cancelled"
+const TIMED_OUT: str = "Device flow timed out"
+const TIMED_OUT_AFTER_SLOW_DOWN: str = "Device flow timed out after one or more slow_down responses. This is often caused by clock drift in WSL or VM environments. Please sync or restart the VM clock and try again."
+
+/// How often and how long to poll, as the device authorization response said.
+@derive(Copy)
+pub struct DeviceCodeTiming {
+    pub interval_seconds: Option<f64> = .None
+    pub expires_in_seconds: Option<f64> = .None
+    /// For servers that refuse a poll made at once.
+    pub wait_before_first_poll: bool = false
+}
+
+/// What one request to the token endpoint answered.
+pub enum DevicePoll {
+    Pending
+    SlowDown { interval_seconds: Option<f64> = .None }
+    Complete { value: str }
+    Failed { message: str }
+}
+
+/// Polls until the sign-in completes, fails, expires or is cancelled, and returns what `Complete` carried.
+/// `cancelled` is asked between sleeps, next to `wire.Abort`.
+pub fn poll_device_code(timing: DeviceCodeTiming, cancelled: () -> bool, poll: () -> DevicePoll) -> str
+    needs { std.sys.Clock, wire.Abort } fails { SignInRefused } {
+    let started = std.sys.Clock.now()
+    let lifetime_ms: Option<u64> = match timing.expires_in_seconds {
+        .Some(seconds) => .Some(milliseconds(seconds)),
+        .None => .None,
+    }
+    let interval_ms = match timing.interval_seconds {
+        .Some(seconds) => std.num.max(MINIMUM_INTERVAL_MS, milliseconds(seconds)),
+        .None => DEFAULT_INTERVAL_MS,
+    }
+    let slowed = false
+    if timing.wait_before_first_poll {
+        pause(std.num.min(interval_ms, remaining_ms(started, lifetime_ms)), cancelled)?
+    }
+    while remaining_ms(started, lifetime_ms) > 0 {
+        if wire.Abort.requested() || cancelled() { fail SignInRefused { message: CANCELLED } }
+        match poll() {
+            .Complete { value } => return value.clone(),
+            .Failed { message } => fail SignInRefused { message: message.clone() },
+            .Pending => {}
+            .SlowDown { interval_seconds } => {
+                slowed = true
+                interval_ms = slowed_interval_ms(interval_ms, interval_seconds)
+            }
+        }
+        pause(std.num.min(interval_ms, remaining_ms(started, lifetime_ms)), cancelled)?
+    }
+    fail SignInRefused { message: if slowed { TIMED_OUT_AFTER_SLOW_DOWN } else { TIMED_OUT } }
+}
+
+// The server's new interval when it named one, else the current one plus the step.
+priv fn slowed_interval_ms(current_ms: u64, told: Option<f64>) -> u64 {
+    if told is .Some(seconds) {
+        if seconds > 0.0 && std.f64.is_finite(seconds) {
+            return std.num.max(MINIMUM_INTERVAL_MS, milliseconds(seconds))
+        }
+    }
+    std.u64.saturating_add(current_ms, SLOW_DOWN_STEP_MS)
+}
+
+// Negative, huge and non-finite values from a server are clamped to a day.
+priv fn milliseconds(seconds: f64) -> u64 {
+    if !std.f64.is_finite(seconds) || seconds <= 0.0 { return 0 }
+    let ms = std.f64.min(std.f64.floor(seconds * 1000.0), 86_400_000.0)
+    ms.to_u64()
+}
+
+priv fn remaining_ms(started: u64, lifetime_ms: Option<u64>) -> u64 needs { std.sys.Clock } {
+    let .Some(lifetime) = lifetime_ms else { return std.u64.MAX }
+    let spent = (std.sys.Clock.now() - started) / 1_000_000
+    if spent >= lifetime { 0 } else { lifetime - spent }
+}
+
+priv fn pause(total_ms: u64, cancelled: () -> bool) needs { std.sys.Clock, wire.Abort } fails { SignInRefused } {
+    let left = total_ms
+    loop {
+        if wire.Abort.requested() || cancelled() { fail SignInRefused { message: CANCELLED } }
+        if left == 0 { break }
+        let step = std.num.min(left, SLICE_MS)
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        left -= step
+    }
+}

@@ -1,0 +1,104 @@
+// Running the tool calls of one response, in parallel when the policy allows it.
+namespace agent
+
+/// The results of one response's calls, in the order the model wrote them.
+pub struct Batch {
+    pub results: Vec<wire.ToolResult> = []
+    /// For each call that ran, whether it asked the agent to stop.
+    pub stops: Vec<bool> = []
+}
+
+/// A finished call and what the tool said beside its result.
+pub struct Ran {
+    pub result: wire.ToolResult
+    pub exit_code: Option<i64> = .None
+    pub full_output_path: Option<str> = .None
+    pub terminate: bool = false
+}
+
+/// Runs `calls`, one after another if `sequential` or if any of their tools needs that.
+pub fn run_tools(calls: Vec<wire.ToolCall>, sequential: bool, context: wire.ToolContext) -> Batch
+    needs { Host, wire.Toolbox, wire.Abort, std.tasks.Tasks, std.sys.Clock } {
+    let batch = Batch {}
+    if execution(sequential, any_sequential(calls)) is .Sequential {
+        for c in calls {
+            Host.emit(.ToolStart(c.clone()))
+            let r = run_one(c, context)
+            announce(r.result)
+            batch.add(r)
+        }
+        return batch
+    }
+    // Every start is shown before any tool runs. Ends are shown as tools finish.
+    for c in calls { Host.emit(.ToolStart(c.clone())) }
+    let out = std.tasks.par_map(calls) { c => run_one(c, context) }
+    for r in out {
+        announce(r.result)
+        batch.add(r)
+    }
+    batch
+}
+
+priv fn Batch.add(mut b: Batch, r: Ran) {
+    b.results.push(r.result.clone())
+    b.stops.push(r.terminate)
+}
+
+priv fn any_sequential(calls: Vec<wire.ToolCall>) -> bool needs { wire.Toolbox } {
+    for t in wire.Toolbox.specs() {
+        if t.mode == .Parallel { continue }
+        for c in calls { if c.name == t.name { return true } }
+    }
+    false
+}
+
+/// Answers every call of a response that was cut off, without running any.
+pub fn refuse_truncated(calls: Vec<wire.ToolCall>) -> Vec<wire.ToolResult> needs { Host, std.sys.Clock } {
+    let out: Vec<wire.ToolResult> = []
+    for c in calls {
+        Host.emit(.ToolStart(c.clone()))
+        let r = failed_call(c, "Tool call \"${c.name}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.")
+        Host.emit(.ToolEnd(r.clone()))
+        announce(r)
+        out.push(r)
+    }
+    out
+}
+
+priv fn announce(r: wire.ToolResult) needs { Host } {
+    Host.emit(.MessageStart(.ToolResult(r.clone())))
+    Host.emit(.MessageEnd(.ToolResult(r.clone())))
+}
+
+priv fn failed_call(c: wire.ToolCall, text: str) -> wire.ToolResult needs { std.sys.Clock } {
+    wire.ToolResult {
+        call_id: c.id.clone(),
+        tool: c.name.clone(),
+        content: [.Text { text: text.clone() }],
+        details: "{}",
+        is_error: true,
+        at_ms: now_ms(),
+    }
+}
+
+// A call that has not started when the user aborts is answered, not run.
+priv fn run_one(c: wire.ToolCall, context: wire.ToolContext) -> Ran needs { Host, wire.Toolbox, wire.Abort, std.sys.Clock } {
+    let r = if wire.Abort.requested() { Ran { result: failed_call(c, "Operation aborted") } } else { outcome_of(c, context) }
+    Host.emit(.ToolEnd(r.result.clone()))
+    r
+}
+
+priv fn outcome_of(c: wire.ToolCall, context: wire.ToolContext) -> Ran needs { Host, wire.Toolbox, std.sys.Clock } {
+    let o = wire.Toolbox.run(c, context) { text =>
+        Host.emit(.ToolUpdate { call_id: c.id.clone(), tool: c.name.clone(), output: text.clone() })
+    }
+    let result = wire.ToolResult {
+        call_id: c.id.clone(),
+        tool: c.name.clone(),
+        content: o.content.clone(),
+        details: o.details.clone(),
+        is_error: o.is_error,
+        at_ms: now_ms(),
+    }
+    Ran { result, exit_code: o.exit_code, full_output_path: o.full_output_path.clone(), terminate: o.terminate }
+}

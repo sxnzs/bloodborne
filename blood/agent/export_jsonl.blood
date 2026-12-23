@@ -1,0 +1,38 @@
+// JSONL export: the current branch as a session file of its own.
+namespace agent
+
+/// A new header, then each entry of the current branch, linked to the one before it.
+pub fn branch_jsonl(s: Session, at_ms: u64) -> str {
+    let header = Header { id: s.header.id.clone(), at_ms, cwd: s.header.cwd.clone() }
+    let out = "${header.to_line()}\n"
+    let parent: str = "null"
+    for i in s.branch() {
+        out.push(rewritten(s.entries[i].line, [Change { key: "parentId", value: .Some(parent.clone()) }]))
+        out.push("\n")
+        parent = quoted(s.entries[i].id)
+    }
+    out
+}
+
+/// Writes the current branch and returns the full path. Without `out` the name holds the time.
+pub fn export_session_jsonl(s: Session, out: str, base: str, home: str) -> str
+    needs { std.sys.Clock, std.sys.Fs } fails { ExportError } {
+    let at_ms = now_ms()
+    let name = out.clone()
+    if name.is_empty() {
+        let stamp = ms_to_iso(at_ms).replace(":", "-").replace(".", "-")
+        name = "session-$stamp.jsonl"
+    }
+    let path = absolute(name, base, home)
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.write_text(path, branch_jsonl(s, at_ms))?
+    } catch { std.sys.IoError { kind, .. } => fail ExportError { text: "$path: ${kind.message()}" } }
+    path
+}
+
+priv fn quoted(text: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(text)
+    w.finish()
+}

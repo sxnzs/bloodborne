@@ -1,0 +1,53 @@
+// Command line parsing and model choice.
+namespace app
+
+test "options, prompts and files" {
+    let a = parse_args(["--model", "x:high", "-p", "do it", "@a.txt", "-t", "read, bash", "--thinking", "low", "-nc", "--", "-odd", "@b"])
+    assert a.errors.is_empty() && a.print && a.no_context
+    assert a.model == .Some("x:high") && a.thinking is .Some(.Low)
+    assert a.messages == ["do it", "-odd"] && a.files == ["a.txt", "b"]
+    assert a.tools == .Some(["read", "bash"])
+}
+
+test "what the port lacks is refused by name" {
+    assert parse_args(["--extension", "k"]).errors[0] == "--extension is not supported by this port"
+    assert parse_args(["--mode", "rpc"]).mode == .Rpc
+    assert parse_args(["--mode", "rpc", "@a.txt"]).errors[0] == "@file arguments are not supported in RPC mode"
+    assert parse_args(["install", "x"]).errors.len() == 1
+    assert parse_args(["-zz"]).errors[0] == "Unknown option: -zz"
+    assert parse_args(["--session"]).errors[0] == "--session requires a value"
+    assert parse_args(["--no-mcp", "-ne"]).errors.is_empty()
+}
+
+test "options that cannot go together" {
+    assert parse_args(["--fork", "a", "-c"]).errors[0] == "--fork cannot be combined with --continue"
+    assert parse_args(["--session-id", "a", "--session", "b"]).errors.len() == 1
+    assert parse_args(["--session-id", "-a-"]).errors.len() == 1
+    assert parse_args(["--fork", "a", "--session-id", "b"]).errors.is_empty()
+    assert parse_args(["--provider", "p"]).errors.len() == 1
+}
+
+priv fn model_of(provider: str, id: str, name: str) -> wire.Model {
+    wire.Model { id: id.clone(), name: name.clone(), api: "x", provider: provider.clone(), base_url: "" }
+}
+
+test "the model list is filtered and sorted" {
+    let all: Vec<wire.Model> = [model_of("b", "owl", "Owl"), model_of("a", "fox", "Fox")]
+    assert model_lines(all, "") == ["a/fox  Fox", "b/owl  Owl"]
+    assert model_lines(all, "OW") == ["b/owl  Owl"]
+}
+
+test "a key needs a model and may not be a subscription token" {
+    assert parse_args(["--api-key", "k", "--model", "m"]).errors.is_empty()
+    assert parse_args(["--api-key", "k"]).errors == ["--api-key requires a model to be specified via --model, --provider/--model, or --models"]
+    let refused = parse_args(["--api-key", "sk-ant-oat01-made-up", "--model", "m"]).errors.clone()
+    assert refused == [ai.SUBSCRIPTION_REFUSED]
+}
+
+test "model scope, theme and startup options are read" {
+    let a = parse_args(["--models", "a, b*:high", "--theme", "x.json", "--use-theme", "light/dark", "--tui-mode", "regular", "--verbose", "--offline", "--no-themes"])
+    assert a.errors.is_empty() && a.models == .Some(["a", "b*:high"]) && a.themes == ["x.json"] && a.use_theme == .Some("light/dark")
+    assert a.tui_mode == .Some("regular") && a.verbose && a.offline && a.no_themes
+    assert parse_args(["--tui-mode", "big"]).errors.len() == 1 && parse_args(["--use-theme", "-x"]).errors.len() == 1
+    assert parse_args(["--api-key", "k", "--models", "p/one"]).errors.is_empty()
+}

@@ -1,0 +1,118 @@
+// `Toolbox.Live`: the tools of one session behind the agent core's `wire.Toolbox` contract.
+namespace tools
+
+/// Offers and runs the `active` tools (see `select_tools`) with the session's `setup`. Writes and
+/// edits of one file take turns, however many calls run at once.
+pub layer Toolbox.Live(setup: Setup, active: Vec<str>): wire.Toolbox
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } {
+    let turns: std.sync.Mutex<Turns> = std.sync.Mutex.new(Turns {})
+
+    fn specs() -> Vec<wire.ToolSpec> {
+        offered_specs(active, setup.compact)
+    }
+
+    fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome {
+        run_call(setup.within(context), turns, active, call, on)
+    }
+}
+
+/// The declarations of the active tools, in order. `blood_scout` is offered only with `bgrep` and
+/// `bfd`, and `blood` describes what it can call. With `compact`, the CLI tools `blood` covers go
+/// undeclared; they can still be called.
+pub fn offered_specs(active: Vec<str>, compact: bool) -> Vec<wire.ToolSpec> {
+    let out: Vec<wire.ToolSpec> = []
+    let covered = compact && active.contains("blood")
+    for name in active {
+        if name == "blood_scout" && !scout_callable(active) { continue }
+        if covered && is_blood_cli(name) { continue }
+        if tool_spec(name) is .Some(spec) {
+            if name == "blood" { spec.description = blood_description(active) }
+            out.push(spec)
+        }
+    }
+    out
+}
+
+priv fn tool_spec(name: str) -> Option<wire.ToolSpec> {
+    let (description, schema, read_only) = match name {
+        "read" => (READ_DESCRIPTION, READ_SCHEMA, true),
+        "bash" => (BASH_DESCRIPTION, BASH_SCHEMA, false),
+        "edit" => (EDIT_DESCRIPTION, EDIT_SCHEMA, false),
+        "write" => (WRITE_DESCRIPTION, WRITE_SCHEMA, false),
+        "bgrep" => (cli_description(name), CLI_SCHEMA, true),
+        "bfd" => (cli_description(name), CLI_SCHEMA, true),
+        "bdu" => (cli_description(name), CLI_SCHEMA, true),
+        "bjq" => (cli_description(name), CLI_SCHEMA, true),
+        "bawk" => (cli_description(name), CLI_SCHEMA, true),
+        "blood_scout" => (SCOUT_DESCRIPTION, SCOUT_SCHEMA, true),
+        "blood" => (BLOOD_DESCRIPTION, BLOOD_SCHEMA, true),
+        _ => { return .None }
+    }
+    let (snippet, guidelines) = prompt_text(name)
+    .Some(wire.ToolSpec {
+        name: name.clone(), description: description.clone(), schema: schema.clone(), read_only, snippet, guidelines,
+    })
+}
+
+const EDIT_RULES: [str; 2] = [
+    "Use edit for targeted changes. Batch changes to one file in a single call.",
+    "Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
+]
+
+const NATIVE_RULE: str = "Use Blood CLI tools (bgrep, bfd, bdu, bjq, bawk) instead of shell grep, rg, find, ls, du, jq, or awk."
+
+// The line and the rules a tool adds to the system prompt.
+priv fn prompt_text(name: str) -> (str, Vec<str>) {
+    match name {
+        "read" => ("Read file contents", ["Use read to examine files instead of cat or sed."]),
+        "bash" => ("Execute bash commands (ls, grep, find, etc.)", ["You can inspect PI_* environment variables for current model and session details."]),
+        "edit" => ("Make precise file edits with exact text replacement, including multiple disjoint edits in one call", EDIT_RULES.to_vec()),
+        "write" => ("Create or overwrite files", ["Use write only for new files or complete rewrites."]),
+        "bgrep" => ("Search file contents (ripgrep syntax)", [NATIVE_RULE]),
+        "bfd" => ("Find files and directories (fd syntax)", [NATIVE_RULE]),
+        "bdu" => ("Measure disk usage (non-interactive)", [NATIVE_RULE]),
+        "bjq" => ("Query JSON/NDJSON files or stdin (jq syntax)", [NATIVE_RULE]),
+        "bawk" => ("Process text fields (safe AWK)", [NATIVE_RULE]),
+        "blood_scout" => ("Trace an identifier's definition, callers, and tests in one call", ["Use blood_scout first to find a symbol's definition, callers and tests in one call."]),
+        "blood" => ("Run bounded Blood pipelines across bgrep, bfd, bdu, bjq, bawk, and read in one call", ["Use blood to combine searches, counts, file reads, and summaries in one call"]),
+        _ => ("", []),
+    }
+}
+
+priv fn run_call(
+    setup: Setup, turns: view std.sync.Mutex<Turns>, active: Vec<str>, call: wire.ToolCall, on: str -> (),
+) -> wire.ToolOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } {
+    let name = call.name
+    let spec = tool_spec(name)
+    if !active.contains(name) || spec.is_none() { return error_outcome("Tool $name not found") }
+    let schema = match spec {
+        .Some(found) => found.schema.clone(),
+        .None => "{}",
+    }
+    let raw = if name == "edit" { prepare_edit_args(call.args) } else { call.args.clone() }
+    let done = try {
+        let args = decode_args(name, schema, raw)?
+        dispatch(setup, turns, active, name, args, on)?
+    }
+    match done {
+        .Ok(outcome) => outcome,
+        .Err(refusal) => error_outcome(refusal.message),
+    }
+}
+
+priv fn dispatch(
+    setup: Setup, turns: view std.sync.Mutex<Turns>, active: Vec<str>, name: str, args: std.json.Value,
+    on: str -> (),
+) -> wire.ToolOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } fails { Refusal } {
+    match name {
+        "read" => read_tool(setup, args)?,
+        "bash" => bash_tool(setup, args, on)?,
+        "edit" => edit_tool(setup, turns, args)?,
+        "write" => write_tool(setup, turns, args)?,
+        "blood_scout" => scout_tool(setup, args, active)?,
+        "blood" => blood_tool(setup, args, active)?,
+        _ => cli_tool(setup, name, args)?,
+    }
+}

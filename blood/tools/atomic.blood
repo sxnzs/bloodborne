@@ -1,0 +1,150 @@
+// Atomic replace: write a sibling temp file and rename it over the target, keeping links and mode.
+namespace tools
+
+/// Where a write to `path` lands after following links, and the mode to keep if a file is there.
+pub struct Target {
+    pub path: str
+    pub mode: Option<u32> = .None
+}
+
+/// Follows the link chain at `path`. Refuses anything that is not a regular file or a link to one.
+pub fn resolve_target(path: str) -> Target needs { std.sys.Fs } fails { Refusal } {
+    let current = path.clone()
+    for depth in 0u64..41 {
+        let tried = try std.sys.Fs.lstat(current)
+        let stat = match tried {
+            .Ok(stat) => stat,
+            .Err(error) => {
+                if error.kind is .NotFound { return Target { path: current } }
+                fail Refusal { message: fs_message(error.kind, "lstat", current) }
+            }
+        }
+        if stat.kind is .File {
+            return Target { path: current, mode: .Some(stat.mode.to_u32() & 0o777u32) }
+        }
+        if !(stat.kind is .Symlink) {
+            fail Refusal { message: "Cannot atomically replace a non-regular file: $current" }
+        }
+        current = follow_link(current)?
+    }
+    fail Refusal { message: "Too many symbolic links in write target" }
+}
+
+/// Replaces the file at `path` with `bytes` in one rename. `unchanged` is what the file must still
+/// hold, so an edit computed from stale bytes is refused.
+pub fn write_replacing(path: str, bytes: [u8], unchanged: Option<str>)
+    needs { std.sys.Fs, std.sys.Random } fails { Refusal } {
+    let target = resolve_target(path)?
+    if target.mode is .None { return create_new(target.path, bytes)? }
+    let temp = temp_sibling(target.path)?
+    let tried = try fill_copy(temp, bytes, unchanged, path, target.path)
+    match tried {
+        .Ok(filled) => {}
+        .Err(refusal) => {
+            discard(temp)
+            fail refusal
+        }
+    }
+    let renamed = try std.sys.Fs.rename(temp, target.path)
+    match renamed {
+        .Ok(done) => {}
+        .Err(error) => {
+            discard(temp)
+            fail Refusal { message: fs_message(error.kind, "rename", target.path) }
+        }
+    }
+}
+
+// A file that did not exist takes 0666 and the umask, as a plain create does.
+priv fn create_new(target: str, bytes: [u8]) needs { std.sys.Fs } fails { Refusal } {
+    let made = try std.sys.AtomicFile.create(target, 0o666u32)
+    let staged = match made {
+        .Ok(file) => file,
+        .Err(error) => { fail Refusal { message: fs_message(error.kind, "open", target) } }
+    }
+    let wrote = try staged.write_all(bytes)
+    match wrote {
+        .Ok(done) => {
+            let committed = try std.sys.AtomicFile.commit(move staged)
+            match committed {
+                .Ok(renamed) => {}
+                .Err(error) => { fail Refusal { message: fs_message(error.kind, "rename", target) } }
+            }
+        }
+        .Err(error) => {
+            std.sys.AtomicFile.abort(move staged)
+            fail Refusal { message: fs_message(error.kind, "write", target) }
+        }
+    }
+}
+
+// Copying the old file first keeps its mode exactly; the copy is then overwritten.
+priv fn fill_copy(temp: str, bytes: [u8], unchanged: Option<str>, path: str, target: str)
+    needs { std.sys.Fs } fails { Refusal } {
+    let options = std.sys.CopyOptions { overwrite: .FailIfExists }
+    let copied = try std.sys.Fs.copy_file_with(target, temp, options)
+    match copied {
+        .Ok(size) => {}
+        .Err(error) => { fail Refusal { message: fs_message(error.kind, "open", target) } }
+    }
+    let wrote = try std.sys.Fs.write(temp, std.slice.to_vec(bytes))
+    match wrote {
+        .Ok(done) => {}
+        .Err(error) => { fail Refusal { message: fs_message(error.kind, "write", target) } }
+    }
+    if unchanged is .Some(original) {
+        let again = resolve_target(path)?
+        let current = try { std.sys.Fs.read(target)? } catch { std.sys.IoError { .. } => [] }
+        if again.path != target || !std.bytes.eq(current.view_of(), std.bytes.of_str(original).view_of()) {
+            fail Refusal { message: "$path changed during editing. Read it again before retrying." }
+        }
+    }
+}
+
+priv fn temp_sibling(target: str) -> str needs { std.sys.Random } fails { Refusal } {
+    let random = try std.sys.Random.bytes(8)
+    let bytes = match random {
+        .Ok(bytes) => bytes,
+        .Err(errno) => { fail Refusal { message: "Could not name a temporary file: $errno" } }
+    }
+    let hex = ""
+    for byte in bytes { std.text.push_hex_u64(mut hex, byte.to_u64(), 2) }
+    let dir = parent_dir(target)
+    "$dir/.bloodborne-tmp-$hex"
+}
+
+priv fn discard(temp: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(temp)? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn follow_link(link: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    let tried4 = try std.sys.Fs.read_link(link)
+    let to = match tried4 {
+        .Ok(to) => to,
+        .Err(error) => { fail Refusal { message: fs_message(error.kind, "readlink", link) } }
+    }
+    if to.ends_with("/") { fail Refusal { message: "Cannot write through a directory link: $link" } }
+    // ".." is not folded away here: it may follow another link.
+    let next = if std.path.is_abs(to) { to.clone() } else {
+        let dir = parent_dir(link)
+        "$dir/$to"
+    }
+    let dir = parent_dir(next)
+    let tried5 = try std.sys.Fs.resolve(dir)
+    let real = match tried5 {
+        .Ok(real) => real,
+        .Err(error) => { fail Refusal { message: fs_message(error.kind, "realpath", dir) } }
+    }
+    let name = base_name(next)
+    std.path.join(real, name)
+}
+
+/// The directory part of `path`, "." for a bare name.
+pub fn parent_dir(path: str) -> str {
+    try { std.path.parent(path)? } catch { std.NotFound => "." }
+}
+
+/// The last component of `path`.
+pub fn base_name(path: str) -> str {
+    try { std.path.file_name(path)? } catch { std.NotFound => path.clone() }
+}

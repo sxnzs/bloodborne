@@ -1,0 +1,128 @@
+// The many ways Chat Completions hosts are told how hard to think.
+namespace ai
+
+/// Writes the thinking members a reasoning model's host understands.
+pub fn put_chat_thinking(
+    mut w: std.json.Writer,
+    model: wire.Model,
+    level: wire.Thinking,
+    compat: CompletionsCompat,
+    limit: u64,
+) {
+    let on = level != .Off
+    let off = mapped(model, .Off)
+    // What the host calls the requested level.
+    let effort = effort_name(model, level, level.name())
+    let takes_effort = compat.supports_reasoning_effort
+    let format = compat.thinking_format.clone()
+    if format == "zai" {
+        put_member(mut w, "thinking", if on { "{\"type\":\"enabled\",\"clear_thinking\":false}" } else { "{\"type\":\"disabled\"}" })
+        if on && takes_effort && !(mapped(model, level) is .Refused) { w.field_str("reasoning_effort", effort) }
+    } else if format == "qwen" {
+        w.field_bool("enable_thinking", on)
+        if on && takes_effort { w.field_str("reasoning_effort", effort) }
+    } else if format == "qwen-chat-template" {
+        put_member(mut w, "chat_template_kwargs", "{\"enable_thinking\":$on,\"preserve_thinking\":true}")
+    } else if format == "chat-template" {
+        put_template_values(mut w, "chat_template_kwargs", "chatTemplateKwargs", model, level, compat, limit)
+    } else if format == "baseten" {
+        put_template_values(mut w, "chat_template_args", "chatTemplateArgs", model, level, compat, limit)
+        if takes_effort {
+            let entry = mapped(model, level)
+            if entry is .Named { value } {
+                w.field_str("reasoning_effort", value)
+            } else if on && entry is .Unset {
+                w.field_str("reasoning_effort", level.name())
+            }
+        }
+    } else if format == "deepseek" {
+        if on {
+            put_member(mut w, "thinking", "{\"type\":\"enabled\"}")
+        } else if !(off is .Refused) {
+            put_member(mut w, "thinking", "{\"type\":\"disabled\"}")
+        }
+        if on && takes_effort { w.field_str("reasoning_effort", effort) }
+    } else if format == "openrouter" {
+        if on {
+            put_member(mut w, "reasoning", "{\"effort\":${quoted(effort)}}")
+        } else if !(off is .Refused) {
+            put_member(mut w, "reasoning", "{\"effort\":${quoted(effort_name(model, .Off, "none"))}}")
+        }
+    } else if format == "together" {
+        put_member(mut w, "reasoning", "{\"enabled\":$on}")
+        if on && takes_effort { w.field_str("reasoning_effort", effort) }
+    } else if format == "string-thinking" {
+        if on {
+            w.field_str("thinking", effort)
+        } else if !(off is .Refused) {
+            w.field_str("thinking", effort_name(model, .Off, "none"))
+        }
+    } else if takes_effort {
+        if on {
+            w.field_str("reasoning_effort", effort)
+        } else if off is .Named { value } {
+            w.field_str("reasoning_effort", value)
+        }
+    }
+}
+
+priv fn put_member(mut w: std.json.Writer, name: str, json: str) {
+    w.key(name)
+    put_raw_json(mut w, json)
+}
+
+// The budget a thinking level gets when reasoning and answer share `ceiling` output tokens.
+priv fn budget_within(level: wire.Thinking, ceiling: u64) -> u64 {
+    let budget = thinking_budget(level)
+    if ceiling <= budget { budget = std.num.min(budget, if ceiling > 1024 { ceiling - 1024 } else { 0 }) }
+    budget
+}
+
+/// Writes the separate reasoning budget some servers take, so reasoning cannot use up the reply.
+pub fn put_thinking_budget(mut w: std.json.Writer, level: wire.Thinking, compat: CompletionsCompat, limit: u64) {
+    if compat.budget_field.is_empty() || level == .Off { return }
+    let budget = budget_within(level, limit)
+    if budget > 0 { w.field_u64(compat.budget_field, budget) }
+}
+
+// Values a server's chat template takes; `$var` entries follow the thinking level.
+priv fn put_template_values(
+    mut w: std.json.Writer,
+    name: str,
+    setting: str,
+    model: wire.Model,
+    level: wire.Thinking,
+    compat: CompletionsCompat,
+    limit: u64,
+) {
+    let .Some(found) = compat.raw.get_view(setting) else { return }
+    let std.json.Value.Object { keys, values } = found.clone() else { return }
+    let on = level != .Off
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let value = values[i].clone()
+        if !value.is_object() {
+            out.push(keys[i].clone(), value)
+            continue
+        }
+        if !on && flag(value, "omitWhenOff", false) { continue }
+        let which = word(value, "$$var", "")
+        if which == "thinking.enabled" {
+            out.push(keys[i].clone(), std.json.Value.Bool { value: on })
+        } else if which == "thinking.budget" {
+            let budget = if on { budget_within(level, limit) } else { 0 }
+            if budget > 0 { out.push(keys[i].clone(), std.json.Value.from_u64(budget)) }
+        } else {
+            let entry = mapped(model, level)
+            if entry is .Named { value: chosen } {
+                out.push(keys[i].clone(), std.json.Value.Str { value: chosen.clone() })
+            } else if on && entry is .Unset {
+                out.push(keys[i].clone(), std.json.Value.Str { value: level.name() })
+            }
+        }
+    }
+    let built = out.finish()
+    if built.len() == 0 { return }
+    w.key(name)
+    put_value(mut w, built)
+}

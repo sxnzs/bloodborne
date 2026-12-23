@@ -1,0 +1,56 @@
+// The state one agent run works on: the session, the model and the prompt.
+namespace agent
+
+/// Everything a run reads and changes. One task owns it at a time.
+pub struct Core {
+    pub session: Session
+    pub model: wire.Model
+    pub thinking: wire.Thinking = .Off
+    pub system: str = ""
+    /// What the prompt is built from. Without it `system` stays as it is.
+    pub prompt: Option<PromptInputs> = .None
+    pub sequential_tools: bool = false
+    pub retry: RetryPolicy = RetryPolicy {}
+    pub compaction: CompactionPolicy = CompactionPolicy {}
+    /// Failed attempts since the last good response.
+    pub attempt: u64 = 0
+    /// Whether this prompt already used its one compact-and-retry.
+    pub recovered: bool = false
+}
+
+/// Appends a message to the session and returns its entry id.
+pub fn Core.keep(mut c: Core, m: wire.Message) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    let json = m.to_json()
+    c.session.append("message") { mut w =>
+        w.key("message")
+        w.raw(json) ?? w.null()
+    }?
+}
+
+/// What tools may know about the conversation.
+pub fn Core.tool_context(c: Core) -> wire.ToolContext {
+    wire.ToolContext {
+        session_id: c.session.header.id.clone(), session_path: c.session.path.clone(),
+        provider: c.model.provider.clone(), model: c.model.id.clone(), thinking: c.thinking, images: c.model.images,
+    }
+}
+
+/// Brings the prompt up to date with the tools offered now, and records what changed so the session replays
+/// to the same text. Tools can come and go during a run, so this happens before every request.
+pub fn Core.declare_prompt(mut c: Core) needs { wire.Toolbox, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    let .Some(inputs) = c.prompt.clone() else { return }
+    inputs.model = .Some(c.model.clone())
+    let tools: Vec<Named> = []
+    inputs.tools = []
+    for t in wire.Toolbox.specs() {
+        inputs.tools.push(t.clone())
+        tools.push(declaration_of(t))
+    }
+    if prompt_change(c.session.prompt_state(), prompt_sections(inputs), tools, now_ms()) is .Some(change) {
+        let _ = c.session.append("message") { mut w =>
+            w.key("message")
+            w.raw(change) ?? w.null()
+        }?
+    }
+    c.system = c.session.prompt_state().text()
+}

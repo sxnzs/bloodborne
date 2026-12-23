@@ -1,0 +1,423 @@
+// Streamable HTTP: one POST per message, replies as JSON or as a resumable event stream.
+namespace mcp
+
+const MAX_ERROR_BODY_BYTES: u64 = 8_192
+const ERROR_MESSAGE_BODY_CHARS: u64 = 500
+const SESSION_CLOSE_MS: u64 = 1_000
+
+/// The HTTP side of one connection to a server.
+pub struct HttpLink {
+    pub url: str
+    /// The configured headers, resolved. They may hold secrets.
+    pub headers: Vec<ai.Header> = []
+    /// Sent as `Authorization: Bearer`. May be replaced between messages.
+    pub token: Option<str> = .None
+    pub session_id: Option<str> = .None
+    pub protocol_version: Option<str> = .None
+    /// MCP 2026-07-28: no session, and a response stream cannot be resumed.
+    pub stateless: bool = false
+    pub max_bytes: u64 = MAX_MESSAGE_BYTES
+    pub reconnect_initial_ms: u64 = 1_000
+    pub reconnect_max_ms: u64 = 30_000
+    pub reconnect_retries: u64 = 5
+}
+
+/// Why an HTTP exchange did not give a reply.
+pub enum HttpFailure {
+    Aborted,
+    TimedOut,
+    /// 401, or 403 asking for more scope. `www_authenticate` is the challenge, "" when absent.
+    AuthRequired { status: u16, www_authenticate: str },
+    /// The server no longer knows the session, so it did not run the message.
+    SessionExpired,
+    Status { status: u16, message: str },
+    /// The server answered in a way the protocol does not allow.
+    Broken { message: str },
+    Network { detail: str },
+}
+
+/// The words for `failure`.
+pub fn HttpFailure.describe(failure: HttpFailure, timeout_ms: u64) -> str {
+    match failure {
+        .Aborted => "MCP request aborted",
+        .TimedOut => "MCP request timed out after ${timeout_ms}ms",
+        .AuthRequired { .. } => "MCP server requires authentication",
+        .SessionExpired => "MCP session expired",
+        .Status { message, .. } => message.clone(),
+        .Broken { message } => message.clone(),
+        .Network { detail } => detail.clone(),
+    }
+}
+
+/// What the receiver of an incoming message wants next.
+pub enum Heard {
+    /// It was the awaited reply.
+    Answered,
+    /// The server is working on the request: the time limit starts again.
+    Progressed,
+    Ignored,
+    /// It was a request from the server: send this reply.
+    Respond { message: str },
+}
+
+/// Selects the protocol headers. The stateless revision drops the session.
+pub fn HttpLink.use_protocol(mut link: HttpLink, version: str) {
+    link.protocol_version = .Some(version.clone())
+    link.stateless = version == STATELESS_VERSION
+    if link.stateless { link.session_id = .None }
+}
+
+/// The protocol revision without sessions or `initialize`.
+pub const STATELESS_VERSION: str = "2026-07-28"
+
+priv fn link_headers(link: HttpLink, extra: Vec<ai.Header>) -> Vec<ai.Header> {
+    let headers: Vec<ai.Header> = []
+    for h in link.headers { ai.set_header(mut headers, h.name, h.value) }
+    for h in extra { ai.set_header(mut headers, h.name, h.value) }
+    if link.session_id.clone() is .Some(session) { ai.set_header(mut headers, "Mcp-Session-Id", session) }
+    if link.protocol_version.clone() is .Some(version) { ai.set_header(mut headers, "MCP-Protocol-Version", version) }
+    if link.token.clone() is .Some(token) { ai.set_header(mut headers, "Authorization", "Bearer $token") }
+    headers
+}
+
+priv fn post_headers(extra: Vec<ai.Header>) -> Vec<ai.Header> {
+    let headers: Vec<ai.Header> = [
+        ai.Header { name: "accept", value: "application/json, text/event-stream" },
+        ai.Header { name: "content-type", value: "application/json" },
+    ]
+    for h in extra { headers.push(ai.Header { name: h.name.clone(), value: h.value.clone() }) }
+    headers
+}
+
+// What one HTTP exchange has delivered so far.
+priv struct Inbound {
+    status: u16 = 0
+    content_type: str = ""
+    www_authenticate: str = ""
+    session_id: Option<str> = .None
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    events: EventStream
+    answered: bool = false
+    timed_out: bool = false
+    broken: str = ""
+    deadline: u64
+}
+
+priv fn inbound(link: HttpLink, timeout_ms: u64) -> Inbound needs { std.sys.Clock } {
+    Inbound { events: EventStream { max_bytes: link.max_bytes }, deadline: deadline_after(timeout_ms) }
+}
+
+priv fn deadline_after(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let limit = if timeout_ms > 1_000_000_000_000 { 1_000_000_000_000u64 } else { timeout_ms }
+    now + limit * 1_000_000
+}
+
+priv fn take_head(mut got: Inbound, status: u16, headers: Vec<ai.Header>) {
+    got.status = status
+    let kind = ai.header_value(headers, "content-type") ?? ""
+    let found: Option<u64> = try kind.find(";")
+    got.content_type = std.text.trim(kind[0..found ?? kind.len()]).lower()
+    got.www_authenticate = ai.header_value(headers, "www-authenticate") ?? ""
+    got.session_id = ai.header_value(headers, "mcp-session-id")
+}
+
+priv fn succeeded(status: u16) -> bool { status >= 200 && status < 300 }
+
+/// Sends a request and hands every message of its reply to `on` until one answers it. `id_json` is the
+/// request's id as written, and `extra` the headers of this message alone.
+pub fn HttpLink.request(
+    mut link: HttpLink, message: str, id_json: str, extra: Vec<ai.Header>, timeout_ms: u64, on: str -> Heard,
+) needs { ai.Transport, std.sys.Clock, wire.Abort } fails { HttpFailure } {
+    let got = inbound(link, timeout_ms)
+    let call = ai.HttpCall {
+        url: link.url.clone(), headers: link_headers(link, post_headers(extra)), body: message.clone(),
+        idle_ms: timeout_ms,
+    }
+    exchange(link, call, mut got, timeout_ms, on)?
+    if link.stateless && got.status >= 400 && got.status < 500 && got.status != 401 {
+        let .Some(reply) = error_reply(body_text(got), id_json) else { fail status_failure(got) }
+        let _ = on(reply)
+        return
+    }
+    check_status(link, got)?
+    capture_session(mut link, got)
+    if got.status == 202 || got.status == 204 {
+        fail .Status { status: got.status, message: "MCP server accepted the request without a response" }
+    }
+    if got.content_type == "application/json" {
+        deliver_json(got, on)?
+        return
+    }
+    if got.content_type != "text/event-stream" {
+        let kind = if got.content_type.is_empty() { "missing" } else { got.content_type.clone() }
+        fail .Status { status: got.status, message: "Unsupported MCP response content type: $kind" }
+    }
+    resume(mut link, mut got, timeout_ms, on)?
+}
+
+/// Sends a notification or a reply to a server request. Nothing comes back.
+pub fn HttpLink.notify(mut link: HttpLink, message: str, timeout_ms: u64)
+    needs { ai.Transport, std.sys.Clock, wire.Abort } fails { HttpFailure } {
+    let call = ai.HttpCall {
+        url: link.url.clone(), headers: link_headers(link, post_headers([])), body: message.clone(),
+        idle_ms: timeout_ms,
+    }
+    let got = inbound(link, timeout_ms)
+    let sent = try ai.Transport.send(call) { part =>
+        match part {
+            .Head { status, headers } => {
+                take_head(mut got, status, headers)
+                // An accepted message carries no reply; only an error body is worth reading.
+                !succeeded(status)
+            }
+            .Chunk { bytes } => keep_excerpt(mut got, bytes),
+        }
+    }
+    sent_failure(sent, got)?
+    check_status(link, got)?
+    capture_session(mut link, got)
+}
+
+/// Ends the session, if there is one. Best effort: it expires on the server anyway.
+pub fn HttpLink.close(mut link: HttpLink) needs { ai.Transport } {
+    if link.session_id.is_none() { return }
+    let call = ai.HttpCall {
+        method: "DELETE", url: link.url.clone(), headers: link_headers(link, []), idle_ms: SESSION_CLOSE_MS,
+    }
+    link.session_id = .None
+    let sent = try ai.Transport.send(call, |_part| false)
+    if sent.is_err() { return }
+}
+
+priv fn keep_excerpt(mut got: Inbound, bytes: Vec<u8>) -> bool {
+    let room = MAX_ERROR_BODY_BYTES - got.body.len()
+    let take = if bytes.len() < room { bytes.len() } else { room }
+    got.body.push_bytes(bytes.view_of()[0..take])
+    got.body.len() < MAX_ERROR_BODY_BYTES
+}
+
+priv fn sent_failure(sent: std.Result<(), ai.TransportError>, got: Inbound)
+    needs { std.sys.Clock } fails { HttpFailure } {
+    let .Err(e) = sent else { return }
+    match e {
+        .Aborted => fail .Aborted,
+        .Network { detail } => {
+            if std.sys.Clock.now() >= got.deadline { fail .TimedOut }
+            fail .Network { detail: detail.clone() }
+        }
+    }
+}
+
+// One exchange. An event stream is handed to `on` as it arrives; other bodies are collected.
+priv fn exchange(link: HttpLink, call: ai.HttpCall, mut got: Inbound, timeout_ms: u64, on: str -> Heard)
+    needs { ai.Transport, std.sys.Clock, wire.Abort } fails { HttpFailure } {
+    let sent = try ai.Transport.send(call) { part =>
+        match part {
+            .Head { status, headers } => {
+                take_head(mut got, status, headers)
+                true
+            }
+            .Chunk { bytes } => take_chunk(link, mut got, bytes, timeout_ms, on),
+        }
+    }
+    if got.timed_out { fail .TimedOut }
+    if !got.broken.is_empty() { fail .Broken { message: got.broken.clone() } }
+    // A connection lost after the reply arrived, or on a stream that can be resumed, is not a failure.
+    if got.answered { return }
+    if succeeded(got.status) && got.content_type == "text/event-stream" && got.events.last_id.is_some() {
+        if !(sent is .Err(.Aborted)) { return }
+    }
+    sent_failure(sent, got)?
+}
+
+priv fn take_chunk(link: HttpLink, mut got: Inbound, bytes: Vec<u8>, timeout_ms: u64, on: str -> Heard) -> bool
+    needs { ai.Transport, std.sys.Clock } {
+    if !succeeded(got.status) { return keep_excerpt(mut got, bytes) }
+    if got.content_type == "text/event-stream" {
+        let events: Vec<ServerEvent> = []
+        let fed = try got.events.feed(bytes.view_of(), mut events)
+        deliver_events(link, mut got, events, timeout_ms, on)
+        if fed.is_err() { got.broken = "MCP SSE event exceeds ${link.max_bytes} bytes" }
+    } else if got.content_type == "application/json" {
+        if got.body.len() + bytes.len() > link.max_bytes {
+            got.broken = "MCP JSON response exceeds ${link.max_bytes} bytes"
+        } else {
+            got.body.push_bytes(bytes.view_of())
+        }
+    } else {
+        return false
+    }
+    if std.sys.Clock.now() >= got.deadline && !got.answered { got.timed_out = true }
+    !got.answered && !got.timed_out && got.broken.is_empty()
+}
+
+priv fn deliver_events(
+    link: HttpLink, mut got: Inbound, events: Vec<ServerEvent>, timeout_ms: u64, on: str -> Heard,
+) needs { ai.Transport, std.sys.Clock } {
+    for event in events {
+        // Events without data prime resumption; other event types are not JSON-RPC.
+        if std.text.trim(event.data).is_empty() || (!event.name.is_empty() && event.name != "message") { continue }
+        match on(event.data) {
+            .Answered => { got.answered = true }
+            .Progressed => { got.deadline = deadline_after(timeout_ms) }
+            .Ignored => {}
+            .Respond { message } => post_reply(link, got, message, timeout_ms),
+        }
+    }
+}
+
+// Answers a server request while the stream that carried it stays open. A server that does not get
+// the answer fails the request itself.
+priv fn post_reply(link: HttpLink, got: Inbound, message: str, timeout_ms: u64) needs { ai.Transport } {
+    let headers = link_headers(link, post_headers([]))
+    if got.session_id.clone() is .Some(session) && !link.stateless {
+        ai.set_header(mut headers, "Mcp-Session-Id", session)
+    }
+    let call = ai.HttpCall { url: link.url.clone(), headers, body: message.clone(), idle_ms: timeout_ms }
+    let sent = try ai.Transport.send(call, |_part| false)
+    if sent.is_err() { return }
+}
+
+priv fn capture_session(mut link: HttpLink, got: Inbound) {
+    if got.session_id.clone() is .Some(session) && !link.stateless { link.session_id = .Some(session) }
+}
+
+priv fn needs_authorization(got: Inbound) -> bool {
+    if got.status == 401 { return true }
+    if got.status != 403 { return false }
+    let challenge = got.www_authenticate.lower()
+    for marker in ["error=\"insufficient_scope\"", "error=insufficient_scope"] {
+        let found: Option<u64> = try challenge.find(marker)
+        if found is .Some(at) {
+            if at == 0 || challenge.byte(at - 1) == ' ' || challenge.byte(at - 1) == ',' { return true }
+        }
+    }
+    false
+}
+
+priv fn check_status(link: HttpLink, got: Inbound) fails { HttpFailure } {
+    if succeeded(got.status) { return }
+    if needs_authorization(got) {
+        fail .AuthRequired { status: got.status, www_authenticate: got.www_authenticate.clone() }
+    }
+    if got.status == 404 && link.session_id.is_some() { fail .SessionExpired }
+    fail status_failure(got)
+}
+
+priv fn body_text(got: Inbound) -> str { std.text.from_utf8_lossy(got.body.view_of()) }
+
+priv fn status_failure(got: Inbound) -> HttpFailure {
+    let text = std.text.trim(body_text(got))
+    if text.len() > ERROR_MESSAGE_BODY_CHARS {
+        let end = ERROR_MESSAGE_BODY_CHARS - 3
+        while !std.text.is_char_boundary(text, end) { end -= 1 }
+        text = "${text[0..end]}..."
+    }
+    let message = "MCP HTTP request failed with status ${got.status}"
+    if !text.is_empty() {
+        message.push(": ")
+        message.push(text)
+    }
+    .Status { status: got.status, message }
+}
+
+// Servers on the stateless revision send JSON-RPC errors with 4xx statuses, sometimes without the id.
+priv fn error_reply(body: str, id_json: str) -> Option<str> {
+    let parsed = try std.json.Value.parse(body)
+    let .Ok(root) = move parsed else { return .None }
+    if member(root, "jsonrpc").as_str() != .Some("2.0") { return .None }
+    let error = member(root, "error")
+    if member(error, "code").as_f64().is_none() || member(error, "message").as_str().is_none() { return .None }
+    .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":${error.encode()}}")
+}
+
+// The member `name` of an object, null for anything else.
+priv fn member(value: std.json.Value, name: str) -> std.json.Value {
+    let found = try value.get(name)
+    match move found {
+        .Ok(inner) => inner,
+        .Err(_) => .Null,
+    }
+}
+
+// A JSON reply may be one message or a batch.
+priv fn deliver_json(got: Inbound, on: str -> Heard) fails { HttpFailure } {
+    let text = body_text(got)
+    let parsed = try std.json.Value.parse(text)
+    let .Ok(value) = move parsed else { fail .Broken { message: "MCP server sent invalid JSON" } }
+    let answered = false
+    if value is .List { items } {
+        for i in 0..items.len() {
+            if on(items[i].encode()) is .Answered { answered = true }
+        }
+    } else if on(text) is .Answered {
+        answered = true
+    }
+    if !answered { fail unanswered() }
+}
+
+priv fn unanswered() -> HttpFailure {
+    .Broken { message: "MCP response stream failed: stream ended without a response" }
+}
+
+// A server may close a response stream at will; with event ids the rest is fetched with GET.
+priv fn resume(mut link: HttpLink, mut got: Inbound, timeout_ms: u64, on: str -> Heard)
+    needs { ai.Transport, std.sys.Clock, wire.Abort } fails { HttpFailure } {
+    let attempt = 0u64
+    while !got.answered {
+        let tail: Vec<ServerEvent> = []
+        let done = try got.events.finish(mut tail)
+        deliver_events(link, mut got, tail, timeout_ms, on)
+        if done.is_err() { fail .Broken { message: "MCP SSE event exceeds ${link.max_bytes} bytes" } }
+        if got.answered { break }
+        let .Some(last) = got.events.last_id.clone() else { fail unanswered() }
+        if link.stateless || attempt >= link.reconnect_retries { fail unanswered() }
+        pause(reconnect_delay(link, got.events.retry_ms, attempt), got.deadline)?
+        attempt += 1
+        got.body.clear()
+        got.status = 0
+        let headers: Vec<ai.Header> = [
+            ai.Header { name: "accept", value: "text/event-stream" },
+            ai.Header { name: "last-event-id", value: last },
+        ]
+        let call = ai.HttpCall {
+            method: "GET", url: link.url.clone(), headers: link_headers(link, headers), idle_ms: timeout_ms,
+        }
+        let tried = try exchange(link, call, mut got, timeout_ms, on)
+        if tried is .Err(e) {
+            match e {
+                .Network { .. } => continue,
+                _ => fail e,
+            }
+        }
+        if got.status == 408 || got.status == 429 || got.status >= 500 { continue }
+        if got.status == 405 { fail unanswered() }
+        check_status(link, got)?
+        if got.content_type != "text/event-stream" { fail unanswered() }
+        capture_session(mut link, got)
+    }
+}
+
+priv fn reconnect_delay(link: HttpLink, server_ms: Option<u64>, attempt: u64) -> u64 {
+    if server_ms is .Some(ms) { return ms }
+    let delay = link.reconnect_initial_ms
+    for i in 0..attempt {
+        if delay >= link.reconnect_max_ms { break }
+        delay *= 2
+    }
+    if delay < link.reconnect_max_ms { delay } else { link.reconnect_max_ms }
+}
+
+// Waits without outliving the request's deadline or an abort.
+priv fn pause(ms: u64, deadline: u64) needs { std.sys.Clock, wire.Abort } fails { HttpFailure } {
+    let left = if ms > 1_000_000_000_000 { 1_000_000_000_000u64 } else { ms }
+    loop {
+        if wire.Abort.requested() { fail .Aborted }
+        if std.sys.Clock.now() >= deadline { fail .TimedOut }
+        if left == 0 { break }
+        let step = if left < 50 { left } else { 50 }
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        left -= step
+    }
+}

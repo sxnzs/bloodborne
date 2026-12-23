@@ -1,0 +1,102 @@
+// Binary operators on typed integers, byte lanes and text, with every overflow checked.
+namespace vm
+
+const OVERFLOW: str = "integer_overflow"
+
+/// The result of `bin` on two numbers of type `ty`.
+pub fn integer_binary(bin: Bin, ty: Ty, a: u64, b: u64) -> u64 fails { Fault } {
+    let signed = is_signed(ty)
+    match bin {
+        .Eq => truth(a == b),
+        .Ne => truth(a != b),
+        .Lt => truth(if signed { a.to_i64() < b.to_i64() } else { a < b }),
+        .Le => truth(if signed { a.to_i64() <= b.to_i64() } else { a <= b }),
+        .Gt => truth(if signed { a.to_i64() > b.to_i64() } else { a > b }),
+        .Ge => truth(if signed { a.to_i64() >= b.to_i64() } else { a >= b }),
+        .And => a & b,
+        .Or => a | b,
+        .Xor => a ^ b,
+        .Shl => shift_left(ty, a, b)?,
+        .Shr => {
+            check_shift(ty, b)?
+            if signed { (a.to_i64() >> b.to_i64()).to_u64() } else { a >> b }
+        }
+        _ => {
+            if (bin == .Div || bin == .Rem) && b == 0 { fail Fault { what: "division_by_zero" } }
+            if signed { signed_arithmetic(bin, ty, a.to_i64(), b.to_i64())? } else { unsigned_arithmetic(bin, ty, a, b)? }
+        }
+    }
+}
+
+pub fn truth(value: bool) -> u64 {
+    if value { 1 } else { 0 }
+}
+
+priv fn check_shift(ty: Ty, by: u64) fails { Fault } {
+    let (negative, magnitude) = sign_magnitude(by, ty)
+    if negative || magnitude >= bit_width(ty) { fail Fault { what: "shift_out_of_bounds" } }
+}
+
+/// Bits shifted past the width are dropped, and a signed result takes its sign from the top bit.
+priv fn shift_left(ty: Ty, a: u64, by: u64) -> u64 fails { Fault } {
+    check_shift(ty, by)?
+    let width = bit_width(ty)
+    let shifted = a << by
+    if width == 64 { return shifted }
+    let mask = (1 << width) - 1
+    let bits = shifted & mask
+    if is_signed(ty) && bits >= (1 << (width - 1)) { bits | (18446744073709551615 ^ mask) } else { bits }
+}
+
+priv fn unsigned_arithmetic(bin: Bin, ty: Ty, a: u64, b: u64) -> u64 fails { Fault } {
+    let computed = match bin {
+        .Add => try std.u64.checked_add(a, b),
+        .Sub => try std.u64.checked_sub(a, b),
+        .Mul => try std.u64.checked_mul(a, b),
+        .Div => return a / b,
+        _ => return a % b,
+    }
+    match computed {
+        .Ok(result) if fits(ty, false, result) => result,
+        _ => { fail Fault { what: OVERFLOW.clone() } }
+    }
+}
+
+priv fn signed_arithmetic(bin: Bin, ty: Ty, a: i64, b: i64) -> u64 fails { Fault } {
+    // `MIN % -1` is 0, which every width holds.
+    if bin == .Rem && b == -1 { return 0 }
+    if bin == .Div && b == -1 && a == -9223372036854775808 { fail Fault { what: OVERFLOW.clone() } }
+    let result: i64 = 0
+    if bin == .Add || bin == .Sub || bin == .Mul {
+        let computed = match bin {
+            .Add => try std.i64.checked_add(a, b),
+            .Sub => try std.i64.checked_sub(a, b),
+            _ => try std.i64.checked_mul(a, b),
+        }
+        match computed {
+            .Ok(found) => result = found,
+            .Err(_failure) => { fail Fault { what: OVERFLOW.clone() } }
+        }
+    } else if bin == .Div {
+        result = a / b
+    } else {
+        result = a % b
+    }
+    let bits = result.to_u64()
+    let (negative, magnitude) = sign_magnitude(bits, ty)
+    if !fits(ty, negative, magnitude) { fail Fault { what: OVERFLOW.clone() } }
+    bits
+}
+
+/// Lane-wise `==`, `&` and `|` over 32 bytes. A true lane is 255.
+pub fn lanes_binary(bin: Bin, a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0u64..32 {
+        out[i] = match bin {
+            .Eq => if a[i] == b[i] { 255 } else { 0 },
+            .And => a[i] & b[i],
+            _ => a[i] | b[i],
+        }
+    }
+    out
+}

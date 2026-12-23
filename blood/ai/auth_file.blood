@@ -1,0 +1,46 @@
+// auth.json as the TypeScript build writes it. This build only reads it.
+namespace ai
+
+/// The credentials by provider id, or why the file cannot be used. A missing file holds none.
+/// No message repeats anything the file holds.
+pub fn read_auth_file(path: str) -> std.Result<std.json.Value, str> needs { std.sys.Fs } {
+    let empty = std.json.object().finish()
+    if path.is_empty() { return .Ok(empty) }
+    let read = try std.sys.Fs.read(path)
+    match read {
+        .Ok(bytes) => parse_auth(std.text.from_utf8_lossy(bytes)),
+        .Err(e) => if e.kind is .NotFound {
+            .Ok(empty)
+        } else {
+            .Err("Failed to read auth.json: ${e.kind.message()}")
+        },
+    }
+}
+
+priv fn parse_auth(text: str) -> std.Result<std.json.Value, str> {
+    let body = if text.starts_with("\u{FEFF}") { text[3..].clone() } else { text.clone() }
+    let parsed = try std.json.Value.parse(body)
+    let .Ok(value) = parsed else { return .Err("Failed to read auth.json: not valid JSON") }
+    if !value.is_object() { return .Err("Invalid auth.json: expected an object") }
+    for (provider, entry) in members(value) {
+        if !is_credential(entry) { return .Err("Invalid auth.json credential for provider \"$provider\"") }
+    }
+    .Ok(value.clone())
+}
+
+priv fn is_credential(entry: std.json.Value) -> bool {
+    let kind = word(entry, "type", "")
+    if kind == "oauth" {
+        let expires = child(entry, "expires")
+        return child(entry, "access").is_str() && child(entry, "refresh").is_str() && expires.is_number()
+    }
+    if kind != "api_key" { return false }
+    if entry.get_view("key") is .Some(_) && !child(entry, "key").is_str() { return false }
+    if entry.get_view("env") is .None { return true }
+    let env = child(entry, "env")
+    if !env.is_object() { return false }
+    for (_, value) in members(env) {
+        if !value.is_str() { return false }
+    }
+    true
+}

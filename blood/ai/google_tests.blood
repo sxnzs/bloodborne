@@ -1,0 +1,99 @@
+// Gemini requests against expected JSON, and recorded response streams.
+namespace ai
+
+priv fn gemini(id: str) -> wire.Model {
+    let model = test_model("google-generative-ai", "google", id)
+    model.base_url = "https://generativelanguage.example/v1beta"
+    model
+}
+
+test "a tool turn is sent as function call and response with thought signatures" {
+    let model = gemini("gemini-3-pro-preview")
+    let earlier = reply_from(model, [
+        .Thinking { text: "hm", signature: .Some("c2lnbmVk") },
+        .Call(wire.ToolCall { id: "c1", name: "read", args: "{\"path\":\"a\"}", thought_signature: .Some("c2ln") }),
+    ])
+    let req = wire.Request {
+        model: model.clone(),
+        system: "You help.",
+        messages: [user("go"), .Assistant(earlier), result("c1", "data")],
+        tools: [read_tool()],
+        thinking: .High,
+        max_tokens: .Some(100),
+    }
+    let http = google_request(req, model, Options { api_key: "made-up" })
+    assert http.url == "https://generativelanguage.example/v1beta/models/gemini-3-pro-preview:streamGenerateContent?alt=sse"
+    assert header_value(http.headers, "x-goog-api-key") is .Some(k) && k == "made-up"
+    assert same_json(http.body, r#"
+        {"contents":[
+          {"role":"user","parts":[{"text":"go"}]},
+          {"role":"model","parts":[
+            {"text":"hm","thought":true,"thoughtSignature":"c2lnbmVk"},
+            {"functionCall":{"name":"read","args":{"path":"a"},"id":"c1"},"thoughtSignature":"c2ln"}]},
+          {"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"data"},"id":"c1"}}]}],
+         "systemInstruction":{"role":"user","parts":[{"text":"You help."}]},
+         "tools":[{"functionDeclarations":[{"name":"read","description":"Read a file",
+           "parametersJsonSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"title":"drop"}}]}],
+         "generationConfig":{"maxOutputTokens":100,"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}}}
+        "#)?
+}
+
+test "older models take budgets, off disables thinking and const becomes enum" {
+    let model = gemini("gemini-2.5-flash")
+    let spec = wire.ToolSpec {
+        name: "t",
+        description: "d",
+        schema: r#"{"type":"object","properties":{"const":{"const":"x"},"n":{"anyOf":[{"const":1}]}}}"#,
+        read_only: true,
+    }
+    let on = wire.Request { model: model.clone(), system: "", messages: [user("a")], tools: [spec], thinking: .Low }
+    let body = settings(google_request(on, model, Options {}).body)
+    assert child(child(child(body, "generationConfig"), "thinkingConfig"), "thinkingBudget").as_u64() is .Some(n) && n == 2048
+    let text = body.encode()
+    assert text.contains(r#""const":{"enum":["x"]}"#) && text.contains(r#"[{"enum":[1]}]"#)
+
+    let off = wire.Request { model: model.clone(), system: "", messages: [user("a")] }
+    assert google_request(off, model, Options {}).body.contains(r#""thinkingConfig":{"thinkingBudget":0}"#)
+}
+
+test "which model ids take a thinking level" {
+    assert uses_thinking_level("gemini-3-flash-preview") && uses_thinking_level("gemini-3.8-flash")
+    assert uses_thinking_level("x-gemini-4-argon") && uses_thinking_level("gemma4-9b")
+    assert !uses_thinking_level("gemini-2.5-pro") && !uses_thinking_level("gemini-3.1-nano")
+}
+
+priv fn gem(json: str) -> str {
+    "data: $json\r\n\r\n"
+}
+
+test "thought, text and function call chunks become blocks" {
+    let d = Decoder.of(gemini("gemini-3-pro-preview"))
+    d.stamp = 7
+    let stream = std.text.join([
+        gem(r#"{"responseId":"g1","candidates":[{"content":{"parts":[{"thought":true,"text":"Plan"}]}}]}"#),
+        gem(r#"{"candidates":[{"content":{"parts":[{"text":"Hi "}]}}]}"#),
+        gem(r#"{"candidates":[{"content":{"parts":[{"text":"there","thoughtSignature":"c2ln"}]}}]}"#),
+        gem(r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{"path":"a"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"cachedContentTokenCount":20,"candidatesTokenCount":5,"thoughtsTokenCount":3,"totalTokenCount":58}}"#),
+    ], "")
+    let deltas = play(mut d, stream)
+    assert shape(deltas) == "thinking 0 Plan|end 0|text 1 Hi |text 1 there|end 1|call 2 read_7_3 read|args 2 {\"path\":\"a\"}|end 2"
+    let m = d.message(1)
+    assert m.stop == .ToolUse && m.error is .None
+    assert m.response_id is .Some(id) && id == "g1"
+    assert m.content[1] is .Text { text, signature } && text == "Hi there" && signature is .Some(s) && s == "c2ln"
+    assert m.usage.input == 30 && m.usage.output == 8 && m.usage.cache_read == 20 && m.usage.total == 58
+}
+
+test "safety stops, blocked prompts and cut streams are errors" {
+    let safety = Decoder.of(gemini("gemini-2.5-pro"))
+    let _ = play(mut safety, gem(r#"{"candidates":[{"finishReason":"SAFETY"}]}"#))
+    assert safety.message(0).error is .Some(a) && a == "Provider stopped with: SAFETY"
+
+    let blocked = Decoder.of(gemini("gemini-2.5-pro"))
+    let _ = play(mut blocked, gem(r#"{"promptFeedback":{"blockReason":"OTHER","safetyRatings":[{"category":"C","probability":"HIGH"}]}}"#))
+    assert blocked.message(0).error is .Some(b) && b == "Google prompt blocked: OTHER. Safety rating: C (HIGH)"
+
+    let cut = Decoder.of(gemini("gemini-2.5-pro"))
+    let _ = play(mut cut, gem(r#"{"candidates":[{"content":{"parts":[{"text":"x"}]}}]}"#))
+    assert cut.message(0).error is .Some(c) && c == "Google stream ended without a finish reason after receiving 1 chunk"
+}

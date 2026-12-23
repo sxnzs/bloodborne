@@ -1,0 +1,67 @@
+// Retries, overflow recovery and queued work after a run.
+namespace agent
+
+priv fn broken(text: str) -> wire.AssistantMessage {
+    let m = reply("")
+    m.stop = .Error
+    m.error = .Some(text.clone())
+    m
+}
+
+priv fn only(s: Stage, prefixes: [str]) -> str {
+    let out: Vec<str> = []
+    for l in s.log {
+        for p in prefixes { if l.starts_with(p) { out.push(l.clone()) } }
+    }
+    std.text.join(out, ",")
+}
+
+test "a passing fault is retried and the failed attempt leaves the context" {
+    let s = play_all(Stage { replies: [broken("overloaded"), broken("503")] }, 0)?
+    assert only(s, ["retry"]) == "retry 1 2000,retry 2 4000,retry. true"
+    assert s.waits == [2000, 4000] && s.requests.len() == 3
+    assert last_texts(s) == "u:hi"
+}
+
+test "retries stop after three and report failure" {
+    let s = play_all(Stage { replies: [broken("503"), broken("503"), broken("503"), broken("503")] }, 0)?
+    assert s.requests.len() == 4
+    assert only(s, ["retry"]) == "retry 1 2000,retry 2 4000,retry 3 8000,retry. false"
+}
+
+test "a lasting fault is not retried" {
+    let s = play_all(Stage { replies: [broken("insufficient_quota 429")] }, 0)?
+    assert s.requests.len() == 1 && s.waits.is_empty()
+}
+
+test "aborting the wait ends the retry" {
+    let s = play_all(Stage { replies: [broken("503")], abort_in_wait: true }, 0)?
+    assert s.requests.len() == 1
+    assert only(s, ["retry"]) == "retry 1 2000,retry. false"
+}
+
+test "an overflow compacts once and asks again" {
+    let s = play_all(Stage { replies: [broken("prompt is too long"), reply("SUMMARY")] }, 4)?
+    assert only(s, ["compact", "retry"]) == "compact overflow,compact. ok"
+    assert s.requests.len() == 3 && s.requests[1].system == SUMMARY_SYSTEM
+    assert last_texts(s).contains("<summary>\nSUMMARY") && last_texts(s).ends_with("u:hi")
+}
+
+test "a second overflow gives up" {
+    let s = play_all(Stage { replies: [broken("prompt is too long"), reply("SUMMARY"), broken("prompt is too long")] }, 4)?
+    assert s.requests.len() == 3
+    assert only(s, ["compact"]) == "compact overflow,compact. ok,compact. $OVERFLOW_AGAIN"
+}
+
+test "a failed summary keeps the session as it was" {
+    let s = play_all(Stage { replies: [broken("prompt is too long"), broken("bad key")] }, 4)?
+    assert only(s, ["compact."]) == "compact. Context overflow recovery failed: Summarization failed: bad key"
+}
+
+test "a full context is compacted between turns" {
+    let full = calling(["a"])
+    full.usage.total = 90000
+    let s = play_all(Stage { replies: [full, reply("SUMMARY")] }, 4)?
+    assert only(s, ["compact", "ran"]) == "ran a,compact threshold,compact. ok"
+    assert last_texts(s).contains("SUMMARY") && last_texts(s).ends_with("r:out a")
+}

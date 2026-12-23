@@ -1,0 +1,49 @@
+// Round trips and hand-written session lines for the message codec.
+namespace wire
+
+priv fn check_same(json: str) fails { std.json.Bad } {
+    assert message_from_json(json)?.to_json() == json
+}
+
+test "messages survive a round trip unchanged" {
+    check_same(r#"{"role":"user","content":[{"type":"text","text":"a\n\"λ\""},{"type":"image","data":"AA==","mimeType":"image/png"}],"timestamp":5}"#)?
+    check_same(r#"{"role":"toolResult","toolCallId":"c1","toolName":"bash","content":[{"type":"text","text":"out"}],"details":{"exitCode":1},"isError":true,"timestamp":7}"#)?
+    check_same(r#"{"role":"assistant","content":[{"type":"thinking","thinking":"hm","thinkingSignature":"s","redacted":true},{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"a b","n":[1,2.5]}}],"api":"anthropic-messages","provider":"anthropic","model":"m","responseId":"r","usage":{"input":1,"output":2,"cacheRead":3,"cacheWrite":4,"totalTokens":10,"cost":{"input":0.5,"output":0.25,"cacheRead":0,"cacheWrite":0,"total":0.75}},"stopReason":"toolUse","timestamp":9}"#)?
+}
+
+test "string content becomes one text block" {
+    let m = message_from_json(r#"{"role":"user","content":"Hello","timestamp":1}"#)?
+    let .User { content, at_ms } = m else { fail NotFound {} }
+    assert at_ms == 1 && content.len() == 1
+    assert content[0] is .Text { text: "Hello", .. }
+}
+
+test "a system message joins its content and live sections" {
+    let m = message_from_json(r#"{"role":"system","content":"base","sections":{"a":"one","b":null,"c":"two"},"timestamp":1}"#)?
+    assert m is .System { text: "base\n\none\n\ntwo", .. }
+}
+
+test "half-written arguments are stored as an empty object" {
+    let b: Block = .Call(ToolCall { id: "1", name: "read", args: r#"{"path":"#.clone() })
+    assert b.to_json() == r#"{"type":"toolCall","id":"1","name":"read","arguments":{}}"#
+}
+
+test "what a provider reports beyond the basics survives a round trip" {
+    check_same(r#"{"role":"assistant","content":[],"api":"a","provider":"p","model":"m","responseModel":"m2","responseId":"r","providerThinkingLevel":"high","thinkingLevel":"xhigh","usage":{"input":1,"output":2,"cacheRead":3,"cacheWrite":4,"cacheWrite1h":3,"reasoning":1,"totalTokens":10,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"deferred","rawStopReason":"pause","timestamp":9}"#)?
+    assert message_from_json(r#"{"role":"assistant","stopReason":"pending"}"#)? is .Assistant(m) && m.stop == .Pending
+}
+
+test "shell runs and summaries survive a round trip" {
+    check_same(r#"{"role":"bashExecution","command":"ls","output":"a","exitCode":2,"cancelled":false,"truncated":true,"fullOutputPath":"/tmp/o","timestamp":1,"excludeFromContext":true}"#)?
+    check_same(r#"{"role":"compactionSummary","summary":"s","tokensBefore":9,"timestamp":1}"#)?
+    check_same(r#"{"role":"branchSummary","summary":"s","fromId":"e1","timestamp":1}"#)?
+}
+
+test "an unknown role fails instead of being guessed" {
+    assert (try message_from_json(r#"{"role":"custom","content":"x","timestamp":1}"#)).is_err()
+}
+
+test "thinking names round trip" {
+    for level in LEVELS { assert thinking_from(level.name()) == .Some(level) }
+    assert thinking_from("huge") is .None
+}

@@ -1,0 +1,123 @@
+// How the model reaches a server's tools, and the settings this program adds to a server entry.
+namespace mcp
+
+/// `Codemode` tools are undeclared and reached through scripts, `Deferred` ones are declared once
+/// `tool_search` loads them, `Direct` ones are declared from the start and `Hidden` ones are unreachable.
+@derive(Copy, Eq)
+pub enum Exposure { Codemode, Deferred, Direct, Hidden }
+
+const EXPOSURE_NAMES: str = "\"codemode\", \"deferred\", \"direct\", \"hidden\""
+
+/// The exposure a config names. `codemode-deferred` is an older name of `codemode`.
+pub fn exposure_named(name: str) -> Option<Exposure> {
+    match name {
+        "codemode" => .Some(.Codemode),
+        "codemode-deferred" => .Some(.Codemode),
+        "deferred" => .Some(.Deferred),
+        "direct" => .Some(.Direct),
+        "hidden" => .Some(.Hidden),
+        _ => .None,
+    }
+}
+
+/// Whether `name` matches `pattern`, in which only `*` is special and stands for any characters.
+pub fn matches_tool_pattern(pattern: str, name: str) -> bool {
+    let parts = pattern.split("*")
+    if parts.len() == 1 { return pattern == name }
+    let last = parts.len() - 1
+    let head = parts[0].clone()
+    let tail = parts[last].clone()
+    if head.len() + tail.len() > name.len() || !name.starts_with(head) || !name.ends_with(tail) { return false }
+    // The pieces between the first and the last must appear in order in what is left.
+    let rest = name[head.len()..name.len() - tail.len()].clone()
+    for i in 1..last {
+        let piece = parts[i].clone()
+        let found: Option<u64> = try rest.find(piece)
+        let .Some(at) = found else { return false }
+        rest = rest[at + piece.len()..rest.len()].clone()
+    }
+    true
+}
+
+/// One `toolExposure` entry, in the order the config lists them.
+pub struct ToolOverride {
+    pub pattern: str
+    pub exposure: Exposure
+}
+
+/// A server's exposure settings.
+pub struct Exposures {
+    pub server: Exposure = .Codemode
+    pub tools: Vec<ToolOverride> = []
+}
+
+/// Exposure of one tool: the entry with its exact name, else the first pattern matching it, else the
+/// server's.
+pub fn Exposures.of(exposures: Exposures, tool: str) -> Exposure {
+    for entry in exposures.tools {
+        if entry.pattern == tool { return entry.exposure }
+    }
+    for entry in exposures.tools {
+        if entry.pattern.contains("*") && matches_tool_pattern(entry.pattern, tool) { return entry.exposure }
+    }
+    exposures.server
+}
+
+/// Reads `exposure` and `toolExposure` of a server entry. The error is the message for the config.
+pub fn read_exposures(entry: std.json.Value) -> std.Result<Exposures, str> {
+    let out = Exposures {}
+    let server = member(entry, "exposure")
+    if !server.is_null() {
+        let .Some(found) = exposure_value(server) else { return .Err("exposure must be one of $EXPOSURE_NAMES") }
+        out.server = found
+    }
+    let tools = member(entry, "toolExposure")
+    if tools.is_null() { return .Ok(out) }
+    if tools is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let tool = keys[i].clone()
+            let .Some(found) = exposure_value(values[i]) else {
+                return .Err("toolExposure \"$tool\" must be one of $EXPOSURE_NAMES")
+            }
+            out.tools.push(ToolOverride { pattern: tool, exposure: found })
+        }
+        return .Ok(out)
+    }
+    .Err("toolExposure must map tool names to exposures")
+}
+
+priv fn exposure_value(value: std.json.Value) -> Option<Exposure> {
+    let .Some(name) = value.as_str() else { return .None }
+    exposure_named(name)
+}
+
+/// Checks `auth` of an HTTP server, which sends a provider's credential to `url`. `.Some` is the
+/// provider's name, `.None` that the entry has no `auth`.
+pub fn read_auth_provider(entry: std.json.Value, url: str) -> std.Result<Option<str>, str> {
+    let auth = member(entry, "auth")
+    if auth.is_null() { return .Ok(.None) }
+    let provider = member(auth, "provider").as_str() ?? ""
+    if provider.is_empty() { return .Err("auth.provider must be a provider name") }
+    let parsed = try std.url.parse(url)
+    let safe = match move parsed {
+        .Ok(found) => found.scheme == "https" || is_loopback_host(found.host),
+        .Err(_) => false,
+    }
+    if !safe { return .Err("auth requires an https URL, or http on localhost, 127.0.0.1, or [::1]") }
+    .Ok(.Some(provider))
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1"
+}
+
+/// Names of the tools that reach every server with resources.
+pub const LIST_RESOURCES_TOOL: str = "list_mcp_resources"
+pub const LIST_RESOURCE_TEMPLATES_TOOL: str = "list_mcp_resource_templates"
+pub const READ_RESOURCE_TOOL: str = "read_mcp_resource"
+
+/// Whether a tool comes from MCP: a server tool or a resource tool.
+pub fn is_mcp_tool_name(name: str) -> bool {
+    name.starts_with("mcp__") || name == LIST_RESOURCES_TOOL || name == LIST_RESOURCE_TEMPLATES_TOOL ||
+        name == READ_RESOURCE_TOOL
+}

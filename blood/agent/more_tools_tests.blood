@@ -1,0 +1,42 @@
+// A second source of tools over the first one, and tools that appear in the middle of a run.
+namespace agent
+
+/// Offers `find` over the tools below it, and `found` once `find` has run.
+priv layer SearchTools(open: std.sync.Shared<std.sync.Mutex<bool>>): wire.Toolbox needs { wire.Toolbox } {
+    fn specs() -> Vec<wire.ToolSpec> {
+        let out = wire.Toolbox.specs()
+        out.push(wire.ToolSpec { name: "find", description: "", schema: "{}" })
+        let opened = std.sync.Shared.with_mutex(open) { mut o => o }
+        if opened { out.push(wire.ToolSpec { name: "found", description: "", schema: "{}", snippet: "Was found" }) }
+        out
+    }
+    fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome {
+        if call.name != "find" { return wire.Toolbox.run(call, context, on) }
+        std.sync.Shared.with_mutex(open) { mut o => o = true }
+        wire.ToolOutcome { content: [.Text { text: "opened" }] }
+    }
+}
+
+test "a wrapping toolbox adds tools, and a tool found during a run is declared before the next request" {
+    let below = wire.ToolSpec { name: "low", description: "", schema: "{}" }
+    let shared = std.sync.Shared.new_mutex(Stage { replies: [calling(["find", "low"])], specs: [below] })
+    defer std.sync.Shared.release_mutex(move shared)
+    let open = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move open)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+        provide { FakeProvider(shared), FakeTools(shared), FakeHost(shared), SearchTools(open) } {
+            let core = test_core()
+            core.prompt = .Some(PromptInputs { cwd: "/w" })
+            core.declare_prompt()?
+            let _ = run_agent(mut core, [user_text("hi", 1)], true)?
+            let kinds: Vec<str> = []
+            for e in core.session.entries { kinds.push(if e.kind is .System { "system" } else if e.is_assistant() { "reply" } else { "other" }) }
+            assert std.text.join(kinds, " ") == "system other reply other other system reply"
+            assert core.session.entries[5].line.contains("\"toolsAdded\":[{\"name\":\"found\"")
+        }
+    }
+    let after = std.sync.Shared.with_mutex(shared) { mut s => s.clone() }
+    assert after.ran == ["low"] && after.requests.len() == 2
+    assert after.requests[0].tools.len() == 2 && after.requests[1].tools.len() == 3
+    assert !after.requests[0].system.contains("Was found") && after.requests[1].system.contains("Was found")
+}

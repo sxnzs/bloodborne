@@ -1,0 +1,73 @@
+// What a Bedrock model id and name say about the model behind them.
+namespace ai
+
+const BEDROCK_ADAPTIVE_MARKERS: [str; 8] = [
+    "opus-4-6", "opus-4-7", "opus-4-8", "opus-5", "sonnet-4-6", "sonnet-5", "haiku-5", "fable-5",
+]
+// Also the models with a native `xhigh` effort.
+const BEDROCK_BINDING_MARKERS: [str; 6] = ["opus-4-7", "opus-4-8", "opus-5", "sonnet-5", "haiku-5", "fable-5"]
+// Claude 5, then Claude 4.x, then the two 3.x models with prompt caching.
+const BEDROCK_CACHE_MARKERS: [str; 7] = [
+    "fable-5", "opus-5", "sonnet-5", "haiku-5", "-4-", "claude-3-7-sonnet", "claude-3-5-haiku",
+]
+
+// The id and the name in lower case, each also with runs of blanks, `_`, `.` and `:` made `-`. An
+// application inference profile's ARN says nothing, so its name has to.
+priv fn bedrock_names(model: wire.Model) -> Vec<str> {
+    let out: Vec<str> = []
+    for text in [lower(model.id), lower(model.name)] {
+        if text.is_empty() { continue }
+        out.push(bedrock_hyphenated(text))
+        out.push(text.clone())
+    }
+    out
+}
+
+priv fn bedrock_hyphenated(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let in_run = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let separator = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '_' || c == '.' || c == ':'
+        if !separator {
+            out.push_byte(c)
+        } else if !in_run {
+            out.push_byte('-')
+        }
+        in_run = separator
+    }
+    out.into_str_lossy()
+}
+
+priv fn bedrock_named(model: wire.Model, markers: [str]) -> bool {
+    for name in bedrock_names(model) {
+        for marker in markers {
+            if name.contains(marker) { return true }
+        }
+    }
+    false
+}
+
+/// Whether the model is Anthropic's, which takes its own thinking fields and signatures.
+pub fn bedrock_is_claude(model: wire.Model) -> bool {
+    let id = lower(model.id)
+    let name = lower(model.name)
+    id.contains("anthropic.claude") || id.contains("anthropic/claude")
+        || name.contains("anthropic/claude") || name.contains("claude")
+}
+
+/// Whether Claude decides for itself how long to think (Opus 4.6, Sonnet 4.6 and up).
+pub fn bedrock_thinks_adaptively(model: wire.Model) -> bool {
+    bedrock_named(model, BEDROCK_ADAPTIVE_MARKERS)
+}
+
+/// Whether Claude accepts `thinking.block_binding`, which the same models pair with `xhigh`.
+pub fn bedrock_binds_blocks(model: wire.Model) -> bool {
+    bedrock_named(model, BEDROCK_BINDING_MARKERS)
+}
+
+/// Whether the request marks what to cache. `forced` is for a profile whose name says nothing.
+pub fn bedrock_caches(model: wire.Model, forced: bool) -> bool {
+    if !bedrock_named(model, ["claude"]) { return forced }
+    bedrock_named(model, BEDROCK_CACHE_MARKERS)
+}

@@ -1,0 +1,120 @@
+// AWS Signature Version 4 against the vectors AWS publishes, and against the AWS SDK's signer.
+namespace ai
+
+// The example credentials of the AWS documentation and its signature test suite.
+priv const SIGV4_KEY_ID: str = "AKIDEXAMPLE"
+priv const SIGV4_SECRET: str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+// 2015-08-30T12:36:00Z, the time the published examples are signed at.
+priv const SIGV4_TIME: i64 = 1_440_938_160
+
+priv fn sigv4_signature(call: HttpCall, keys: AwsKeys, r#region: str, service: str) -> str {
+    try {
+        let headers = aws_signed_headers(call, keys, AwsScope { r#region: r#region.clone(), service: service.clone() }, SIGV4_TIME)?
+        header_value(headers, "authorization") ?? ""
+    } catch { std.Malformed { .. } => "bad url" }
+}
+
+priv fn sigv4_example(call: HttpCall, service: str) -> str {
+    let keys = AwsKeys { access_key_id: SIGV4_KEY_ID, secret_access_key: SIGV4_SECRET }
+    sigv4_signature(call, keys, "us-east-1", service)
+}
+
+priv fn sigv4_suite(method: str, url: str) -> str {
+    sigv4_example(HttpCall { method: method.clone(), url: url.clone() }, "service")
+}
+
+priv fn sigv4_want(scope: str, signed: str, signature: str) -> str {
+    "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/$scope/aws4_request, SignedHeaders=$signed, Signature=$signature"
+}
+
+test "the IAM ListUsers example of the AWS signing documentation" {
+    let call = HttpCall {
+        method: "GET",
+        url: "https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08",
+        headers: [Header { name: "Content-Type", value: "application/x-www-form-urlencoded; charset=utf-8" }],
+    }
+    let want = sigv4_want(
+        "us-east-1/iam", "content-type;host;x-amz-date",
+        "5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7",
+    )
+    assert sigv4_example(call, "iam") == want
+}
+
+test "the AWS signature test suite: get-vanilla, post-vanilla and query order" {
+    assert sigv4_suite("GET", "https://example.amazonaws.com/") == sigv4_want(
+        "us-east-1/service", "host;x-amz-date", "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31",
+    )
+    assert sigv4_suite("POST", "https://example.amazonaws.com/") == sigv4_want(
+        "us-east-1/service", "host;x-amz-date", "5da7c1a2acd57cee7505fc6676e4e544621c30862966e37dddb68e92efbe5d6b",
+    )
+    assert sigv4_suite("GET", "https://example.amazonaws.com/?Param2=value2&Param1=value1") == sigv4_want(
+        "us-east-1/service", "host;x-amz-date", "b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500",
+    )
+}
+
+test "the signing key derivation example of the AWS documentation" {
+    let key = aws_signing_key(SIGV4_SECRET, "20120215", AwsScope { r#region: "us-east-1", service: "iam" })
+    assert std.enc.hex_str(key) == "f4780e2d9f65fa895f9c67b32ce1baf0b0d8a43505a000a1a9e090d414db404d"
+}
+
+// The two signatures below were computed by @smithy/signature-v4 from the same input.
+
+test "a Bedrock request with a session token and an escaped model id, as the AWS SDK signs it" {
+    let call = HttpCall {
+        url: "https://bedrock-runtime.us-east-2.amazonaws.com/model/anthropic.claude-v1%3A0/converse-stream",
+        headers: [
+            Header { name: "content-type", value: "application/json" },
+            Header { name: "x-extra", value: "  two   blanks  " },
+            Header { name: "user-agent", value: "bloodborne/1.0.0" },
+        ],
+        body: "abc",
+    }
+    let keys = AwsKeys { access_key_id: "AKIDMADEUP", secret_access_key: "made-up-secret", session_token: "made-up-token" }
+    let want = "AWS4-HMAC-SHA256 Credential=AKIDMADEUP/20150830/us-east-2/bedrock/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-extra, Signature=27cf0eb1c4229176c3e39ccf8a03d608dd85e60a69d53ee7ae583ee290815374"
+    assert sigv4_signature(call, keys, "us-east-2", "bedrock") == want
+}
+
+test "a proxy path with an inference profile ARN and a port, as the AWS SDK signs it" {
+    let call = HttpCall {
+        url: "http://127.0.0.1:8080/proxy/model/arn%3Aaws%3Abedrock%3Aeu-central-1%3A123456789012%3Aapplication-inference-profile%2Fabc/converse-stream",
+        headers: [Header { name: "content-type", value: "application/json" }],
+        body: "{}",
+    }
+    let keys = AwsKeys { access_key_id: "AKIDMADEUP", secret_access_key: "made-up-secret" }
+    let want = "AWS4-HMAC-SHA256 Credential=AKIDMADEUP/20150830/eu-central-1/bedrock/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=0fda2ae223bd9d687fdfa0266e68cebf09bcea6526d9bd35985bc480ea83c328"
+    assert sigv4_signature(call, keys, "eu-central-1", "bedrock") == want
+}
+
+test "signing keeps the request's headers and adds the date, the token and the authorization" {
+    let call = HttpCall {
+        url: "https://bedrock-runtime.us-east-1.amazonaws.com/model/m/converse-stream",
+        headers: [Header { name: "user-agent", value: "bloodborne/1.0.0" }],
+    }
+    let keys = AwsKeys { access_key_id: "AKIDMADEUP", secret_access_key: "made-up-secret", session_token: "made-up-token" }
+    let headers = aws_signed_headers(call, keys, AwsScope { r#region: "us-east-1", service: "bedrock" }, SIGV4_TIME)?
+    let names: Vec<str> = []
+    for h in headers { names.push(h.name.clone()) }
+    assert std.text.join(names, " ") == "user-agent x-amz-date x-amz-security-token authorization"
+    assert header_value(headers, "x-amz-date") is .Some(date) && date == "20150830T123600Z"
+    assert header_value(headers, "x-amz-security-token") is .Some(token) && token == "made-up-token"
+}
+
+// Recorded from `curl 8.24.0 --aws-sigv4 aws:amz:us-east-1:bedrock` sending to a local server.
+priv fn sigv4_as_curl(model: str) -> str {
+    let call = HttpCall {
+        url: "http://127.0.0.1:8317/model/$model/converse-stream",
+        headers: [Header { name: "content-type", value: "application/json" }],
+        body: r#"{"messages":[]}"#,
+    }
+    let keys = AwsKeys { access_key_id: "AKIDMADEUP", secret_access_key: "made-up-secret" }
+    try {
+        let headers = aws_signed_headers(call, keys, AwsScope { r#region: "us-east-1", service: "bedrock" }, 1_797_981_495)?
+        header_value(headers, "authorization") ?? ""
+    } catch { std.Malformed { .. } => "bad url" }
+}
+
+test "Bedrock paths, plain and with an escape, are signed as curl signs them" {
+    let start = "AWS4-HMAC-SHA256 Credential=AKIDMADEUP/20261222/us-east-1/bedrock/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature="
+    assert sigv4_as_curl("anthropic.claude-v1%3A0") == "${start}ca26a5006055e383b7bf9af80a1d5752658b63801bb3c5b868ed855bfd509dab"
+    assert sigv4_as_curl("us.anthropic.claude-opus-4-8") == "${start}88af3f621bf62ab9cb0db6ac3f945579a5a961bd7131c4be99ebaa1caea7432e"
+}

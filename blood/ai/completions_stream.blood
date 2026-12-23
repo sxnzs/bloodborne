@@ -1,0 +1,222 @@
+// The Chat Completions chunk stream.
+namespace ai
+
+/// Replay data gathered while a reply streams.
+pub struct ReasoningState {
+    /// The delta member the reasoning text last came in.
+    pub field: str = "",
+    /// OpenRouter `reasoning_details` entries: member name to JSON.
+    pub details: Vec<Map<str, str>> = [],
+}
+
+/// Applies one chunk.
+pub fn completions_event(mut d: Decoder, ev: SseEvent, mut out: Vec<wire.Delta>) {
+    if ev.data.is_empty() || ev.data.starts_with("[DONE]") { return }
+    let parsed = try parse_lenient(ev.data)
+    match parsed {
+        .Ok(chunk) => apply_chunk(mut d, chunk.clone(), mut out),
+        .Err(_) => d.reply.fail_with("Could not parse a stream chunk: ${ev.data}"),
+    }
+}
+
+/// Closes the blocks and checks that a finish reason arrived.
+pub fn completions_end(mut d: Decoder, mut out: Vec<wire.Delta>) {
+    for i in 0..d.reply.drafts.len() { out.push(.BlockEnd { index: i }) }
+    if d.ended { return }
+    if completions_compat(d.model).supports_finish_reason {
+        d.reply.fail_with("Stream ended without finish_reason")
+    } else {
+        d.reply.stop = .Some(if d.reply.has_call() { .ToolUse } else { .Stop })
+    }
+}
+
+/// Puts the gathered replay data into the signature of the thinking block.
+pub fn sign_reasoning(mut content: Vec<wire.Block>, state: ReasoningState) {
+    let signature = if !state.details.is_empty() {
+        let entries: Vec<str> = []
+        for detail in state.details { entries.push(object_text(detail)) }
+        "[${std.text.join(entries, ",")}]"
+    } else {
+        return
+    }
+    for i in 0..content.len() {
+        if content[i] is .Thinking { text, redacted, .. } {
+            let kept = text.clone()
+            content[i] = .Thinking { text: kept, signature: .Some(signature.clone()), redacted }
+            return
+        }
+    }
+}
+
+priv fn object_text(members: Map<str, str>) -> str {
+    let parts: Vec<str> = []
+    for (name, json) in members.entries() { parts.push("${quoted(name)}:$json") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn apply_chunk(mut d: Decoder, chunk: std.json.Value, mut out: Vec<wire.Delta>) {
+    if chunk.get_view("error") is .Some(e) && !e.is_null() {
+        let said = word(e.clone(), "message", "")
+        d.reply.fail_with(if said.is_empty() { e.encode() } else { said })
+        return
+    }
+    let id = word(chunk, "id", "")
+    if d.reply.response_id is .None && !id.is_empty() { d.reply.response_id = .Some(id) }
+    let answered = word(chunk, "model", "")
+    if d.reply.response_model is .None && !answered.is_empty() && answered != d.model.id { d.reply.response_model = .Some(answered) }
+    let usage_seen = false
+    if chunk.get_view("usage") is .Some(u) && u.is_object() {
+        d.reply.counts = chat_counts(u.clone())
+        usage_seen = true
+    }
+    let .Some(choices) = chunk.get_view("choices") else { return }
+    let .Some(first) = choices.at_view(0) else { return }
+    let choice = first.clone()
+    // Some hosts put usage on the choice instead of the chunk.
+    if !usage_seen && choice.get_view("usage") is .Some(u) && u.is_object() { d.reply.counts = chat_counts(u.clone()) }
+    let reason = word(choice, "finish_reason", "")
+    if !reason.is_empty() { finish_reason(mut d, reason) }
+    if choice.get_view("delta") is .Some(delta) && delta.is_object() { apply_delta(mut d, delta.clone(), mut out) }
+}
+
+priv fn finish_reason(mut d: Decoder, reason: str) {
+    d.ended = true
+    d.reply.raw_stop = .Some(reason.clone())
+    if reason == "stop" || reason == "end" {
+        d.reply.stop = .Some(.Stop)
+    } else if reason == "length" {
+        d.reply.stop = .Some(.Length)
+    } else if reason == "function_call" || reason == "tool_calls" {
+        d.reply.stop = .Some(.ToolUse)
+    } else {
+        d.reply.fail_with("Provider finish_reason: $reason")
+    }
+}
+
+priv fn count(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    found.as_u64()
+}
+
+// Cached and written tokens are part of `prompt_tokens`, and reasoning of `completion_tokens`.
+priv fn chat_counts(usage: std.json.Value) -> Counts {
+    let prompt = count(usage, "prompt_tokens") ?? 0
+    let details = child(usage, "prompt_tokens_details")
+    let cached = count(details, "cached_tokens") ?? (count(usage, "prompt_cache_hit_tokens") ?? (count(usage, "cached_tokens") ?? 0))
+    let written = count(details, "cache_write_tokens") ?? 0
+    let input = if prompt > cached + written { prompt - cached - written } else { 0 }
+    let output = count(usage, "completion_tokens") ?? 0
+    let reasoning = count(child(usage, "completion_tokens_details"), "reasoning_tokens")
+    Counts { input, output, cache_read: cached, cache_write: written, reasoning, total: input + output + cached + written }
+}
+
+pub fn text_of(mut d: Decoder) -> u64 {
+    if d.text_block is .Some(at) { return at }
+    let at = d.reply.open(Draft { kind: .Text })
+    d.text_block = .Some(at)
+    at
+}
+
+pub fn thinking_of(mut d: Decoder, signature: str) -> u64 {
+    if d.thinking_block is .Some(at) { return at }
+    let at = d.reply.open(Draft { kind: .Thinking, signature: signature.clone() })
+    d.thinking_block = .Some(at)
+    at
+}
+
+priv fn apply_delta(mut d: Decoder, delta: std.json.Value, mut out: Vec<wire.Delta>) {
+    // Reasoning first: some proxies put reasoning and answer in one delta.
+    for field in ["reasoning_content", "reasoning", "reasoning_text"] {
+        let text = word(delta, field, "")
+        if text.is_empty() { continue }
+        let name = if d.model.provider == "opencode-go" && field == "reasoning" { "reasoning_content" } else { field }
+        d.reasoning.field = name.clone()
+        let at = thinking_of(mut d, name)
+        d.reply.add_thinking(at, text, mut out)
+        break
+    }
+    if delta.get_view("reasoning_details") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(entry) { add_detail(mut d, entry.clone()) }
+        }
+    }
+    let content = word(delta, "content", "")
+    if !content.is_empty() {
+        let at = text_of(mut d)
+        d.reply.add_text(at, content, mut out)
+    }
+    if delta.get_view("tool_calls") is .Some(calls) {
+        for i in 0..calls.len() {
+            if calls.at_view(i) is .Some(entry) { add_call(mut d, entry.clone(), mut out) }
+        }
+    }
+}
+
+// A call is found by its index, else by its id, so hosts that send only one of them work.
+priv fn add_call(mut d: Decoder, call: std.json.Value, mut out: Vec<wire.Delta>) {
+    let function = child(call, "function")
+    let name = word(function, "name", "")
+    let id = word(call, "id", "")
+    let index_key = if count(call, "index") is .Some(n) { "i:$n" } else { "" }
+    let id_key = if id.is_empty() { "" } else { "d:$id" }
+    let found: Option<u64> = .None
+    if d.slots.get_view(index_key) is .Some(at) { found = .Some(at.to_owned()) }
+    if found is .None && d.slots.get_view(id_key) is .Some(at) { found = .Some(at.to_owned()) }
+    let at = if found is .Some(known) { known } else { d.reply.open_call(id, name, mut out) }
+    if !index_key.is_empty() { d.slots.insert(index_key, at) }
+    if !id_key.is_empty() { d.slots.insert(id_key, at) }
+    if d.reply.drafts[at].id.is_empty() { d.reply.drafts[at].id = id }
+    if d.reply.drafts[at].name.is_empty() { d.reply.drafts[at].name = name }
+    d.reply.add_args(at, word(function, "arguments", ""), mut out)
+}
+
+// OpenRouter streams details as pieces: text and summary pieces of one entry are joined.
+priv fn add_detail(mut d: Decoder, entry: std.json.Value) {
+    let kind = detail_kind(entry)
+    // A signature can arrive alone, without the text it signs.
+    let signature_only = kind.is_empty() && word(entry, "type", "") == "reasoning.text" && !word(entry, "signature", "").is_empty()
+    if kind.is_empty() && !signature_only { return }
+    let _ = thinking_of(mut d, "")
+    let detail = members_of(entry)
+    if signature_only { detail.insert("text", "\"\"") }
+    let payload = if signature_only || kind == "reasoning.text" { "text" } else if kind == "reasoning.summary" { "summary" } else { "" }
+    let n = d.reasoning.details.len()
+    if n > 0 && !payload.is_empty() && continues(d.reasoning.details[n - 1], detail) {
+        join_detail(mut d.reasoning.details[n - 1], detail, payload)
+    } else {
+        d.reasoning.details.push(detail)
+    }
+}
+
+priv fn members_of(entry: std.json.Value) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let std.json.Value.Object { keys, values } = entry.clone() else { return out }
+    for i in 0..keys.len() { out.insert(keys[i].clone(), values[i].encode()) }
+    out
+}
+
+priv fn member(detail: Map<str, str>, name: str) -> str {
+    let .Some(json) = detail.get_view(name) else { return "" }
+    if json == "null" { return "" }
+    json.to_owned()
+}
+
+priv fn continues(last: Map<str, str>, next: Map<str, str>) -> bool {
+    if member(last, "type") != member(next, "type") { return false }
+    let a = member(last, "index")
+    let b = member(next, "index")
+    a.is_empty() || b.is_empty() || a == b
+}
+
+priv fn string_of(json: str) -> str {
+    word(settings("{\"v\":${if json.is_empty() { "null" } else { json }}}"), "v", "")
+}
+
+priv fn join_detail(mut last: Map<str, str>, next: Map<str, str>, payload: str) {
+    let joined = "${string_of(member(last, payload))}${string_of(member(next, payload))}"
+    last.insert(payload.clone(), quoted(joined))
+    for name in ["id", "format", "index", "signature"] {
+        let value = member(next, name)
+        if !value.is_empty() && member(last, name).is_empty() { last.insert(name.clone(), value) }
+    }
+}

@@ -1,0 +1,135 @@
+// Azure OpenAI endpoint resolution: base URL, deployment name and API version.
+namespace ai
+
+const DEFAULT_API_VERSION: str = "v1"
+const MISSING_BASE_URL: str = "Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or pass azureBaseUrl, azureResourceName, or model.baseUrl."
+
+/// The resolved Azure endpoint for one request.
+pub struct AzureConfig {
+    /// The normalized Azure OpenAI base URL.
+    pub base_url: str,
+    /// The api-version query value, `v1` by default.
+    pub api_version: str,
+    /// The deployment name sent as the request's model.
+    pub deployment_name: str,
+}
+
+/// The deployment for `model`: its entry in AZURE_OPENAI_DEPLOYMENT_NAME_MAP, else its id.
+pub fn resolve_deployment_name(model: wire.Model, env: Map<str, str>) -> str {
+    let mapping = parse_deployment_name_map(env_value(env, "AZURE_OPENAI_DEPLOYMENT_NAME_MAP"))
+    if mapping.get_view(model.id) is .Some(found) && !found.is_empty() { return found.to_owned() }
+    model.id.clone()
+}
+
+// `model=deployment` pairs separated by commas; later pairs overwrite earlier ones.
+priv fn parse_deployment_name_map(value: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if value.is_empty() { return out }
+    for entry in value.split(",") {
+        let trimmed = std.text.trim(entry)
+        if trimmed.is_empty() { continue }
+        let found: Option<u64> = try trimmed.find("=")
+        let .Some(at) = found else { continue }
+        let left = trimmed[0..at].clone()
+        let rest = trimmed[at + 1..].clone()
+        let next: Option<u64> = try rest.find("=")
+        let end = next ?? rest.len()
+        let right = rest[0..end].clone()
+        if left.is_empty() || right.is_empty() { continue }
+        let model_id = std.text.trim(left)
+        let deployment = std.text.trim(right)
+        out.insert(model_id, deployment)
+    }
+    out
+}
+
+// AZURE_OPENAI_BASE_URL, then the resource name's endpoint, then the model's base URL.
+priv fn resolve_azure_base_url(model: wire.Model, env: Map<str, str>) -> std.Result<str, str> {
+    let chosen = std.text.trim(env_value(env, "AZURE_OPENAI_BASE_URL"))
+    let resource = env_value(env, "AZURE_OPENAI_RESOURCE_NAME")
+    if chosen.is_empty() && !resource.is_empty() { chosen = "https://$resource.openai.azure.com/openai/v1" }
+    if chosen.is_empty() { chosen = model.base_url.clone() }
+    if chosen.is_empty() { return .Err(MISSING_BASE_URL.clone()) }
+    normalize_azure_base_url(chosen)
+}
+
+/// Where `model` is served for this user: endpoint, API version and deployment.
+pub fn resolve_azure_config(model: wire.Model, env: Map<str, str>) -> std.Result<AzureConfig, str> {
+    let base_url = resolve_azure_base_url(model, env)?
+    let version = env_value(env, "AZURE_OPENAI_API_VERSION")
+    let api_version: str = if version.is_empty() { DEFAULT_API_VERSION.clone() } else { version }
+    .Ok(AzureConfig { base_url, api_version, deployment_name: resolve_deployment_name(model, env) })
+}
+
+// Trims, validates and canonicalizes the URL; Azure hosts get the /openai/v1 base path.
+priv fn normalize_azure_base_url(base_url: str) -> std.Result<str, str> {
+    let trimmed = strip_trailing_slashes(std.text.trim(base_url))
+    let parsed = try std.url.parse(trimmed)
+    let url = match parsed {
+        .Ok(found) => found.clone(),
+        .Err(_) => return .Err("Invalid Azure OpenAI base URL: $base_url"),
+    }
+    let href = url.href()
+    let sep: Option<u64> = try href.find("://")
+    let .Some(after_scheme) = sep else { return .Ok(strip_trailing_slashes(href)) }
+    let authority_start = after_scheme + 3
+    let authority_end = scan_authority_end(href, authority_start)
+    let authority = href[authority_start..authority_end].clone()
+    let host = hostname_of(authority)
+    let path_end = scan_path_end(href, authority_end)
+    let path = href[authority_end..path_end].clone()
+    let normalized_path = strip_trailing_slashes(path)
+    let azure_host = host.ends_with(".openai.azure.com")
+        || host.ends_with(".cognitiveservices.azure.com") || host.ends_with(".ai.azure.com")
+    let azure_root = normalized_path.is_empty() || normalized_path == "/" || normalized_path == "/openai"
+        || normalized_path == "/openai/v1/responses"
+    if azure_host && azure_root {
+        let hash: Option<u64> = try href.find("#")
+        let fragment = if hash is .Some(at) { href[at..].clone() } else { "" }
+        let prefix = href[0..authority_end].clone()
+        return .Ok(strip_trailing_slashes("$prefix/openai/v1$fragment"))
+    }
+    .Ok(strip_trailing_slashes(href))
+}
+
+priv fn strip_trailing_slashes(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '/' { end -= 1 }
+    if end == text.len() { text.clone() } else { text[0..end].clone() }
+}
+
+priv fn scan_authority_end(href: str, from: u64) -> u64 {
+    let i = from
+    while i < href.len() {
+        let c = href.byte(i)
+        if c == '/' || c == '?' || c == '#' { return i }
+        i += 1
+    }
+    href.len()
+}
+
+priv fn scan_path_end(href: str, from: u64) -> u64 {
+    let i = from
+    while i < href.len() {
+        let c = href.byte(i)
+        if c == '?' || c == '#' { return i }
+        i += 1
+    }
+    href.len()
+}
+
+priv fn hostname_of(authority: str) -> str {
+    let after_user = if last_index(authority, '@') is .Some(at) {
+        authority[at + 1..].clone()
+    } else {
+        authority.clone()
+    }
+    if after_user.starts_with("[") {
+        let close: Option<u64> = try after_user.find("]")
+        let .Some(at) = close else { return after_user.clone() }
+        return after_user[0..at + 1].clone()
+    }
+    let colon: Option<u64> = try after_user.find(":")
+    let .Some(at) = colon else { return after_user.clone() }
+    after_user[0..at].clone()
+}

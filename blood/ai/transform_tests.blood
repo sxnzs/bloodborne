@@ -1,0 +1,63 @@
+// Transcripts written by one model, prepared for another.
+namespace ai
+
+test "another model loses reasoning and signatures and gets safe call ids" {
+    let from = test_model("openai-responses", "openai", "a")
+    let to = test_model("anthropic-messages", "anthropic", "b")
+    let messages: Vec<wire.Message> = [
+        user("go"),
+        .Assistant(reply_from(from, [
+            .Thinking { text: "private", signature: .Some("sig") },
+            .Text { text: "ok", signature: .Some("msg_1") },
+            .Call(wire.ToolCall { id: "call_1|fc+x/=", name: "read", args: "{}", thought_signature: .Some("t") }),
+        ])),
+        result("call_1|fc+x/=", "data"),
+    ]
+    let out = transform_messages(messages, to, .Anthropic)
+    assert out[1] is .Assistant(_)
+    let .Assistant(a) = out[1].clone() else { return }
+    assert a.content.len() == 2
+    assert a.content[0] is .Text { signature, .. } && signature is .None
+    assert a.content[1] is .Call(c) && c.id == "call_1_fc_x__" && c.thought_signature is .None
+    assert out[2] is .ToolResult(r) && r.call_id == "call_1_fc_x__"
+}
+
+test "failed turns are skipped and unanswered calls get a result" {
+    let model = test_model("anthropic-messages", "anthropic", "b")
+    let failed = reply_from(model, [.Text { text: "half" }])
+    failed.stop = .Error
+    let messages: Vec<wire.Message> = [
+        user("go"),
+        .Assistant(failed),
+        .Assistant(reply_from(model, [.Call(wire.ToolCall { id: "t1", name: "read", args: "{}" })])),
+        .System { text: "later", at_ms: 4 },
+        user("next"),
+    ]
+    let out = transform_messages(messages, model, .Anthropic)
+    assert out.len() == 5
+    assert out[1] is .Assistant(_)
+    assert out[2] is .ToolResult(r) && r.is_error && r.call_id == "t1"
+    assert out[3] is .System { .. }
+    assert out[4] is .User { .. }
+}
+
+test "images become one note for a model without vision" {
+    let model = test_model("anthropic-messages", "anthropic", "b")
+    model.images = false
+    let messages: Vec<wire.Message> = [.User {
+        content: [.Image { data: "a", mime: "image/png" }, .Image { data: "b", mime: "image/png" }],
+        at_ms: 1,
+    }]
+    let out = transform_messages(messages, model, .Anthropic)
+    assert out[0] is .User { .. }
+    let .User { content, .. } = out[0].clone() else { return }
+    assert content.len() == 1
+    assert content[0] is .Text { text, .. } && text == "(image omitted: model does not support images)"
+}
+
+test "rewritten ids match the ids the TypeScript version makes" {
+    assert short_hash("") == "k4n83c7h0j2b"
+    assert short_hash("hello") == "1h6qa0qrowduu"
+    assert short_hash("fc_0123456789abcdef|x+/==") == "1v8k2tx1vnw868"
+    assert safe_id("a|b é", 64) == "a_b__"
+}

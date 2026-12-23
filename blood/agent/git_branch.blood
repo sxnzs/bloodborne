@@ -1,0 +1,27 @@
+// The Git branch a folder is on, read from the repository's HEAD file.
+namespace agent
+
+/// The branch checked out in `cwd`: "detached" without one, and nothing outside a repository.
+pub fn git_branch(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in with_parents(cwd) {
+        let mark = std.path.join(dir, ".git")
+        let .Some(git) = git_folder(mark, dir) else { continue }
+        let .Some(bytes) = (try std.sys.Fs.read(std.path.join(git, "HEAD"))).ok() else { return .None }
+        let head = std.text.from_utf8_lossy(bytes).trim().clone()
+        if !head.starts_with("ref:") { return .Some("detached") }
+        let name = head[4..head.len()].trim().clone()
+        // Repositories with the newer ref format keep a placeholder here.
+        if !name.starts_with("refs/heads/") || name == "refs/heads/.invalid" { return .None }
+        return .Some(name[11..name.len()].clone())
+    }
+    .None
+}
+
+// A worktree or submodule has a file here that names the real folder.
+priv fn git_folder(mark: str, dir: str) -> Option<str> needs { std.sys.Fs } {
+    if is_dir(mark) { return .Some(mark.clone()) }
+    if !is_file(mark) { return .None }
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(mark) ?? []).trim().clone()
+    if !text.starts_with("gitdir:") { return .None }
+    .Some(absolute(text[7..text.len()].clone(), dir, dir))
+}

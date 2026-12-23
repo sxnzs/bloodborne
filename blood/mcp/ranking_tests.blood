@@ -1,0 +1,61 @@
+// Term splitting and the order of search results.
+namespace mcp
+
+priv fn joined_terms(text: str) -> str {
+    let out = ""
+    for term in search_terms(text) {
+        if !out.is_empty() { out.push(",") }
+        out.push(term)
+    }
+    out
+}
+
+priv fn doc(name: str, text: str) -> SearchDocument { SearchDocument { name: name.clone(), text: text.clone() } }
+
+priv fn order(query: str, documents: Vec<SearchDocument>, limit: u64) -> str {
+    let out = ""
+    for name in rank_documents(query, documents, limit) {
+        if !out.is_empty() { out.push(",") }
+        out.push(name)
+    }
+    out
+}
+
+test "identifiers split into words, plurals become singular and stop words go" {
+    assert joined_terms("mcp__app__thread_read") == "mcp,app,thread,read"
+    assert joined_terms("threadRead HTTPServer v2Items") == "thread,read,http,server,v2,item"
+    assert joined_terms("The issues of searches, queries and class") == "issue,search,query,class"
+    assert joined_terms("中文 a") == "中,文"
+}
+
+test "more matched terms rank above a single strong one" {
+    let documents: Vec<SearchDocument> = [doc("window", "Manage them."), doc("shot", "Take a screenshot of a window.")]
+    assert order("screenshot window", documents, 8) == "shot,window"
+}
+
+test "a term in the name beats mentions in the text, and the limit cuts" {
+    let documents: Vec<SearchDocument> = [doc("list_things", "issue issue issue issue"), doc("issue", "Reads one.")]
+    assert order("issue", documents, 8) == "issue,list_things"
+    assert order("issue", documents, 1) == "issue"
+}
+
+test "an exact tool name comes first and a tool named whole gets the bonus" {
+    let documents: Vec<SearchDocument> = [
+        doc("mcp__a__open", "Peekaboo app helper that mentions peekaboo app."),
+        doc("mcp__peekaboo__app", "Controls applications."),
+    ]
+    assert order("peekaboo app", documents, 8) == "mcp__peekaboo__app,mcp__a__open"
+    let threads: Vec<SearchDocument> = [doc("mcp__x__read", "thread read thread read"), doc("mcp__app__thread_read", "Reads.")]
+    assert order("app__thread_read", threads, 8) == "mcp__app__thread_read,mcp__x__read"
+}
+
+test "equal matches keep their order and unrelated documents are left out" {
+    let documents: Vec<SearchDocument> = [doc("b_tool", "deploy"), doc("a_tool", "deploy"), doc("c_tool", "nothing")]
+    assert order("deploy", documents, 8) == "b_tool,a_tool"
+    assert order("the of", documents, 8) == ""
+}
+
+test "search text reads parameter names and descriptions through local references" {
+    let schema = "{\"type\":\"object\",\"properties\":{\"filter\":{\"$$ref\":\"#/$$defs/F\"}},\"$$defs\":{\"F\":{\"description\":\"Label filter\",\"properties\":{\"label\":{}}},\"Unused\":{\"description\":\"never\"}}}"
+    assert tool_search_text("Finds.", schema) == "Finds. filter Label filter label"
+}

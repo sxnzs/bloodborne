@@ -1,0 +1,18 @@
+// The headers that tell a provider which application is calling: this one, under its own name.
+namespace ai
+
+/// `User-Agent` and the attribution headers OpenRouter, NVIDIA and OpenCode read.
+pub fn identity_headers(model: wire.Model, session_id: str, version: str) -> Vec<Header> {
+    let out: Vec<Header> = [Header { name: "user-agent", value: "bloodborne/$version" }]
+    let url = model.base_url.clone()
+    if model.provider == "openrouter" || url.contains("openrouter.ai") {
+        out.push(Header { name: "x-openrouter-title", value: "bloodborne" })
+        out.push(Header { name: "x-openrouter-categories", value: "cli-agent" })
+    } else if model.provider == "nvidia" || url.contains("//integrate.api.nvidia.com") {
+        out.push(Header { name: "x-billing-invoke-origin", value: "bloodborne" })
+    } else if model.provider == "opencode" || model.provider == "opencode-go" || url.contains("//opencode.ai") {
+        out.push(Header { name: "x-opencode-client", value: "bloodborne" })
+        if !session_id.is_empty() { out.push(Header { name: "x-opencode-session", value: session_id.clone() }) }
+    }
+    out
+}

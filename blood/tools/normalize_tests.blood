@@ -1,0 +1,17 @@
+// The normalization forms fuzzy edits and file name fallbacks rely on.
+namespace tools
+
+test "compatibility forms fold and marks compose" {
+    assert nfkc("\u{FF21}\u{FF22}\u{FF23}\u{FF11}") == "ABC1"
+    assert nfkc("cafe\u{301}") == "caf\u{E9}"
+    assert nfkc("\u{FF0C}\u{FF08}\u{FF09}") == ",()"
+    assert nfkc("\u{FB01}le") == "file"
+    assert nfkc("c\u{327}\u{301}") == "\u{1E09}"
+    assert nfkc("\u{4F60}\u{597D}") == "\u{4F60}\u{597D}"
+}
+
+test "decomposition splits accents and Hangul" {
+    assert nfd("caf\u{E9}") == "cafe\u{301}"
+    assert nfd("\u{AC01}") == "\u{1100}\u{1161}\u{11A8}"
+    assert nfkc("\u{1100}\u{1161}\u{11A8}") == "\u{AC01}"
+}

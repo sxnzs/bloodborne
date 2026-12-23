@@ -1,0 +1,107 @@
+// The package's surface: compile a program, check what it may reach, and drive it to its output.
+namespace vm
+
+/// The longest source a tool program may have.
+pub const MAX_SOURCE_BYTES: u64 = 65536
+/// Instructions run between two returns to the caller, which can then check time and cancellation.
+const SLICE: u64 = 4096
+
+/// A runtime stop, as `blood trap: <what> in <function> at line <line>`.
+pub struct Trap {
+    pub message: str
+}
+
+/// One call the program makes. `piped` passes the first argument on standard input.
+pub struct ToolRequest {
+    pub tool: str
+    pub piped: bool
+    pub arguments: Vec<str>
+}
+
+pub enum Step {
+    Call(ToolRequest),
+    /// Still computing. Resume again.
+    Busy,
+    Done(str),
+}
+
+pub struct Run {
+    machine: Machine
+    allow: Vec<str>
+}
+
+/// Compile a program that only reads its input and prints.
+pub fn compile(source: str) -> Program fails { Rejected } {
+    lower(source, false)?
+}
+
+/// Compile a program for the tool host: it may call the tools, through the trusted helpers too.
+pub fn compile_tools(source: str) -> Program fails { Rejected } {
+    if source.len() > MAX_SOURCE_BYTES { fail Rejected { message: "source exceeds 64 KiB" } }
+    lower("$source\n$TOOL_HELPERS", true)?
+}
+
+/// Refuse a program that could call a tool outside `allow` from any function reachable from `main`.
+pub fn check_allowed(program: Program, allow: Vec<str>) fails { Rejected } {
+    let visited: Vec<bool> = []
+    for _ in 0u64..program.functions.len() {
+        visited.push(false)
+    }
+    let pending: Vec<u64> = [program.main]
+    while !pending.is_empty() {
+        let id = pending[pending.len() - 1]
+        pending.truncate(pending.len() - 1)
+        if visited[id] { continue }
+        visited[id] = true
+        for instr in program.functions[id].code {
+            match instr.op {
+                .Call(target) => pending.push(target),
+                .Tool { tool, .. } => require_allowed(PI_TOOLS[tool], allow)?,
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn require_allowed(tool: str, allow: Vec<str>) fails { Rejected } {
+    if !allow.contains(tool.clone()) { fail Rejected { message: "Blood capability denied: $tool" } }
+}
+
+/// Start `program`, after the reachability check against `allow`.
+pub fn start(move program: Program, input: str, move allow: Vec<str>) -> Run fails { Rejected } {
+    check_allowed(program, allow)?
+    Run { machine: boot(move program, input), allow }
+}
+
+/// Run on to the next call, the end, or the end of a slice.
+pub fn Run.resume(mut run: Run) -> Step fails { Trap } {
+    let advanced = try advance(mut run.machine, SLICE)
+    match move advanced {
+        .Ok(found) => match move found {
+            .Call { tool, piped, arguments } => {
+                let name = PI_TOOLS[tool].clone()
+                // Checked again as it is dispatched, whatever the program was checked for.
+                if !run.allow.contains(name.clone()) {
+                    fail Trap { message: "Blood capability denied: $name" }
+                }
+                .Call(ToolRequest { tool: name, piped, arguments })
+            }
+            .Busy => .Busy,
+            .Done => .Done(run.machine.data.output.clone()),
+        },
+        .Err(fault) => { fail trap(run.machine, fault) }
+    }
+}
+
+/// Answer the call `resume` last returned.
+pub fn Run.reply(mut run: Run, move text: str) fails { Trap } {
+    let answered = try answer(mut run.machine, move text)
+    if answered is .Err(fault) { fail trap(run.machine, fault) }
+}
+
+priv fn trap(m: Machine, fault: Fault) -> Trap {
+    let what = fault.what
+    let name = m.program.functions[m.function].name.clone()
+    let line = m.line
+    Trap { message: "blood trap: $what in $name at line $line" }
+}

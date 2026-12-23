@@ -1,0 +1,389 @@
+// The prompt editor: text and cursor, with undo, a kill ring, history and collapsed pastes.
+namespace front
+
+// A paste above either size is shown as a marker and expanded on submit.
+priv const PASTE_LINES: u64 = 10
+priv const PASTE_CHARS: u64 = 1000
+priv const HISTORY_MAX: u64 = 100
+priv const UNDO_MAX: u64 = 200
+
+priv struct Snapshot {
+    text: str
+    cursor: u64
+}
+
+priv struct Paste {
+    marker: str
+    content: str
+}
+
+/// What the previous edit was, so that runs of typing and killing join.
+@derive(Copy, Eq)
+priv enum LastEdit { Other, Word, Kill, Yank }
+
+/// The text being written. `cursor` is a byte offset on a grapheme boundary.
+pub struct Editor {
+    pub text: str = ""
+    pub cursor: u64 = 0
+    priv undos: Vec<Snapshot> = []
+    priv kills: Vec<str> = []
+    priv last: LastEdit = last_other()
+    priv yanked: u64 = 0
+    priv history: Vec<str> = []
+    /// The history entry shown, while browsing.
+    priv browsing: Option<u64> = .None
+    priv draft: str = ""
+    priv pastes: Vec<Paste> = []
+    priv paste_count: u64 = 0
+}
+
+priv fn last_other() -> LastEdit { .Other }
+
+/// An empty editor.
+pub fn Editor.new() -> Editor { Editor {} }
+
+pub fn Editor.is_empty(editor: Editor) -> bool { editor.text.is_empty() }
+
+priv fn remember(mut editor: Editor) {
+    editor.undos.push(Snapshot { text: editor.text.clone(), cursor: editor.cursor })
+    if editor.undos.len() > UNDO_MAX {
+        let _ = try editor.undos.remove(0)
+    }
+}
+
+/// Takes back the last change.
+pub fn Editor.undo(mut editor: Editor) {
+    let snapshot = editor.undos.pop() catch { std.NotFound { .. } => return }
+    editor.text = snapshot.text.clone()
+    editor.cursor = snapshot.cursor
+    editor.last = .Other
+    editor.browsing = .None
+}
+
+// Puts `piece` at the cursor without touching the undo stack.
+priv fn splice(mut editor: Editor, from: u64, to: u64, piece: str) {
+    let next: str = editor.text[..from].clone()
+    next.push(piece)
+    next.push(editor.text[to..])
+    editor.text = next
+    editor.cursor = from + piece.len()
+}
+
+/// Inserts typed text.
+pub fn Editor.insert(mut editor: Editor, piece: str) {
+    if piece.is_empty() { return }
+    // One undo step per word; a space starts the next.
+    let space = piece.trim().is_empty()
+    if space || editor.last != .Word { remember(mut editor) }
+    editor.last = .Word
+    editor.browsing = .None
+    splice(mut editor, editor.cursor, editor.cursor, piece)
+}
+
+/// Inserts a line break.
+pub fn Editor.newline(mut editor: Editor) {
+    remember(mut editor)
+    editor.last = .Other
+    editor.browsing = .None
+    splice(mut editor, editor.cursor, editor.cursor, "\n")
+}
+
+/// Inserts text from the clipboard or a file name whole, as one undo step.
+pub fn Editor.insert_text(mut editor: Editor, text: str) {
+    let clean = clean_paste(text)
+    if clean.is_empty() { return }
+    remember(mut editor)
+    editor.last = .Other
+    editor.browsing = .None
+    splice(mut editor, editor.cursor, editor.cursor, clean)
+}
+
+/// Inserts pasted text: line endings normalized, controls dropped, large pastes collapsed.
+pub fn Editor.paste(mut editor: Editor, pasted: str) {
+    let clean = clean_paste(pasted)
+    if clean.is_empty() { return }
+    remember(mut editor)
+    editor.last = .Other
+    editor.browsing = .None
+    // A pasted path right after a word gets a space.
+    if (clean.starts_with("/") || clean.starts_with("~") || clean.starts_with(".")) && editor.cursor > 0
+        && is_word(before_cursor(editor)) {
+        splice(mut editor, editor.cursor, editor.cursor, " ")
+    }
+    let lines = std.text.split(clean, "\n").len()
+    let chars = clean.len()
+    if lines <= PASTE_LINES && chars <= PASTE_CHARS {
+        splice(mut editor, editor.cursor, editor.cursor, clean)
+        return
+    }
+    editor.paste_count += 1
+    let id = editor.paste_count
+    let marker = if lines > PASTE_LINES { "[paste #$id +$lines lines]" } else { "[paste #$id $chars chars]" }
+    splice(mut editor, editor.cursor, editor.cursor, marker)
+    editor.pastes.push(Paste { marker, content: clean })
+}
+
+priv fn clean_paste(pasted: str) -> str {
+    let normalized = pasted.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    safe(normalized)
+}
+
+/// The text with paste markers replaced by what was pasted.
+pub fn Editor.expanded(editor: Editor) -> str {
+    let out = editor.text.clone()
+    for paste in editor.pastes { out = out.replace(paste.marker, paste.content) }
+    out
+}
+
+/// Replaces the text, keeping it undoable.
+pub fn Editor.set_text(mut editor: Editor, text: str) {
+    if editor.text != text { remember(mut editor) }
+    editor.text = safe(text)
+    editor.cursor = editor.text.len()
+    editor.last = .Other
+    editor.browsing = .None
+}
+
+/// Empties the editor after a submit or a clear.
+pub fn Editor.clear(mut editor: Editor) {
+    editor.text = ""
+    editor.cursor = 0
+    editor.undos = []
+    editor.pastes = []
+    editor.last = .Other
+    editor.browsing = .None
+}
+
+// The end of the unit that starts at `at`: a paste marker or one grapheme.
+priv fn next_at(editor: Editor, at: u64) -> u64 {
+    if at >= editor.text.len() { return at }
+    for paste in editor.pastes {
+        if editor.text[at..].starts_with(paste.marker) { return at + paste.marker.len() }
+    }
+    std.text.next_grapheme(editor.text, at)
+}
+
+// The start of the unit that ends at `at`.
+priv fn prev_at(editor: Editor, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    for paste in editor.pastes {
+        if editor.text[..at].ends_with(paste.marker) { return at - paste.marker.len() }
+    }
+    std.text.prev_grapheme(editor.text, at)
+}
+
+priv fn before_cursor(editor: Editor) -> str {
+    editor.text[prev_at(editor, editor.cursor)..editor.cursor].clone()
+}
+
+pub fn Editor.left(mut editor: Editor) {
+    editor.cursor = prev_at(editor, editor.cursor)
+    editor.last = .Other
+}
+
+pub fn Editor.right(mut editor: Editor) {
+    editor.cursor = next_at(editor, editor.cursor)
+    editor.last = .Other
+}
+
+/// Where the logical line around the cursor starts.
+pub fn Editor.line_start_at(editor: Editor) -> u64 {
+    let at = std.text.rfind(editor.text[..editor.cursor], "\n") catch { std.NotFound { .. } => return 0 }
+    at + 1
+}
+
+/// Where the logical line around the cursor ends.
+pub fn Editor.line_end_at(editor: Editor) -> u64 {
+    let at = std.text.find(editor.text[editor.cursor..], "\n") catch { std.NotFound { .. } => return editor.text.len() }
+    editor.cursor + at
+}
+
+pub fn Editor.home(mut editor: Editor) {
+    editor.cursor = editor.line_start_at()
+    editor.last = .Other
+}
+
+pub fn Editor.end(mut editor: Editor) {
+    editor.cursor = editor.line_end_at()
+    editor.last = .Other
+}
+
+/// Moves to `at`, as vertical movement computes it from the wrapped rows.
+pub fn Editor.move_to(mut editor: Editor, at: u64) {
+    editor.cursor = if at > editor.text.len() { editor.text.len() } else { std.text.floor_char_boundary(editor.text, at) }
+    editor.last = .Other
+}
+
+@derive(Copy, Eq)
+priv enum Class { Space, Word, Punct, Marker }
+
+priv fn is_word(unit: str) -> bool { class_of(unit) == .Word }
+
+priv fn class_of(unit: str) -> Class {
+    if unit.starts_with("[paste #") { return .Marker }
+    if unit.trim().is_empty() { return .Space }
+    let byte = std.bytes.of_str(unit)[0]
+    if std.text.is_ascii_alnum(byte) || byte == '_' || byte >= 128 { .Word } else { .Punct }
+}
+
+priv fn class_before(editor: Editor, at: u64) -> Class {
+    class_of(editor.text[prev_at(editor, at)..at])
+}
+
+priv fn class_after(editor: Editor, at: u64) -> Class {
+    class_of(editor.text[at..next_at(editor, at)])
+}
+
+// One word back: spaces, then a run of one class. A line start steps to the line above.
+priv fn word_start(editor: Editor) -> u64 {
+    let at = editor.cursor
+    let floor = editor.line_start_at()
+    if at == floor { return prev_at(editor, at) }
+    while at > floor && class_before(editor, at) == .Space { at = prev_at(editor, at) }
+    if at == floor { return at }
+    let class = class_before(editor, at)
+    if class == .Marker { return prev_at(editor, at) }
+    while at > floor && class_before(editor, at) == class { at = prev_at(editor, at) }
+    at
+}
+
+priv fn word_end(editor: Editor) -> u64 {
+    let at = editor.cursor
+    let ceiling = editor.line_end_at()
+    if at == ceiling { return next_at(editor, at) }
+    while at < ceiling && class_after(editor, at) == .Space { at = next_at(editor, at) }
+    if at == ceiling { return at }
+    let class = class_after(editor, at)
+    if class == .Marker { return next_at(editor, at) }
+    while at < ceiling && class_after(editor, at) == class { at = next_at(editor, at) }
+    at
+}
+
+pub fn Editor.word_left(mut editor: Editor) {
+    editor.cursor = word_start(editor)
+    editor.last = .Other
+}
+
+pub fn Editor.word_right(mut editor: Editor) {
+    editor.cursor = word_end(editor)
+    editor.last = .Other
+}
+
+/// Deletes the grapheme before the cursor.
+pub fn Editor.backspace(mut editor: Editor) {
+    if editor.cursor == 0 { return }
+    remember(mut editor)
+    editor.last = .Other
+    editor.browsing = .None
+    splice(mut editor, prev_at(editor, editor.cursor), editor.cursor, "")
+}
+
+/// Deletes the grapheme after the cursor.
+pub fn Editor.delete(mut editor: Editor) {
+    if editor.cursor >= editor.text.len() { return }
+    remember(mut editor)
+    editor.last = .Other
+    editor.browsing = .None
+    splice(mut editor, editor.cursor, next_at(editor, editor.cursor), "")
+}
+
+// Removes `from..to` into the kill ring. Kills in a row join into one entry.
+priv fn kill(mut editor: Editor, from: u64, to: u64) {
+    if from >= to { return }
+    remember(mut editor)
+    let backward = to == editor.cursor
+    let piece = editor.text[from..to].clone()
+    if editor.last == .Kill && !editor.kills.is_empty() {
+        let at = editor.kills.len() - 1
+        let joined: str = if backward { piece.clone() } else { editor.kills[at].clone() }
+        joined.push(if backward { editor.kills[at].clone() } else { piece })
+        editor.kills[at] = joined
+    } else {
+        editor.kills.push(piece)
+    }
+    editor.last = .Kill
+    editor.browsing = .None
+    splice(mut editor, from, to, "")
+}
+
+pub fn Editor.delete_word_back(mut editor: Editor) { kill(mut editor, word_start(editor), editor.cursor) }
+
+pub fn Editor.delete_word_forward(mut editor: Editor) { kill(mut editor, editor.cursor, word_end(editor)) }
+
+/// Deletes back to the line start; at a line start, joins with the line above.
+pub fn Editor.delete_to_line_start(mut editor: Editor) {
+    let from = editor.line_start_at()
+    kill(mut editor, if from == editor.cursor { prev_at(editor, from) } else { from }, editor.cursor)
+}
+
+/// Deletes to the line end; at a line end, joins with the line below.
+pub fn Editor.delete_to_line_end(mut editor: Editor) {
+    let to = editor.line_end_at()
+    kill(mut editor, editor.cursor, if to == editor.cursor { next_at(editor, to) } else { to })
+}
+
+/// Inserts the last killed text.
+pub fn Editor.yank(mut editor: Editor) {
+    if editor.kills.is_empty() { return }
+    let piece = editor.kills[editor.kills.len() - 1].clone()
+    remember(mut editor)
+    editor.yanked = piece.len()
+    editor.last = .Yank
+    splice(mut editor, editor.cursor, editor.cursor, piece)
+}
+
+/// Right after a yank, swaps the text for the kill before it.
+pub fn Editor.yank_pop(mut editor: Editor) {
+    if editor.last != .Yank || editor.kills.len() < 2 { return }
+    let newest = editor.kills.pop() catch { std.NotFound { .. } => return }
+    let older: Vec<str> = [newest]
+    for entry in editor.kills { older.push(entry.clone()) }
+    editor.kills = older
+    let piece = editor.kills[editor.kills.len() - 1].clone()
+    remember(mut editor)
+    let from = editor.cursor - editor.yanked
+    editor.yanked = piece.len()
+    splice(mut editor, from, editor.cursor, piece)
+}
+
+/// Keeps a submitted prompt for history. Repeats of the last one are not kept.
+pub fn Editor.add_history(mut editor: Editor, text: str) {
+    let entry = text.trim()
+    if entry.is_empty() { return }
+    if !editor.history.is_empty() && editor.history[editor.history.len() - 1] == entry { return }
+    editor.history.push(entry)
+    if editor.history.len() > HISTORY_MAX {
+        let _ = try editor.history.remove(0)
+    }
+}
+
+/// Shows the prompt before the one shown.
+pub fn Editor.history_back(mut editor: Editor) {
+    if editor.history.is_empty() { return }
+    let at = editor.browsing ?? editor.history.len()
+    if at == 0 { return }
+    if editor.browsing is .None { editor.draft = editor.text.clone() }
+    show(mut editor, at - 1)
+    editor.cursor = 0
+}
+
+/// Shows the prompt after the one shown, and finally the text that was being written.
+pub fn Editor.history_forward(mut editor: Editor) {
+    let .Some(at) = editor.browsing else { return }
+    if at + 1 < editor.history.len() {
+        show(mut editor, at + 1)
+    } else {
+        editor.text = editor.draft.clone()
+        editor.cursor = editor.text.len()
+        editor.browsing = .None
+    }
+}
+
+pub fn Editor.is_browsing(editor: Editor) -> bool { editor.browsing is .Some(_) }
+
+priv fn show(mut editor: Editor, at: u64) {
+    editor.text = editor.history[at].clone()
+    editor.cursor = editor.text.len()
+    editor.browsing = .Some(at)
+    editor.last = .Other
+}

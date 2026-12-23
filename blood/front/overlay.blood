@@ -1,0 +1,168 @@
+// The short selectors that replace the editor: models, thinking levels and themes.
+namespace front
+
+/// Which list is open.
+@derive(Copy, Eq)
+pub enum OverlayKind { Models, Thinking, Themes, Import }
+
+/// An open selector.
+pub struct Overlay {
+    pub kind: OverlayKind
+    pub picker: Picker
+    /// Whether the core was asked for the list and has not answered.
+    pub loading: bool = false
+}
+
+/// Opens the model list, filtered by `query`, and asks the core for the current one.
+pub fn open_models(mut ui: Ui, query: str, mut effects: Vec<Effect>) {
+    let picker = Picker.new("Select model", model_items(ui.view))
+    picker.set_query(query)
+    if query.is_empty() { select_current_model(mut picker, ui.view) }
+    ui.overlay = .Some(Overlay { kind: .Models, picker, loading: ui.view.models.count == 0 })
+    ui.completion = .None
+    effects.push(.Send(.ListModels))
+}
+
+/// Opens the thinking levels of the current model.
+pub fn open_thinking(mut ui: Ui) {
+    let items: Vec<PickItem> = []
+    for level in thinking_levels(ui.view.status.model) {
+        items.push(PickItem { label: level.name(), value: level.name() })
+    }
+    let picker = Picker.new("Select thinking level", items)
+    picker.select_value(ui.view.status.thinking.name())
+    ui.overlay = .Some(Overlay { kind: .Thinking, picker })
+    ui.completion = .None
+}
+
+/// Asks before the file at `path` takes the place of the session.
+pub fn confirm_import(mut ui: Ui, path: str) {
+    let items: Vec<PickItem> = [PickItem { label: "Yes", value: path.clone() }, PickItem { label: "No", value: "" }]
+    let shown = safe_one(path)
+    ui.overlay = .Some(Overlay { kind: .Import, picker: Picker.new("Replace current session with $shown?", items) })
+    ui.completion = .None
+}
+
+/// Opens the themes with the one in use marked.
+pub fn open_themes(mut ui: Ui) {
+    let items: Vec<PickItem> = []
+    for name in ui.themes {
+        let mark: str = if name == ui.theme_name { "✓ current" } else { "" }
+        items.push(PickItem { label: safe_one(name), detail: mark, value: name.clone() })
+    }
+    let picker = Picker.new("Select theme", items)
+    picker.select_value(ui.theme_name)
+    ui.overlay = .Some(Overlay { kind: .Themes, picker })
+    ui.completion = .None
+}
+
+priv fn model_items(view: View) -> Vec<PickItem> {
+    let items: Vec<PickItem> = []
+    for model in view.models.items {
+        let current = if view.status.model is .Some(active) { active.id == model.id && active.provider == model.provider } else { false }
+        let mark: str = if current { " ✓" } else { "" }
+        items.push(PickItem { label: model.id.clone(), detail: "${model.provider}$mark", value: "${model.provider}/${model.id}" })
+    }
+    items
+}
+
+priv fn select_current_model(mut picker: Picker, view: View) {
+    if view.status.model is .Some(active) { picker.select_value("${active.provider}/${active.id}") }
+}
+
+/// Fills the open list from the view again, keeping the selection.
+pub fn refresh_overlay(mut ui: Ui) {
+    let .Some(open) = ui.overlay.clone() else { return }
+    let overlay = open.clone()
+    let chosen = if overlay.picker.current() is .Some(item) { item.value.clone() } else { "" }
+    overlay.loading = false
+    match overlay.kind {
+        .Models => overlay.picker.set_items(model_items(ui.view)),
+        .Thinking | .Themes | .Import => {},
+    }
+    if !chosen.is_empty() {
+        overlay.picker.select_value(chosen)
+    } else if overlay.kind == .Models && overlay.picker.query.is_empty() {
+        select_current_model(mut overlay.picker, ui.view)
+    }
+    ui.overlay = .Some(overlay)
+}
+
+/// The model list arrived: fill an open selector or finish a waiting cycle.
+pub fn models_arrived(mut ui: Ui, mut effects: Vec<Effect>) {
+    if ui.overlay is .Some(overlay) && overlay.kind == .Models { refresh_overlay(mut ui) }
+    if ui.cycling is .Some(forward) {
+        ui.cycling = .None
+        cycle_model(mut ui, forward, mut effects)
+    }
+}
+
+/// Narrows the open list by more typed text.
+pub fn overlay_type(mut ui: Ui, text: str) {
+    let .Some(open) = ui.overlay.clone() else { return }
+    let overlay = open.clone()
+    let query = overlay.picker.query.clone()
+    query.push(text)
+    overlay.picker.set_query(query)
+    ui.overlay = .Some(overlay)
+}
+
+/// Keys while a selector is open.
+pub fn overlay_key(mut ui: Ui, event: terminal.Event, mut effects: Vec<Effect>) {
+    let .Some(open) = ui.overlay.clone() else { return }
+    let overlay = open.clone()
+    let keys = ui.keys.clone()
+    if keys.is(event, "tui.select.cancel") {
+        ui.overlay = .None
+        return
+    }
+    if keys.is(event, "tui.select.confirm") {
+        if overlay.picker.current() is .Some(item) {
+            choose(mut ui, overlay.kind, item.value, mut effects)
+            ui.overlay = .None
+        }
+        return
+    }
+    if keys.is(event, "tui.select.up") {
+        overlay.picker.step(0, 1)
+    } else if keys.is(event, "tui.select.down") {
+        overlay.picker.step(1, 0)
+    } else if keys.is(event, "tui.select.pageUp") {
+        overlay.picker.selected = overlay.picker.selected.saturating_sub(10)
+    } else if keys.is(event, "tui.select.pageDown") {
+        let count = overlay.picker.shown.len()
+        let next = overlay.picker.selected + 10
+        overlay.picker.selected = if next < count { next } else { count.saturating_sub(1) }
+    } else if keys.is(event, "tui.editor.deleteCharBackward") {
+        let query = overlay.picker.query.clone()
+        if !query.is_empty() {
+            let at = std.text.prev_grapheme(query, query.len())
+            overlay.picker.set_query(query[..at].clone())
+        }
+    } else if typed_text(event) is .Some(text) {
+        let query = overlay.picker.query.clone()
+        query.push(text)
+        overlay.picker.set_query(query)
+    }
+    ui.overlay = .Some(overlay)
+}
+
+priv fn choose(mut ui: Ui, kind: OverlayKind, value: str, mut effects: Vec<Effect>) {
+    match kind {
+        .Models => {
+            let at = std.text.find(value, "/") catch { std.NotFound { .. } => return }
+            effects.push(.Send(.SetModel { provider: value[..at].clone(), id: value[at + 1..].clone() }))
+        }
+        .Themes => effects.push(.LoadTheme(value.clone())),
+        .Import => {
+            if value.is_empty() {
+                ui.view.note("Import cancelled", false)
+            } else {
+                effects.push(.Send(.ImportSession { path: value.clone() }))
+            }
+        }
+        .Thinking => {
+            if wire.thinking_from(value) is .Some(level) { effects.push(.Send(.SetThinking(level))) }
+        }
+    }
+}

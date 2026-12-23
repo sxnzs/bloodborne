@@ -1,0 +1,109 @@
+// EXIF orientation: how a camera says a stored picture should be turned.
+namespace tools
+
+/// The orientation tag (1 to 8) of a JPEG or WebP, 1 when there is none.
+pub fn exif_orientation(bytes: [u8]) -> u64 {
+    match find_tiff(bytes) {
+        .Some(at) => tiff_orientation(bytes, at),
+        .None => 1,
+    }
+}
+
+/// `picture` flipped and rotated as orientation 2 to 8 asks.
+pub fn reorient(picture: image.Image, orientation: u64) -> image.Image {
+    let w = picture.w.to_u64()
+    let h = picture.h.to_u64()
+    let turned = orientation >= 5 && orientation <= 8
+    let out_w = if turned { h } else { w }
+    let out_h = if turned { w } else { h }
+    let pixels = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0u64..out_h {
+        for x in 0u64..out_w {
+            let (from_x, from_y) = source_of(x, y, w, h, orientation)
+            let at = (from_y * w + from_x) * 4
+            for channel in 0u64..4 { pixels.push(picture.pixels[at + channel]) }
+        }
+    }
+    image.Image { w: out_w.to_u32(), h: out_h.to_u32(), pixels }
+}
+
+// The stored pixel shown at (x, y).
+priv fn source_of(x: u64, y: u64, w: u64, h: u64, orientation: u64) -> (u64, u64) {
+    if orientation == 2 { return (w - 1 - x, y) }
+    if orientation == 3 { return (w - 1 - x, h - 1 - y) }
+    if orientation == 4 { return (x, h - 1 - y) }
+    if orientation == 5 { return (y, x) }
+    if orientation == 6 { return (y, h - 1 - x) }
+    if orientation == 7 { return (w - 1 - y, h - 1 - x) }
+    if orientation == 8 { return (w - 1 - y, x) }
+    (x, y)
+}
+
+priv fn byte_or_zero(bytes: [u8], at: u64) -> u64 {
+    if at < bytes.len() { bytes[at].to_u64() } else { 0 }
+}
+
+priv fn matches_at(bytes: [u8], at: u64, text: str) -> bool {
+    if at + text.len > bytes.len() { return false }
+    for i in 0u64..text.len {
+        if bytes[at + i] != text.byte(i) { return false }
+    }
+    true
+}
+
+// Where the TIFF header of the Exif block starts, in a JPEG APP1 segment or a WebP EXIF chunk.
+priv fn find_tiff(bytes: [u8]) -> Option<u64> {
+    if byte_or_zero(bytes, 0) == 0xFF && byte_or_zero(bytes, 1) == 0xD8 { return jpeg_tiff(bytes) }
+    if matches_at(bytes, 0, "RIFF") && matches_at(bytes, 8, "WEBP") { return webp_tiff(bytes) }
+    .None
+}
+
+priv fn jpeg_tiff(bytes: [u8]) -> Option<u64> {
+    let at: u64 = 2
+    while at + 4 <= bytes.len() && byte_or_zero(bytes, at) == 0xFF {
+        let marker = byte_or_zero(bytes, at + 1)
+        if marker == 0xDA { break }
+        let length = (byte_or_zero(bytes, at + 2) << 8) + byte_or_zero(bytes, at + 3)
+        if marker == 0xE1 && matches_at(bytes, at + 4, "Exif") { return .Some(at + 10) }
+        at += 2 + length
+    }
+    .None
+}
+
+priv fn webp_tiff(bytes: [u8]) -> Option<u64> {
+    let at: u64 = 12
+    while at + 8 <= bytes.len() {
+        let size = byte_or_zero(bytes, at + 4) + (byte_or_zero(bytes, at + 5) << 8)
+            + (byte_or_zero(bytes, at + 6) << 16) + (byte_or_zero(bytes, at + 7) << 24)
+        if matches_at(bytes, at, "EXIF") {
+            let start = at + 8
+            return .Some(if matches_at(bytes, start, "Exif") { start + 6 } else { start })
+        }
+        at += 8 + size + size % 2
+    }
+    .None
+}
+
+priv fn tiff_orientation(bytes: [u8], tiff: u64) -> u64 {
+    let little = matches_at(bytes, tiff, "II")
+    let ifd = tiff + read(bytes, tiff + 4, 4, little)
+    let entries = read(bytes, ifd, 2, little)
+    for i in 0u64..entries {
+        let entry = ifd + 2 + i * 12
+        if entry + 12 > bytes.len() { break }
+        if read(bytes, entry, 2, little) == 0x0112 {
+            let value = read(bytes, entry + 8, 2, little)
+            return if value >= 1 && value <= 8 { value } else { 1 }
+        }
+    }
+    1
+}
+
+priv fn read(bytes: [u8], at: u64, width: u64, little: bool) -> u64 {
+    let out: u64 = 0
+    for i in 0u64..width {
+        let next = byte_or_zero(bytes, at + if little { width - 1 - i } else { i })
+        out = (out << 8) + next
+    }
+    out
+}

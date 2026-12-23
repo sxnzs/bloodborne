@@ -1,0 +1,55 @@
+// The driver's scenarios for the screens that replace the editor: keys, long lists, escape and a
+// narrow terminal.
+namespace front_harness
+
+priv const ESCAPE: str = "\x1b"
+priv const PAGE_DOWN: str = "\x1b[6~"
+priv const BACKSPACE: str = "\x7f"
+
+priv fn narrow(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    child.resize(pty.WinSize.new(18, 40))?
+    watch.term.resize(18, 40)
+    settle_for(mut child, mut watch, 600)
+}
+
+priv fn gone(mut child: pty.Pty, mut watch: Watch, label: str, needle: str) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } {
+    settle_for(mut child, mut watch, 300)
+    check(mut watch, label, row_count(watch, needle) == 0)
+}
+
+priv fn resume_screen(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    expect(mut child, mut watch, "draws", "escape to interrupt")
+    keys(mut child, mut watch, "/resume\r")?
+    expect(mut child, mut watch, "/resume opens the session list", "Resume Session (Current Folder)")
+    expect(mut child, mut watch, "shows a fork under its parent", "└─ fix the tests")
+    keys(mut child, mut watch, "\t")?
+    expect(mut child, mut watch, "tab lists every directory", "Resume Session (All)")
+    expect(mut child, mut watch, "a long list says where it is", "(1/62)")
+    keys(mut child, mut watch, PAGE_DOWN)?
+    expect(mut child, mut watch, "page down moves a page", "(11/62)")
+    keys(mut child, mut watch, ESCAPE)?
+    gone(mut child, mut watch, "escape closes the list", "Resume Session")
+
+    keys(mut child, mut watch, "/resume\r")?
+    expect(mut child, mut watch, "opens again", "parser work")
+    keys(mut child, mut watch, "\x04")?
+    expect(mut child, mut watch, "ctrl+d asks before deleting", "Delete session?")
+    keys(mut child, mut watch, "\r")?
+    expect(mut child, mut watch, "enter deletes", "Session deleted")
+    check(mut watch, "and the session is gone", row_count(watch, "parser work") == 0)
+    keys(mut child, mut watch, "\x12")?
+    expect(mut child, mut watch, "ctrl+r renames", "Rename Session")
+    keys(mut child, mut watch, "renamed\r")?
+    expect(mut child, mut watch, "the new name is listed", "› renamed")
+    keys(mut child, mut watch, "zzz")?
+    expect(mut child, mut watch, "the search can match nothing", "No matching sessions")
+
+    keys(mut child, mut watch, "$BACKSPACE$BACKSPACE$BACKSPACE\t")?
+    narrow(mut child, mut watch)?
+    expect(mut child, mut watch, "40 columns keep the title", "Resume Session (All)")
+    expect(mut child, mut watch, "and the selection", "› ")
+    expect(mut child, mut watch, "and the position", "/61)")
+    keys(mut child, mut watch, ESCAPE)?
+    gone(mut child, mut watch, "escape closes it", "Resume Session")
+    leave(mut child, mut watch)?
+}

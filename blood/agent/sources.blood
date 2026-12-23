@@ -1,0 +1,261 @@
+// Everything a run loads from disk: settings, prompt files, skills, templates and themes. Project files need trust.
+namespace agent
+
+/// Where to load from, and what the command line adds or leaves out. It stays the same when a session reloads.
+pub struct Sources {
+    /// Where the program was started. Paths on the command line are relative to it.
+    pub cwd: str = "/"
+    pub home: str = "/"
+    pub agent_dir: str = "/"
+    /// Trust decided for this run, over anything saved.
+    pub trust: Option<bool> = .None
+    pub system_prompt: Option<str> = .None
+    pub append_prompt: Vec<str> = []
+    pub no_context: bool = false
+    pub skills: Vec<str> = []
+    pub no_skills: bool = false
+    pub templates: Vec<str> = []
+    pub no_templates: bool = false
+    pub themes: Vec<str> = []
+    pub no_themes: bool = false
+}
+
+/// What was found, with everything a front end lists.
+pub struct Resources {
+    pub prompt: PromptInputs
+    pub templates: Vec<Template> = []
+    pub list: Vec<wire.ResourceInfo> = []
+}
+
+/// `path` made absolute against `base`, with a leading `~` replaced.
+pub fn absolute(path: str, base: str, home: str) -> str {
+    let p = path.trim()
+    if p == "~" { return home.clone() }
+    if p.starts_with("~/") { return std.path.normalize(std.path.join(home, p[2..p.len()].clone())) }
+    if std.path.is_abs(p) { return std.path.normalize(p) }
+    std.path.normalize(std.path.join(base, p))
+}
+
+/// The settings file of the user, or of the project in `cwd`.
+pub fn Sources.settings_path(s: Sources, cwd: str, project: bool) -> str {
+    std.path.join(if project { std.path.join(cwd, CONFIG_DIR) } else { s.agent_dir.clone() }, "settings.json")
+}
+
+/// Loads the settings and decides trust for `cwd`. The project's file counts only when the project is trusted.
+pub fn Sources.load_settings(s: Sources, cwd: str, mut notices: Vec<str>) -> (Settings, Trust) needs { std.sys.Fs } fails { BadTrust } {
+    let global = settings_text(s.settings_path(cwd, false), mut notices)
+    let fallback = settings_from(global, "{}").project_trust.clone()
+    let trust = project_trust(cwd, s.home, s.agent_dir, s.trust, fallback)?
+    let project: str = "{}"
+    if trust is .Yes { project = settings_text(s.settings_path(cwd, true), mut notices) }
+    (settings_from(global, project), trust)
+}
+
+// A broken settings file is reported and left out, so the program still starts.
+priv fn settings_text(path: str, mut notices: Vec<str>) -> str needs { std.sys.Fs } {
+    try { read_settings_file(path)? } catch {
+        BadSettings { path: p, reason } => {
+            notices.push("Could not load settings from $p: $reason")
+            "{}"
+        }
+    }
+}
+
+/// Finds the resources for a session in `cwd`.
+pub fn Sources.load(s: Sources, settings: Settings, cwd: str, trusted: bool, mut notices: Vec<str>) -> Resources needs { std.sys.Fs } {
+    let out = Resources { prompt: PromptInputs { cwd: cwd.clone() } }
+    let config = std.path.join(cwd, CONFIG_DIR)
+    if s.system_prompt is .Some(text) { out.prompt.custom = .Some(s.text_or_file(text)) } else { out.prompt.custom = s.prompt_file(config, "SYSTEM.md", trusted) }
+    if s.append_prompt.is_empty() {
+        out.prompt.append = s.prompt_file(config, "APPEND_SYSTEM.md", trusted) ?? ""
+    } else {
+        let parts: Vec<str> = []
+        for t in s.append_prompt { parts.push(s.text_or_file(t)) }
+        out.prompt.append = std.text.join(parts, "\n\n")
+    }
+    if !s.no_context { out.prompt.files = context_files(cwd, s.agent_dir) }
+    s.load_skills(mut out, settings, cwd, trusted, mut notices)
+    s.load_templates(mut out, settings, cwd, trusted, mut notices)
+    s.load_themes(mut out, settings, cwd, trusted)
+    s.list_extensions(mut out, settings, cwd, trusted)
+    out
+}
+
+// The project's file if it is trusted, else the user's.
+priv fn Sources.prompt_file(s: Sources, config: str, name: str, trusted: bool) -> Option<str> needs { std.sys.Fs } {
+    if trusted {
+        if file_text(std.path.join(config, name)) is .Some(t) { return .Some(t.clone()) }
+    }
+    file_text(std.path.join(s.agent_dir, name))
+}
+
+priv fn Sources.text_or_file(s: Sources, text: str) -> str needs { std.sys.Fs } { file_text(absolute(text, s.cwd, s.home)) ?? text.clone() }
+
+priv fn file_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(b) = (try std.sys.Fs.read(path)).ok() else { return .None }
+    .Some(without_bom(std.text.from_utf8_lossy(b)))
+}
+
+/// The entries of the settings list `key` in one scope.
+pub fn Sources.switches(s: Sources, settings: Settings, key: str, cwd: str, project: bool) -> Switches {
+    let raw = if project { settings.project.clone() } else { settings.global.clone() }
+    let base = if project { std.path.join(cwd, CONFIG_DIR) } else { s.agent_dir.clone() }
+    Switches { entries: strings_of(std.json.Cursor.new(raw), key) ?? [], base }
+}
+
+// The scopes in the order they are searched. The first skill or template with a name wins.
+priv fn scopes(trusted: bool, project_first: bool) -> Vec<bool> {
+    if !trusted { return [false] }
+    if project_first { [true, false] } else { [false, true] }
+}
+
+priv fn Sources.load_skills(s: Sources, mut out: Resources, settings: Settings, cwd: str, trusted: bool, mut notices: Vec<str>) needs { std.sys.Fs } {
+    let set = SkillSet {}
+    if !s.no_skills {
+        for project in scopes(trusted, true) {
+            set.project = project
+            set.switches = s.switches(settings, "skills", cwd, project)
+            set.add_dir(std.path.join(set.switches.base, "skills"), true)
+            let own = std.path.join(s.home, ".agents")
+            let folders: Vec<str> = if project { with_parents(cwd) } else { [s.home.clone()] }
+            for dir in folders {
+                let agents = std.path.join(dir, ".agents")
+                if project && agents == own { continue }
+                set.switches.base = agents.clone()
+                set.add_dir(std.path.join(agents, "skills"), false)
+            }
+            set.switches = s.switches(settings, "skills", cwd, project)
+            for path in set.switches.paths() { add_skill_path(mut set, absolute(path, set.switches.base, s.home)) }
+        }
+    }
+    set.project = false
+    set.switches = Switches {}
+    for path in s.skills { add_skill_path(mut set, absolute(path, s.cwd, s.home)) }
+    for w in set.warnings { notices.push(w.clone()) }
+    for k in set.skills { out.list.push(k.info(true)) }
+    for k in set.off { out.list.push(k.info(false)) }
+    out.prompt.skills = set.skills.clone()
+}
+
+priv fn Skill.info(k: Skill, on: bool) -> wire.ResourceInfo {
+    wire.ResourceInfo { kind: "skill", name: k.name.clone(), path: k.path.clone(), source: source_name(k.project), enabled: on, project: k.project }
+}
+
+priv fn source_name(project: bool) -> str { if project { "project" } else { "user" } }
+
+priv fn add_skill_path(mut set: SkillSet, path: str) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        set.warnings.push("$path: skill path does not exist")
+    } else if path.ends_with(".md") {
+        set.add_file(path)
+    } else {
+        set.add_dir(path, true)
+    }
+}
+
+priv fn Sources.load_templates(s: Sources, mut out: Resources, settings: Settings, cwd: str, trusted: bool, mut notices: Vec<str>) needs { std.sys.Fs } {
+    if !s.no_templates {
+        for project in scopes(trusted, false) {
+            let switches = s.switches(settings, "prompts", cwd, project)
+            let found = templates_in(std.path.join(switches.base, "prompts"), mut notices)
+            for p in switches.paths() { for t in template_path(absolute(p, switches.base, s.home), mut notices) { found.push(t.clone()) } }
+            out.add_templates(found, switches, project)
+        }
+    }
+    for p in s.templates { out.add_templates(template_path(absolute(p, s.cwd, s.home), mut notices), Switches {}, false) }
+}
+
+priv fn Resources.add_templates(mut r: Resources, found: Vec<Template>, switches: Switches, project: bool) {
+    for t in found {
+        let on = switches.allows(t.path)
+        r.note(wire.ResourceInfo { kind: "prompt", name: t.name.clone(), path: t.path.clone(), source: source_name(project), enabled: on, project })
+        if !on { r.templates.retain { o => o.path != t.path } }
+        let known = false
+        for o in r.templates { if o.name == t.name { known = true } }
+        if on && !known { r.templates.push(t.clone()) }
+    }
+}
+
+// The project's list can switch a resource of the user, so a second find of a file only changes its state.
+priv fn Resources.note(mut r: Resources, info: wire.ResourceInfo) {
+    for i in 0..r.list.len() {
+        if r.list[i].kind == info.kind && r.list[i].path == info.path {
+            r.list[i].enabled = info.enabled
+            return
+        }
+    }
+    r.list.push(info.clone())
+}
+
+priv fn template_path(path: str, mut notices: Vec<str>) -> Vec<Template> needs { std.sys.Fs } {
+    if !path.ends_with(".md") { return templates_in(path, mut notices) }
+    if read_template(path) is .Some(t) { return [t.clone()] }
+    notices.push("$path: failed to read prompt template file")
+    []
+}
+
+priv fn Sources.load_themes(s: Sources, mut out: Resources, settings: Settings, cwd: str, trusted: bool) needs { std.sys.Fs } {
+    if !s.no_themes {
+        for project in scopes(trusted, false) {
+            let switches = s.switches(settings, "themes", cwd, project)
+            out.add_themes(std.path.join(switches.base, "themes"), switches, project)
+            for p in switches.paths() { out.add_themes(absolute(p, switches.base, s.home), switches, project) }
+        }
+    }
+    for p in s.themes { out.add_themes(absolute(p, s.cwd, s.home), Switches {}, false) }
+}
+
+// `path` is one theme file or a folder of them.
+priv fn Resources.add_themes(mut r: Resources, path: str, switches: Switches, project: bool) needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    if path.ends_with(".json") {
+        if is_file(path) { files.push(path.clone()) }
+    } else {
+        for e in std.sys.Fs.list(path) ?? [] { if e.name.ends_with(".json") { files.push(std.path.join(path, e.name)) } }
+    }
+    files.sort()
+    for f in files {
+        let file = std.path.file_name(f) ?? ""
+        r.note(wire.ResourceInfo { kind: "theme", name: file[0..file.len() - 5].clone(), path: f.clone(), source: source_name(project), enabled: switches.allows(f), project })
+    }
+}
+
+// This program does not run TypeScript extensions. They are listed, so the user sees what is missing.
+priv fn Sources.list_extensions(s: Sources, mut out: Resources, settings: Settings, cwd: str, trusted: bool) needs { std.sys.Fs } {
+    for project in scopes(trusted, false) {
+        let switches = s.switches(settings, "extensions", cwd, project)
+        let found = extensions_in(std.path.join(switches.base, "extensions"))
+        for p in switches.paths() { found.push(absolute(p, switches.base, s.home)) }
+        for path in found {
+            out.note(wire.ResourceInfo { kind: "extension", name: std.path.file_name(path) ?? path.clone(), path: path.clone(), source: source_name(project), enabled: switches.allows(path), project })
+        }
+    }
+}
+
+// A file counts by its ending, a folder when it has an index file or a package.json.
+priv fn extensions_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let path = std.path.join(dir, e.name)
+        if e.name.ends_with(".ts") || e.name.ends_with(".js") {
+            out.push(path)
+            continue
+        }
+        for index in ["index.ts", "index.js", "package.json"] {
+            if std.sys.Fs.exists(std.path.join(path, index)) ?? false {
+                out.push(path.clone())
+                break
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// One notice naming every enabled extension, since none of them was loaded.
+pub fn Resources.extension_notice(r: Resources) -> Option<str> {
+    let names: Vec<str> = []
+    for i in r.list { if i.kind == "extension" && i.enabled { names.push(i.name.clone()) } }
+    if names.is_empty() { return .None }
+    .Some("TypeScript extensions are not supported by this port and were not loaded: ${std.text.join(names, ", ")}")
+}

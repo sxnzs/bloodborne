@@ -1,0 +1,67 @@
+// The session search: the reference's cases for phrases, patterns and ranking.
+namespace front
+
+priv fn session(id: str, said: str, modified_ms: u64, name: str = "", cwd: str = "") -> wire.SessionInfo {
+    let info = wire.SessionInfo { path: "/s/$id", id: id.clone(), cwd: cwd.clone(), modified_ms, text: said.clone() }
+    if !name.is_empty() { info.name = .Some(name.clone()) }
+    info
+}
+
+priv fn found(sessions: Vec<wire.SessionInfo>, query: str, sort: SessionSort) -> str {
+    let words: Vec<SessionWords> = []
+    let candidates: Vec<u64> = []
+    for i in 0..sessions.len() {
+        words.push(session_words(sessions[i]))
+        candidates.push(i)
+    }
+    let ids: Vec<str> = []
+    for i in search_sessions(sessions, words, candidates, query, sort) { ids.push(sessions[i].id.clone()) }
+    std.text.join(ids, " ")
+}
+
+test "a quoted phrase matches across any run of white space" {
+    let sessions: Vec<wire.SessionInfo> = [
+        session("a", "node\n\n   cve was mentioned", 2),
+        session("b", "node something else cve", 1),
+    ]
+    assert found(sessions, "\"node cve\"", .Recent) == "a"
+    assert found(sessions, "node cve", .Recent) == "a b"
+}
+
+test "a re: pattern ignores case, and a broken one finds nothing" {
+    let sessions: Vec<wire.SessionInfo> = [session("a", "Brave is great", 2), session("b", "nothing here", 1)]
+    assert found(sessions, "re:\\bbrave\\b", .Recent) == "a"
+    assert found(sessions, "re:(", .Recent) == ""
+    assert found(sessions, "re:", .Recent) == ""
+}
+
+test "an open quote leaves plain words" {
+    let sessions: Vec<wire.SessionInfo> = [session("a", "say \"hello", 1), session("b", "hello", 1)]
+    assert found(sessions, "\"hello", .Recent) == "a"
+    assert found(sessions, "say \"hel", .Recent) == "a"
+}
+
+test "recent keeps the order and relevance puts better then newer first" {
+    let sessions: Vec<wire.SessionInfo> = [
+        session("old", "brave", 1),
+        session("new", "brave", 5),
+        session("named", "x", 2, "brave work"),
+    ]
+    assert found(sessions, "brave", .Recent) == "old new named"
+    assert found(sessions, "brave", .Relevance) == "named new old"
+}
+
+test "name text ranks over message text over scattered letters" {
+    let sessions: Vec<wire.SessionInfo> = [
+        session("loose", "x", 9, "bring a very easy"),
+        session("said", "about brave things", 5),
+        session("name", "x", 1, "brave"),
+    ]
+    assert found(sessions, "brave", .Relevance) == "name said loose"
+}
+
+test "ids and messages do not match scattered letters, and each word stays in one field" {
+    let sessions: Vec<wire.SessionInfo> = [session("a1b2c3", "alpha", 1), session("z", "abc", 1, "one", "/two")]
+    assert found(sessions, "abc", .Recent) == "z"
+    assert found(sessions, "onetwo", .Recent) == ""
+}

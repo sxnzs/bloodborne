@@ -1,0 +1,220 @@
+// `wire.Accounts` over auth.json: the providers that can be signed in to, `/login` and `/logout`.
+namespace ai
+
+const BROWSER: str = "browser"
+const DEVICE_CODE: str = "device_code"
+const API_KEY: str = "api_key"
+
+const PROVIDER_NAMES: [(str, str); 6] = [
+    ("openai-codex", "OpenAI Codex (ChatGPT Plus/Pro)"), ("openai", "OpenAI"), ("openrouter", "OpenRouter"),
+    ("xai", "xAI (Grok/X subscription)"), ("kimi-coding", "Kimi Code (subscription)"),
+    ("meta", "Meta (Muse subscription)"),
+]
+
+/// Signs in and out with the `Transport` in scope, storing credentials in `config.auth_path`.
+pub layer ai.Accounts.Live(config: ProviderConfig): wire.Accounts
+    needs { Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    fn providers() -> Vec<wire.ProviderInfo> {
+        account_list(config)
+    }
+    fn login(provider: str, method: str, show: wire.LoginStep -> (), reply: () -> wire.LoginReply) -> Option<str> {
+        let signed_in = sign_in(config, provider, method, show, reply)
+        match signed_in {
+            .Ok(entry) => stored_entry(config.auth_path, provider, .Some(entry.clone())),
+            .Err(why) => .Some(why.clone()),
+        }
+    }
+    fn logout(provider: str) -> Option<str> {
+        stored_entry(config.auth_path, provider, .None)
+    }
+}
+
+// The sign-in methods of a provider, the default first.
+priv fn methods_of(provider: str, takes_key: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if provider == "openai-codex" {
+        out.push(BROWSER.clone())
+        out.push(DEVICE_CODE.clone())
+    } else if provider == "openai" || provider == "openrouter" {
+        out.push(BROWSER.clone())
+    } else if has_oauth(provider) {
+        out.push(DEVICE_CODE.clone())
+    }
+    if takes_key { out.push(API_KEY.clone()) }
+    out
+}
+
+// Providers with a ported model that read an API key from the environment can also store one.
+priv fn takes_api_key(config: ProviderConfig, provider: str) -> bool {
+    let known = false
+    for (name, _) in ENV_KEYS {
+        if name == provider { known = true }
+    }
+    if !known { return false }
+    for entry in config.catalog.entries {
+        if entry.model.provider == provider && is_ported(entry.model.api) { return true }
+    }
+    false
+}
+
+priv fn account_list(config: ProviderConfig) -> Vec<wire.ProviderInfo> needs { std.sys.Fs } {
+    let read = read_auth_file(config.auth_path)
+    let stored = match read {
+        .Ok(value) => value.clone(),
+        .Err(_) => std.json.Value.Null,
+    }
+    let ids: Vec<str> = []
+    for (id, _) in PROVIDER_NAMES { ids.push(id.clone()) }
+    for (id, _) in ENV_KEYS {
+        if !ids.contains(id) && takes_api_key(config, id) { ids.push(id.clone()) }
+    }
+    let out: Vec<wire.ProviderInfo> = []
+    for id in ids {
+        let kind = word(child(stored, id), "type", "")
+        let status = if kind == "oauth" {
+            "signed in"
+        } else if kind == "api_key" {
+            "API key saved"
+        } else if !env_api_key(id, config.env).is_empty() {
+            "from the environment"
+        } else {
+            ""
+        }
+        let methods = methods_of(id, takes_api_key(config, id))
+        out.push(wire.ProviderInfo { id: id.clone(), name: provider_name(id), methods, status })
+    }
+    out
+}
+
+priv fn provider_name(provider: str) -> str {
+    for (id, name) in PROVIDER_NAMES {
+        if id == provider { return name.clone() }
+    }
+    provider.clone()
+}
+
+// Runs one sign-in and answers the auth.json entry to store.
+priv fn sign_in(
+    config: ProviderConfig, provider: str, method: str, show: wire.LoginStep -> (), reply: () -> wire.LoginReply,
+) -> std.Result<std.json.Value, str>
+    needs { Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let methods = methods_of(provider, takes_api_key(config, provider))
+    if methods.is_empty() { return .Err("There is no sign-in for $provider") }
+    let chosen: str = if method.is_empty() { methods[0].clone() } else { method.clone() }
+    if !methods.contains(chosen) { return .Err("$provider has no sign-in method \"$chosen\"") }
+    if chosen == API_KEY { return ask_api_key(provider, show, reply) }
+    let hosts: OAuthHosts = config.oauth ?? oauth_hosts(config.env)
+    let token = oauth_token(config, hosts, provider, chosen, show, reply)?
+    .Ok(oauth_entry(.Null, token))
+}
+
+priv fn oauth_token(
+    config: ProviderConfig, hosts: OAuthHosts, provider: str, method: str,
+    show: wire.LoginStep -> (), reply: () -> wire.LoginReply,
+) -> std.Result<OAuthToken, str>
+    needs { Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    if provider == "openai-codex" {
+        if method == DEVICE_CODE { return codex_device(hosts, show, reply) }
+        return codex_browser(hosts, show, reply)
+    }
+    if provider == "openai" {
+        let device = installation_id(config.auth_path)?
+        return chatgpt_login(hosts, device, show, reply)
+    }
+    if provider == "openrouter" { return openrouter_login(hosts, show, reply) }
+    if provider == "xai" { return xai_login(hosts, show, reply) }
+    if provider == "kimi-coding" { return kimi_login(hosts, show, reply) }
+    if provider == "meta" { return meta_login(hosts, show, reply) }
+    .Err("There is no sign-in for $provider")
+}
+
+priv fn ask_api_key(provider: str, show: wire.LoginStep -> (), reply: () -> wire.LoginReply)
+    -> std.Result<std.json.Value, str> needs { wire.Abort, std.sys.Clock } {
+    show(wire.LoginStep { message: "Enter the API key for ${provider_name(provider)}", wants_input: true, secret: true })
+    loop {
+        if wire.Abort.requested() { return .Err("Login cancelled") }
+        match reply() {
+            .Waiting => std.sys.Clock.sleep(std.time.millis(PASTE_POLL_MS)),
+            .Cancelled => return .Err("Login cancelled"),
+            .Input { value } => {
+                let key = std.text.trim(value)
+                if key.is_empty() { return .Err("Login cancelled") }
+                if is_subscription_token(key) { return .Err(SUBSCRIPTION_REFUSED) }
+                let entry = std.json.object()
+                entry.push("type", std.json.Value.Str { value: API_KEY })
+                entry.push("key", std.json.Value.Str { value: key })
+                return .Ok(entry.finish())
+            }
+        }
+    }
+    .Err("Login cancelled")
+}
+
+// Stores or removes `provider`'s entry under the lock; `.Some` says why that failed.
+priv fn stored_entry(path: str, provider: str, entry: Option<std.json.Value>) -> Option<str>
+    needs { wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let written = change_entry(path, provider, entry)
+    match written {
+        .Ok(_) => .None,
+        .Err(why) => .Some(why.clone()),
+    }
+}
+
+priv fn change_entry(path: str, provider: str, entry: Option<std.json.Value>) -> std.Result<(), str>
+    needs { wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let lock = AuthLock.acquire(path)?
+    defer lock.release()
+    let stored = lock.read()?
+    if entry.is_none() && stored.get_view(provider) is .None {
+        return .Err("No stored credential for $provider")
+    }
+    lock.write(with_credential(stored, provider, entry))
+}
+
+// The id OpenAI tells installations apart by: the `deviceId` of settings.json, else one of our own kept
+// next to auth.json.
+priv fn installation_id(auth_path: str) -> std.Result<str, str> needs { std.sys.Fs, std.sys.Random } {
+    let dir = parent_of(auth_path)
+    let settings_read: Option<str> = try std.sys.Fs.read_text("$dir/settings.json")
+    if settings_read is .Some(text) {
+        let given = word(settings(text), "deviceId", "")
+        if is_uuid(given) { return .Ok(lower(given)) }
+    }
+    let kept: Option<str> = try std.sys.Fs.read_text("$dir/device-id")
+    if kept is .Some(text) {
+        let id = std.text.trim(text)
+        if is_uuid(id) { return .Ok(lower(id)) }
+    }
+    let drawn = try std.sys.Random.bytes(16)
+    let .Ok(bytes) = drawn else { return .Err("No random bytes for the device id") }
+    let id = uuid_v4(bytes.view_of())
+    let written = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/device-id", "$id\n")?
+    }
+    match written {
+        .Ok(_) => .Ok(id),
+        .Err(e) => .Err("Cannot write the device id: ${e.kind.message()}"),
+    }
+}
+
+priv fn is_uuid(text: str) -> bool {
+    if text.len() != 36 { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+        } else if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn uuid_v4(bytes: [u8]) -> str {
+    let raw: Vec<u8> = bytes.to_vec()
+    raw[6] = (raw[6] & 0x0f) | 0x40
+    raw[8] = (raw[8] & 0x3f) | 0x80
+    let hex = std.enc.hex_str(raw.view_of())
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}

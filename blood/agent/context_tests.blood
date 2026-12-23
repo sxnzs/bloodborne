@@ -1,0 +1,75 @@
+// Context projection on small hand-built sessions.
+namespace agent
+
+priv fn session_of(lines: [str]) -> Session needs { std.sys.Clock } {
+    let s = Session.start("/w", .None, "id", .None)
+    for l in lines {
+        if (try entry_from_line(l)).ok() is .Some(e) { remember(mut s, e.clone()) }
+    }
+    s
+}
+
+priv fn user_line(id: str, parent: str, text: str) -> str {
+    "{\"type\":\"message\",\"id\":\"$id\",\"parentId\":\"$parent\",\"message\":{\"role\":\"user\",\"content\":\"$text\"}}"
+}
+
+priv fn texts(s: Session) -> str {
+    let out: Vec<str> = []
+    for m in s.messages() {
+        match m {
+            .User { content, .. } => out.push(content_text(content, "")),
+            .Assistant(a) => out.push(content_text(a.content, "")),
+            _ => out.push("?"),
+        }
+    }
+    std.text.join(out, "|")
+}
+
+test "without a compaction every message is sent" {
+    provide { std.sys.Clock.Fixed } {
+        let s = session_of([user_line("a", "", "one"), user_line("b", "a", "two")])
+        assert texts(s) == "one|two"
+    }
+}
+
+test "a compaction replaces what it summarised" {
+    provide { std.sys.Clock.Fixed } {
+        let s = session_of([
+            user_line("a", "", "one"),
+            r#"{"type":"compaction","id":"x","parentId":"a","summary":"old","firstKeptEntryId":"a"}"#,
+            user_line("b", "x", "two"),
+            r#"{"type":"message","id":"sys","parentId":"b","message":{"role":"system","content":"P"}}"#,
+            user_line("c", "sys", "three"),
+            r#"{"type":"compaction","id":"y","parentId":"c","summary":"S","firstKeptEntryId":"a"}"#,
+            user_line("d", "y", "four"),
+        ])
+        let want = "The conversation history before this point was compacted into the following summary:\n\n<summary>\nS\n</summary>|one|two|three|four"
+        assert texts(s) == want
+        for p in s.project() { assert !(s.entries[p.index].kind is .System) }
+    }
+}
+
+test "the latest context edit wins" {
+    provide { std.sys.Clock.Fixed } {
+        let s = session_of([
+            user_line("a", "", "one"),
+            user_line("b", "a", "two"),
+            r#"{"type":"context_edit","id":"e","parentId":"b","targetId":"a","replacement":null}"#,
+            r#"{"type":"context_edit","id":"f","parentId":"e","targetId":"b","replacement":null}"#,
+            r#"{"type":"context_edit","id":"g","parentId":"f","targetId":"b","replacement":{"content":"new"}}"#,
+        ])
+        assert texts(s) == "new"
+    }
+}
+
+test "settings come from changes and from assistant messages" {
+    provide { std.sys.Clock.Fixed } {
+        let s = session_of([
+            r#"{"type":"model_change","id":"a","parentId":null,"provider":"p","modelId":"m"}"#,
+            r#"{"type":"thinking_level_change","id":"b","parentId":"a","thinkingLevel":"high"}"#,
+            r#"{"type":"message","id":"c","parentId":"b","message":{"role":"assistant","content":[],"api":"x","provider":"q","model":"n","stopReason":"stop"}}"#,
+        ])
+        let got = s.branch_settings()
+        assert got.provider == .Some("q") && got.model == .Some("n") && got.thinking == .Some("high")
+    }
+}

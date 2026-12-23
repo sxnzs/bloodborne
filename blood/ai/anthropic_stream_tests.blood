@@ -1,0 +1,118 @@
+// Recorded Messages streams.
+namespace ai
+
+priv fn claude() -> Decoder {
+    let d = Decoder.of(test_model("anthropic-messages", "anthropic", "claude-test"))
+    d
+}
+
+priv fn opening() -> str {
+    named("message_start", r#"{"type":"message_start","message":{"id":"msg_1","model":"claude-test","usage":{"input_tokens":1000,"output_tokens":1,"cache_read_input_tokens":2000,"cache_creation_input_tokens":300,"cache_creation":{"ephemeral_1h_input_tokens":100}}}}"#)
+}
+
+priv fn finished(reason: str) -> str {
+    let delta = named("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$reason\"},\"usage\":{\"output_tokens\":500}}")
+    "$delta${named("message_stop", "{\"type\":\"message_stop\"}")}"
+}
+
+priv fn opened(index: u64, block: str) -> str {
+    named("content_block_start", "{\"type\":\"content_block_start\",\"index\":$index,\"content_block\":$block}")
+}
+
+priv fn piece(index: u64, delta: str) -> str {
+    named("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":$index,\"delta\":$delta}")
+}
+
+priv fn closed(index: u64) -> str {
+    named("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":$index}")
+}
+
+test "thinking, text and a tool call with arguments in pieces" {
+    let stream = std.text.join([
+        opening(),
+        named("ping", r#"{"type":"ping"}"#),
+        opened(0, r#"{"type":"thinking","thinking":"","signature":""}"#),
+        piece(0, r#"{"type":"thinking_delta","thinking":"Let me"}"#),
+        piece(0, r#"{"type":"signature_delta","signature":"abc"}"#),
+        piece(0, r#"{"type":"signature_delta","signature":"=="}"#),
+        closed(0),
+        opened(1, r#"{"type":"text","text":""}"#),
+        piece(1, r#"{"type":"text_delta","text":"Reading é."}"#),
+        closed(1),
+        opened(2, r#"{"type":"tool_use","id":"toolu_1","name":"read","input":{}}"#),
+        piece(2, r#"{"type":"input_json_delta","partial_json":""}"#),
+        piece(2, r#"{"type":"input_json_delta","partial_json":"{\"pa"}"#),
+        piece(2, r#"{"type":"input_json_delta","partial_json":"th\":\"a b\"}"}"#),
+        closed(2),
+        finished("tool_use"),
+    ], "")
+    let d = claude()
+    let deltas = play(mut d, stream)
+    assert shape(deltas) == "thinking 0 Let me|end 0|text 1 Reading é.|end 1|call 2 toolu_1 read|args 2 {\"pa|args 2 th\":\"a b\"}|end 2"
+    let m = d.message(7)
+    assert m.stop == .ToolUse
+    assert m.error is .None
+    assert m.at_ms == 7
+    assert m.response_id is .Some(id) && id == "msg_1"
+    assert m.content[0] is .Thinking { signature, .. } && signature is .Some(s) && s == "abc=="
+    assert m.content[2] is .Call(c) && c.args == "{\"path\":\"a b\"}" && c.name == "read"
+    assert m.usage.input == 1000 && m.usage.output == 500 && m.usage.cache_read == 2000
+    assert m.usage.cache_write == 300 && m.usage.total == 3800
+    // 3, 15 and 0.3 per million; 200 short cache writes at 3.75 and 100 hour-long at twice input.
+    assert std.f64.abs(m.usage.cost.input - 0.003) < 0.0000001
+    assert std.f64.abs(m.usage.cost.output - 0.0075) < 0.0000001
+    assert std.f64.abs(m.usage.cost.cache_read - 0.0006) < 0.0000001
+    assert std.f64.abs(m.usage.cost.cache_write - 0.00135) < 0.0000001
+    assert std.f64.abs(m.usage.cost.total - 0.01245) < 0.0000001
+}
+
+test "redacted thinking is kept for replay" {
+    let d = claude()
+    let stream = std.text.join([opening(), opened(0, r#"{"type":"redacted_thinking","data":"opaque"}"#), closed(0), finished("end_turn")], "")
+    let _ = play(mut d, stream)
+    let m = d.message(0)
+    assert m.content[0] is .Thinking { text, signature, redacted } && redacted && text == "[Reasoning redacted]" && signature is .Some(s) && s == "opaque"
+}
+
+test "stop reasons, refusals and unknown reasons" {
+    let d = claude()
+    let _ = play(mut d, "${opening()}${finished("max_tokens")}")
+    assert d.message(0).stop == .Length
+
+    let refused = claude()
+    let delta = named("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"explanation":"No."}},"usage":{}}"#)
+    let _ = play(mut refused, "${opening()}$delta")
+    assert refused.message(0).stop == .Error
+    assert refused.message(0).error is .Some(e) && e == "No."
+
+    let odd = claude()
+    let _ = play(mut odd, "${opening()}${finished("new_reason")}")
+    assert odd.message(0).error is .Some(o) && o == "Unhandled stop reason: new_reason"
+}
+
+test "an error event, a cut stream and bad JSON fail with their reasons" {
+    let failed = claude()
+    let _ = play(mut failed, "${opening()}${named("error", r#"{"type":"error","error":{"type":"overloaded_error"}}"#)}${finished("end_turn")}")
+    assert failed.message(0).stop == .Error
+    assert failed.message(0).error is .Some(e) && e == "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}"
+
+    let cut = claude()
+    let _ = play(mut cut, "${opening()}${opened(0, r#"{"type":"text","text":"Hal"}"#)}")
+    assert cut.message(0).error is .Some(c) && c == "Anthropic stream ended before message_stop"
+    assert cut.message(0).content[0] is .Text { text, .. } && text == "Hal"
+
+    let empty = claude()
+    let _ = play(mut empty, "")
+    assert empty.message(0).error is .Some(n) && n == "Anthropic stream ended without a stop reason"
+
+    let broken = claude()
+    let _ = play(mut broken, named("message_start", "{oops"))
+    assert broken.message(0).error is .Some(b) && b.starts_with("Could not parse Anthropic SSE event message_start")
+}
+
+test "raw control characters inside a delta are repaired" {
+    let d = claude()
+    let stream = "${opening()}${opened(0, r#"{"type":"text","text":""}"#)}${piece(0, "{\"type\":\"text_delta\",\"text\":\"a\tb\\qc\"}")}${finished("end_turn")}"
+    let _ = play(mut d, stream)
+    assert d.message(0).content[0] is .Text { text, .. } && text == "a\tb\\qc"
+}

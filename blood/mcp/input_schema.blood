@@ -1,0 +1,84 @@
+// An MCP tool's input schema in the shape model APIs accept.
+namespace mcp
+
+/// The schema with `type` and `properties` filled in, since servers may omit them and some providers
+/// reject object schemas without them. Text that is not a JSON object becomes an empty object schema.
+pub fn normalize_input_schema(schema: str) -> str {
+    let parsed = try std.json.Value.parse(schema)
+    let out = std.json.object()
+    let has_type = false
+    let has_props = false
+    if parsed is .Ok(.Object { keys: found_keys, values: found_values }) {
+        for i in 0..found_keys.len() {
+            let key = found_keys[i].clone()
+            if key == "type" && found_values[i].is_null() { continue }
+            if key == "type" { has_type = true }
+            if key == "properties" { has_props = true }
+            out.push(key, found_values[i].clone())
+        }
+    }
+    if !has_type { out.push("type", .Str("object")) }
+    if !has_props {
+        let empty = std.json.object()
+        out.push("properties", empty.finish())
+    }
+    out.finish().encode()
+}
+
+/// Whether every property name in the schema, at any depth, is one model APIs accept. A tool with another
+/// name (`$vectorSearch`, `StartTime<`) cannot be declared to a model: the whole request would fail.
+pub fn is_declarable_schema(schema: str) -> bool {
+    let parsed = try std.json.Value.parse(schema)
+    match parsed {
+        .Ok(value) => declarable(value, 0),
+        .Err(_) => false,
+    }
+}
+
+priv fn declarable(schema: std.json.Value, depth: u64) -> bool {
+    if depth > 128 { return false }
+    match schema {
+        .List { items } => {
+            for i in 0..items.len() {
+                if !declarable(items[i], depth + 1) { return false }
+            }
+            true
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                // What these hold is data, not schema.
+                if key == "const" || key == "enum" || key == "default" || key == "examples" { continue }
+                let fine = if key == "properties" && values[i].is_object() {
+                    declarable_properties(values[i], depth + 1)
+                } else {
+                    declarable(values[i], depth + 1)
+                }
+                if !fine { return false }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+priv fn declarable_properties(properties: std.json.Value, depth: u64) -> bool {
+    if properties is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !is_property_name(keys[i]) || !declarable(values[i], depth + 1) { return false }
+        }
+    }
+    true
+}
+
+// [a-zA-Z0-9_.-]{1,64}
+priv fn is_property_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' ||
+            b == '-'
+        if !ok { return false }
+    }
+    true
+}

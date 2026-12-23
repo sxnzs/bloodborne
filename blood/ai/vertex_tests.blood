@@ -1,0 +1,154 @@
+// Vertex credentials and requests. The expected URLs and headers are what the TypeScript build
+// sends through Google's SDK, recorded with a made-up key and a made-up token.
+namespace ai
+
+const VERTEX_PATH: str = "publishers/google/models/gemini-3-flash-preview:streamGenerateContent?alt=sse"
+
+priv fn vertex_model(id: str, base_url: str) -> wire.Model {
+    let model = test_model("google-vertex", "google-vertex", id)
+    model.base_url = base_url.clone()
+    model
+}
+
+priv fn catalog_vertex_model() -> wire.Model {
+    vertex_model("gemini-3-flash-preview", "https://{location}-aiplatform.googleapis.com")
+}
+
+test "vertex hosts follow the location and a key names none" {
+    let model = catalog_vertex_model()
+    for (location, host) in [
+        ("us-central1", "https://us-central1-aiplatform.googleapis.com"),
+        ("europe-west4", "https://europe-west4-aiplatform.googleapis.com"),
+        ("us", "https://aiplatform.us.rep.googleapis.com"),
+        ("eu", "https://aiplatform.eu.rep.googleapis.com"),
+        ("global", "https://aiplatform.googleapis.com"),
+    ] {
+        let target = VertexTarget { project: "made-project", location: location.clone() }
+        assert vertex_url(model, target) == "$host/v1/projects/made-project/locations/$location/$VERTEX_PATH"
+    }
+    let env: Map<str, str> = Map.new()
+    env.insert("GOOGLE_CLOUD_PROJECT", "env-project")
+    env.insert("GOOGLE_CLOUD_LOCATION", "us")
+    assert vertex_url(model, vertex_target("made-up-key", env)) == "https://aiplatform.googleapis.com/v1/$VERTEX_PATH"
+}
+
+test "a vertex base URL of the model's own takes no project path" {
+    let target = VertexTarget { project: "made-project", location: "us-central1" }
+    for (base, start) in [
+        ("https://proxy.example.com", "https://proxy.example.com/v1"),
+        ("https://proxy.example.com/", "https://proxy.example.com/v1"),
+        ("https://proxy.example.com/prefix", "https://proxy.example.com/prefix/v1"),
+        ("https://proxy.example.com/v1/projects/p/locations/global", "https://proxy.example.com/v1/projects/p/locations/global"),
+        ("https://proxy.example.com/v1beta1", "https://proxy.example.com/v1beta1"),
+        ("https://proxy.example.com/v2alpha", "https://proxy.example.com/v2alpha/v1"),
+        ("https://v1.example.com", "https://v1.example.com/v1"),
+    ] {
+        let model = vertex_model("gemini-3-flash-preview", base)
+        assert vertex_url(model, target) == "$start/$VERTEX_PATH"
+        assert vertex_url(model, VertexTarget {}) == "$start/$VERTEX_PATH"
+    }
+    let template = vertex_model("gemini-3-flash-preview", "https://proxy.example.com/{location}")
+    assert vertex_url(template, VertexTarget {}) == "https://aiplatform.googleapis.com/v1/$VERTEX_PATH"
+}
+
+test "vertex model ids name their publisher the way the SDK does" {
+    let target = VertexTarget { project: "made-project", location: "us-central1" }
+    let scoped = "https://us-central1-aiplatform.googleapis.com/v1/projects/made-project/locations/us-central1"
+    for (id, path) in [
+        ("meta/llama-3", "$scoped/publishers/meta/models/llama-3"),
+        ("publishers/x/models/y", "$scoped/publishers/x/models/y"),
+        ("models/z", "$scoped/models/z"),
+        ("projects/a/locations/b/endpoints/c", "https://us-central1-aiplatform.googleapis.com/v1/projects/a/locations/b/endpoints/c"),
+    ] {
+        let model = vertex_model(id, "")
+        assert vertex_url(model, target) == "$path:streamGenerateContent?alt=sse"
+    }
+    for id in ["a..b", "m?x=1", "m&y"] { assert !is_vertex_model_id(id) }
+}
+
+test "a vertex request is the Gemini request with the key or the token" {
+    let model = catalog_vertex_model()
+    let req = wire.Request { model: model.clone(), system: "You help.", messages: [user("hello")], tools: [read_tool()] }
+    let keyed = vertex_request(req, model, Options { api_key: "made-up-key" }, VertexTarget {})
+    assert header_value(keyed.headers, "x-goog-api-key") is .Some(k) && k == "made-up-key"
+    assert header_value(keyed.headers, "authorization") is .None
+    assert header_value(keyed.headers, "accept") is .None
+    assert keyed.body == google_request(req, model, Options {}).body
+
+    let token = Options { headers: [Header { name: "authorization", value: "Bearer made-up-token" }] }
+    let called = vertex_request(req, model, token, VertexTarget { project: "p", location: "global" })
+    assert called.url == "https://aiplatform.googleapis.com/v1/projects/p/locations/global/$VERTEX_PATH"
+    assert header_value(called.headers, "x-goog-api-key") is .None
+    assert header_value(called.headers, "authorization") is .Some(a) && a == "Bearer made-up-token"
+}
+
+priv fn vertex_auth_of(stored: str, pairs: Vec<(str, str)>) -> std.Result<Option<Auth>, str>
+    needs { std.sys.Process } {
+    let env: Map<str, str> = Map.new()
+    for (name, value) in pairs { env.insert(name.clone(), value.clone()) }
+    let creds = Credentials { env, stored: settings(stored) }
+    let cache = CommandCache {}
+    defer CommandCache.close(move cache)
+    resolve_auth("google-vertex", ProviderSetup {}, creds, cache)
+}
+
+test "vertex takes a real key, else a token with a project and location" {
+    provide { std.sys.SystemProcess } {
+        let keyed = vertex_auth_of("{}", [("GOOGLE_CLOUD_API_KEY", "made-up-key")])
+        assert keyed is .Ok(.Some(by_key)) && by_key.api_key == "made-up-key"
+
+        let place: Vec<(str, str)> = [("GCLOUD_PROJECT", "p"), ("GOOGLE_CLOUD_LOCATION", "global")]
+        let run = place.clone()
+        run.push(("GOOGLE_CLOUD_ACCESS_TOKEN", "!printf made-up-token"))
+        // The stand-in key for default credentials is never sent.
+        for stored in ["{}", r#"{"google-vertex":{"type":"api_key","key":"gcp-vertex-credentials"}}"#,
+            r#"{"google-vertex":{"type":"api_key","key":"<authenticated>"}}"#] {
+            let found = vertex_auth_of(stored, run)
+            assert found is .Ok(.Some(by_token)) && by_token.api_key.is_empty()
+                && header_value(by_token.headers, "authorization") is .Some(a) && a == "Bearer made-up-token"
+        }
+
+        let logged_in = vertex_auth_of(
+            r#"{"google-vertex":{"type":"api_key","env":{"GOOGLE_CLOUD_PROJECT":"p","GOOGLE_CLOUD_LOCATION":"eu","GOOGLE_CLOUD_ACCESS_TOKEN":"made-up"}}}"#,
+            [],
+        )
+        assert logged_in is .Ok(.Some(stored_token)) && header_value(stored_token.headers, "authorization") is .Some(b) && b == "Bearer made-up"
+
+        assert vertex_auth_of("{}", []) is .Ok(.None)
+        let default_credentials = vertex_auth_of("{}", [("GOOGLE_APPLICATION_CREDENTIALS", "/made/up.json")])
+        assert default_credentials is .Err(why) && why.contains("not supported") && why.contains("gcloud auth print-access-token")
+        let no_project = vertex_auth_of("{}", [("GOOGLE_CLOUD_ACCESS_TOKEN", "made-up")])
+        assert no_project is .Err(p) && p.starts_with("Vertex AI requires a project ID.")
+        let no_location = vertex_auth_of("{}", [("GOOGLE_CLOUD_ACCESS_TOKEN", "made-up"), ("GOOGLE_CLOUD_PROJECT", "p")])
+        assert no_location is .Err(l) && l.starts_with("Vertex AI requires a location.")
+        place.push(("GOOGLE_CLOUD_ACCESS_TOKEN", "!false"))
+        assert vertex_auth_of("{}", place) is .Err(f) && f == "Failed to resolve GOOGLE_CLOUD_ACCESS_TOKEN from shell command"
+    }
+}
+
+test "vertex is offered only when it can be asked" {
+    let none: Map<str, str> = Map.new()
+    assert !has_auth("google-vertex", ProviderSetup {}, Credentials { env: none.clone() })
+    assert !has_auth("google-vertex", ProviderSetup {}, Credentials { env: none.clone(), override_key: "<authenticated>" })
+    assert has_auth("google-vertex", ProviderSetup {}, Credentials { env: none.clone(), override_key: "made-up-key" })
+    let env: Map<str, str> = Map.new()
+    env.insert("GOOGLE_CLOUD_ACCESS_TOKEN", "made-up")
+    env.insert("GOOGLE_CLOUD_PROJECT", "p")
+    assert !has_auth("google-vertex", ProviderSetup {}, Credentials { env: env.clone() })
+    env.insert("GOOGLE_CLOUD_LOCATION", "global")
+    assert has_auth("google-vertex", ProviderSetup {}, Credentials { env: env.clone() })
+}
+
+test "a vertex stream is read as Gemini's and its failures name Vertex" {
+    let model = catalog_vertex_model()
+    let d = Decoder.of(model)
+    let _ = d.feed(SseEvent { name: "", data: r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"# })
+    let _ = d.finish()
+    let cut = d.message(1)
+    assert cut.error is .Some(e) && e == "Google Vertex stream ended without a finish reason after receiving 1 chunk"
+
+    let blocked = Decoder.of(model)
+    let _ = blocked.feed(SseEvent { name: "", data: r#"{"promptFeedback":{"blockReason":"SAFETY"}}"# })
+    let _ = blocked.finish()
+    assert blocked.message(1).error is .Some(b) && b.starts_with("Google Vertex prompt blocked: SAFETY")
+}

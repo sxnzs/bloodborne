@@ -1,0 +1,284 @@
+// The command line: the options this port supports, and a clear error for each one it does not.
+namespace app
+
+/// How the program talks to the user.
+@derive(Copy, Eq)
+pub enum Mode { Text, Json, Rpc }
+
+/// The command line after parsing.
+pub struct Args {
+    pub help: bool = false
+    pub version: bool = false
+    pub print: bool = false
+    pub mode: Mode = .Text
+    pub provider: Option<str> = .None
+    pub model: Option<str> = .None
+    pub thinking: Option<wire.Thinking> = .None
+    /// A key for this run only, for the provider of `model`.
+    pub api_key: Option<str> = .None
+    /// Patterns for the models to cycle through, over the `enabledModels` setting.
+    pub models: Option<Vec<str>> = .None
+    pub themes: Vec<str> = []
+    pub no_themes: bool = false
+    /// The theme and the screen mode for this run, over the settings.
+    pub use_theme: Option<str> = .None
+    pub tui_mode: Option<str> = .None
+    /// Show everything at startup, whatever `quietStartup` says.
+    pub verbose: bool = false
+    /// No network use at startup.
+    pub offline: bool = false
+    pub list_models: bool = false
+    pub model_search: str = ""
+    pub resume_last: bool = false
+    /// Pick the session from a list at start.
+    pub resume: bool = false
+    /// Set when the user chose to run a session here because its own folder is gone.
+    pub cwd_here: bool = false
+    /// The session file to write as HTML.
+    pub export: Option<str> = .None
+    pub session: Option<str> = .None
+    pub session_id: Option<str> = .None
+    pub fork: Option<str> = .None
+    pub no_session: bool = false
+    pub session_dir: Option<str> = .None
+    pub agent_dir: Option<str> = .None
+    pub name: Option<str> = .None
+    pub tools: Option<Vec<str>> = .None
+    pub exclude_tools: Vec<str> = []
+    pub no_tools: bool = false
+    pub no_builtin_tools: bool = false
+    pub system_prompt: Option<str> = .None
+    pub append_prompt: Vec<str> = []
+    pub skills: Vec<str> = []
+    pub no_skills: bool = false
+    pub templates: Vec<str> = []
+    pub no_templates: bool = false
+    pub no_context: bool = false
+    pub trust: Option<bool> = .None
+    pub messages: Vec<str> = []
+    pub files: Vec<str> = []
+    pub errors: Vec<str> = []
+    pub warnings: Vec<str> = []
+}
+
+// Options of the TypeScript program that this port has no code for.
+const NOT_PORTED: [str; 2] = ["--extension", "-e"]
+
+const COMMANDS: [str; 8] = ["install", "remove", "uninstall", "update", "list", "config", "auth", "mcp"]
+
+/// Parses the words after the program name.
+pub fn parse_args(words: Vec<str>) -> Args {
+    let a = Args {}
+    if !words.is_empty() && listed(COMMANDS, words[0]) {
+        a.errors.push("The command \"${words[0]}\" is not supported by this port. Put -- before it to send it as a prompt.")
+        return a
+    }
+    let i: u64 = 0
+    while i < words.len() {
+        let word = words[i].clone()
+        i += 1
+        if word == "--" {
+            for w in words[i..words.len()] { a.positional(w) }
+            break
+        }
+        if a.flag(word) { continue }
+        if takes_value(word) {
+            if i == words.len() {
+                a.errors.push("$word requires a value")
+                break
+            }
+            a.set(word, words[i])
+            i += 1
+            continue
+        }
+        if word == "--print" || word == "-p" {
+            a.print = true
+            // A value that looks like front matter is a prompt, not an option.
+            if i < words.len() && !words[i].starts_with("@") && (!words[i].starts_with("-") || words[i].starts_with("---")) {
+                a.messages.push(words[i].clone())
+                i += 1
+            }
+            continue
+        }
+        if word == "--list-models" {
+            a.list_models = true
+            if i < words.len() && !words[i].starts_with("-") && !words[i].starts_with("@") {
+                a.model_search = words[i].clone()
+                i += 1
+            }
+            continue
+        }
+        if listed(NOT_PORTED, word) {
+            a.errors.push("$word is not supported by this port")
+            break
+        }
+        if word.starts_with("-") { a.errors.push("Unknown option: $word") } else { a.positional(word) }
+    }
+    a.check_together()
+    a
+}
+
+priv fn Args.positional(mut a: Args, word: str) {
+    if word.starts_with("@") { a.files.push(word[1..word.len()].clone()) } else { a.messages.push(word.clone()) }
+}
+
+// Options without a value. Extensions and MCP are never loaded here, so turning them off is allowed.
+priv fn Args.flag(mut a: Args, word: str) -> bool {
+    match word {
+        "--help" | "-h" => { a.help = true }
+        "--version" | "-v" => { a.version = true }
+        "--continue" | "-c" => { a.resume_last = true }
+        "--resume" | "-r" => { a.resume = true }
+        "--no-session" => { a.no_session = true }
+        "--no-tools" | "-nt" => { a.no_tools = true }
+        "--no-builtin-tools" | "-nbt" => { a.no_builtin_tools = true }
+        "--no-skills" | "-ns" => { a.no_skills = true }
+        "--no-prompt-templates" | "-np" => { a.no_templates = true }
+        "--no-themes" => { a.no_themes = true }
+        "--verbose" => { a.verbose = true }
+        "--offline" => { a.offline = true }
+        "--no-context-files" | "-nc" => { a.no_context = true }
+        "--approve" | "-a" => { a.trust = .Some(true) }
+        "--no-approve" | "-na" => { a.trust = .Some(false) }
+        "--no-extensions" | "-ne" | "--no-mcp" => {}
+        _ => return false,
+    }
+    true
+}
+
+const WITH_VALUE: [str; 25] = [
+    "--models", "--theme", "--use-theme", "--tui-mode",
+    "--api-key", "--export",
+    "--mode", "--provider", "--model", "--thinking", "--session", "--session-id", "--fork", "--session-dir",
+    "--agent-dir", "--name", "-n", "--tools", "-t", "--exclude-tools", "-xt", "--system-prompt",
+    "--append-system-prompt", "--skill", "--prompt-template",
+]
+
+priv fn takes_value(word: str) -> bool { listed(WITH_VALUE, word) }
+
+priv fn Args.set(mut a: Args, word: str, value: str) {
+    match word {
+        "--mode" => a.set_mode(value),
+        "--provider" => { a.provider = .Some(value.clone()) }
+        "--model" => { a.model = .Some(value.clone()) }
+        "--models" => { a.models = .Some(comma_list(value)) }
+        "--theme" => a.themes.push(value.clone()),
+        "--use-theme" => {
+            if value.starts_with("-") { a.errors.push("--use-theme requires a theme name") }
+            a.use_theme = .Some(value.clone())
+        }
+        "--tui-mode" => {
+            if value != "regular" && value != "fullscreen" { a.errors.push("Invalid TUI mode \"$value\". Valid values: regular, fullscreen") }
+            a.tui_mode = .Some(value.clone())
+        }
+        "--api-key" => { a.api_key = .Some(value.clone()) }
+        "--export" => { a.export = .Some(value.clone()) }
+        "--thinking" => {
+            a.thinking = wire.thinking_from(value)
+            if a.thinking is .None { a.warnings.push("Invalid thinking level \"$value\". Valid values: off, minimal, low, medium, high, xhigh, max") }
+        }
+        "--session" => { a.session = .Some(value.clone()) }
+        "--session-id" => { a.session_id = .Some(value.clone()) }
+        "--fork" => { a.fork = .Some(value.clone()) }
+        "--session-dir" => { a.session_dir = .Some(value.clone()) }
+        "--agent-dir" => { a.agent_dir = .Some(value.clone()) }
+        "--name" | "-n" => { a.name = .Some(value.clone()) }
+        "--tools" | "-t" => { a.tools = .Some(comma_list(value)) }
+        "--exclude-tools" | "-xt" => { a.exclude_tools = comma_list(value) }
+        "--system-prompt" => { a.system_prompt = .Some(value.clone()) }
+        "--append-system-prompt" => a.append_prompt.push(value.clone()),
+        "--skill" => a.skills.push(value.clone()),
+        "--prompt-template" => a.templates.push(value.clone()),
+        _ => a.errors.push("Unknown option: $word"),
+    }
+}
+
+priv fn Args.set_mode(mut a: Args, value: str) {
+    match value {
+        "text" => { a.mode = .Text }
+        "json" => { a.mode = .Json }
+        "rpc" => { a.mode = .Rpc }
+        _ => a.errors.push("Invalid mode \"$value\". Valid values: text, json, rpc"),
+    }
+}
+
+priv fn comma_list(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in value.split(",") {
+        let name = part.trim()
+        if !name.is_empty() { out.push(name.clone()) }
+    }
+    out
+}
+
+priv fn Args.check_together(mut a: Args) {
+    if a.mode == .Rpc && !a.files.is_empty() { a.errors.push("@file arguments are not supported in RPC mode") }
+    let picks: Vec<str> = []
+    if a.session is .Some(_) { picks.push("--session") }
+    if a.resume_last { picks.push("--continue") }
+    if a.resume { picks.push("--resume") }
+    if a.no_session && a.fork is .Some(_) { a.errors.push("--fork cannot be combined with --no-session") }
+    for p in picks {
+        if a.fork is .Some(_) { a.errors.push("--fork cannot be combined with $p") }
+        if a.session_id is .Some(_) { a.errors.push("--session-id cannot be combined with $p") }
+    }
+    if a.session_id is .Some(id) {
+        if !agent.valid_session_id(id) { a.errors.push("Session IDs may use letters, numbers, '.', '_' and '-', and must start and end with a letter or number") }
+    }
+    if a.api_key is .Some(key) {
+        if a.model is .None && a.models is .None { a.errors.push("--api-key requires a model to be specified via --model, --provider/--model, or --models") }
+        if ai.is_subscription_token(key) { a.errors.push(ai.SUBSCRIPTION_REFUSED.clone()) }
+    }
+    if a.provider is .Some(_) && a.model is .None { a.errors.push("--provider requires --model") }
+}
+
+pub const HELP: str = """
+bloodborne - a coding agent
+
+Usage: bloodborne [options] [--] [@files...] [messages...]
+
+  -p, --print                    Answer the prompts, print the last reply and exit
+  --mode <text|json|rpc>         json prints one event per line and exits; rpc serves commands on stdin
+  --model <pattern>              Model id, provider/id or part of a name, with optional :<thinking>
+  --provider <name>              Look for --model in one provider only
+  --models <list>                Models to cycle through: ids, names or globs, separated by commas
+  --api-key <key>                Use this key for the provider of --model, without saving it
+  --thinking <level>             off, minimal, low, medium, high, xhigh or max
+  --list-models [search]         List the models you can use
+  -c, --continue                 Continue the latest session of this directory
+  -r, --resume                   Pick a session to resume
+  --session <path|id>            Open a session
+  --export <file> [out.html]     Write a session file as an HTML page and exit
+  --session-id <id>              Open or create the session with this id
+  --fork <path|id>               Copy a session into a new one
+  --session-dir <dir>            Store and look up sessions here
+  --no-session                   Do not save the session
+  -n, --name <name>              Name the session
+  -t, --tools <list>             Use only these tools, or change the default with +name and -name
+  -xt, --exclude-tools <list>    Leave these tools out
+  -nt, --no-tools                Use no tools
+  -nbt, --no-builtin-tools       Start from no tools; --tools can add some
+  --system-prompt <text|path>    Replace the system prompt
+  --append-system-prompt <text|path>
+  --skill <path>                 Load a skill file or directory
+  -ns, --no-skills               Do not look for skills
+  --prompt-template <path>       Load a prompt template file or directory
+  -np, --no-prompt-templates     Do not look for prompt templates
+  --theme <path>                 Load a theme file or directory
+  --use-theme <name[/name]>      Use this theme for this run; a pair is for light/dark backgrounds
+  --no-themes                    Do not look for themes
+  --tui-mode <regular|fullscreen>
+  --verbose                      Show everything at startup, over the quietStartup setting
+  --offline                      No network use at startup (same as PI_OFFLINE=1)
+  -nc, --no-context-files        Do not read AGENTS.md and CLAUDE.md
+  -a, --approve                  Trust this project's settings and resources for this run
+  -na, --no-approve              Ignore them for this run
+  --agent-dir <dir>              Use this directory instead of ~/.pi/agent
+  -h, --help
+  -v, --version
+"""
+
+priv fn listed(names: [str], word: str) -> bool {
+    for n in names { if n == word { return true } }
+    false
+}

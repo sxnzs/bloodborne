@@ -1,0 +1,97 @@
+// Which failed requests are tried again, and how long to wait first.
+namespace ai
+
+/// Whether a request that failed with this status is worth another try.
+/// `status` is None when no response arrived.
+pub fn retryable(status: Option<u16>, headers: Vec<Header>) -> bool {
+    if header_value(headers, "x-should-retry") is .Some(said) {
+        if said == "true" { return true }
+        if said == "false" { return false }
+    }
+    let .Some(code) = status else { return true }
+    code == 408 || code == 409 || code == 429 || code >= 500
+}
+
+pub struct Wait {
+    pub ms: u64,
+    /// The server asked for this wait, so the configured limit applies.
+    pub from_server: bool,
+}
+
+/// The wait before retry number `attempt` (from 0). `jitter` is in 0..1000 and
+/// shortens the backoff by up to a quarter.
+pub fn retry_delay(headers: Vec<Header>, attempt: u64, now_ms: i64, jitter: u64) -> Wait {
+    if header_value(headers, "retry-after-ms") is .Some(text) {
+        if leading_number(text) is .Some(n) { return Wait { ms: (n + 0.999).to_u64(), from_server: true } }
+    }
+    if header_value(headers, "retry-after") is .Some(text) {
+        if leading_number(text) is .Some(seconds) {
+            return Wait { ms: (seconds * 1000.0).to_u64(), from_server: true }
+        }
+        if http_date_ms(text) is .Some(at) {
+            return Wait { ms: if at > now_ms { (at - now_ms).to_u64() } else { 0 }, from_server: true }
+        }
+    }
+    let base = if attempt >= 4 { 8000u64 } else { 500u64 << attempt }
+    Wait { ms: base - base * jitter / 4000, from_server: false }
+}
+
+// The decimal number a value starts with; negative values count as absent.
+priv fn leading_number(text: str) -> Option<f64> {
+    let t = std.text.trim(text)
+    let value: f64 = 0.0
+    let digits = 0u64
+    let scale: f64 = 0.0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c >= '0' && c <= '9' {
+            digits += 1
+            let d = (c - '0').to_f64()
+            if scale == 0.0 {
+                value = value * 10.0 + d
+            } else {
+                value += d * scale
+                scale /= 10.0
+            }
+        } else if c == '.' && scale == 0.0 {
+            scale = 0.1
+        } else {
+            break
+        }
+    }
+    if digits == 0 { return .None }
+    .Some(value)
+}
+
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// `Wed, 21 Oct 2015 07:28:00 GMT` as epoch milliseconds.
+pub fn http_date_ms(text: str) -> Option<i64> {
+    let t = std.text.trim(text)
+    if t.len() != 29 || !t.ends_with(" GMT") { return .None }
+    let day = digits_at(t, 5, 2)?
+    let year = digits_at(t, 12, 4)?
+    let hour = digits_at(t, 17, 2)?
+    let minute = digits_at(t, 20, 2)?
+    let second = digits_at(t, 23, 2)?
+    let month = 0i64
+    for i in 0..12u64 {
+        if t[8..11] == MONTHS[i] { month = i.to_i64() + 1 }
+    }
+    if month == 0 { return .None }
+    // Days since 1970-01-01, counting years from March so the leap day is last.
+    let y = if month <= 2 { year - 1 } else { year }
+    let m = if month <= 2 { month + 9 } else { month - 3 }
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719468
+    .Some((days * 86400 + hour * 3600 + minute * 60 + second) * 1000)
+}
+
+priv fn digits_at(t: str, from: u64, count: u64) -> Option<i64> {
+    let value = 0i64
+    for i in from..from + count {
+        let c = t.byte(i)
+        if c < '0' || c > '9' { return .None }
+        value = value * 10 + (c - '0').to_i64()
+    }
+    .Some(value)
+}

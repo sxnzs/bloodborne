@@ -1,0 +1,104 @@
+// Responses requests against expected JSON, and recorded event streams.
+namespace ai
+
+priv fn responses_model() -> wire.Model {
+    let model = test_model("openai-responses", "openai", "gpt-test")
+    model.base_url = "https://api.openai.com/v1"
+    model
+}
+
+test "reasoning items, text ids and tool results are replayed as the API stored them" {
+    let model = responses_model()
+    let reasoning = "{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"enc\",\"summary\":[]}"
+    let earlier = reply_from(model, [
+        .Thinking { text: "s", signature: .Some(reasoning) },
+        .Text { text: "Sure.", signature: .Some("{\"v\":1,\"id\":\"msg_9\",\"phase\":\"commentary\"}") },
+        .Call(wire.ToolCall { id: "call_1|fc_1", name: "read", args: "{}" }),
+    ])
+    let req = wire.Request {
+        model: model.clone(),
+        system: "You help.",
+        messages: [user("go"), .Assistant(earlier), result("call_1|fc_1", "data")],
+        tools: [read_tool()],
+        thinking: .Low,
+        max_tokens: .Some(5),
+        session_id: "s1",
+    }
+    let http = responses_request(req, model, Options { api_key: "sk-made-up" })
+    assert http.url == "https://api.openai.com/v1/responses"
+    assert header_value(http.headers, "session-id") is .Some(s) && s == "s1"
+    assert same_json(http.body, r#"
+        {"model":"gpt-test","input":[
+          {"role":"developer","content":"You help."},
+          {"role":"user","content":[{"type":"input_text","text":"go"}]},
+          {"type":"reasoning","id":"rs_1","encrypted_content":"enc","summary":[]},
+          {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Sure.","annotations":[]}],
+           "status":"completed","id":"msg_9","phase":"commentary"},
+          {"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","status":"completed","arguments":"{}"},
+          {"type":"function_call_output","call_id":"call_1","output":"data"}],
+         "stream":true,"prompt_cache_key":"s1","store":false,"max_output_tokens":16,
+         "tools":[{"type":"function","name":"read","description":"Read a file",
+           "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"title":"drop"}}],
+         "reasoning":{"effort":"low","summary":"auto"},"include":["reasoning.encrypted_content"]}
+        "#)?
+}
+
+test "thinking off sends the off effort and a ChatGPT token leaves out what it refuses" {
+    let model = responses_model()
+    let req = wire.Request { model: model.clone(), system: "", messages: [user("a")] }
+    let http = responses_request(req, model, Options { api_key: "not-an-sk-token", retention: .Long })
+    assert same_json(http.body, r#"
+        {"model":"gpt-test","input":[{"role":"user","content":[{"type":"input_text","text":"a"}]}],
+         "stream":true,"store":false,"reasoning":{"effort":"none"}}
+        "#)?
+}
+
+priv fn event(json: str) -> str {
+    "data: $json\n\n"
+}
+
+test "a response with reasoning, text and a tool call" {
+    let d = Decoder.of(responses_model())
+    let stream = std.text.join([
+        event(r#"{"type":"response.created","response":{"id":"resp_1"}}"#),
+        event(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}"#),
+        event(r#"{"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"Plan"}"#),
+        event(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Plan"}]}}"#),
+        event(r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_1","content":[]}}"#),
+        event(r#"{"type":"response.output_text.delta","output_index":1,"delta":"Hi"}"#),
+        event(r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"Hi"}]}}"#),
+        event(r#"{"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":""}}"#),
+        event(r#"{"type":"response.function_call_arguments.delta","output_index":2,"delta":"{\"a\""}"#),
+        event(r#"{"type":"response.function_call_arguments.done","output_index":2,"arguments":"{\"a\":1}"}"#),
+        event(r#"{"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"{\"a\":1}"}}"#),
+        event(r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"reasoning","id":"rs_1","encrypted_content":"late"}],"usage":{"input_tokens":100,"output_tokens":10,"total_tokens":110,"input_tokens_details":{"cached_tokens":30}}}}"#),
+    ], "")
+    let deltas = play(mut d, stream)
+    assert shape(deltas) == "thinking 0 Plan|end 0|text 1 Hi|end 1|call 2 call_1|fc_1 read|args 2 {\"a\"|args 2 :1}|end 2"
+    let m = d.message(1)
+    assert m.stop == .ToolUse && m.error is .None
+    assert m.content[0] is .Thinking { signature, .. } && signature is .Some(s) && word(settings(s), "encrypted_content", "") == "late"
+    assert m.content[1] is .Text { signature, .. } && signature is .Some(t) && t == "{\"v\":1,\"id\":\"msg_1\"}"
+    assert m.content[2] is .Call(c) && c.args == "{\"a\":1}" && c.id == "call_1|fc_1"
+    assert m.usage.input == 70 && m.usage.cache_read == 30 && m.usage.total == 110
+}
+
+test "failed, incomplete, cut and unfinished responses" {
+    let failed = Decoder.of(responses_model())
+    let _ = play(mut failed, event(r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"boom"}}}"#))
+    assert failed.message(0).error is .Some(a) && a == "server_error: boom"
+
+    let long = Decoder.of(responses_model())
+    let _ = play(mut long, event(r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"#))
+    assert long.message(0).stop == .Length
+
+    let cut = Decoder.of(responses_model())
+    let _ = play(mut cut, event(r#"{"type":"response.created","response":{"id":"r"}}"#))
+    assert cut.message(0).error is .Some(b) && b == "OpenAI Responses stream ended before a terminal response event"
+
+    let open = Decoder.of(responses_model())
+    let added = event(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c","name":"read"}}"#)
+    let done = event(r#"{"type":"response.completed","response":{"status":"completed"}}"#)
+    let _ = play(mut open, "$added$done")
+    assert open.message(0).error is .Some(c) && c == "OpenAI Responses stream completed with an unfinished tool call: read (c|fc_1)"
+}

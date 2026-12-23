@@ -1,0 +1,168 @@
+// Print and JSON mode against a scripted core on another thread.
+namespace front
+
+// Answers every prompt with the script for its text, then closes on quit.
+priv fn scripted_core(commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>, kind: str) {
+    loop {
+        let command: wire.Command = commands.recv() catch { std.sync.ChannelClosed => .Quit }
+        match command {
+            .Prompt { text, images: _ } => {
+                for event in script(kind, text) { let _ = events.send(event.clone()) }
+            }
+            _ => {
+                let _ = events.send(.Closed)
+                return
+            }
+        }
+    }
+}
+
+priv fn reply(text: str, stop: wire.StopReason, error: Option<str>) -> wire.AssistantMessage {
+    wire.AssistantMessage {
+        content: [.Text { text: text.clone() }], api: "a", provider: "p", model: "m", stop, error: error.clone(), at_ms: 5,
+    }
+}
+
+priv fn script(kind: str, prompt: str) -> Vec<wire.Event> {
+    let user: wire.Message = .User { content: [.Text { text: prompt.clone() }], at_ms: 1 }
+    let done = if kind == "error" {
+        reply("", .Error, .Some("bad key"))
+    } else if kind == "length" {
+        reply("cut", .Length, .None)
+    } else {
+        reply("echo $prompt", .Stop, .None)
+    }
+    let message: wire.Message = .Assistant(done.clone())
+    [
+        .AgentStart,
+        .TurnStart,
+        .MessageStart(user.clone()),
+        .MessageEnd(user),
+        .MessageStart(message.clone()),
+        .MessageEnd(message),
+        .TurnEnd { message: done, results: [] },
+        .AgentEnd { will_retry: false },
+        .Settled { aborted: false },
+    ]
+}
+
+priv struct Ran {
+    code: u8
+    out: str
+    err: str
+}
+
+priv fn run_script(kind: str, format: PrintFormat, prompts: Vec<str>) -> Ran needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock } fails { std.Malformed } {
+    let commands: std.sync.Channel<wire.Command> = std.sync.Channel.new(16)
+    let events: std.sync.Channel<wire.Event> = std.sync.Channel.unbounded()
+    let list: Vec<Prompt> = []
+    for text in prompts { list.push(Prompt { text: text.clone() }) }
+    let code: u8 = 9
+    scope {
+        let core = fork { scripted_core(commands, events, kind) }
+        code = run_print(commands, events, PrintOptions { format, prompts: list, header: .Some(session_header("s1", "2026-01-01T00:00:00.000Z", "/w")) })
+        let _ = core.join()
+    }
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move events)
+    Ran {
+        code,
+        out: std.sys.Stdio.CaptureControl.stdout_text()?,
+        err: std.sys.Stdio.CaptureControl.stderr_text()?,
+    }
+}
+
+test "text mode prints only the last reply" {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let ran = run_script("ok", .Text, ["one", "two"])?
+        assert ran.code == 0
+        assert ran.out == "echo two\n"
+        assert ran.err == ""
+    }
+}
+
+test "text mode sends a failed reply to stderr and exits 1" {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let ran = run_script("error", .Text, ["x"])?
+        assert ran.code == 1
+        assert ran.out == ""
+        assert ran.err == "bad key\n"
+    }
+}
+
+test "text mode reports a truncated reply" {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let ran = run_script("length", .Text, ["x"])?
+        assert ran.code == 1
+        assert ran.out == "cut\n"
+        assert ran.err == "Response was truncated: the model reached its output token limit.\n"
+    }
+}
+
+test "json mode writes the header and one record per event" {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let ran = run_script("ok", .Json, ["hi"])?
+        assert ran.code == 0
+        let lines = std.text.split(ran.out, "\n")
+        assert lines.len() == 11
+        assert lines[0] == r#"{"type":"session","version":3,"id":"s1","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/w"}"#
+        assert lines[1] == r#"{"type":"agent_start"}"#
+        assert lines[3] == r#"{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"hi"}],"timestamp":1}}"#
+        assert lines[5].starts_with(r#"{"type":"message_start","message":{"role":"assistant""#)
+        assert lines[5].contains(r#""stopReason":"pending""#)
+        assert lines[8].starts_with(r#"{"type":"agent_end","messages":[{"role":"user""#)
+        assert lines[9] == r#"{"type":"agent_settled","aborted":false}"#
+        assert lines[10] == ""
+    }
+}
+
+test "deltas become start, delta and end records" {
+    let stream = RecordStream.new()
+    let partial = wire.AssistantMessage { api: "a", provider: "p", model: "m" }
+    let _ = stream.encode(.MessageStart(.Assistant(partial)), 0)
+    let first = stream.encode(.MessageDelta(.Text { index: 0, text: "Hi" }), 0)
+    assert first.len() == 2
+    assert first[0].contains(r#""type":"text_start","contentIndex":0"#)
+    assert first[1].contains(r#""type":"text_delta","contentIndex":0,"delta":"Hi""#)
+    let _ = stream.encode(.MessageDelta(.Text { index: 0, text: " there" }), 0)
+    let ended = stream.encode(.MessageDelta(.BlockEnd { index: 0 }), 0)
+    assert ended.len() == 1
+    assert ended[0].contains(r#""type":"text_end","contentIndex":0,"content":"Hi there""#)
+    let _ = stream.encode(.MessageDelta(.CallStart { index: 1, id: "c1", name: "read" }), 0)
+    let _ = stream.encode(.MessageDelta(.CallArgs { index: 1, json: "{\"path\":\"a\"}" }), 0)
+    let call = stream.encode(.MessageDelta(.BlockEnd { index: 1 }), 0)
+    assert call[0].contains(r#""type":"toolcall_end","contentIndex":1,"toolCall":{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"a"}}"#)
+}
+
+test "tool records carry arguments, results and durations" {
+    let stream = RecordStream.new()
+    let call = wire.ToolCall { id: "c1", name: "bash", args: "{\"command\":\"ls\"}" }
+    let start = stream.encode(.ToolStart(call), 100)
+    assert start[0] == r#"{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","args":{"command":"ls"}}"#
+    let update = stream.encode(.ToolUpdate { call_id: "c1", tool: "bash", output: "a" }, 110)
+    assert update[0] == r#"{"type":"tool_execution_update","toolCallId":"c1","toolName":"bash","args":{"command":"ls"},"partialResult":{"content":[{"type":"text","text":"a"}],"details":{}}}"#
+    let end = stream.encode(.ToolEnd(wire.ToolResult { call_id: "c1", tool: "bash", content: [.Text { text: "a" }] }), 140)
+    assert end[0] == r#"{"type":"tool_execution_end","toolCallId":"c1","toolName":"bash","result":{"content":[{"type":"text","text":"a"}]},"isError":false,"durationMs":40}"#
+}
+
+test "retry, compaction and setting changes have their records" {
+    let stream = RecordStream.new()
+    let retry = stream.encode(.RetryStart { attempt: 1, max: 3, delay_ms: 2000, error: "529" }, 0)
+    assert retry[0] == r#"{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":2000,"errorMessage":"529"}"#
+    let failed = stream.encode(.RetryEnd { ok: false }, 0)
+    assert failed[0] == r#"{"type":"auto_retry_end","success":false,"attempt":1,"finalError":"529"}"#
+    let _ = stream.encode(.CompactionStart { reason: "manual" }, 0)
+    let compacted = stream.encode(.CompactionEnd { summary: .None, error: .Some("boom") }, 0)
+    assert compacted[0] == r#"{"type":"compaction_end","reason":"manual","aborted":false,"willRetry":false,"errorMessage":"boom"}"#
+    assert stream.encode(.Status(wire.Status { cwd: "/w" }), 0).is_empty()
+    let changed = stream.encode(.Status(wire.Status { cwd: "/w", thinking: .High, session_name: .Some("n") }), 0)
+    assert changed.len() == 2
+    assert changed[0] == r#"{"type":"thinking_level_changed","level":"high"}"#
+    assert changed[1] == r#"{"type":"session_info_changed","name":"n"}"#
+}
+
+test "session timestamps have millisecond precision" {
+    assert milliseconds("2026-12-22T22:21:33.610243963Z") == "2026-12-22T22:21:33.610Z"
+    assert milliseconds("2026-12-22T22:21:33.5Z") == "2026-12-22T22:21:33.500Z"
+    assert milliseconds("2026-12-22T22:21:33Z") == "2026-12-22T22:21:33.000Z"
+}

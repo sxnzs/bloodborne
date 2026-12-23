@@ -1,0 +1,445 @@
+// The session list of /resume: threads, search, scope, rename and delete.
+namespace front
+
+/// How the list is ordered.
+@derive(Copy, Eq)
+pub enum SessionSort {
+    /// Forks under the session they came from.
+    Threaded
+    Recent
+    Relevance
+}
+
+priv struct SessionRow {
+    /// Position in the view's session list.
+    index: u64
+    path: str
+    /// The branch drawing in front of a fork.
+    prefix: str = ""
+}
+
+priv enum SessionMode {
+    Browse
+    /// Asking before the session at this path is deleted.
+    Confirm(str)
+    Rename { path: str, input: Editor }
+}
+
+/// The open session list.
+pub struct SessionScreen {
+    pub all_dirs: bool = false
+    pub sort: SessionSort = .Threaded
+    pub named_only: bool = false
+    pub show_path: bool = false
+    pub query: Editor = Editor.new()
+    pub selected: u64 = 0
+    /// Whether the core has not answered yet.
+    pub loading: bool = true
+    priv rows: Vec<SessionRow> = []
+    priv words: Vec<SessionWords> = []
+    priv mode: SessionMode = .Browse
+    /// The session whose deletion was asked for and not yet seen.
+    priv deleting: Option<str> = .None
+    priv message: Option<(str, bool)> = .None
+}
+
+priv const SESSION_ROWS: u64 = 10
+
+/// Opens the list with the sessions of this directory.
+pub fn open_sessions(mut ui: Ui, mut effects: Vec<Effect>) {
+    ui.screen = .Some(.Sessions(SessionScreen {}))
+    ui.completion = .None
+    effects.push(.Send(.ListSessions { all_dirs: false }))
+}
+
+/// The path of the selected session.
+pub fn SessionScreen.chosen(s: SessionScreen) -> Option<str> {
+    if s.selected >= s.rows.len() { return .None }
+    .Some(s.rows[s.selected].path.clone())
+}
+
+/// Applies a key. False closes the list.
+pub fn SessionScreen.key(mut s: SessionScreen, mut ui: Ui, event: terminal.Event, mut effects: Vec<Effect>) -> bool {
+    let keys = ui.keys.clone()
+    match s.mode.clone() {
+        .Confirm(path) => {
+            s.confirm_key(keys, event, path, mut effects)
+            return true
+        }
+        .Rename { path, input } => {
+            s.rename_key(keys, event, path, input, mut effects)
+            return true
+        }
+        .Browse => {}
+    }
+    s.message = .None
+    let last = s.rows.len().saturating_sub(1)
+    if keys.is(event, "tui.input.tab") {
+        s.all_dirs = !s.all_dirs
+        s.loading = true
+        effects.push(.Send(.ListSessions { all_dirs: s.all_dirs }))
+    } else if keys.is(event, "app.session.toggleSort") {
+        s.sort = match s.sort { .Threaded => .Recent, .Recent => .Relevance, .Relevance => .Threaded }
+        s.refresh(ui.view)
+    } else if keys.is(event, "app.session.toggleNamedFilter") {
+        s.named_only = !s.named_only
+        s.refresh(ui.view)
+    } else if keys.is(event, "app.session.togglePath") {
+        s.show_path = !s.show_path
+    } else if keys.is(event, "app.session.delete") {
+        s.ask_delete(ui.view)
+    } else if keys.is(event, "app.session.rename") {
+        s.start_rename(ui.view)
+    } else if keys.is(event, "app.session.deleteNoninvasive") && s.query.is_empty() {
+        s.ask_delete(ui.view)
+    } else if keys.is(event, "tui.select.up") {
+        s.selected = s.selected.saturating_sub(1)
+    } else if keys.is(event, "tui.select.down") {
+        s.selected = if s.selected < last { s.selected + 1 } else { last }
+    } else if keys.is(event, "tui.select.pageUp") {
+        s.selected = s.selected.saturating_sub(SESSION_ROWS)
+    } else if keys.is(event, "tui.select.pageDown") {
+        s.selected = if s.selected + SESSION_ROWS < last { s.selected + SESSION_ROWS } else { last }
+    } else if keys.is(event, "tui.select.confirm") {
+        if s.chosen() is .Some(path) {
+            effects.push(.Send(.Resume { path: path.clone() }))
+            return false
+        }
+    } else if keys.is(event, "tui.select.cancel") {
+        return false
+    } else {
+        let before = s.query.text.clone()
+        let _ = field_key(mut s.query, keys, event)
+        s.query_changed(ui.view, before)
+    }
+    true
+}
+
+/// Pasted text goes into the name being written or the search.
+pub fn SessionScreen.paste(mut s: SessionScreen, view: View, text: str) {
+    if s.mode.clone() is .Rename { path, input } {
+        let next = input.clone()
+        field_paste(mut next, text)
+        s.mode = .Rename { path: path.clone(), input: next }
+        return
+    }
+    let before = s.query.text.clone()
+    field_paste(mut s.query, text)
+    s.query_changed(view, before)
+}
+
+/// Applies a core event. False closes the list.
+pub fn SessionScreen.event(mut s: SessionScreen, view: View, event: wire.Event) -> bool {
+    match event {
+        .Sessions(_) => {
+            let keep = s.chosen()
+            s.loading = false
+            s.words = []
+            for session in view.sessions.items { s.words.push(session_words(session)) }
+            s.refresh(view)
+            if keep is .Some(path) { s.select(path) }
+            if s.deleting is .Some(path) && !session_listed(view, path) {
+                s.message = .Some(("Session deleted", false))
+                s.deleting = .None
+            }
+        }
+        .Notice { is_error, .. } => {
+            // The core's answer to a request it cannot serve.
+            if is_error && s.loading { return false }
+            if is_error { s.deleting = .None }
+        }
+        _ => {}
+    }
+    true
+}
+
+priv fn session_listed(view: View, path: str) -> bool {
+    for session in view.sessions.items {
+        if session.path == path { return true }
+    }
+    false
+}
+
+priv fn SessionScreen.query_changed(mut s: SessionScreen, view: View, before: str) {
+    // Cursor keys leave the query as it is and must not move the selection.
+    if s.query.text == before { return }
+    s.refresh(view)
+    if !s.query.text.trim().is_empty() { s.selected = 0 }
+}
+
+priv fn SessionScreen.select(mut s: SessionScreen, path: str) {
+    for i in 0..s.rows.len() {
+        if s.rows[i].path == path { s.selected = i }
+    }
+}
+
+priv fn SessionScreen.refresh(mut s: SessionScreen, view: View) {
+    // The words are prepared when a list arrives; an earlier list has none yet.
+    if s.words.len() != view.sessions.items.len() { return }
+    let candidates: Vec<u64> = []
+    for i in 0..view.sessions.items.len() {
+        if !s.named_only || view.sessions.items[i].name is .Some(_) { candidates.push(i) }
+    }
+    if s.sort == .Threaded && s.query.text.trim().is_empty() {
+        s.rows = threaded(view.sessions.items, candidates)
+    } else {
+        let rows: Vec<SessionRow> = []
+        for i in search_sessions(view.sessions.items, s.words, candidates, s.query.text, s.sort) {
+            rows.push(SessionRow { index: i, path: view.sessions.items[i].path.clone() })
+        }
+        s.rows = rows
+    }
+    if s.selected >= s.rows.len() { s.selected = s.rows.len().saturating_sub(1) }
+}
+
+priv struct Visit {
+    node: u64
+    depth: u64
+    lead: str
+    last: bool
+}
+
+// Forks under their parents, each level ordered by the latest activity below it.
+priv fn threaded(sessions: Vec<wire.SessionInfo>, candidates: Vec<u64>) -> Vec<SessionRow> {
+    let count = candidates.len()
+    let at: Map<str, u64> = Map.new()
+    for node in 0..count { at.insert(sessions[candidates[node]].path.clone(), node) }
+    let children: Vec<Vec<u64>> = []
+    let latest: Vec<u64> = []
+    for node in 0..count {
+        children.push([])
+        latest.push(sessions[candidates[node]].modified_ms)
+    }
+    let roots: Vec<u64> = []
+    for node in 0..count {
+        let parent: str = sessions[candidates[node]].parent.clone() ?? ""
+        if at.lookup(parent) is .Some(above) && above != node {
+            children[above].push(node)
+        } else {
+            roots.push(node)
+        }
+    }
+    let order = reach(mut roots, children, count)
+    let i = order.len()
+    while i > 0 {
+        i -= 1
+        let node = order[i]
+        for child in children[node] {
+            if latest[child] > latest[node] { latest[node] = latest[child] }
+        }
+    }
+    newest_last(mut roots, latest)
+    let stack: Vec<Visit> = []
+    for k in 0..roots.len() { stack.push(Visit { node: roots[k], depth: 0, lead: "", last: k == 0 }) }
+    let seen: Vec<bool> = []
+    for _ in 0..count { seen.push(false) }
+    let rows: Vec<SessionRow> = []
+    while (try stack.pop()).ok() is .Some(visit) {
+        if seen[visit.node] { continue }
+        seen[visit.node] = true
+        let index = candidates[visit.node]
+        let branch: str = if visit.last { "└─ " } else { "├─ " }
+        let prefix: str = if visit.depth == 0 { "" } else { "${visit.lead}$branch" }
+        rows.push(SessionRow { index, path: sessions[index].path.clone(), prefix })
+        let below = children[visit.node].clone()
+        newest_last(mut below, latest)
+        let more: str = if visit.depth > 0 && !visit.last { "│  " } else { "   " }
+        // The stack gives back the newest first, so the oldest, pushed first, is drawn last.
+        for k in 0..below.len() {
+            stack.push(Visit { node: below[k], depth: visit.depth + 1, lead: "${visit.lead}$more", last: k == 0 })
+        }
+    }
+    rows
+}
+
+// Every node under the roots, parents before children. Sessions that name each other as parents
+// hang under no root: they join the roots, so that none of them disappears.
+priv fn reach(mut roots: Vec<u64>, children: Vec<Vec<u64>>, count: u64) -> Vec<u64> {
+    let seen: Vec<bool> = []
+    for _ in 0..count { seen.push(false) }
+    let order: Vec<u64> = []
+    for root in roots {
+        seen[root] = true
+        order.push(root)
+    }
+    let next: u64 = 0
+    let lost: u64 = 0
+    loop {
+        while next < order.len() {
+            for child in children[order[next]] {
+                if !seen[child] {
+                    seen[child] = true
+                    order.push(child)
+                }
+            }
+            next += 1
+        }
+        while lost < count && seen[lost] { lost += 1 }
+        if lost >= count { return order }
+        seen[lost] = true
+        roots.push(lost)
+        order.push(lost)
+    }
+}
+
+priv fn newest_last(mut nodes: Vec<u64>, latest: Vec<u64>) {
+    nodes.sort_by { a, b => if latest[a] == latest[b] { b.cmp(a) } else { latest[a].cmp(latest[b]) } }
+}
+
+priv fn SessionScreen.ask_delete(mut s: SessionScreen, view: View) {
+    let .Some(path) = s.chosen() else { return }
+    if view.status.session_path == .Some(path.clone()) {
+        s.message = .Some(("Cannot delete the currently active session", true))
+        return
+    }
+    s.mode = .Confirm(path.clone())
+}
+
+// Every other key is ignored while the question is open.
+priv fn SessionScreen.confirm_key(mut s: SessionScreen, keys: Keybindings, event: terminal.Event, path: str, mut effects: Vec<Effect>) {
+    if keys.is(event, "tui.select.confirm") {
+        effects.push(.Send(.DeleteSession { path: path.clone() }))
+        effects.push(.Send(.ListSessions { all_dirs: s.all_dirs }))
+        s.deleting = .Some(path.clone())
+        s.mode = .Browse
+    } else if keys.is(event, "tui.select.cancel") {
+        s.mode = .Browse
+    }
+}
+
+priv fn SessionScreen.start_rename(mut s: SessionScreen, view: View) {
+    let .Some(path) = s.chosen() else { return }
+    let input = Editor.new()
+    input.set_text(view.sessions.items[s.rows[s.selected].index].name.clone() ?? "")
+    s.mode = .Rename { path: path.clone(), input }
+}
+
+priv fn SessionScreen.rename_key(mut s: SessionScreen, keys: Keybindings, event: terminal.Event, path: str, input: Editor, mut effects: Vec<Effect>) {
+    if keys.is(event, "tui.select.cancel") {
+        s.mode = .Browse
+        return
+    }
+    if keys.is(event, "tui.select.confirm") {
+        let name = input.expanded().trim()
+        if !name.is_empty() {
+            effects.push(.Send(.RenameSession { path: path.clone(), name }))
+            effects.push(.Send(.ListSessions { all_dirs: s.all_dirs }))
+        }
+        s.mode = .Browse
+        return
+    }
+    let next = input.clone()
+    let _ = field_key(mut next, keys, event)
+    s.mode = .Rename { path: path.clone(), input: next }
+}
+
+/// The list as rows for a screen of this size.
+pub fn SessionScreen.panel(s: SessionScreen, ui: Ui, width: u64, height: u64) -> Panel {
+    let scope: str = if s.all_dirs { "All" } else { "Current Folder" }
+    if s.mode is .Rename { input, .. } {
+        let panel = Panel.titled(width, "Rename Session")
+        panel.input(width, "> ", input)
+        panel.segments(width, [key_hint(ui.keys, "tui.select.confirm", "to save"), key_hint(ui.keys, "tui.select.cancel", "to cancel")], .Dim)
+        panel.close(width)
+        return panel
+    }
+    let panel = Panel.titled(width, "Resume Session ($scope)")
+    let names: str = if s.named_only { "Named" } else { "All" }
+    let order: str = match s.sort { .Threaded => "Threaded", .Recent => "Recent", .Relevance => "Fuzzy" }
+    let scopes: str = if s.all_dirs { "○ Current Folder | ◉ All" } else { "◉ Current Folder | ○ All" }
+    panel.segments(width, [scopes, "Name: $names", "Sort: $order"], .Muted)
+    panel.input(width, "> ", s.query)
+    if s.message is .Some((text, failed)) { panel.note(width, text, if failed { .Error } else { .Success }) }
+    let foot = s.footer(ui.keys, width)
+    let room = list_room(height, panel.rows.len() + foot.rows.len() + 1, SESSION_ROWS)
+    if s.loading {
+        panel.note(width, "Loading...", .Muted)
+    } else if s.rows.is_empty() {
+        panel.wrapped(width, s.empty_message(ui.keys), .Muted)
+    } else {
+        let (first, visible) = list_window(s.rows.len(), s.selected, room)
+        for i in first..first + visible { panel.rows.push(s.row(ui, i, width)) }
+        if visible < s.rows.len() { panel.note(width, "(${s.selected + 1}/${s.rows.len()})", .Muted) }
+    }
+    for row in foot.rows { panel.rows.push(row.clone()) }
+    panel
+}
+
+priv fn SessionScreen.footer(s: SessionScreen, keys: Keybindings, width: u64) -> Panel {
+    let foot = Panel {}
+    if s.mode is .Confirm(_) {
+        let question: Vec<str> = ["Delete session?", key_hint(keys, "tui.select.confirm", "to confirm"), key_hint(keys, "tui.select.cancel", "to cancel")]
+        foot.segments(width, question, .Error)
+    } else {
+        let paths: str = if s.show_path { "path (on)" } else { "path (off)" }
+        let hints: Vec<str> = [
+            key_hint(keys, "tui.input.tab", "scope"), key_hint(keys, "app.session.toggleSort", "sort"),
+            key_hint(keys, "app.session.toggleNamedFilter", "named"), key_hint(keys, "app.session.delete", "delete"),
+            key_hint(keys, "app.session.togglePath", paths), key_hint(keys, "app.session.rename", "rename"),
+            "re:<pattern> regex", "\"phrase\" exact",
+        ]
+        foot.segments(width, hints, .Dim)
+    }
+    foot.close(width)
+    foot
+}
+
+priv fn SessionScreen.empty_message(s: SessionScreen, keys: Keybindings) -> str {
+    let named = keys.label("app.session.toggleNamedFilter")
+    let tab = keys.label("tui.input.tab")
+    if !s.query.text.trim().is_empty() { return "No matching sessions" }
+    if s.named_only {
+        return if s.all_dirs {
+            "No named sessions found. Press $named to show all."
+        } else {
+            "No named sessions in current folder. Press $named to show all, or $tab to view all."
+        }
+    }
+    if s.all_dirs { "No sessions found" } else { "No sessions in current folder. Press $tab to view all." }
+}
+
+priv fn SessionScreen.row(s: SessionScreen, ui: Ui, i: u64, width: u64) -> Line {
+    let session = ui.view.sessions.items[s.rows[i].index].clone()
+    let chosen = i == s.selected
+    let doomed = if s.mode is .Confirm(path) { path == session.path } else { false }
+    let current = ui.view.status.session_path == .Some(session.path.clone())
+    let right: str = "${session.messages} ${age_text(ui.now_unix_ms, session.modified_ms)}"
+    if s.all_dirs && !session.cwd.is_empty() { right = "${short_path(safe_one(session.cwd), ui.home)} $right" }
+    if s.show_path { right = "${short_path(safe_one(session.path), ui.home)} $right" }
+    let prefix = s.rows[i].prefix.clone()
+    // The name keeps at least a third of the row.
+    right = clip_start(right, width.saturating_sub(2 + cells(prefix) + width / 3 + 2))
+    let label: str = safe_one(session.name.clone() ?? session.first_prompt.clone())
+    if label.is_empty() { label = "(empty session)" }
+    label = clip(label, width.saturating_sub(2 + cells(prefix) + cells(right) + 2))
+    let color: Tok = if doomed { .Error } else if current { .Accent } else if session.name is .Some(_) { .Warning } else { .Text }
+    let row = Line { bg: if chosen { .SelectedBg } else { .Plain } }
+    row.add(if chosen { "› " } else { "  " }, .Accent)
+    row.add(prefix, .Dim)
+    row.add(label, color, if chosen { BOLD } else { 0 })
+    row.add(" ".repeat(width.saturating_sub(row.width() + cells(right))), .Plain)
+    row.add(right, if doomed { .Error } else { .Dim })
+    row
+}
+
+/// How long ago `then_ms` was, in the list's short form.
+pub fn age_text(now_ms: u64, then_ms: u64) -> str {
+    let minutes = now_ms.saturating_sub(then_ms) / 60_000
+    let hours = minutes / 60
+    let days = hours / 24
+    if minutes < 1 {
+        "now"
+    } else if minutes < 60 {
+        "${minutes}m"
+    } else if hours < 24 {
+        "${hours}h"
+    } else if days < 7 {
+        "${days}d"
+    } else if days < 30 {
+        "${days / 7}w"
+    } else if days < 365 {
+        "${days / 30}mo"
+    } else {
+        "${days / 365}y"
+    }
+}

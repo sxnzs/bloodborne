@@ -1,0 +1,65 @@
+// Writing: parents, links, modes and refusals.
+namespace tools
+
+priv fn run_write(dir: str, json: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, wire.Abort } {
+    let turns = std.sync.Mutex.new(Turns {})
+    let result = try {
+        let args = decode_args("write", WRITE_SCHEMA, json)?
+        write_tool(setup_in(dir), turns, args)?
+    }
+    let _ = std.sync.Mutex.into_inner(move turns)
+    settled(result)
+}
+
+test "write creates the file and its parents" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-write")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        assert run_write(dir, "{\"path\":\"a/b/c.txt\",\"content\":\"hi\\n\"}") == "accepted: Successfully wrote to a/b/c.txt"
+        assert contents("$dir/a/b/c.txt") == "hi\n"
+        assert std.sys.Fs.list("$dir/a/b")?.len() == 1
+    }
+}
+
+test "write keeps the mode of the file it replaces and writes through links" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-mode")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let made = std.sys.AtomicFile.create("$dir/run.sh", 0o700u32)?
+        std.sys.AtomicFile.commit(move made)?
+        assert run_write(dir, "{\"path\":\"run.sh\",\"content\":\"new\"}").starts_with("accepted")
+        assert (std.sys.Fs.stat("$dir/run.sh")?.mode & 0o777u16) == 0o700u16
+        chmod("0664", "$dir/run.sh")?
+        assert run_write(dir, "{\"path\":\"run.sh\",\"content\":\"newer\"}").starts_with("accepted")
+        assert (std.sys.Fs.stat("$dir/run.sh")?.mode & 0o777u16) == 0o664u16
+        std.sys.Fs.symlink("run.sh", "$dir/link")?
+        assert run_write(dir, "{\"path\":\"link\",\"content\":\"through\"}").starts_with("accepted")
+        assert contents("$dir/run.sh") == "through"
+        assert std.sys.Fs.lstat("$dir/link")?.kind is .Symlink
+    }
+}
+
+test "write refuses a directory and a file used as a directory" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-refuse")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        std.sys.Fs.create_dir("$dir/sub")?
+        assert run_write(dir, "{\"path\":\"sub\",\"content\":\"x\"}") == "Cannot atomically replace a non-regular file: $dir/sub"
+        put("$dir/plain", "x")?
+        assert run_write(dir, "{\"path\":\"plain/child\",\"content\":\"x\"}").contains("mkdir")
+    }
+}
+
+test "write stops when asked to" {
+    provide { std.sys.Host, Stopped } {
+        let temp = std.test.TempDir.with_prefix("tools-abort")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        assert run_write(dir, "{\"path\":\"a.txt\",\"content\":\"x\"}") == "Operation aborted"
+        assert contents("$dir/a.txt") == "<missing>"
+    }
+}

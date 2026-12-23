@@ -1,0 +1,152 @@
+// Signing in for the Codex API (ChatGPT Plus or Pro). The client id is the Codex CLI's public one; the
+// requests name bloodborne.
+namespace ai
+
+const CODEX_CLIENT_ID: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+const CODEX_SCOPE: str = "openid profile email offline_access"
+const CODEX_JWT_CLAIM: str = "https://api.openai.com/auth"
+const CODEX_DEVICE_SECONDS: f64 = 900.0
+
+/// The ChatGPT account a Codex access token belongs to.
+pub fn codex_account_id(token: str) -> Option<str> {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    let decoded = try std.enc.base64_decode_vec_with(std.bytes.of_str(parts[1]).view_of(), .UrlNoPad, .Lenient)
+    let .Ok(bytes) = decoded else { return .None }
+    let parsed = try std.json.Value.parse(std.text.from_utf8_lossy(bytes.view_of()))
+    let .Ok(payload) = parsed else { return .None }
+    let id = word(child(payload, CODEX_JWT_CLAIM), "chatgpt_account_id", "")
+    if id.is_empty() { .None } else { .Some(id) }
+}
+
+// The token fields of an answer of the token endpoint, with the account the token names.
+priv fn codex_token(operation: str, answer: std.Result<TokenReply, str>, secrets: Vec<str>)
+    -> std.Result<OAuthToken, str> needs { std.sys.Clock } {
+    let reply = match answer {
+        .Ok(reply) => reply.clone(),
+        .Err(why) => return .Err(why.clone()),
+    }
+    if !reply_ok(reply) {
+        return .Err("OpenAI Codex token $operation failed (${reply.status})${said(reply.json, secrets)}")
+    }
+    let access = word(reply.json, "access_token", "")
+    let refresh = word(reply.json, "refresh_token", "")
+    let lifetime = child(reply.json, "expires_in")
+    if access.is_empty() || refresh.is_empty() || !lifetime.is_number() {
+        return .Err("OpenAI Codex token $operation response is missing fields")
+    }
+    let .Some(account) = codex_account_id(access) else { return .Err("Failed to extract accountId from token") }
+    let extra: Vec<(str, std.json.Value)> = [("accountId", std.json.Value.Str { value: account })]
+    .Ok(OAuthToken { access, refresh, expires: expiry_after(lifetime.as_f64() ?? 0.0), extra })
+}
+
+priv fn codex_exchange(hosts: OAuthHosts, code: str, verifier: str, redirect: str)
+    -> std.Result<OAuthToken, str> needs { Transport, std.sys.Clock } {
+    let answer = oauth_form("${hosts.openai}/oauth/token", [
+        ("grant_type", "authorization_code"), ("client_id", CODEX_CLIENT_ID), ("code", code.clone()),
+        ("code_verifier", verifier.clone()), ("redirect_uri", redirect.clone()),
+    ])
+    codex_token("exchange", answer, [code.clone(), verifier.clone()])
+}
+
+priv fn codex_refresh(hosts: OAuthHosts, refresh: str) -> std.Result<OAuthToken, str>
+    needs { Transport, std.sys.Clock } {
+    let answer = oauth_form("${hosts.openai}/oauth/token", [
+        ("grant_type", "refresh_token"), ("refresh_token", refresh.clone()), ("client_id", CODEX_CLIENT_ID),
+    ])
+    codex_token("refresh", answer, [refresh.clone()])
+}
+
+priv fn codex_browser(hosts: OAuthHosts, show: wire.LoginStep -> (), reply: () -> wire.LoginReply)
+    -> std.Result<OAuthToken, str>
+    needs { Transport, wire.Abort, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let (pkce, state) = new_attempt()?
+    let (redirect, response) = browser_sign_in(
+        hosts.callback_port, "/auth/callback", state, |port| "http://localhost:$port/auth/callback",
+        |redirect| with_params("${hosts.openai}/oauth/authorize", [
+            ("response_type", "code"), ("client_id", CODEX_CLIENT_ID), ("redirect_uri", redirect.clone()),
+            ("scope", CODEX_SCOPE), ("code_challenge", pkce.challenge.clone()), ("code_challenge_method", "S256"),
+            ("state", state.clone()), ("id_token_add_organizations", "true"), ("codex_cli_simplified_flow", "true"),
+            ("originator", OAUTH_AGENT),
+        ]),
+        show, reply, |line, uri| codex_pasted(line, uri, state),
+    )?
+    codex_exchange(hosts, response.code, pkce.verifier, redirect)
+}
+
+// A whole URL, `code#state`, a query holding `code=` or the code alone may be pasted; all become a URL
+// of this sign-in, which is checked as one.
+priv fn codex_pasted(line: str, redirect: str, state: str) -> str {
+    if line.contains("://") { return line.clone() }
+    let halves = line.split("#")
+    if halves.len() == 2 {
+        return with_params(redirect, [("code", halves[0].clone()), ("state", halves[1].clone())])
+    }
+    if line.contains("code=") {
+        let given = oauth.query_value(line, "state") ?? state.clone()
+        return with_params(redirect, [("code", oauth.query_value(line, "code") ?? ""), ("state", given)])
+    }
+    with_params(redirect, [("code", line.clone()), ("state", state.clone())])
+}
+
+priv fn codex_device(hosts: OAuthHosts, show: wire.LoginStep -> (), reply: () -> wire.LoginReply)
+    -> std.Result<OAuthToken, str> needs { Transport, wire.Abort, std.sys.Clock } {
+    let started = oauth_json("${hosts.openai}/api/accounts/deviceauth/usercode", [("client_id", CODEX_CLIENT_ID)])?
+    if started.status == 404 {
+        return .Err("OpenAI Codex device code login is not enabled for this server. Use browser login or verify the server URL.")
+    }
+    if !reply_ok(started) {
+        return .Err("OpenAI Codex device code request failed with status ${started.status}${said(started.json, [])}")
+    }
+    let id = word(started.json, "device_auth_id", "")
+    let user_code = word(started.json, "user_code", "")
+    let .Some(interval) = codex_interval(child(started.json, "interval")) else {
+        return .Err("Invalid OpenAI Codex device code response")
+    }
+    if id.is_empty() || user_code.is_empty() { return .Err("Invalid OpenAI Codex device code response") }
+    show_code(show, "${hosts.openai}/codex/device", user_code)
+    let timing = oauth.DeviceCodeTiming {
+        interval_seconds: .Some(interval), expires_in_seconds: .Some(CODEX_DEVICE_SECONDS),
+    }
+    let url = "${hosts.openai}/api/accounts/deviceauth/token"
+    let granted = await_device(timing, reply, || codex_poll(url, id, user_code))?
+    codex_exchange(
+        hosts, word(granted, "authorization_code", ""), word(granted, "code_verifier", ""),
+        "${hosts.openai}/deviceauth/callback",
+    )
+}
+
+// The interval is sent as a number or as a string holding one.
+priv fn codex_interval(value: std.json.Value) -> Option<f64> {
+    let seconds: f64 = if value.as_f64() is .Some(number) {
+        number
+    } else {
+        let text = std.text.trim(value.as_str() ?? "")
+        let parsed = try std.num.parse_f64(text)
+        match parsed {
+            .Ok(number) => number,
+            .Err(_) => -1.0,
+        }
+    }
+    if seconds >= 0.0 && std.f64.is_finite(seconds) { .Some(seconds) } else { .None }
+}
+
+priv fn codex_poll(url: str, id: str, user_code: str) -> oauth.DevicePoll needs { Transport } {
+    let answer = oauth_json(url, [("device_auth_id", id.clone()), ("user_code", user_code.clone())])
+    let reply = match answer {
+        .Ok(reply) => reply.clone(),
+        .Err(why) => return .Failed { message: why.clone() },
+    }
+    if reply_ok(reply) {
+        if word(reply.json, "authorization_code", "").is_empty() || word(reply.json, "code_verifier", "").is_empty() {
+            return .Failed { message: "Invalid OpenAI Codex device auth token response" }
+        }
+        return .Complete { value: reply.json.encode() }
+    }
+    if reply.status == 403 || reply.status == 404 { return .Pending }
+    let error = child(reply.json, "error")
+    let code: str = if error.is_str() { error.as_str() ?? "" } else { word(error, "code", "") }
+    if code == "deviceauth_authorization_pending" { return .Pending }
+    if code == "slow_down" { return .SlowDown {} }
+    .Failed { message: "OpenAI Codex device auth failed with status ${reply.status}${said(reply.json, [user_code.clone()])}" }
+}

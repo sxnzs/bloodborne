@@ -1,0 +1,176 @@
+// Settings, trust, instruction files, skills, templates and the prompt, on in-memory files.
+namespace agent
+
+test "settings merge by key and lists replace" {
+    let got = merge_json(r#"{"a":1,"o":{"x":1,"y":2},"l":[1]}"#, r#"{"o":{"y":3,"z":4},"l":[2],"b":null}"#)?
+    assert got == r#"{"a":1,"o":{"x":1,"y":3,"z":4},"l":[2],"b":null}"#
+}
+
+test "settings read values, defaults and model overrides" {
+    let s = settings_from(r#"{"defaultModel":"m","retry":{"maxRetries":5},"steeringMode":"all","defaultProjectTrust":"never","compaction":{"reserveTokens":10,"modelOverrides":{"p/m":{"reserveTokens":7}}}}"#, r#"{"defaultModel":"n","defaultProjectTrust":"always","retry":{"enabled":false}}"#)
+    assert s.model == .Some("n") && s.retry.max == 5 && !s.retry.enabled && s.retry.base_ms == 2000
+    assert s.steering_all && !s.follow_up_all
+    assert s.project_trust == "never"
+    assert s.compaction_for("p", "m").reserve == 7 && s.compaction_for("p", "z").reserve == 10
+    assert s.compaction_for("p", "m").keep_recent == 20000
+}
+
+test "a settings file must be an object" {
+    provide { std.sys.MemFs } {
+        assert read_settings_file("/none")? == "{}"
+        std.sys.write_text("/s", "[1]")?
+        assert (try read_settings_file("/s")).is_err()
+        std.sys.write_text("/s", "\u{FEFF}{\"a\":1}")?
+        assert read_settings_file("/s")? == "{\"a\":1}"
+    }
+}
+
+test "trust: command line, saved decision, then default" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/app/.pi")?
+        std.sys.Fs.make_dir_all("/agent")?
+        assert project_trust("/work/app", "/home", "/agent", .None, "ask")? is .Yes
+        std.sys.write_text("/work/app/.pi/settings.json", "{}")?
+        assert project_trust("/work/app", "/home", "/agent", .None, "ask")? is .Ask
+        assert project_trust("/work/app", "/home", "/agent", .None, "never")? is .No
+        assert project_trust("/work/app", "/home", "/agent", .Some(true), "never")? is .Yes
+        std.sys.write_text("/agent/trust.json", "{\"/work\":true,\"/work/app\":null}")?
+        assert project_trust("/work/app", "/home", "/agent", .None, "never")? is .Yes
+        std.sys.write_text("/agent/trust.json", "{\"/work\":true,\"/work/app\":false}")?
+        assert project_trust("/work/app", "/home", "/agent", .None, "always")? is .No
+        std.sys.write_text("/agent/trust.json", "{\"/work\":1}")?
+        assert (try project_trust("/work/app", "/home", "/agent", .None, "always")).is_err()
+    }
+}
+
+test "the user's own skills folder needs no trust" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/.agents/skills")?
+        std.sys.Fs.make_dir_all("/home/p")?
+        assert !needs_trust("/home/p", "/home")
+        std.sys.Fs.make_dir_all("/home/p/.agents/skills")?
+        assert needs_trust("/home/p", "/home")
+    }
+}
+
+test "instruction files run from the agent directory down to the project" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/app")?
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.write_text("/agent/AGENTS.md", "user")?
+        std.sys.write_text("/w/CLAUDE.md", "outer")?
+        std.sys.write_text("/w/app/CLAUDE.md", "not used")?
+        std.sys.write_text("/w/app/AGENTS.md", "inner")?
+        let got = context_files("/w/app", "/agent")
+        assert got.len() == 3
+        assert got[0].text == "user" && got[1].text == "outer" && got[2].path == "/w/app/AGENTS.md"
+    }
+}
+
+test "a nested worktree hides the main checkout's copy" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/.git/worktrees/t")?
+        std.sys.Fs.make_dir_all("/w/trees/t")?
+        std.sys.write_text("/w/trees/t/.git", "gitdir: /w/.git/worktrees/t\n")?
+        std.sys.write_text("/w/AGENTS.md", "main")?
+        std.sys.write_text("/w/trees/t/AGENTS.md", "tree")?
+        let got = context_files("/w/trees/t", "/agent")
+        assert got.len() == 1 && got[0].text == "tree"
+    }
+}
+
+test "skills load by folder and plain file, and expand" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s/pdf/inner")?
+        std.sys.write_text("/s/pdf/SKILL.md", "---\ndescription: Works with <PDF>\n---\n\nDo it.\n")?
+        std.sys.write_text("/s/pdf/inner/SKILL.md", "---\ndescription: never seen\n---\n")?
+        std.sys.write_text("/s/solo.md", "---\nname: solo\ndescription: One file\ndisable-model-invocation: true\n---\nBody")?
+        std.sys.write_text("/s/README.md", "no block")?
+        let set = SkillSet {}
+        set.add_dir("/s", true)
+        assert set.skills.len() == 2 && set.warnings.is_empty()
+        assert expand_skill("/skill:pdf now  ", set.skills) == "<skill name=\"pdf\" location=\"/s/pdf/SKILL.md\">\nReferences are relative to /s/pdf.\n\nDo it.\n</skill>\n\nnow"
+        assert expand_skill("/skill:none x", set.skills) == "/skill:none x"
+        let text = skills_text(set.skills, "read")
+        assert text.contains("<description>Works with &lt;PDF&gt;</description>") && !text.contains("solo")
+        set.add_file("/s/pdf/SKILL.md")
+        assert set.skills.len() == 2 && set.warnings.is_empty()
+    }
+}
+
+test "skills respect .gitignore, .ignore and .fdignore including negation and nesting" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ig/skip-dir")?
+        std.sys.Fs.make_dir_all("/ig/keep-dir")?
+        std.sys.Fs.make_dir_all("/ig/drafts")?
+        std.sys.Fs.make_dir_all("/ig/group/sub-skip")?
+        std.sys.Fs.make_dir_all("/ig/group/sub-keep")?
+        std.sys.write_text("/ig/.gitignore", "# comment\nskip-*\n!keep-dir/\ndrafts/\n")?
+        std.sys.write_text("/ig/.ignore", "ignored.md\n")?
+        std.sys.write_text("/ig/.fdignore", "fd-skip.md\n")?
+        std.sys.write_text("/ig/skip-dir/SKILL.md", "---\ndescription: skipped\n---\n")?
+        std.sys.write_text("/ig/keep-dir/SKILL.md", "---\ndescription: kept\n---\n")?
+        std.sys.write_text("/ig/drafts/SKILL.md", "---\ndescription: draft dir\n---\n")?
+        std.sys.write_text("/ig/drafts.md", "---\nname: drafts-file\ndescription: file with same name as dir rule\n---\n")?
+        std.sys.write_text("/ig/ignored.md", "---\nname: ignored\ndescription: ignored by .ignore\n---\n")?
+        std.sys.write_text("/ig/fd-skip.md", "---\nname: fd-skip\ndescription: ignored by .fdignore\n---\n")?
+        std.sys.write_text("/ig/group/.gitignore", "sub-skip/\n")?
+        std.sys.write_text("/ig/group/sub-skip/SKILL.md", "---\ndescription: nested skip\n---\n")?
+        std.sys.write_text("/ig/group/sub-keep/SKILL.md", "---\ndescription: nested keep\n---\n")?
+        let set = SkillSet {}
+        set.add_dir("/ig", true)
+        let names: Vec<str> = []
+        for s in set.skills { names.push(s.name.clone()) }
+        names.sort()
+        assert std.text.join(names, ",") == "drafts-file,keep-dir,sub-keep"
+    }
+}
+
+test "template arguments" {
+    assert split_args(r#"one "two words" it's 'a b' "" "open"#) == ["one", "two words", "it's", "a b", "", "\"open"]
+    assert split_args(r#""say \"hi\"""#) == ["say \"hi\""]
+    let args: Vec<str> = ["a", "b", "$1"]
+    assert fill_in("$$1 $$3 $$9|$$@|$$ARGUMENTS", args) == "a $$1 |a b $$1|a b $$1"
+    assert fill_in("$${1:-x} $${7:-x y} $${@:2} $${@:1:2} $${nope} $$", args) == "a x y b $$1 a b $${nope} $$"
+    assert fill_in("$${@:-none}", []) == "none"
+}
+
+test "templates load and expand" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/review.md", "---\ndescription: Review\n---\nLook at $$1")?
+        std.sys.write_text("/p/plain.md", "\nFirst line\nmore")?
+        let warnings: Vec<str> = []
+        let got = templates_in("/p", mut warnings)
+        assert got.len() == 2 && got[0].description == "First line" && got[1].description == "Review"
+        assert expand_template("/review src", got) == "Look at src"
+        assert expand_template("/other src", got) == "/other src" && expand_template("review", got) == "review"
+    }
+}
+
+priv fn tool(name: str, line: str, rules: Vec<str>) -> wire.ToolSpec {
+    wire.ToolSpec { name: name.clone(), description: "", schema: "{}", snippet: line.clone(), guidelines: rules.clone() }
+}
+
+test "the prompt has its sections in order and records only changes" {
+    let p = PromptInputs { cwd: "/w", tools: [tool("read", "Read file contents", ["Use read."]), tool("bash", "Execute bash commands", [])], model: .Some(test_model()) }
+    let s = prompt_sections(p)
+    let names: Vec<str> = []
+    for n in s { names.push(n.name.clone()) }
+    assert std.text.join(names, ",") == "preamble,tools,rules,model,cwd"
+    assert s[1].text.starts_with("<tools>\n- read: Read file contents\n- bash: Execute bash commands\n")
+    assert s[2].text.starts_with("<rules>\n- Use bash for file operations like ls, rg, find\n- Use read.\n")
+    assert s[3].text == "<model>\nYou are powered by the model M (id: m, provider: p).\n</model>"
+    let now = PromptState { sections: s.clone() }
+    assert prompt_change(now, s, [], 1) is .None
+    p.cwd = "/v"
+    p.model = .None
+    assert prompt_change(now, prompt_sections(p), [], 1) == .Some(r#"{"role":"system","content":"","sections":{"cwd":"<cwd>\n/v\n</cwd>","model":null},"timestamp":1}"#)
+}
+
+test "a rule several tools share is given once, and a search tool replaces the bash search rule" {
+    let s = prompt_sections(PromptInputs { cwd: "/w", tools: [tool("bash", "Run", []), tool("bgrep", "Search", ["Native."]), tool("bfd", "Find", ["Native."]), tool("quiet", "", [])] })
+    assert s[1].text.contains("- bgrep: Search\n- bfd: Find") && !s[1].text.contains("quiet")
+    assert s[2].text.split("Native.").len() == 2
+    assert !s[2].text.contains("Use bash for file operations")
+}

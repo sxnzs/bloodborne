@@ -1,0 +1,202 @@
+// The scrolling transcript: rows per entry, cached until the entry or the layout changes.
+namespace front
+
+/// What decides how entries are drawn.
+pub struct Layout {
+    pub width: u64
+    pub expanded: bool = false
+    pub show_thinking: bool = true
+    pub expand_keys: str = "ctrl+o"
+    pub home: str = ""
+    pub cwd: str = ""
+    pub images: Option<ImageProtocol> = .None
+    pub image_width: u64 = 60
+    pub cell: CellSize = CellSize {}
+}
+
+priv struct Cached {
+    rev: u64
+    rows: Vec<Line>
+}
+
+/// Rows of every entry, rebuilt only where something changed.
+pub struct Transcript {
+    priv cache: Vec<Cached> = []
+    priv key: (u64, u64, bool, bool) = no_key()
+    priv cell: CellSize = CellSize {}
+    priv total: u64 = 0
+    priv version: u64 = 0
+}
+
+priv fn no_key() -> (u64, u64, bool, bool) { (0, 0, false, false) }
+
+/// Rows in all entries after the last `update`.
+pub fn Transcript.height(transcript: Transcript) -> u64 { transcript.total }
+
+/// Changes whenever `update` changed any row.
+pub fn Transcript.version(transcript: Transcript) -> u64 { transcript.version }
+
+/// Brings the cached rows up to date with the view.
+pub fn Transcript.update(mut transcript: Transcript, view: View, layout: Layout) {
+    let key = (view.generation, layout.width, layout.expanded, layout.show_thinking)
+    if transcript.key != key || transcript.cell != layout.cell {
+        transcript.cache = []
+        transcript.key = key
+        transcript.cell = layout.cell
+        transcript.version += 1
+    }
+    if transcript.cache.len() > view.items.len() {
+        transcript.cache.truncate(view.items.len())
+        transcript.version += 1
+    }
+    let total: u64 = 0
+    for i in 0..view.items.len() {
+        let rev = view.items[i].rev
+        if i == transcript.cache.len() {
+            transcript.cache.push(Cached { rev, rows: item_rows(view.items[i].entry, i, layout) })
+            transcript.version += 1
+        } else if transcript.cache[i].rev != rev {
+            transcript.version += 1
+            transcript.cache[i] = Cached { rev, rows: item_rows(view.items[i].entry, i, layout) }
+        }
+        total += transcript.cache[i].rows.len()
+    }
+    transcript.total = total
+}
+
+/// Copies the rows `from..from + count` of the whole transcript.
+pub fn Transcript.window(transcript: Transcript, from: u64, count: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let at: u64 = 0
+    for i in 0..transcript.cache.len() {
+        if out.len() >= count { break }
+        let size = transcript.cache[i].rows.len()
+        if at + size > from {
+            for r in 0..size {
+                if at + r >= from && out.len() < count { out.push(transcript.cache[i].rows[r].clone()) }
+            }
+        }
+        at += size
+    }
+    out
+}
+
+// The rows of an entry, with its pictures knowing where they belong.
+priv fn item_rows(entry: Entry, item: u64, layout: Layout) -> Vec<Line> {
+    let rows = entry_rows(entry, layout)
+    for i in 0..rows.len() {
+        if rows[i].image is .Some(image) {
+            rows[i].image = .Some(ImageRow { item, picture: image.picture, row: image.row, rows: image.rows, columns: image.columns })
+        }
+    }
+    rows
+}
+
+/// The rows of one entry, with the empty row that separates it from the one above.
+pub fn entry_rows(entry: Entry, layout: Layout) -> Vec<Line> {
+    let rows = match entry {
+        .User { text, images } => user_rows(text, images, layout),
+        .Reply(reply) => reply_rows(reply, layout),
+        .Tool(tool) => tool_card(tool, CardStyle {
+            width: layout.width,
+            expanded: layout.expanded,
+            expand_keys: layout.expand_keys.clone(),
+            home: layout.home.clone(),
+            cwd: layout.cwd.clone(),
+            images: layout.images,
+            image_width: layout.image_width,
+            cell: layout.cell,
+        }),
+        .Summary { text } => summary_rows(text, layout),
+        .Notice { text, is_error } => notice_rows(text, if is_error { .Error } else { .Dim }, layout),
+        .Warning { text } => notice_rows(text, .Warning, layout),
+    }
+    if rows.is_empty() { return rows }
+    let out: Vec<Line> = [blank()]
+    for row in rows { out.push(row.clone()) }
+    out
+}
+
+// Rows indented by one column on each side of the screen.
+priv fn padded(lines: Vec<Line>, width: u64, bg: Tok) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for row in wrap_all(lines, width.saturating_sub(2)) {
+        let next = Line { bg }
+        next.spans.push(Span { text: " " })
+        for span in row.spans { next.spans.push(span.clone()) }
+        out.push(move next)
+    }
+    out
+}
+
+priv fn user_rows(text: str, images: u64, layout: Layout) -> Vec<Line> {
+    let lines = markdown(text, .UserMessageText)
+    if images > 0 { lines.push(line("[$images image(s)]", .Muted)) }
+    let out: Vec<Line> = [Line { bg: .UserMessageBg }]
+    for row in padded(lines, layout.width, .UserMessageBg) { out.push(row.clone()) }
+    out.push(Line { bg: .UserMessageBg })
+    out
+}
+
+priv fn reply_rows(reply: Reply, layout: Layout) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let hidden = false
+    let has_call = false
+    for part in reply.parts {
+        let block: Vec<Line> = []
+        match part {
+            .Text { text } => {
+                hidden = false
+                if !text.trim().is_empty() { block = markdown(text.trim(), .Text) }
+            }
+            .Thinking { text } => {
+                if layout.show_thinking {
+                    if !text.trim().is_empty() { block = markdown(text.trim(), .ThinkingText, ITALIC) }
+                } else if !hidden {
+                    // Neighbouring thinking blocks share one label.
+                    hidden = true
+                    block = [Line { spans: [Span { text: "Thinking...", color: .ThinkingText, attr: ITALIC }] }]
+                }
+            }
+            .Other => has_call = true,
+        }
+        if block.is_empty() { continue }
+        if !out.is_empty() { out.push(blank()) }
+        for row in padded(block, layout.width, .Plain) { out.push(row.clone()) }
+    }
+    // Calls of a failed reply carry the reason themselves.
+    let note: str = ""
+    if reply.stop == .Length {
+        note = "Response was truncated: the model reached its output token limit."
+    } else if !has_call && reply.stop == .Aborted {
+        note = "Operation aborted"
+    } else if !has_call && reply.stop == .Error {
+        note = if reply.error.is_empty() { "Error: Unknown error" } else { "Error: ${safe(reply.error)}" }
+    }
+    if !note.is_empty() {
+        if !out.is_empty() { out.push(blank()) }
+        for row in padded([line(note, .Error)], layout.width, .Plain) { out.push(row.clone()) }
+    }
+    out
+}
+
+priv fn summary_rows(text: str, layout: Layout) -> Vec<Line> {
+    let lines: Vec<Line> = [Line { spans: [Span { text: "[compaction]", color: .CustomMessageLabel, attr: BOLD }] }]
+    if layout.expanded {
+        lines.push(blank())
+        for row in markdown(text, .CustomMessageText) { lines.push(row.clone()) }
+    } else {
+        let keys = layout.expand_keys.clone()
+        lines.push(line("The conversation was compacted ($keys to expand)", .CustomMessageText))
+    }
+    let out: Vec<Line> = [Line { bg: .CustomMessageBg }]
+    for row in padded(lines, layout.width, .CustomMessageBg) { out.push(row.clone()) }
+    out.push(Line { bg: .CustomMessageBg })
+    out
+}
+
+priv fn notice_rows(text: str, color: Tok, layout: Layout) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    for row in std.text.split(safe(text), "\n") { lines.push(line(row, color)) }
+    padded(lines, layout.width, .Plain)
+}

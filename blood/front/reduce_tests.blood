@@ -1,0 +1,202 @@
+// Event sequences against the view model.
+namespace front
+
+priv fn assistant(content: Vec<wire.Block>, stop: wire.StopReason) -> wire.AssistantMessage {
+    wire.AssistantMessage { content: content.clone(), api: "a", provider: "p", model: "m", stop }
+}
+
+priv fn user(text: str) -> wire.Message {
+    .User { content: [.Text { text: text.clone() }], at_ms: 1 }
+}
+
+priv fn call(args: str) -> wire.ToolCall {
+    wire.ToolCall { id: "c1", name: "bash", args: args.clone() }
+}
+
+priv fn result(text: str, is_error: bool) -> wire.ToolResult {
+    wire.ToolResult { call_id: "c1", tool: "bash", content: [.Text { text: text.clone() }], is_error }
+}
+
+priv fn feed(mut view: View, move events: Vec<wire.Event>) {
+    for event in move events { view.apply(move event) }
+}
+
+priv fn tool_at(view: View, at: u64) -> ToolView fails { NotFound } {
+    if view.items[at].entry is .Tool(tool) { return tool.clone() }
+    fail NotFound {}
+}
+
+priv fn part_text(view: View, item: u64, part: u64) -> str fails { NotFound } {
+    let .Reply(reply) = view.items[item].entry else { fail NotFound {} }
+    match reply.parts[part] {
+        .Text { text } => text.clone(),
+        .Thinking { text } => text.clone(),
+        .Other => fail NotFound {},
+    }
+}
+
+test "text and thinking stream into their content positions" {
+    let view = View.new("/w")
+    feed(mut view, [
+        .AgentStart,
+        .MessageStart(user("hi")),
+        .MessageStart(.Assistant(assistant([], .Stop))),
+        .MessageDelta(.Start),
+        .MessageDelta(.Thinking { index: 0, text: "let " }),
+        .MessageDelta(.Thinking { index: 0, text: "me" }),
+        .MessageDelta(.Text { index: 1, text: "Hel" }),
+        .MessageDelta(.Text { index: 1, text: "lo" }),
+    ])
+    assert view.busy()
+    assert view.items.len() == 2
+    assert part_text(view, 1, 0)? == "let me"
+    assert part_text(view, 1, 1)? == "Hello"
+}
+
+test "the finished message replaces the streamed text" {
+    let view = View.new("/w")
+    feed(mut view, [
+        .MessageStart(.Assistant(assistant([], .Stop))),
+        .MessageDelta(.Text { index: 0, text: "Hel" }),
+        .MessageEnd(.Assistant(assistant([.Text { text: "Hello there" }], .Stop))),
+        .Settled { aborted: false },
+    ])
+    assert !view.busy()
+    assert view.items.len() == 1
+    assert part_text(view, 0, 0)? == "Hello there"
+    assert view.last_reply_text() == .Some("Hello there")
+}
+
+test "a tool call goes from streamed arguments through live output to its result" {
+    let view = View.new("/w")
+    feed(mut view, [
+        .AgentStart,
+        .MessageStart(.Assistant(assistant([], .Stop))),
+        .MessageDelta(.Text { index: 0, text: "Running" }),
+        .MessageDelta(.CallStart { index: 1, id: "c1", name: "bash" }),
+        .MessageDelta(.CallArgs { index: 1, json: "{\"command\":" }),
+        .MessageDelta(.CallArgs { index: 1, json: "\"ls\"}" }),
+    ])
+    assert tool_at(view, 1)?.args == "{\"command\":\"ls\"}"
+    assert tool_at(view, 1)?.state == .Pending
+    feed(mut view, [
+        .MessageEnd(.Assistant(assistant([.Text { text: "Running" }, .Call(call("{\"command\":\"ls\"}"))], .ToolUse))),
+        .ToolStart(call("{\"command\":\"ls\"}")),
+        .ToolUpdate { call_id: "c1", tool: "bash", output: "a\n" },
+        .ToolUpdate { call_id: "c1", tool: "bash", output: "a\nb\n" },
+    ])
+    assert view.items.len() == 2
+    assert tool_at(view, 1)?.output == "a\nb\n"
+    assert tool_at(view, 1)?.state == .Running
+    feed(mut view, [.ToolEnd(result("a\nb", false)), .MessageEnd(.ToolResult(result("a\nb", false)))])
+    assert view.items.len() == 2
+    assert tool_at(view, 1)?.state == .Done
+    assert tool_at(view, 1)?.output == "a\nb"
+    let before = view.items[1].rev
+    feed(mut view, [.TurnEnd { message: assistant([], .ToolUse), results: [result("a\nb", false)] }])
+    assert view.items[1].rev == before
+}
+
+test "a failed result marks the call failed" {
+    let view = View.new("/w")
+    feed(mut view, [.ToolStart(call("{}")), .ToolEnd(result("no such file", true))])
+    assert tool_at(view, 0)?.state == .Failed
+    assert tool_at(view, 0)?.output == "no such file"
+}
+
+test "an error reply keeps its message and fails its calls" {
+    let failed = wire.AssistantMessage {
+        content: [.Call(call("{}"))], api: "a", provider: "p", model: "m",
+        stop: .Error, error: .Some("529 overloaded"),
+    }
+    let view = View.new("/w")
+    feed(mut view, [.MessageStart(.Assistant(assistant([], .Stop))), .MessageEnd(.Assistant(failed))])
+    let .Reply(reply) = view.items[0].entry else { fail NotFound {} }
+    assert reply.error == "529 overloaded" && reply.stop == .Error && !reply.streaming
+    assert tool_at(view, 1)?.state == .Failed
+    assert tool_at(view, 1)?.output == "529 overloaded"
+}
+
+test "aborting settles calls that never finished" {
+    let view = View.new("/w")
+    feed(mut view, [.AgentStart, .ToolStart(call("{}")), .Settled { aborted: true }])
+    assert !view.busy()
+    assert tool_at(view, 0)?.state == .Failed
+    assert tool_at(view, 0)?.output == "Operation aborted"
+}
+
+test "retries are shown while waiting and a final failure is noted" {
+    let view = View.new("/w")
+    feed(mut view, [.AgentStart, .RetryStart { attempt: 2, max: 3, delay_ms: 4000, error: "529" }])
+    assert view.activity is .Retrying { attempt: 2, max: 3, delay_ms: 4000, .. }
+    feed(mut view, [.RetryEnd { ok: false }])
+    assert view.activity is .Working
+    let .Notice { text, is_error } = view.items[0].entry else { fail NotFound {} }
+    assert text == "Retry failed after 2 attempts: 529" && is_error
+}
+
+test "compaction adds its summary or says why not" {
+    let view = View.new("/w")
+    feed(mut view, [.CompactionStart { reason: "manual" }])
+    assert view.activity is .Compacting { .. }
+    feed(mut view, [.CompactionEnd { summary: .Some("shorter"), error: .None }])
+    assert !view.busy()
+    assert view.items[0].entry is .Summary { text: "shorter" }
+    feed(mut view, [.CompactionEnd { summary: .None, error: .Some("boom") }])
+    let .Notice { text, .. } = view.items[1].entry else { fail NotFound {} }
+    assert text == "Compaction failed: boom"
+}
+
+test "reset rebuilds the transcript from stored messages" {
+    let view = View.new("/w")
+    feed(mut view, [.Notice { text: "old", is_error: false }])
+    let generation = view.generation
+    feed(mut view, [.Reset { messages: [
+        .System { text: "prompt", at_ms: 0 },
+        user("list"),
+        .Assistant(assistant([.Thinking { text: "t" }, .Call(call("{\"command\":\"ls\"}"))], .ToolUse)),
+        .ToolResult(result("a", false)),
+        .Assistant(assistant([.Call(wire.ToolCall { id: "c2", name: "read", args: "{}" })], .ToolUse)),
+    ] }])
+    assert view.generation == generation + 1
+    assert view.items.len() == 5
+    assert view.items[0].entry is .User { text: "list", images: 0 }
+    assert tool_at(view, 2)?.state == .Done
+    assert tool_at(view, 4)?.state == .Failed
+}
+
+test "status, lists and close are kept" {
+    let view = View.new("/w")
+    feed(mut view, [
+        .Status(wire.Status { cwd: "/x", session_id: "s", context_tokens: 7, queued: 2, busy: true }),
+        .SlashCommands([wire.SlashCommand { name: "skill:x", description: "d" }]),
+        .Sessions([]),
+        .Models([]),
+    ])
+    assert view.status.cwd == "/x" && view.status.queued == 2 && view.busy()
+    assert view.commands.len() == 1
+    assert view.sessions.count == 1 && view.models.count == 1
+    feed(mut view, [.Closed])
+    assert view.closed && !view.busy()
+}
+
+priv fn shell_card(view: View) -> ToolView {
+    let at = view.items.len() - 1
+    if view.items[at].entry is .Tool(tool) { return tool.clone() }
+    ToolView { call_id: "", name: "" }
+}
+
+test "a finished shell command takes its outcome from the shell result" {
+    let view = View.new("/w")
+    view.apply(.ToolStart(wire.ToolCall { id: "shell-1a", name: "bash", args: "{\"command\":\"false\"}" }))
+    view.apply(.ToolEnd(wire.ToolResult { call_id: "shell-1a", tool: "bash", content: [.Text { text: "no\n\nCommand exited with code 1" }], is_error: true }))
+    view.apply(.ShellResult(wire.ShellRun { command: "false", output: "no", exit_code: .Some(1), hidden: true }))
+    let tool = shell_card(view)
+    assert view.items.len() == 1
+    assert tool.output == "no" && tool.state == .Failed
+    assert tool.shell is .Some(end) && end.hidden && end.exit_code == .Some(1) && !end.cancelled
+    // The same from a stored session.
+    view.apply(.Reset { messages: [.Shell(wire.ShellRun { command: "true", output: "yes", exit_code: .Some(0) })] })
+    let stored = shell_card(view)
+    assert stored.state == .Done && stored.shell.is_some()
+}

@@ -1,0 +1,115 @@
+// Pictures: the cases of the reference's terminal-image tests, and how a tool's pictures land in rows.
+namespace front
+
+priv fn cell_px(width: u64, height: u64) -> CellSize { CellSize { width, height } }
+
+priv fn check_cells(size: (u64, u64), most: u64, at: CellSize, exact: bool, columns: u64, rows: u64) {
+    let (c, r) = image_cells(size, most, at, exact)
+    assert c == columns
+    assert r == rows
+}
+
+test "pictures keep their shape within the width and a square box" {
+    check_cells((1200, 12), 60, cell_px(9, 18), true, 60, 1)
+    check_cells((615, 86), 60, cell_px(9, 18), true, 60, 4)
+    check_cells((615, 86), 30, cell_px(9, 18), true, 30, 2)
+    check_cells((615, 86), 60, cell_px(15, 28), true, 60, 5)
+    check_cells((400, 900), 30, cell_px(14, 28), true, 13, 15)
+    check_cells((400, 900), 20, cell_px(14, 28), true, 9, 10)
+    check_cells((10, 100), 10, cell_px(10, 20), true, 1, 5)
+    check_cells((400, 900), 30, cell_px(14, 28), false, 14, 15)
+}
+
+test "the iTerm2 and Kitty sequences" {
+    assert iterm2_show("AAAA", 2) == "\x1b]1337;File=inline=1;size=3;width=2;height=auto:AAAA\x07"
+    assert kitty_show(5, "AAAA", 2, 2).starts_with("\x1b_Ga=T,f=100,q=2,C=1,c=2,r=2,")
+    assert kitty_clear() == "\x1b_Ga=d,d=a,q=2\x1b\\"
+    assert kitty_forget() == "\x1b_Ga=d,d=A,q=2\x1b\\"
+    let long = kitty_store(7, "A".repeat(8192))
+    assert long.starts_with("\x1b_Ga=t,f=100,q=2,i=7,m=1;AAAA")
+    assert long.contains("\x1b\\\x1b_Gm=0;AAAA")
+}
+
+test "a partly visible picture shows the matching strip" {
+    let place = Placement { item: 0, picture: 0, row: 0, hidden: 2, visible: 1, rows: 3, columns: 3 }
+    let (y, h) = source_strip(100, place)
+    assert y == 66
+    assert h == 34
+    let (wide_y, wide_h) = source_strip(86, Placement { item: 0, picture: 0, row: 0, hidden: 1, visible: 2, rows: 4, columns: 60 })
+    assert wide_y == 21
+    assert wide_h == 44
+}
+
+priv fn check_size(bytes: [u8], mime: str, width: u64, height: u64) {
+    let found = image_size(bytes, mime)
+    assert found is .Some((w, h)) && w == width && h == height
+}
+
+test "sizes are read from each file format" {
+    let png: [u8; 24] = [0x89, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0, 40, 0, 0, 1, 10]
+    check_size(png, "image/png", 40, 266)
+    let jpeg: [u8; 14] = [0xff, 0xd8, 0xff, 0xe0, 0, 2, 0xff, 0xc0, 0, 17, 8, 0, 100, 1]
+    assert image_size(jpeg, "image/jpeg") is .None
+    let whole: [u8; 16] = [0xff, 0xd8, 0xff, 0xe0, 0, 2, 0xff, 0xc0, 0, 17, 8, 0, 100, 1, 44, 3]
+    check_size(whole, "image/jpeg", 300, 100)
+    let gif: [u8; 10] = ['G', 'I', 'F', '8', '9', 'a', 44, 1, 100, 0]
+    check_size(gif, "image/gif", 300, 100)
+    let webp: [u8; 30] = ['R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', 'X', 10, 0, 0, 0, 0, 0, 0, 0, 43, 1, 0, 99, 0, 0]
+    check_size(webp, "image/webp", 300, 100)
+    assert image_size(gif, "image/png") is .None
+}
+
+// A 40x10 PNG header, the reference's smallest useful picture.
+priv const PNG_40_10: str = "iVBORw0KGgoAAAANSUhEUgAAACgAAAAK"
+
+priv fn card(data: str, mime: str, images: Option<ImageProtocol>) -> Vec<Line> {
+    let tool = ToolView { call_id: "t", name: "read", args: "{}", output: "", details: "", state: .Done, pictures: [ToolImage { data: data.clone(), mime: mime.clone() }] }
+    let style = CardStyle { width: 30, expanded: false, expand_keys: "ctrl+o", home: "/h", cwd: "/h", images }
+    tool_card(tool, style)
+}
+
+priv fn picture_row_count(rows: Vec<Line>) -> u64 {
+    let n: u64 = 0
+    for row in rows { if row.image.is_some() { n += 1 } }
+    n
+}
+
+priv fn says(rows: Vec<Line>, needle: str) -> bool {
+    for row in rows {
+        let text = ""
+        for span in row.spans { text.push(span.text) }
+        if text.contains(needle) { return true }
+    }
+    false
+}
+
+test "a tool picture takes rows, or one line where it cannot be drawn" {
+    // 28 columns of 9 pixels for 40x10: 252x63 pixels, four rows of 18.
+    assert picture_row_count(card(PNG_40_10, "image/png", .Some(.Kitty))) == 4
+    let none = card(PNG_40_10, "image/png", .None)
+    assert picture_row_count(none) == 0
+    assert says(none, "[Image: [image/png] 40x10]")
+    // Kitty takes PNG only.
+    assert says(card("R0lGODlhLAFkAA==", "image/gif", .Some(.Kitty)), "[Image: [image/gif] 300x100]")
+    assert picture_row_count(card("R0lGODlhLAFkAA==", "image/gif", .Some(.Iterm2))) > 0
+}
+
+test "data that could end an escape sequence is never drawn" {
+    let hostile = card("AAAA\x1b\\\x1b]0;x\x07", "image/\x1b[31mpng", .Some(.Kitty))
+    assert picture_row_count(hostile) == 0
+    assert !says(hostile, "\x1b")
+}
+
+test "the protocol follows the setting, then the terminal" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("TERM", "xterm-kitty"), ("TERM_PROGRAM", "kitty")])?) } {
+        assert image_protocol("") == .Some(.Kitty)
+        assert image_protocol("none") == .None
+        assert image_protocol("iterm2") == .Some(.Iterm2)
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("TERM", "xterm-256color"), ("ITERM_SESSION_ID", "w0")])?) } {
+        assert image_protocol("auto") == .Some(.Iterm2)
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("TERM", "tmux-256color"), ("KITTY_WINDOW_ID", "1")])?) } {
+        assert image_protocol("") == .None
+    }
+}

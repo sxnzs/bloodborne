@@ -1,0 +1,232 @@
+// A local HTTP server on pkg/http for the transport and provider tests, and an abort switch.
+namespace ai
+
+const EVENT_GAP_MS: i64 = 120
+const PIECE_GAP_MS: i64 = 250
+
+/// Listens on a free loopback port and answers it with its base URL.
+priv fn listen_local() -> (std.os.Fd, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    // The descriptor is linear: nothing may fail once it is open.
+    try { std.sys.Net.set_nonblocking(listener, true)? } catch { std.sys.IoError { .. } => {} }
+    let port: u16 = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => 0 }
+    (listener, "http://127.0.0.1:$port")
+}
+
+/// Serves one connection at a time until `stop` is set.
+priv fn serve(listener: std.os.Fd, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let hits: Map<str, u64> = Map.new()
+    let began = std.sys.Clock.now()
+    while !stop.load(.SeqCst) && std.sys.Clock.now() - began < 30_000_000_000 {
+        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(conn) = accepted else {
+            std.sys.Clock.sleep(std.time.millis(2))
+            continue
+        }
+        serve_one(conn, stop, mut hits)
+        std.sys.Net.close(move conn) ?? ()
+    }
+}
+
+priv struct Asked {
+    method: str = "",
+    path: str = "",
+    secret: str = "",
+    key: str = "",
+    auth: str = "",
+    /// Every `User-Agent` line received, joined with `|`.
+    agent: str = "",
+    body: str = "",
+}
+
+priv fn serve_one(conn: std.os.Fd, stop: std.sync.Atomic<bool>, mut hits: Map<str, u64>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    try { std.sys.Net.set_nonblocking(conn, false)? } catch { std.sys.IoError { .. } => return }
+    let asked = read_request(conn)
+    let nth = 1u64
+    if hits.get_view(asked.path) is .Some(before) { nth = before.to_owned() + 1 }
+    hits.insert(asked.path.clone(), nth)
+    if asked.path == "/echo" {
+        answer(conn, 200, [Header { name: "x-reply", value: "yes" }], echoed(asked))
+    } else if asked.path == "/bad" {
+        answer(conn, 400, [], "{\"error\":{\"message\":\"bad request\"}}")
+    } else if asked.path.starts_with("/deny/") {
+        // A refusal that repeats the key it was sent.
+        answer(conn, 401, [], "{\"error\":{\"message\":\"bad key ${asked.key}\"}}")
+    } else if asked.path == "/slow" {
+        stream(conn, nth, ["one", "two", "three"], PIECE_GAP_MS)
+    } else if asked.path == "/hang" || asked.path.starts_with("/hang/") {
+        hang(conn, stop, nth)
+    } else if asked.path.starts_with("/retry/") && nth == 1 {
+        answer(conn, 529, [Header { name: "retry-after-ms", value: "50" }],
+            "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}")
+    } else {
+        stream(conn, nth, recorded_answer(), EVENT_GAP_MS)
+    }
+}
+
+priv fn read_request(conn: std.os.Fd) -> Asked needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    let asked = Asked {}
+    let head_end = 0u64
+    let wanted = 0u64
+    loop {
+        let n = try { std.sys.Net.recv_upto(conn, mut got, 65_536)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { return asked }
+        if head_end == 0 {
+            let start = std.text.from_utf8_lossy(got.view_range(0, std.num.min(got.len(), 16_384)))
+            let found: Option<u64> = try start.find("\r\n\r\n")
+            let .Some(at) = found else { continue }
+            head_end = at + 4
+            wanted = read_head(mut asked, start[0..at].clone())
+        }
+        if got.len() >= head_end + wanted {
+            asked.body = std.text.from_utf8_lossy(got.view_range(head_end, got.len()))
+            return asked
+        }
+    }
+    asked
+}
+
+// Fills in the method, path and test header, and answers the body length.
+priv fn read_head(mut asked: Asked, head: str) -> u64 {
+    let lines = std.text.split(head, "\r\n")
+    let first = std.text.split(lines[0], " ")
+    if first.len() < 2 { return 0 }
+    asked.method = first[0].clone()
+    let found: Option<u64> = try first[1].find("?")
+    asked.path = first[1][0..found ?? first[1].len()].clone()
+    let length = 0u64
+    for line in lines {
+        let colon: Option<u64> = try line.find(":")
+        let .Some(at) = colon else { continue }
+        let name = lower(line[0..at].clone())
+        let value = std.text.trim(line[at + 1..].clone())
+        if name == "content-length" {
+            for i in 0..value.len() { length = length * 10 + (value.byte(i) - '0').to_u64() }
+        }
+        if name == "x-secret" { asked.secret = value.clone() }
+        if name == "x-api-key" { asked.key = value.clone() }
+        if name == "authorization" { asked.auth = value.clone() }
+        if name == "user-agent" { asked.agent = if asked.agent.is_empty() { value.clone() } else { "${asked.agent}|$value" } }
+    }
+    length
+}
+
+// Whether any process on the machine was started with `needle` in its arguments.
+priv fn in_arguments(needle: str) -> bool needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("/proc")? } catch { std.sys.IoError { .. } => [] }
+    for entry in entries {
+        let read = try std.sys.Fs.read("/proc/${entry.name}/cmdline")
+        if read is .Ok(bytes) && std.text.from_utf8_lossy(bytes).contains(needle) { return true }
+    }
+    false
+}
+
+priv fn echoed(asked: Asked) -> str needs { std.sys.Fs } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("method", asked.method)
+    w.field_str("secret", asked.secret)
+    w.field_str("agent", asked.agent)
+    w.field_bool("leaked", !asked.secret.is_empty() && in_arguments(asked.secret))
+    // A control for the scan: curl's own arguments are there while it waits for this answer.
+    w.field_bool("scanned", in_arguments("--config"))
+    w.field_u64("length", asked.body.len())
+    w.field_str("body", if asked.body.len() < 1000 { asked.body.clone() } else { "" })
+    w.end_object()
+    w.finish()
+}
+
+priv fn begin(mut tx: std.bytes.Bytes, status: u16, headers: Vec<Header>) -> http.ChunkWriter {
+    let head = http.begin_response(mut tx, status, [])
+    let _ = head.header(mut tx, "connection", "close")
+    for h in headers { let _ = head.header(mut tx, h.name, h.value) }
+    head.begin_chunks(mut tx)
+}
+
+// Sends and empties `tx`; false once the client is gone.
+priv fn flush(conn: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let sent = try { std.sys.Net.send(conn, tx.view_of())?
+        true } catch { std.sys.IoError { .. } => false }
+    tx.clear()
+    sent
+}
+
+priv fn answer(conn: std.os.Fd, status: u16, headers: Vec<Header>, body: str) needs { std.sys.Net } {
+    let tx = std.bytes.Bytes.new()
+    let chunks = begin(mut tx, status, headers)
+    http.write_chunk(mut tx, chunks, std.bytes.of_str(body))
+    let _ = http.finish_chunks(mut tx, move chunks, "")
+    let _ = flush(conn, mut tx)
+}
+
+priv fn stream(conn: std.os.Fd, nth: u64, pieces: Vec<str>, gap_ms: i64) needs { std.sys.Net, std.sys.Clock } {
+    let tx = std.bytes.Bytes.new()
+    let chunks = begin(mut tx, 200, stream_headers(nth))
+    for i in 0..pieces.len() {
+        if i > 0 { std.sys.Clock.sleep(std.time.millis(gap_ms)) }
+        http.write_chunk(mut tx, chunks, std.bytes.of_str(pieces[i]))
+        if !flush(conn, mut tx) { break }
+    }
+    let _ = http.finish_chunks(mut tx, move chunks, "")
+    let _ = flush(conn, mut tx)
+}
+
+priv fn stream_headers(nth: u64) -> Vec<Header> {
+    [Header { name: "content-type", value: "text/event-stream" }, Header { name: "x-nth", value: "$nth" }]
+}
+
+// Sends the start of an answer, then nothing until the client leaves or the test ends.
+priv fn hang(conn: std.os.Fd, stop: std.sync.Atomic<bool>, nth: u64) needs { std.sys.Net, std.sys.Clock } {
+    let tx = std.bytes.Bytes.new()
+    let chunks = begin(mut tx, 200, stream_headers(nth))
+    let frames = recorded_answer()
+    http.write_chunk(mut tx, chunks, std.bytes.of_str("${frames[0]}${frames[1]}${frames[2]}"))
+    let _ = flush(conn, mut tx)
+    try { std.sys.Net.set_nonblocking(conn, true)? } catch { std.sys.IoError { .. } => {} }
+    let unread = std.bytes.Bytes.new()
+    let gone = false
+    while !gone && !stop.load(.SeqCst) {
+        gone = try { std.sys.Net.recv_upto(conn, mut unread, 1024)? == 0 } catch {
+            e => e.kind != .WouldBlock
+        }
+        if !gone { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    let _ = http.finish_chunks(mut tx, move chunks, "")
+}
+
+/// A short Anthropic response, one server-sent event per entry.
+priv fn recorded_answer() -> Vec<str> {
+    let out: Vec<str> = [
+        named("message_start", r#"{"type":"message_start","message":{"id":"msg_local","usage":{"input_tokens":12,"output_tokens":0}}}"#),
+        named("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#),
+    ]
+    for text in ["Hel", "lo ", "from ", "the ", "server"] {
+        let data = "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"$text\"}}"
+        out.push(named("content_block_delta", data))
+    }
+    out.push(named("content_block_stop", r#"{"type":"content_block_stop","index":0}"#))
+    out.push(named("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"#))
+    out.push(named("message_stop", r#"{"type":"message_stop"}"#))
+    out
+}
+
+/// Raises the abort flag a test's transport is watching.
+priv shareable service Switch {
+    fn pull();
+}
+
+priv layer AbortSwitch: wire.Abort, Switch {
+    let flag: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn requested() -> bool {
+        flag.load(.SeqCst)
+    }
+    fn pull() {
+        flag.store(true, .SeqCst)
+    }
+}

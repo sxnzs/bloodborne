@@ -1,0 +1,60 @@
+// The AWS shared config and credentials files, read the way the AWS SDK reads them.
+namespace ai
+
+/// Every profile of the two files by name. The credentials file wins key by key.
+pub fn aws_profiles(config_text: str, credentials_text: str) -> Map<str, Map<str, str>> {
+    let out: Map<str, Map<str, str>> = Map.new()
+    aws_read_ini(config_text, true, mut out)
+    aws_read_ini(credentials_text, false, mut out)
+    out
+}
+
+// Adds one file's `key = value` lines to the profiles. A key with no value opens a nested block,
+// whose indented lines are not settings of the profile.
+priv fn aws_read_ini(text: str, config_file: bool, mut out: Map<str, Map<str, str>>) {
+    let section: Option<str> = .None
+    let nested = false
+    for raw in text.split("\n") {
+        let line = aws_uncommented(raw)
+        if line.len() >= 2 && line.starts_with("[") && line.ends_with("]") {
+            section = aws_section(line[1..line.len() - 1].clone(), config_file)
+            nested = false
+            continue
+        }
+        let .Some(name) = section else { continue }
+        let found: Option<u64> = try line.find("=")
+        let .Some(at) = found else { continue }
+        if at == 0 { continue }
+        let key = std.text.trim(line[0..at])
+        let value = std.text.trim(line[at + 1..])
+        if value.is_empty() {
+            nested = true
+        } else if !(nested && (raw.starts_with(" ") || raw.starts_with("\t"))) {
+            nested = false
+            let values: Map<str, str> = out.remove(name) ?? Map.new()
+            values.insert(key, value)
+            out.insert(name.clone(), values)
+        }
+    }
+}
+
+// The line without its comment, trimmed. `#` and `;` start one only at the start or after a blank.
+priv fn aws_uncommented(line: str) -> str {
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if (c == '#' || c == ';') && (i == 0 || line.byte(i - 1) == ' ' || line.byte(i - 1) == '\t') {
+            return std.text.trim(line[0..i])
+        }
+    }
+    std.text.trim(line)
+}
+
+// The profile a section holds. The config file names them `[profile NAME]`, apart from `[default]`.
+priv fn aws_section(inner: str, config_file: bool) -> Option<str> {
+    if !config_file || inner == "default" { return .Some(inner.clone()) }
+    if !inner.starts_with("profile ") && !inner.starts_with("profile\t") { return .None }
+    let name = std.text.trim(inner[8..])
+    let quoted = name.len() >= 2 && (name.starts_with("\"") && name.ends_with("\"")
+        || name.starts_with("'") && name.ends_with("'"))
+    .Some(if quoted { name[1..name.len() - 1].clone() } else { name })
+}

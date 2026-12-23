@@ -1,0 +1,201 @@
+// The built-in slash commands and the lists they open.
+namespace front
+
+// Built-in commands of the reference that the core contract cannot express yet.
+priv const UNAVAILABLE: [str; 7] = [
+    "settings", "tree", "scoped-models", "share", "bug", "changelog", "fork",
+]
+
+/// Runs a built-in command. False means the text is a prompt: a template, a skill or plain text.
+pub fn slash_command(mut ui: Ui, text: str, mut effects: Vec<Effect>) -> bool {
+    let space = std.text.find(text, " ") catch { std.NotFound { .. } => text.len() }
+    let name = text[1..space].clone()
+    let argument = text[space..].trim()
+    match name {
+        "quit" => {
+            ui.quit = true
+            effects.push(.Send(.Quit))
+        }
+        "new" => effects.push(.Send(.NewSession)),
+        "compact" => effects.push(.Send(.Compact { instructions: argument })),
+        "model" => model_command(mut ui, argument, mut effects),
+        "thinking" => thinking_command(mut ui, argument, mut effects),
+        "resume" => open_sessions(mut ui, mut effects),
+        "theme" => theme_command(mut ui, argument, mut effects),
+        "name" => {
+            if argument.is_empty() {
+                if ui.view.status.session_name is .Some(current) {
+                    let shown = current.clone()
+                    ui.view.note("Session name: $shown", false)
+                } else {
+                    ui.view.note("Usage: /name <name>", false)
+                }
+            } else {
+                effects.push(.Send(.SetName { name: argument }))
+            }
+        }
+        "session" => ui.view.note(session_report(ui.view.status), false),
+        "copy" => copy_last(mut ui, mut effects),
+        "export" => effects.push(.Export(path_argument(argument))),
+        "import" => {
+            let path = path_argument(argument)
+            if path.is_empty() { ui.view.note("Usage: /import <path.jsonl>", true) } else { confirm_import(mut ui, path) }
+        }
+        "hotkeys" => ui.view.note(hotkeys(ui.keys), false),
+        "reload" => effects.push(.Send(.Reload)),
+        "clone" => effects.push(.Send(.Clone)),
+        "login" => {
+            if argument.is_empty() {
+                effects.push(.Send(.ListProviders))
+            } else {
+                let parts: Vec<str> = []
+                for w in std.text.split_whitespace(argument) { parts.push(w.clone()) }
+                let provider = parts[0].clone()
+                let method: str = if parts.len() > 1 { parts[1].clone() } else { "" }
+                effects.push(.Send(.Login { provider, method }))
+            }
+        }
+        "logout" => {
+            if argument.is_empty() {
+                ui.view.note("Usage: /logout <provider>", false)
+            } else {
+                effects.push(.Send(.Logout { provider: argument }))
+            }
+        }
+        "trust" => ui.view.note("/trust is not available in this build", true),
+        _ => {
+            for known in UNAVAILABLE {
+                if known == name {
+                    ui.view.note("/$name is not available in this build", true)
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    true
+}
+
+// The first word of what follows the command, or the text in quotes. "" when there is none.
+priv fn path_argument(argument: str) -> str {
+    let text = argument.trim()
+    if text.starts_with("\"") || text.starts_with("'") {
+        let quote: view str = text[0..1]
+        let end = std.text.find(text[1..], quote) catch { std.NotFound { .. } => return "" }
+        return text[1..1 + end].clone()
+    }
+    for word in std.text.split_whitespace(text) { return word.clone() }
+    ""
+}
+
+/// Puts the last response on the clipboard.
+pub fn copy_last(mut ui: Ui, mut effects: Vec<Effect>) {
+    if ui.view.last_reply_text() is .Some(text) {
+        effects.push(.Copy(text.clone()))
+        ui.view.note("Copied last agent message to clipboard", false)
+    } else {
+        ui.view.note("No agent messages to copy yet.", true)
+    }
+}
+
+priv fn session_report(status: wire.Status) -> str {
+    let name: str = status.session_name.clone() ?? "(unnamed)"
+    let file: str = status.session_path.clone() ?? "In-memory"
+    let id = status.session_id.clone()
+    let usage = status.usage
+    let input = usage.input
+    let output = usage.output
+    let read = usage.cache_read
+    let write = usage.cache_write
+    let total = usage.total
+    let context = status.context_tokens
+    "Name: $name\nFile: $file\nID: $id\nTokens: input $input, output $output, cache read $read, cache write $write, total $total\nContext: $context tokens"
+}
+
+priv fn hotkeys(keys: Keybindings) -> str {
+    let out: str = "Keyboard shortcuts"
+    for entry in keys.listing() {
+        let label = entry.0.clone()
+        let description = entry.1.clone()
+        out.push("\n  $label: $description")
+    }
+    out
+}
+
+priv fn thinking_command(mut ui: Ui, argument: str, mut effects: Vec<Effect>) {
+    if argument.is_empty() {
+        open_thinking(mut ui)
+        return
+    }
+    for level in thinking_levels(ui.view.status.model) {
+        if level.name() == argument {
+            effects.push(.Send(.SetThinking(level)))
+            return
+        }
+    }
+    ui.view.note("Thinking level \"$argument\" is not available for this model", true)
+}
+
+priv fn theme_command(mut ui: Ui, argument: str, mut effects: Vec<Effect>) {
+    if argument.is_empty() {
+        open_themes(mut ui)
+        return
+    }
+    let wanted = std.text.lower(argument)
+    for name in ui.themes {
+        if std.text.lower(name) == wanted {
+            effects.push(.LoadTheme(name.clone()))
+            return
+        }
+    }
+    ui.view.warn("Unknown theme \"${safe_one(argument)}\". Use /theme to see the available themes.")
+}
+
+priv fn model_command(mut ui: Ui, argument: str, mut effects: Vec<Effect>) {
+    // An exact reference switches without the list.
+    for model in ui.view.models.items {
+        let full = "${model.provider}/${model.id}"
+        if argument == full || argument == model.id {
+            effects.push(.Send(.SetModel { provider: model.provider.clone(), id: model.id.clone() }))
+            return
+        }
+    }
+    open_models(mut ui, argument, mut effects)
+}
+
+/// Cycles the thinking level through those the model offers.
+pub fn cycle_thinking(mut ui: Ui, mut effects: Vec<Effect>) {
+    let levels = thinking_levels(ui.view.status.model)
+    if levels.len() < 2 {
+        ui.view.note("Current model does not support thinking", false)
+        return
+    }
+    let next: u64 = 0
+    for i in 0..levels.len() {
+        if levels[i] == ui.view.status.thinking { next = (i + 1) % levels.len() }
+    }
+    effects.push(.Send(.SetThinking(levels[next])))
+}
+
+/// Switches to the next or previous model, asking for the list first when needed.
+pub fn cycle_model(mut ui: Ui, forward: bool, mut effects: Vec<Effect>) {
+    if ui.view.models.count == 0 {
+        ui.cycling = .Some(forward)
+        effects.push(.Send(.ListModels))
+        return
+    }
+    let count = ui.view.models.items.len()
+    if count < 2 {
+        ui.view.note("Only one model available", false)
+        return
+    }
+    let at: u64 = 0
+    if ui.view.status.model is .Some(current) {
+        for i in 0..count {
+            let model = ui.view.models.items[i].clone()
+            if model.id == current.id && model.provider == current.provider { at = i }
+        }
+    }
+    let next = ui.view.models.items[if forward { (at + 1) % count } else { (at + count - 1) % count }].clone()
+    effects.push(.Send(.SetModel { provider: next.provider.clone(), id: next.id.clone() }))
+}

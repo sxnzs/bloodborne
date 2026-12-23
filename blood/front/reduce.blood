@@ -1,0 +1,386 @@
+// The pure step from one core event to the next view.
+namespace front
+
+/// Applies one event. The same events always give the same view.
+pub fn View.apply(mut view: View, move event: wire.Event) {
+    match move event {
+        .AgentStart => view.activity = .Working,
+        .AgentEnd { will_retry: _ } => close_reply(mut view),
+        .Settled { aborted } => settle(mut view, aborted),
+        .TurnStart => {},
+        .TurnEnd { message: _, results } => {
+            for result in results { finish_tool(mut view, result) }
+        }
+        .MessageStart(message) => message_start(mut view, message),
+        .MessageDelta(delta) => apply_delta(mut view, delta),
+        .MessageEnd(message) => message_end(mut view, message),
+        .ToolStart(call) => {
+            let at = tool_entry(mut view, call.id, call.name)
+            change_tool(mut view, at) { mut tool =>
+                tool.args = call.args.clone()
+                tool.state = .Running
+            }
+        }
+        .ToolUpdate { call_id, tool: name, output } => {
+            let at = tool_entry(mut view, call_id, name)
+            change_tool(mut view, at) { mut tool =>
+                tool.output = output.clone()
+                tool.state = .Running
+            }
+        }
+        .ToolEnd(result) => finish_tool(mut view, result),
+        .RetryStart { attempt, max, delay_ms, error } => {
+            view.activity = .Retrying { attempt, max, delay_ms, error: error.clone() }
+        }
+        .RetryEnd { ok } => {
+            if !ok { view.note(retry_failed(view), true) }
+            view.activity = .Working
+        }
+        .CompactionStart { reason } => view.activity = .Compacting { reason: reason.clone() },
+        .CompactionEnd { summary, error, .. } => compaction_end(mut view, summary, error),
+        .Sessions(sessions) => {
+            view.sessions.items = sessions.clone()
+            view.sessions.count += 1
+        }
+        .Models(models) => {
+            view.models.items = models.clone()
+            view.models.count += 1
+        }
+        .SlashCommands(commands) => view.commands = commands.clone(),
+        .Reset { messages } => reset(mut view, messages),
+        .Status(status) => {
+            view.status = status.clone()
+            if status.busy && view.activity is .Idle { view.activity = .Working }
+        }
+        .Notice { text, is_error } => view.note(text, is_error),
+        // Nothing in the transcript shows these yet.
+        .ShellResult(run) => shell_result(mut view, run),
+        .Queue { .. } | .Dequeued { .. } | .Tree { .. } | .Draft { .. } => {}
+        .Exported { location } => view.note("Session exported to: $location", false),
+        .Providers(list) => view.note(providers_notice(list), false),
+        .LoginPrompt { message, url, code, .. } => {
+            let text = message.clone()
+            if url is .Some(link) { text.push("\nOpen: $link") }
+            if code is .Some(pin) { text.push("\nCode: $pin") }
+            view.note(text, false)
+        }
+        .LoginDone { provider, error } => {
+            if error is .Some(why) {
+                view.note("Login failed for $provider: $why", true)
+            } else {
+                view.note("Logged in to $provider", false)
+            }
+        }
+        .Settings { .. } | .Resources(_) | .TrustRequest { .. } => {}
+        .Closed => {
+            settle(mut view, false)
+            view.closed = true
+        }
+    }
+}
+
+priv fn retry_failed(view: View) -> str {
+    if view.activity is .Retrying { attempt, error, .. } {
+        return "Retry failed after $attempt attempts: $error"
+    }
+    "Retry failed"
+}
+
+priv fn compaction_end(mut view: View, summary: Option<str>, error: Option<str>) {
+    // Compaction can happen in the middle of a run, which then continues.
+    view.activity = if view.status.busy { .Working } else { .Idle }
+    if error is .Some(text) {
+        view.note("Compaction failed: $text", true)
+    } else if summary is .Some(text) {
+        view.items.push(Item { entry: .Summary { text: text.clone() } })
+    } else {
+        view.note("Compaction cancelled", true)
+    }
+}
+
+priv fn settle(mut view: View, aborted: bool) {
+    close_reply(mut view)
+    view.activity = .Idle
+    for at in 0..view.items.len() {
+        if view.items[at].entry is .Tool(tool) && (tool.state == .Pending || tool.state == .Running) {
+            change_tool(mut view, at) { mut tool =>
+                tool.state = .Failed
+                if tool.output.is_empty() { tool.output = if aborted { "Operation aborted" } else { "No result" } }
+            }
+        }
+    }
+}
+
+priv fn close_reply(mut view: View) {
+    if view.open_reply is .Some(at) {
+        change_reply(mut view, at) { mut reply => reply.streaming = false }
+    }
+    view.open_reply = .None
+}
+
+priv fn message_start(mut view: View, message: wire.Message) {
+    match message {
+        .User { content, at_ms: _ } => push_user(mut view, content),
+        .Assistant(assistant) => {
+            close_reply(mut view)
+            view.items.push(Item { entry: .Reply(reply_of(assistant, true)) })
+            view.open_reply = .Some(view.items.len() - 1)
+        }
+        .ToolResult(_) => {},
+        .Shell(_) | .Summary(_) => {},
+        .System { text: _, at_ms: _ } => {},
+    }
+}
+
+priv fn push_user(mut view: View, content: Vec<wire.Block>) {
+    let texts: Vec<str> = []
+    let images: u64 = 0
+    for block in content {
+        match block {
+            .Text { text, .. } => texts.push(text.clone()),
+            .Image { data: _, mime: _ } => images += 1,
+            .Thinking { .. } => {},
+            .Call(_) => {},
+        }
+    }
+    view.items.push(Item { entry: .User { text: std.text.join(texts, "\n"), images } })
+}
+
+priv fn reply_of(message: wire.AssistantMessage, streaming: bool) -> Reply {
+    let parts: Vec<Part> = []
+    for block in message.content {
+        match block {
+            .Text { text, .. } => parts.push(.Text { text: text.clone() }),
+            .Thinking { text, .. } => parts.push(.Thinking { text: text.clone() }),
+            .Image { data: _, mime: _ } => parts.push(.Other),
+            .Call(_) => parts.push(.Other),
+        }
+    }
+    Reply { parts, streaming, stop: message.stop, error: message.error.clone() ?? "" }
+}
+
+priv fn message_end(mut view: View, message: wire.Message) {
+    match message {
+        .Assistant(assistant) => finish_reply(mut view, assistant),
+        .ToolResult(result) => finish_tool(mut view, result),
+        .User { content: _, at_ms: _ } => {},
+        .Shell(_) | .Summary(_) => {},
+        .System { text: _, at_ms: _ } => {},
+    }
+}
+
+// The finished message replaces whatever the deltas built.
+priv fn finish_reply(mut view: View, message: wire.AssistantMessage) {
+    let prompt = message.usage.input + message.usage.cache_read + message.usage.cache_write
+    if prompt > 0 { view.cache_hit = .Some(message.usage.cache_read * 1000 / prompt) }
+    if view.open_reply is .Some(at) {
+        let done = reply_of(message, false)
+        change_reply(mut view, at) { mut reply => reply = done.clone() }
+    } else {
+        view.items.push(Item { entry: .Reply(reply_of(message, false)) })
+    }
+    view.open_reply = .None
+    let failed = message.stop == .Error || message.stop == .Aborted
+    for block in message.content {
+        if block is .Call(call) {
+            let at = tool_entry(mut view, call.id, call.name)
+            change_tool(mut view, at) { mut tool =>
+                tool.args = call.args.clone()
+                if failed {
+                    tool.state = .Failed
+                    tool.output = abort_text(message)
+                }
+            }
+        }
+    }
+}
+
+priv fn abort_text(message: wire.AssistantMessage) -> str {
+    if message.stop == .Aborted { return "Operation aborted" }
+    message.error.clone() ?? "Error"
+}
+
+priv fn apply_delta(mut view: View, delta: wire.Delta) {
+    let .Some(at) = view.open_reply else { return }
+    match delta {
+        .Start => {},
+        .Text { index, text } => change_reply(mut view, at) { mut reply => extend(mut reply, index, text, false) },
+        .Thinking { index, text } => change_reply(mut view, at) { mut reply => extend(mut reply, index, text, true) },
+        .CallStart { index, id, name } => {
+            change_reply(mut view, at) { mut reply => place(mut reply, index, .Other) }
+            let _tool = tool_entry(mut view, id, name)
+        }
+        .CallArgs { index, json } => {
+            // Calls appear in content order, so the nth call of this reply is the nth tool after it.
+            let nth = calls_before(view, at, index)
+            if nth_tool_after(view, at, nth) is .Some(tool_at) {
+                change_tool(mut view, tool_at) { mut tool => tool.args.push(json) }
+            }
+        }
+        .BlockEnd { index: _ } => {},
+    }
+}
+
+priv fn calls_before(view: View, at: u64, index: u64) -> u64 {
+    let count: u64 = 0
+    if view.items[at].entry is .Reply(reply) {
+        for i in 0..reply.parts.len() {
+            if i < index && reply.parts[i] is .Other { count += 1 }
+        }
+    }
+    count
+}
+
+priv fn nth_tool_after(view: View, at: u64, nth: u64) -> Option<u64> {
+    let seen: u64 = 0
+    for i in at + 1..view.items.len() {
+        if view.items[i].entry is .Tool(_) {
+            if seen == nth { return .Some(i) }
+            seen += 1
+        }
+    }
+    .None
+}
+
+priv fn place(mut reply: Reply, index: u64, move part: Part) {
+    while reply.parts.len() <= index { reply.parts.push(.Other) }
+    reply.parts[index] = move part
+}
+
+priv fn extend(mut reply: Reply, index: u64, text: str, thinking: bool) {
+    while reply.parts.len() <= index { reply.parts.push(.Other) }
+    let joined: str = ""
+    if reply.parts[index] is .Text { text: old } && !thinking { joined.push(old) }
+    if reply.parts[index] is .Thinking { text: old } && thinking { joined.push(old) }
+    joined.push(text)
+    reply.parts[index] = if thinking { .Thinking { text: joined } } else { .Text { text: joined } }
+}
+
+// The entry of a call, added at the end when this is the first time it is heard of.
+priv fn tool_entry(mut view: View, call_id: str, name: str) -> u64 {
+    let at = view.items.len()
+    while at > 0 {
+        at -= 1
+        if view.items[at].entry is .Tool(tool) && tool.call_id == call_id { return at }
+    }
+    view.items.push(Item { entry: .Tool(ToolView { call_id: call_id.clone(), name: name.clone() }) })
+    view.items.len() - 1
+}
+
+priv fn finish_tool(mut view: View, result: wire.ToolResult) {
+    let at = tool_entry(mut view, result.call_id, result.tool)
+    let texts: Vec<str> = []
+    let pictures: Vec<ToolImage> = []
+    for block in result.content {
+        if block is .Text { text, .. } { texts.push(text.clone()) }
+        if block is .Image { data, mime } { pictures.push(ToolImage { data: data.clone(), mime: mime.clone() }) }
+    }
+    let output = std.text.join(texts, "\n")
+    let state: ToolState = if result.is_error { .Failed } else { .Done }
+    let changed = if view.items[at].entry is .Tool(tool) {
+        tool.state != state || tool.output != output || tool.details != result.details || tool.pictures.len() != pictures.len()
+    } else {
+        false
+    }
+    if !changed { return }
+    change_tool(mut view, at) { mut tool =>
+        tool.output = output.clone()
+        tool.pictures = pictures.clone()
+        tool.details = result.details.clone()
+        tool.state = state
+    }
+}
+
+priv fn change_tool(mut view: View, at: u64, change: (mut ToolView) -> ()) {
+    let rev = view.items[at].rev
+    let old = std.mem.replace(mut view.items[at].entry, .Summary { text: "" })
+    match move old {
+        .Tool(tool) => {
+            let next = move tool
+            change(mut next)
+            view.items[at].entry = .Tool(move next)
+        }
+        other => view.items[at].entry = move other,
+    }
+    view.items[at].rev = rev + 1
+}
+
+priv fn change_reply(mut view: View, at: u64, change: (mut Reply) -> ()) {
+    let rev = view.items[at].rev
+    let old = std.mem.replace(mut view.items[at].entry, .Summary { text: "" })
+    match move old {
+        .Reply(reply) => {
+            let next = move reply
+            change(mut next)
+            view.items[at].entry = .Reply(move next)
+        }
+        other => view.items[at].entry = move other,
+    }
+    view.items[at].rev = rev + 1
+}
+
+priv fn shell_end(run: wire.ShellRun) -> ShellEnd {
+    ShellEnd { exit_code: run.exit_code, cancelled: run.cancelled, truncated: run.truncated, full_output_path: run.full_output_path.clone(), hidden: run.hidden }
+}
+
+priv fn shell_state(run: wire.ShellRun) -> ToolState {
+    if run.cancelled || (run.exit_code ?? 0) != 0 { .Failed } else { .Done }
+}
+
+// Shown like the tool call that ran it.
+priv fn push_shell(mut view: View, run: wire.ShellRun) {
+    let at = view.items.len()
+    let w = std.json.Writer.new()
+    w.object() { mut w => w.field_str("command", run.command) }
+    view.items.push(Item { entry: .Tool(ToolView {
+        call_id: "shell-$at", name: "bash", args: w.finish(), output: run.output.clone(), state: shell_state(run), shell: .Some(shell_end(run)),
+    }) })
+}
+
+// The end of a command shown live: its tool block takes the outcome and the output without the
+// exit note the tool adds.
+priv fn shell_result(mut view: View, run: wire.ShellRun) {
+    let at = view.items.len()
+    while at > 0 {
+        at -= 1
+        if view.items[at].entry is .Tool(tool) && tool.call_id.starts_with("shell-") {
+            change_tool(mut view, at) { mut tool =>
+                tool.output = run.output.clone()
+                tool.state = shell_state(run)
+                tool.shell = .Some(shell_end(run))
+            }
+            return
+        }
+    }
+    push_shell(mut view, run)
+}
+
+// A resume, fork or new session replaces the transcript.
+priv fn reset(mut view: View, messages: Vec<wire.Message>) {
+    view.items = []
+    view.open_reply = .None
+    view.generation += 1
+    for message in messages {
+        match message {
+            .User { content, at_ms: _ } => push_user(mut view, content),
+            .Assistant(assistant) => finish_reply(mut view, assistant),
+            .ToolResult(result) => finish_tool(mut view, result),
+            .Shell(run) => push_shell(mut view, run),
+            .Summary(summary) => view.items.push(Item { entry: .Summary { text: summary.text.clone() } }),
+            .System { text: _, at_ms: _ } => {},
+        }
+    }
+    // Calls stored without a result were interrupted.
+    if view.activity is .Idle { settle(mut view, true) }
+}
+
+priv fn providers_notice(list: Vec<wire.ProviderInfo>) -> str {
+    if list.is_empty() { return "No providers available" }
+    let out: str = "Providers:"
+    for p in list {
+        let state = if p.status.is_empty() { "not signed in" } else { p.status.clone() }
+        let methods = std.text.join(p.methods, ", ")
+        out.push("\n  ${p.id} (${p.name}) — $state [$methods]")
+    }
+    out
+}

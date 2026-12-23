@@ -1,0 +1,81 @@
+// The Vertex AI `streamGenerateContent` request: the Gemini body at a Vertex address.
+namespace ai
+
+/// The project and location in a request's address. An API key names neither.
+pub struct VertexTarget {
+    pub project: str = "",
+    pub location: str = "",
+}
+
+/// Where a request authenticated by `api_key`, or else by a token in `env`, goes.
+pub fn vertex_target(api_key: str, env: Map<str, str>) -> VertexTarget {
+    if !api_key.is_empty() { return VertexTarget {} }
+    VertexTarget { project: vertex_project(env), location: env_value(env, "GOOGLE_CLOUD_LOCATION") }
+}
+
+/// The request for `req`. Its headers and body are those of the Gemini API.
+pub fn vertex_request(req: wire.Request, model: wire.Model, opts: Options, target: VertexTarget) -> HttpCall {
+    let call = google_request(req, model, opts)
+    call.url = vertex_url(model, target)
+    call
+}
+
+/// Whether the address can carry this model id.
+pub fn is_vertex_model_id(id: str) -> bool {
+    !id.contains("..") && !id.contains("?") && !id.contains("&")
+}
+
+/// The `streamGenerateContent` URL. A base URL of the model's own replaces Google's host and
+/// takes no project path; the catalog's `{location}` template is not one.
+pub fn vertex_url(model: wire.Model, target: VertexTarget) -> str {
+    let raw = std.text.trim(model.base_url)
+    let custom = !raw.is_empty() && !raw.contains("{location}")
+    let base = without_trailing_slash(if custom { raw.clone() } else { default_vertex_host(target.location) })
+    let version: str = if custom && path_has_api_version(raw) { "" } else { "/v1" }
+    let path = vertex_model_path(model.id)
+    let scoped = !custom && !target.project.is_empty() && !target.location.is_empty()
+        && !path.starts_with("projects/")
+    let project: str = if scoped { "/projects/${target.project}/locations/${target.location}" } else { "" }
+    "$base$version$project/$path:streamGenerateContent?alt=sse"
+}
+
+priv fn default_vertex_host(location: str) -> str {
+    if location.is_empty() || location == "global" { return "https://aiplatform.googleapis.com" }
+    if location == "us" || location == "eu" { return "https://aiplatform.$location.rep.googleapis.com" }
+    "https://$location-aiplatform.googleapis.com"
+}
+
+// `publisher/model` ids name another publisher's model; anything after a second slash is dropped,
+// as Google's SDK drops it.
+priv fn vertex_model_path(id: str) -> str {
+    if id.starts_with("publishers/") || id.starts_with("projects/") || id.starts_with("models/") {
+        return id.clone()
+    }
+    if !id.contains("/") { return "publishers/google/models/$id" }
+    let parts = std.text.split(id, "/")
+    "publishers/${parts[0]}/models/${parts[1]}"
+}
+
+// Whether a segment of the URL's path reads like `v1` or `v1beta1`.
+priv fn path_has_api_version(url: str) -> bool {
+    let parts = std.text.split(url, "/")
+    let first = if url.contains("://") { 3u64 } else { 0u64 }
+    for i in first..parts.len() {
+        if is_api_version(parts[i]) { return true }
+    }
+    false
+}
+
+priv fn is_api_version(part: str) -> bool {
+    if !part.starts_with("v") { return false }
+    let at = after_digits(part, 1)
+    if at == 1 { return false }
+    if at < part.len() && part[at..].starts_with("beta") { at = after_digits(part, at + 4) }
+    at == part.len()
+}
+
+priv fn after_digits(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+    at
+}

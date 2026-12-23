@@ -1,0 +1,110 @@
+// Project trust: a project's own settings and resources load only after the user has trusted its folder.
+namespace agent
+
+/// The folder in a project that holds its settings and resources.
+pub const CONFIG_DIR: str = ".pi"
+
+const GATED: [str; 8] = ["settings.json", "mcp.json", "extensions", "skills", "prompts", "themes", "SYSTEM.md", "APPEND_SYSTEM.md"]
+
+/// Whether a project may load its own resources.
+@derive(Copy, Eq)
+pub enum Trust {
+    Yes
+    No
+    /// Nobody has decided. The caller must ask, or treat it as `No`.
+    Ask
+}
+
+/// The trust file is damaged. Nothing may be trusted on its word.
+pub struct BadTrust {
+    pub reason: str
+}
+
+/// `path` and every folder above it, nearest first.
+pub fn with_parents(path: str) -> Vec<str> {
+    let out: Vec<str> = [path.clone()]
+    let at = path.clone()
+    while (try std.path.parent(at)).ok() is .Some(up) {
+        if up == at || up.is_empty() { break }
+        out.push(up.clone())
+        at = up.clone()
+    }
+    out
+}
+
+/// Whether `cwd` holds anything that needs trust. The user's own `~/.agents/skills` does not count.
+pub fn needs_trust(cwd: str, home: str) -> bool needs { std.sys.Fs } {
+    let config = std.path.join(cwd, CONFIG_DIR)
+    for name in GATED {
+        if std.sys.Fs.exists(std.path.join(config, name)) ?? false { return true }
+    }
+    let own = std.path.join(home, ".agents/skills")
+    for dir in with_parents(cwd) {
+        let skills = std.path.join(dir, ".agents/skills")
+        if skills != own && (std.sys.Fs.exists(skills) ?? false) { return true }
+    }
+    false
+}
+
+/// Decides trust for `cwd`: the command line first, then the nearest saved decision, then the default.
+pub fn project_trust(cwd: str, home: str, agent_dir: str, forced: Option<bool>, fallback: str) -> Trust needs { std.sys.Fs } fails { BadTrust } {
+    if forced is .Some(yes) { return if yes { .Yes } else { .No } }
+    let saved = saved_trust(std.path.join(agent_dir, "trust.json"), cwd)?
+    if saved is .Some(yes) { return if yes { .Yes } else { .No } }
+    if !needs_trust(cwd, home) || fallback == "always" { return .Yes }
+    if fallback == "never" { .No } else { .Ask }
+}
+
+/// The decision saved for `cwd` or the nearest folder above it.
+pub fn saved_trust(path: str, cwd: str) -> Option<bool> needs { std.sys.Fs } fails { BadTrust } {
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail BadTrust { reason: "Failed to read trust store $path: ${kind.message()}" } }
+    let v = try { std.json.Value.parse(without_bom(std.text.from_utf8_lossy(bytes)))? } catch { std.json.Bad { .. } => fail BadTrust { reason: "Failed to read trust store $path: not JSON" } }
+    if !v.is_object() { fail BadTrust { reason: "Invalid trust store $path: expected an object" } }
+    for dir in with_parents(real_dir(cwd)) {
+        let .Some(d) = v.get_view(dir) else { continue }
+        if d.as_bool() is .Some(yes) { return .Some(yes) }
+        if !d.is_null() { fail BadTrust { reason: "Invalid trust store $path: value for \"$dir\" must be true, false, or null" } }
+    }
+    .None
+}
+
+/// Saves the decision for `cwd`, next to those for other folders.
+pub fn save_trust(path: str, cwd: str, trusted: bool) needs { Pause, std.sys.Clock, std.sys.Fs } fails { BadTrust } {
+    let made = try std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")
+    if made is .Err(e) { fail BadTrust { reason: "$path: ${e.kind.message()}" } }
+    try { lock_file(path)? } catch { Locked { reason } => fail BadTrust { reason: reason.clone() } }
+    defer unlock_file(path)
+    let all = trust_entries(path)?
+    all.insert(real_dir(cwd), if trusted { "true" } else { "false" })
+    let wrote = try replace_config(path, "${sorted_object(all)}\n")
+    if wrote is .Err(e) { fail BadTrust { reason: "$path: ${e.kind.message()}" } }
+}
+
+// Decisions are kept by the real path, so a link to a folder has the same answer as the folder.
+priv fn real_dir(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? path.clone() }
+
+priv fn trust_entries(path: str) -> Map<str, str> needs { std.sys.Fs } fails { BadTrust } {
+    let out: Map<str, str> = Map.new()
+    let text = try { read_settings_file(path)? } catch { BadSettings { reason, .. } => fail BadTrust { reason: "Failed to read trust store $path: $reason" } }
+    let v = std.json.Value.parse(text) ?? .Null
+    for name in field_names(v) {
+        let .Some(d) = v.get_view(name) else { continue }
+        if !d.is_bool() && !d.is_null() { fail BadTrust { reason: "Invalid trust store $path: value for \"$name\" must be true, false, or null" } }
+        out.insert(name.clone(), d.encode())
+    }
+    out
+}
+
+priv fn sorted_object(all: Map<str, str>) -> str {
+    let names = all.keys()
+    names.sort()
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        for name in names {
+            w.key(name)
+            w.raw(all.lookup(name) ?? "null") ?? w.null()
+        }
+    }
+    std.json.format_pretty(w.finish()) ?? "{}"
+}

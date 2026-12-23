@@ -1,0 +1,37 @@
+// The scripted answers for the screens: sessions that can be listed, renamed and deleted.
+namespace front_harness
+
+priv struct Script {
+    sessions: Vec<wire.SessionInfo> = []
+}
+
+priv fn new_script() -> Script {
+    Script { sessions: [
+        wire.SessionInfo { path: "/s/one.jsonl", id: "1", cwd: "/tmp", name: .Some("parser work"), messages: 12, modified_ms: 2000, text: "rewrite the tokenizer" },
+        wire.SessionInfo { path: "/s/two.jsonl", id: "2", cwd: "/tmp", first_prompt: "fix the tests", messages: 3, modified_ms: 1000, parent: .Some("/s/one.jsonl") },
+    ] }
+}
+
+// Every directory has many more sessions than fit on a screen.
+priv fn listing(script: Script, all_dirs: bool) -> Vec<wire.SessionInfo> {
+    let out = script.sessions.clone()
+    if !all_dirs { return out }
+    for i in 0..60 {
+        out.push(wire.SessionInfo { path: "/other/$i.jsonl", id: "o$i", cwd: "/a/rather/deep/directory/$i", first_prompt: "elsewhere number $i with a long first prompt that does not fit", messages: i, modified_ms: 500 })
+    }
+    out
+}
+
+// Answers a command that belongs to a screen. Others are ignored.
+priv fn screen_command(events: std.sync.Channel<wire.Event>, mut script: Script, command: wire.Command) {
+    match command {
+        .ListSessions { all_dirs } => send(events, .Sessions(listing(script, all_dirs))),
+        .RenameSession { path, name } => {
+            for session in mut script.sessions {
+                if session.path == path { session.name = .Some(name.clone()) }
+            }
+        }
+        .DeleteSession { path } => script.sessions.retain { session => session.path != path },
+        _ => {},
+    }
+}

@@ -1,0 +1,174 @@
+// Reading models.json and merging it over the catalog.
+namespace ai
+
+priv struct ModelsJson {
+    providers: std.json.Value = .Null,
+    error: str = "",
+}
+
+priv fn read_models_json(path: str) -> ModelsJson needs { std.sys.Fs } {
+    if path.is_empty() { return ModelsJson {} }
+    let read = try std.sys.Fs.read(path)
+    match read {
+        .Ok(bytes) => parse_models_json(path, std.text.from_utf8_lossy(bytes)),
+        .Err(e) => if e.kind is .NotFound {
+            ModelsJson {}
+        } else {
+            ModelsJson { error: "Failed to load models.json: ${e.kind.message()}\n\nFile: $path" }
+        },
+    }
+}
+
+priv fn parse_models_json(path: str, text: str) -> ModelsJson {
+    let parsed = try std.json.Value.parse(strip_jsonc(text))
+    let value = match parsed {
+        .Ok(v) => v.clone(),
+        .Err(e) => return ModelsJson { error: "Failed to parse models.json: $e\n\nFile: $path" },
+    }
+    let problems = schema_problems(value)
+    if !problems.is_empty() {
+        return ModelsJson { error: "Invalid models.json schema:\n${std.text.join(problems, "\n")}\n\nFile: $path" }
+    }
+    ModelsJson { providers: child(value, "providers") }
+}
+
+// Applies each provider's settings. Fails on the first provider that cannot be used.
+priv fn apply_models_json(models: Vec<std.json.Value>, providers: std.json.Value) -> std.Result<Vec<std.json.Value>, str> {
+    let out = models.clone()
+    for (name, config) in members(providers) {
+        check_provider(name, config)?
+        for i in 0..out.len() {
+            if word(out[i], "provider", "") == name { out[i] = provider_override(out[i], config) }
+        }
+        let list = child(config, "models")
+        for j in 0..list.len() {
+            let .Some(found) = list.at_view(j) else { continue }
+            upsert_model(mut out, name, found.to_owned(), config)?
+        }
+        let overrides = child(config, "modelOverrides")
+        for i in 0..out.len() {
+            if word(out[i], "provider", "") != name { continue }
+            let change = child(overrides, word(out[i], "id", ""))
+            if change.is_object() { out[i] = model_override(out[i], change) }
+        }
+    }
+    .Ok(out)
+}
+
+priv fn check_provider(name: str, config: std.json.Value) -> std.Result<(), str> {
+    let says_something = ["baseUrl", "headers", "compat", "apiKey", "oauth", "authHeader"]
+    let used = child(config, "models").len() > 0 || members(child(config, "modelOverrides")).len() > 0
+    for key in says_something {
+        if config.get_view(key) is .Some(_) { used = true }
+    }
+    if !used {
+        return .Err("Provider $name: must specify \"baseUrl\", \"headers\", \"compat\", \"modelOverrides\", or \"models\".")
+    }
+    .Ok(())
+}
+
+priv fn provider_override(model: std.json.Value, config: std.json.Value) -> std.json.Value {
+    let out = model.clone()
+    let base = word(config, "baseUrl", "")
+    if !base.is_empty() { out = with_key(out, "baseUrl", .Str { value: base }) }
+    let compat = child(config, "compat")
+    if compat.is_object() { out = with_key(out, "compat", merge_compat(child(out, "compat"), compat)) }
+    out
+}
+
+/// Compat objects merge member by member, and so do the few objects inside them.
+pub fn merge_compat(base: std.json.Value, over: std.json.Value) -> std.json.Value {
+    if !over.is_object() { return base.clone() }
+    let out = overlay(base, over)
+    for key in ["openRouterRouting", "vercelGatewayRouting", "chatTemplateKwargs", "chatTemplateArgs"] {
+        let under = child(base, key)
+        let above = child(over, key)
+        if under.is_object() || above.is_object() {
+            out = with_key(out, key, overlay(overlay(std.json.object().finish(), under), above))
+        }
+    }
+    out
+}
+
+// A model of the list replaces the provider's model of that id, or is added.
+priv fn upsert_model(
+    mut models: Vec<std.json.Value>,
+    provider: str,
+    definition: std.json.Value,
+    config: std.json.Value,
+) -> std.Result<(), str> {
+    let id = word(definition, "id", "")
+    let api = word(definition, "api", word(config, "api", ""))
+    let (at, defaults) = model_defaults(models, provider, id, api)
+    if api.is_empty() { api = word(defaults, "api", "") }
+    if api.is_empty() {
+        return .Err("Provider $provider, model $id: no \"api\" specified. Set at provider or model level.")
+    }
+    let base = word(definition, "baseUrl", word(config, "baseUrl", word(defaults, "baseUrl", "")))
+    if base.is_empty() { return .Err("Provider $provider: \"baseUrl\" is required when defining custom models.") }
+    let built = settings("{\"reasoning\":false,\"input\":[\"text\"],\"contextWindow\":128000,\"maxTokens\":16384}")
+    built = overlay(built, definition)
+    built = with_key(built, "name", .Str { value: word(definition, "name", id) })
+    built = with_key(built, "api", .Str { value: api })
+    built = with_key(built, "provider", .Str { value: provider.clone() })
+    built = with_key(built, "baseUrl", .Str { value: base })
+    built = with_key(built, "compat", merge_compat(child(config, "compat"), child(definition, "compat")))
+    // Definition headers are config values, read separately.
+    built = with_key(built, "headers", .Null)
+    if at is .Some(i) { models[i] = built } else { models.push(built) }
+    .Ok(())
+}
+
+// Where the id already is, and the model a new one takes its api and base URL from.
+priv fn model_defaults(models: Vec<std.json.Value>, provider: str, id: str, api: str) -> (Option<u64>, std.json.Value) {
+    let same_api: Option<u64> = .None
+    let completions: Option<u64> = .None
+    let first: Option<u64> = .None
+    for i in 0..models.len() {
+        if word(models[i], "provider", "") != provider { continue }
+        if word(models[i], "id", "") == id { return (.Some(i), models[i].clone()) }
+        let other = word(models[i], "api", "")
+        if first is .None { first = .Some(i) }
+        if same_api is .None && !api.is_empty() && other == api { same_api = .Some(i) }
+        if completions is .None && other == "openai-completions" { completions = .Some(i) }
+    }
+    let pick = same_api ?? (completions ?? (first ?? models.len()))
+    if pick >= models.len() { return (.None, .Null) }
+    (.None, models[pick].clone())
+}
+
+priv fn model_override(model: std.json.Value, change: std.json.Value) -> std.json.Value {
+    let out = model.clone()
+    for key in ["name", "reasoning", "input", "contextWindow", "maxTokens"] {
+        if change.get_view(key) is .Some(value) { out = with_key(out, key, value.to_owned()) }
+    }
+    for key in ["thinkingLevelMap", "cost", "promptCache", "samplingParams"] {
+        let over = child(change, key)
+        if over.is_object() { out = with_key(out, key, overlay(child(out, key), over)) }
+    }
+    let by_level = child(change, "samplingParamsByThinkingLevel")
+    if by_level.is_object() {
+        let merged = child(out, "samplingParamsByThinkingLevel")
+        for (level, params) in members(by_level) {
+            merged = with_key(overlay(std.json.object().finish(), merged), level, overlay(child(merged, level), params))
+        }
+        out = with_key(out, "samplingParamsByThinkingLevel", merged)
+    }
+    let compat = child(change, "compat")
+    if compat.is_object() { out = with_key(out, "compat", merge_compat(child(out, "compat"), compat)) }
+    out
+}
+
+// The headers models.json gives one model: its override's, then its definition's over them.
+priv fn model_headers(providers: std.json.Value, provider: str, id: str) -> Vec<Header> {
+    let config = child(providers, provider)
+    let out = headers_of(child(child(child(config, "modelOverrides"), id), "headers"))
+    let list = child(config, "models")
+    for i in 0..list.len() {
+        let .Some(found) = list.at_view(i) else { continue }
+        let definition = found.to_owned()
+        if word(definition, "id", "") != id { continue }
+        for h in headers_of(child(definition, "headers")) { set_header(mut out, h.name, h.value) }
+    }
+    out
+}

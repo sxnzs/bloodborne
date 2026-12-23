@@ -1,0 +1,47 @@
+// The prompts from the command line: piped text, `@files` and the first message make one prompt.
+namespace app
+
+/// One prompt to send at the start.
+pub struct Opening {
+    pub text: str
+    pub images: Vec<wire.Block> = []
+}
+
+/// Builds the opening prompts. Every message after the first is a prompt of its own.
+pub fn openings(a: Args, piped: str, place: Place) -> Vec<Opening> needs { std.sys.Fs } fails { Refused } {
+    let first = Opening { text: piped.clone() }
+    for f in a.files { add_file(mut first, absolute(f, place.cwd, place.home))? }
+    let out: Vec<Opening> = []
+    if !a.messages.is_empty() { first.text.push(a.messages[0]) }
+    if !first.text.is_empty() || !first.images.is_empty() { out.push(first) }
+    for i in 1..a.messages.len() { out.push(Opening { text: a.messages[i].clone() }) }
+    out
+}
+
+priv fn add_file(mut o: Opening, path: str) needs { std.sys.Fs } fails { Refused } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail Refused { reason: "File not found: $path" } }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail Refused { reason: "Could not read file $path: ${kind.message()}" } }
+    if bytes.is_empty() { return }
+    let mime = image_type(bytes)
+    if mime.is_empty() {
+        o.text.push("<file name=\"$path\">\n${agent.without_bom(std.text.from_utf8_lossy(bytes))}\n</file>\n")
+        return
+    }
+    o.images.push(.Image { data: std.enc.base64_str(bytes, .Standard), mime })
+    o.text.push("<file name=\"$path\"></file>\n")
+}
+
+/// The image type the first bytes show, or nothing.
+pub fn image_type(b: [u8]) -> str {
+    if begins(b, 0, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) { return "image/png" }
+    if begins(b, 0, [0xFF, 0xD8, 0xFF]) { return "image/jpeg" }
+    if begins(b, 0, [0x47, 0x49, 0x46, 0x38]) { return "image/gif" }
+    if begins(b, 0, [0x52, 0x49, 0x46, 0x46]) && begins(b, 8, [0x57, 0x45, 0x42, 0x50]) { return "image/webp" }
+    ""
+}
+
+priv fn begins(b: [u8], at: u64, want: [u8]) -> bool {
+    if b.len < at + want.len { return false }
+    for i in 0..want.len { if b[at + i] != want[i] { return false } }
+    true
+}

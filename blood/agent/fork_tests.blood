@@ -1,0 +1,50 @@
+// Forks and the session directory, on in-memory files.
+namespace agent
+
+const F_HEAD: str = r#"{"type":"session","version":3,"id":"s-1","timestamp":"2024-12-03T14:00:00.000Z","cwd":"/work"}"#
+const F_USER: str = r#"{"type":"message","id":"a1","parentId":null,"timestamp":"2024-12-03T14:00:01.000Z","message":{"role":"user","content":"Hello","timestamp":1733234401000}}"#
+const F_LABEL: str = r#"{"type":"label","id":"l1","parentId":"a1","timestamp":"2024-12-03T14:00:02.000Z","targetId":"a1","label":"start"}"#
+const F_ODD: str = r#"{"type":"from_the_future","id":"o1","parentId":"l1","odd":{"x":[1,2.50]}}"#
+const F_COMPACT: str = r#"{"type":"compaction","id":"c1","parentId":"o1","summary":"S","firstKeptEntryId":"l1","tokensBefore":9}"#
+
+test "a fork drops labels, re-chains, and keeps unknown fields" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let before = "$F_HEAD\n$F_USER\n$F_LABEL\n$F_ODD\n$F_COMPACT\n"
+        std.sys.write_text("/s.jsonl", before)?
+        let s = Session.load("/s.jsonl")?
+        let f = s.fork_at("c1", .Some("/out"), "new-id")?
+        assert f.entries.len() == 4
+        assert f.entries[0].line == F_USER
+        assert f.entries[1].parent == .Some("a1") && f.entries[1].line.contains(r#""odd":{"x":[1,2.50]}"#)
+        assert f.entries[2].kind is .Compaction(_)
+        if f.entries[2].kind is .Compaction(c) { assert c.first_kept == "o1" }
+        assert f.entries[3].kind is .Label { .. }
+        let back = Session.read(f.path ?? "")?
+        assert back.entries.len() == 4 && back.header.parent_session == .Some("/s.jsonl")
+        assert std.sys.Fs.read_text("/s.jsonl")? == before
+        assert (try s.fork_at("zz", .None, "n")).is_err()
+    }
+}
+
+test "session directories are named after the project path" {
+    assert session_dir("/a", "/home/me/x:y") == "/a/sessions/--home-me-x-y--"
+}
+
+test "listing reads sessions, skips other files and changes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = session_dir("/a", "/work")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/1.jsonl", "$F_HEAD\n$F_USER")?
+        std.sys.write_text("$dir/2.jsonl", "$F_HEAD\n")?
+        std.sys.write_text("$dir/3.jsonl", "{\"type\":\"other\"}\n")?
+        std.sys.write_text("$dir/notes.txt", "x")?
+        let got = list_sessions(dir)
+        assert got.len() == 2
+        assert got[0].first_prompt == "Hello" && got[0].messages == 1 && got[0].modified_ms == 1733234401000
+        assert got[1].first_prompt == "(no messages)"
+        assert list_all_sessions("/a").len() == 2
+        assert std.sys.Fs.read_text("$dir/1.jsonl")? == "$F_HEAD\n$F_USER"
+        assert list_sessions("/missing").is_empty()
+        assert latest_session(dir, .None) is .Some(_)
+    }
+}

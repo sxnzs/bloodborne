@@ -1,0 +1,229 @@
+// The Blood CLI tools: flag refusals, then running binaries with a literal argument vector.
+namespace tools
+
+priv fn argv(name: str, args: Vec<str>) -> str {
+    let built = try command_args(name, args)
+    match built {
+        .Ok(out) => std.text.join(out, " "),
+        .Err(refusal) => "refused: ${refusal.message}",
+    }
+}
+
+test "the mandatory safety flags come first" {
+    assert argv("bgrep", ["-n", "TODO", "."]) == "--no-config -n TODO ."
+    assert argv("bdu", ["--json", "."]) == "--no-tui --json ."
+    assert argv("bawk", ["{print $$1}", "a.txt"]) == "-safe {print $$1} a.txt"
+    assert argv("bfd", ["-e", "ts", "."]) == "-e ts ."
+    assert argv("bjq", ["-r", ".name", "package.json"]) == "-r .name package.json"
+}
+
+test "self-update is refused on all five" {
+    for name in BLOOD_CLI_NAMES {
+        assert argv(name, ["--self-update"]) == "refused: Self-update is disabled"
+        assert argv(name, ["--self-update=0.2.0"]) == "refused: Self-update is disabled"
+        assert argv(name, [".", "--self-update", "--check"]) == "refused: Self-update is disabled"
+    }
+}
+
+test "bfd execution flags are refused, bundled or with attached values" {
+    let refused = "refused: bfd command execution is disabled"
+    for args in [
+        ["-x", "echo"], ["-Hx", "echo"], ["-X", "echo"], ["-l", "."], ["--exec", "echo"],
+        ["--exec-batch", "echo"], ["--list-details", "."], ["--exec=echo", "."],
+        ["--exec-batch=echo", "."], ["-HIx", "echo"], ["-xecho", "."], ["-HXrm", "."],
+        ["-aHl", "."], ["-0x", "echo"], [".", "-x"],
+    ] {
+        assert argv("bfd", args.to_vec()) == refused
+    }
+}
+
+test "bdu export flags are refused, bundled or with attached values" {
+    let refused = "refused: bdu file export is disabled"
+    for args in [
+        ["-o", "out.json"], ["-ao", "out.json"], ["--export-json", "out.json"],
+        ["--export-json=out.json", "."], ["-oout.json", "."], ["-aooout.json", "."],
+        ["-o=out.json", "."], [".", "-so"],
+    ] {
+        assert argv("bdu", args.to_vec()) == refused
+    }
+}
+
+test "a NUL byte cannot hide a flag" {
+    assert argv("bfd", ["--exec\u{0}x", "."]) == "refused: Arguments must not contain NUL bytes"
+    assert argv("bdu", ["--", "a\u{0}"]) == "refused: Arguments must not contain NUL bytes"
+}
+
+test "flag-like operands after -- and values of value options are allowed" {
+    assert argv("bfd", ["--", "-x"]) == "-- -x"
+    assert argv("bfd", ["--", "--exec"]) == "-- --exec"
+    assert argv("bdu", ["--", "-old"]) == "--no-tui -- -old"
+    assert argv("bgrep", ["--", "--self-update", "file.txt"]) == "--no-config -- --self-update file.txt"
+    assert argv("bjq", ["--", "--self-update"]) == "-- --self-update"
+    assert argv("bfd", ["-tx", ".", "src"]) == "-tx . src"
+    assert argv("bfd", ["-exml", ".", "src"]) == "-exml . src"
+    assert argv("bfd", ["-E*.xml", ".", "src"]) == "-E*.xml . src"
+    assert argv("bdu", ["-Efoo", "."]) == "--no-tui -Efoo ."
+}
+
+// A binary directory in `dir` holding `name` as a shell script.
+priv fn fake(dir: str, name: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    put("$dir/$name", "#!/bin/sh\n$body\n")?
+    chmod("755", "$dir/$name")?
+}
+
+priv fn fake_setup(dir: str) -> Setup {
+    let setup = setup_in(dir)
+    setup.bin_dir = dir.clone()
+    setup
+}
+
+priv fn run_cli(setup: Setup, name: str, json: str) -> wire.ToolOutcome
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } {
+    let done = try {
+        let args = decode_args(name, CLI_SCHEMA, json)?
+        cli_tool(setup, name, args)?
+    }
+    match done {
+        .Ok(outcome) => outcome,
+        .Err(refusal) => error_outcome(refusal.message),
+    }
+}
+
+test "arguments reach the binary literally with an empty environment and no shell" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-cli")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        fake(dir, "bjq", "for a in \"$$@\"; do printf '[%s]\\n' \"$$a\"; done\n/usr/bin/env\npwd\n/usr/bin/cat")?
+        let got = run_cli(fake_setup(dir), "bjq", "{\"args\":[\"a b\",\"$$(touch no)\",\";\",\"*\"],\"stdin\":\"from stdin\"}")
+        let text = said(got)
+        assert !got.is_error
+        assert got.details == "{\"truncated\":false,\"exitCode\":0}"
+        assert text.starts_with("[a b]\n[$$(touch no)]\n[;]\n[*]\n")
+        assert !text.contains("HOME=") && !text.contains("USER=") && !text.contains("LANG=")
+        assert text.contains("\n$dir\n")
+        assert text.ends_with("from stdin")
+        assert contents("$dir/no") == "<missing>"
+    }
+}
+
+test "exit codes, standard error and empty output are reported" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-cli-exit")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        fake(dir, "bgrep", "exit 1")?
+        fake(dir, "bfd", "exit 0")?
+        fake(dir, "bdu", "exit 3")?
+        fake(dir, "bjq", "echo bad filter >&2; echo partial; exit 5")?
+        let setup = fake_setup(dir)
+        let none = run_cli(setup, "bgrep", "{\"args\":[\"x\"]}")
+        assert said(none) == "No matches" && !none.is_error
+        assert said(run_cli(setup, "bfd", "{\"args\":[]}")) == "(no output)"
+        let failed = run_cli(setup, "bdu", "{\"args\":[]}")
+        assert said(failed) == "bdu exited 3" && failed.is_error
+        let both = run_cli(setup, "bjq", "{\"args\":[]}")
+        assert said(both) == "bad filter\npartial\n" && both.is_error
+    }
+}
+
+test "large input and output neither deadlock nor pass the limits" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-cli-big")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        fake(dir, "bawk", "exec /usr/bin/cat")?
+        fake(dir, "bjq", "exec /usr/bin/true")?
+        fake(dir, "bdu", "exec /usr/bin/head -c 5000000 /dev/zero")?
+        let setup = fake_setup(dir)
+        let w = std.json.Writer.new()
+        w.object() { mut w =>
+            w.key("args")
+            w.array() { mut a => {} }
+            w.field_str("stdin", std.text.repeat("0123456789abcde\n", 60000))
+        }
+        let echoed = run_cli(setup, "bawk", w.finish())
+        assert said(echoed).ends_with("\n[Output truncated at 2000 lines or 50 KiB. Narrow the query.]")
+        assert echoed.details == "{\"truncated\":true,\"exitCode\":0}"
+        // A command that ignores a large input still finishes.
+        let big = std.json.Writer.new()
+        big.object() { mut w =>
+            w.key("args")
+            w.array() { mut a => {} }
+            w.field_str("stdin", std.text.repeat("x", 1048576))
+        }
+        assert said(run_cli(setup, "bjq", big.finish())) == "(no output)"
+        let over = std.json.Writer.new()
+        over.object() { mut w =>
+            w.key("args")
+            w.array() { mut a => {} }
+            w.field_str("stdin", std.text.repeat("x", 1048577))
+        }
+        assert said(run_cli(setup, "bawk", over.finish())) == "Blood stdin exceeds 1 MiB"
+        assert said(run_cli(setup, "bdu", "{\"args\":[]}")) == "stdout maxBuffer length exceeded"
+    }
+}
+
+test "a command is stopped at its timeout or on abort" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("tools-cli-slow")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        fake(dir, "bfd", "echo trouble >&2; /usr/bin/sleep 20")?
+        provide { wire.Abort.Never } {
+            let slow = run_cli(fake_setup(dir), "bfd", "{\"args\":[\"a\"],\"timeout\":1}")
+            assert said(slow) == "Command failed: $dir/bfd a\ntrouble\n"
+        }
+        provide { StopAt(std.sys.Clock.now() + 300000000) } {
+            assert said(run_cli(fake_setup(dir), "bfd", "{\"args\":[]}")) == "Operation aborted"
+        }
+    }
+}
+
+test "arguments are checked before anything runs" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let setup = fake_setup("/nonexistent/blood-bin")
+        setup.cwd = "/tmp"
+        assert said(run_cli(setup, "bgrep", "{\"args\":[\"x\",\".\"]}")) == "Blood binary not found: /nonexistent/blood-bin/bgrep (check BLOODBORNE_BIN_DIR or ~/.local/bin)"
+        setup.bin_dir = "relative/path"
+        assert said(run_cli(setup, "bgrep", "{\"args\":[\"x\"]}")) == "BLOODBORNE_BIN_DIR must be an absolute path"
+        assert said(run_cli(setup, "bgrep", "{\"args\":[\"x\"],\"timeout\":0}")).contains("timeout: expected >= 1")
+        assert said(run_cli(setup, "bgrep", "{\"args\":[\"x\"],\"timeout\":61}")).contains("timeout: expected <= 60")
+        assert said(run_cli(setup, "bgrep", "{}")).contains("Validation failed for tool \"bgrep\"")
+        assert said(run_cli(setup, "bfd", "{\"args\":[\"-x\",\"rm\"]}")) == "bfd command execution is disabled"
+    }
+}
+
+/// The real binary directory, when all five tools are installed there.
+pub fn installed_tools() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    for (name, value) in std.sys.Env.vars() {
+        if name != "HOME" { continue }
+        let dir = "$value/.local/bin"
+        for tool in BLOOD_CLI_NAMES {
+            if !path_exists("$dir/$tool") { return .None }
+        }
+        return .Some(dir)
+    }
+    .None
+}
+
+test "the installed binaries run on real files" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let .Some(bin) = installed_tools() else { return }
+        let temp = std.test.TempDir.with_prefix("tools-cli-real")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put("$dir/users.ts", "export function lookupUser() {}\n")?
+        put("$dir/package.json", "{\"name\":\"blood-fixture\"}\n")?
+        let setup = setup_in(dir)
+        setup.bin_dir = bin.clone()
+        assert said(run_cli(setup, "bgrep", "{\"args\":[\"lookupUser\",\"users.ts\"]}")).contains("lookupUser")
+        assert said(run_cli(setup, "bfd", "{\"args\":[\"-e\",\"ts\"]}")) == "users.ts\n"
+        assert said(run_cli(setup, "bdu", "{\"args\":[\"--json\",\"--top\",\"0\",\".\"]}")).contains("apparent_bytes")
+        assert said(run_cli(setup, "bjq", "{\"args\":[\"-r\",\".name\",\"package.json\"]}")) == "blood-fixture\n"
+        assert said(run_cli(setup, "bawk", "{\"args\":[\"{s+=$$1} END {print s}\"],\"stdin\":\"20\\n22\"}")) == "42\n"
+        let unsafe = run_cli(setup, "bawk", "{\"args\":[\"BEGIN{system(\\\"touch pwned\\\")}\"]}")
+        assert unsafe.is_error
+        assert contents("$dir/pwned") == "<missing>"
+    }
+}

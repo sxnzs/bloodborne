@@ -1,0 +1,143 @@
+// Blocks, statements and branches.
+namespace vm
+
+/// Compile `{ .. }`. A block that falls through leaves one value on the stack and answers its type;
+/// `.None` means every path leaves some other way.
+pub fn block(mut cc: Compiler, hint: Option<Ty>, depth: u64) -> Option<Ty> fails { Rejected } {
+    check_nesting(cc.c.peek(), depth)?
+    cc.c.want("{")?
+    cc.open_scope()
+    let result: Option<Ty> = .Some(.Unit)
+    let tail = false
+    while !cc.c.peek_is("}") {
+        let t = cc.c.peek()
+        let value: Option<Ty> = .None
+        match t.text {
+            "let" => let_statement(mut cc, t, depth)?,
+            "return" => {
+                return_statement(mut cc, t, depth)?
+                result = .None
+            }
+            "while" | "loop" | "for" => {
+                if !loop_statement(mut cc, t, depth)? { result = .None }
+            }
+            "break" | "continue" => {
+                jump_statement(mut cc, t)?
+                result = .None
+            }
+            "if" => {
+                cc.c.at += 1
+                value = branch(mut cc, t, hint, depth + 1)?
+                if value.is_none() { result = .None }
+            }
+            _ => {
+                if is_assignment(cc) {
+                    assignment(mut cc, t, depth)?
+                } else {
+                    value = .Some(expression(mut cc, 0, hint, depth + 1)?)
+                }
+            }
+        }
+        let last = cc.c.previous()
+        let semicolon = cc.c.eat(";")
+        let end = cc.c.peek_is("}")
+        if result.is_none() && !end { fail refuse_at(cc.c.peek(), "unreachable statement") }
+        if !semicolon && !end && last.text != "}" && cc.c.tokens[cc.c.at].line == last.line {
+            fail refuse_at(cc.c.peek(), "expected newline or `;`")
+        }
+        if value is .Some(found) {
+            if end && !semicolon {
+                result = .Some(found)
+                tail = true
+                break
+            }
+            cc.emit(t.line, .Discard)
+        }
+    }
+    let end = cc.c.take()?
+    cc.close_scope()
+    if result.is_some() && !tail { cc.emit(end.line, .Num(0)) }
+    result
+}
+
+priv fn let_statement(mut cc: Compiler, t: Token, depth: u64) fails { Rejected } {
+    cc.c.at += 1
+    let mutable = cc.c.eat("mut")
+    let name = cc.c.ident()?
+    let declared: Option<Ty> = if cc.c.eat(":") { .Some(cc.c.value_type()?) } else { .None }
+    cc.c.want("=")?
+    let ty = expression(mut cc, 0, declared, depth + 1)?
+    if declared is .Some(wanted) { expect_type(t, wanted, ty)? }
+    let slot = cc.declare(name, ty, mutable)?
+    cc.emit(t.line, .Store(slot))
+}
+
+priv fn return_statement(mut cc: Compiler, t: Token, depth: u64) fails { Rejected } {
+    cc.c.at += 1
+    if cc.result == .Unit && (cc.c.peek_is("}") || cc.c.peek_is(";")) {
+        cc.emit(t.line, .Num(0))
+    } else {
+        typed(mut cc, cc.result, depth)?
+    }
+    cc.emit(t.line, .Ret)
+}
+
+priv fn jump_statement(mut cc: Compiler, t: Token) fails { Rejected } {
+    cc.c.at += 1
+    if cc.loops.is_empty() { fail refuse_at(t, "not inside loop") }
+    let inner = cc.loops.len() - 1
+    let at = cc.emit_jump(t.line, .Jump(cc.loops[inner].start))
+    if t.text == "break" { cc.loops[inner].exits.push(at) }
+}
+
+/// Whether the statement at the cursor assigns to a name.
+priv fn is_assignment(cc: Compiler) -> bool {
+    if cc.c.at + 1 >= cc.c.tokens.len() { return false }
+    match cc.c.tokens[cc.c.at + 1].text {
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" => true,
+        _ => false,
+    }
+}
+
+priv fn assignment(mut cc: Compiler, t: Token, depth: u64) fails { Rejected } {
+    cc.c.take()?
+    let name = t.text.clone()
+    let target = match cc.local(name) {
+        .Some(found) => found,
+        .None => { fail refuse_at(t, "unknown variable `$name`") }
+    }
+    if !target.mutable { fail refuse_at(t, "`$name` is immutable") }
+    let written = cc.c.take()?
+    let compound = binary_operator(written.text[0..written.text.len() - 1])
+    if compound.is_some() { cc.emit(t.line, .Load(target.slot)) }
+    typed(mut cc, target.ty, depth)?
+    if compound is .Some(operator) { binary(mut cc, written, operator.bin, target.ty, target.ty)? }
+    cc.emit(t.line, .Store(target.slot))
+}
+
+/// Compile the rest of an `if` whose keyword `t` is taken. Both arms must leave the same type.
+pub fn branch(mut cc: Compiler, t: Token, hint: Option<Ty>, depth: u64) -> Option<Ty> fails { Rejected } {
+    check_nesting(t, depth)?
+    typed(mut cc, .Bool, depth)?
+    let otherwise = cc.emit_jump(t.line, .JumpFalse(0))
+    let yes = block(mut cc, hint, depth + 1)?
+    let skip: Option<u64> = if yes.is_some() { .Some(cc.emit_jump(t.line, .Jump(0))) } else { .None }
+    cc.patch(otherwise)
+    let no: Option<Ty> = .Some(.Unit)
+    if cc.c.eat("else") {
+        if cc.c.eat("if") {
+            let nested = cc.c.previous()
+            no = branch(mut cc, nested, hint, depth + 1)?
+        } else {
+            no = block(mut cc, hint, depth + 1)?
+        }
+    } else {
+        cc.emit(t.line, .Num(0))
+    }
+    if skip is .Some(at) { cc.patch(at) }
+    if yes is .Some(a) {
+        if no is .Some(b) { expect_type(t, a, b)? }
+        return .Some(a)
+    }
+    no
+}

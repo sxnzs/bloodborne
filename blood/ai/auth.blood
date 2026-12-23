@@ -1,0 +1,176 @@
+// Which credential a provider's requests carry: `--api-key`, then auth.json, then models.json,
+// then the environment.
+namespace ai
+
+/// What a request sends to prove who is asking.
+pub struct Auth {
+    pub api_key: str = "",
+    /// Sent after the computed headers. An empty value removes a header.
+    pub headers: Vec<Header> = [],
+    /// The environment the key was resolved in, for base URL placeholders.
+    pub env: Map<str, str> = Map.new(),
+}
+
+/// Everything credentials are looked up in.
+pub struct Credentials {
+    /// The process environment.
+    pub env: Map<str, str>,
+    /// auth.json's object.
+    pub stored: std.json.Value = .Null,
+    /// The `--api-key` value, "" when absent.
+    pub override_key: str = "",
+}
+
+const NO_LOGIN: str = "This build has no sign-in for this provider. Set an API key"
+
+// The environment a provider's values resolve in: auth.json's `env` over the process's.
+priv fn scoped_env(provider: str, creds: Credentials) -> Map<str, str> {
+    let env = creds.env.clone()
+    for (name, value) in members(child(child(creds.stored, provider), "env")) {
+        if value.as_str() is .Some(said) { env.insert(name.clone(), said.clone()) }
+    }
+    env
+}
+
+/// Whether `provider` has a credential, without running any command.
+pub fn has_auth(provider: str, setup: ProviderSetup, creds: Credentials) -> bool {
+    let env = scoped_env(provider, creds)
+    if provider == "cloudflare-workers-ai" || provider == "cloudflare-ai-gateway" {
+        if env_value(env, "CLOUDFLARE_ACCOUNT_ID").is_empty() { return false }
+        if provider == "cloudflare-ai-gateway" && env_value(env, "CLOUDFLARE_GATEWAY_ID").is_empty() { return false }
+    }
+    if provider == "google-vertex" { return has_vertex_auth(setup, creds, env) }
+    if !creds.override_key.is_empty() { return true }
+    let entry = child(creds.stored, provider)
+    let key = word(entry, "key", "")
+    if word(entry, "type", "") == "api_key" && !key.is_empty() && is_value_set(key, env) { return true }
+    if is_oauth_entry(entry) && has_oauth(provider) { return true }
+    if !setup.api_key.is_empty() { return is_value_set(setup.api_key, env) }
+    if provider == "anthropic" && !env_value(env, "ANTHROPIC_AUTH_TOKEN").is_empty() { return true }
+    if provider == "amazon-bedrock" && has_aws_environment(env) { return true }
+    !env_api_key(provider, env).is_empty()
+}
+
+priv fn has_vertex_auth(setup: ProviderSetup, creds: Credentials, env: Map<str, str>) -> bool {
+    let entry = child(creds.stored, "google-vertex")
+    let stored = word(entry, "key", "")
+    let keys: [str; 4] = [creds.override_key.clone(), stored, setup.api_key.clone(), env_api_key("google-vertex", env)]
+    for key in keys {
+        if is_vertex_api_key(key) && is_value_set(key, env) { return true }
+    }
+    has_vertex_token(env)
+}
+
+/// The credential for `provider`: None when there is none, an error when one is named but cannot
+/// be resolved or is of a kind this build does not use.
+pub fn resolve_auth(provider: str, setup: ProviderSetup, creds: Credentials, cache: CommandCache)
+    -> std.Result<Option<Auth>, str> needs { std.sys.Process } {
+    let env = scoped_env(provider, creds)
+    let found = if provider == "google-vertex" {
+        vertex_credential(setup, creds, env, cache)?
+    } else {
+        find_key(provider, setup, creds, env, cache)?
+    }
+    let .Some(auth) = found else { return .Ok(.None) }
+    if provider == "cloudflare-ai-gateway" { use_gateway_header(mut auth) }
+    for h in setup.headers {
+        let what = "provider \"$provider\" header \"${h.name}\""
+        set_header(mut auth.headers, h.name, resolved(h.value, what, env, cache)?)
+    }
+    if setup.auth_header {
+        if auth.api_key.is_empty() { return .Err("authHeader requires a resolved API key") }
+        set_header(mut auth.headers, "authorization", "Bearer ${auth.api_key}")
+    }
+    .Ok(.Some(auth.clone()))
+}
+
+/// The headers models.json gives one model, resolved.
+pub fn model_header_values(
+    provider: str,
+    id: str,
+    headers: Vec<Header>,
+    env: Map<str, str>,
+    cache: CommandCache,
+) -> std.Result<Vec<Header>, str> needs { std.sys.Process } {
+    let out: Vec<Header> = []
+    for h in headers {
+        let what = "model \"$provider/$id\" header \"${h.name}\""
+        out.push(Header { name: h.name.clone(), value: resolved(h.value, what, env, cache)? })
+    }
+    .Ok(out)
+}
+
+priv fn resolved(config: str, what: str, env: Map<str, str>, cache: CommandCache) -> std.Result<str, str>
+    needs { std.sys.Process } {
+    let .Some(value) = config_value(config, env, cache) else { return .Err(config_value_error(config, what, env)) }
+    .Ok(value.clone())
+}
+
+// Vertex takes a key if it has a real one and otherwise a token.
+priv fn vertex_credential(
+    setup: ProviderSetup,
+    creds: Credentials,
+    env: Map<str, str>,
+    cache: CommandCache,
+) -> std.Result<Option<Auth>, str> needs { std.sys.Process } {
+    let found = find_key("google-vertex", setup, creds, env, cache)?
+    if found is .Some(auth) && is_vertex_api_key(auth.api_key) { return .Ok(.Some(auth.clone())) }
+    vertex_token_auth(env)
+}
+
+priv fn find_key(
+    provider: str,
+    setup: ProviderSetup,
+    creds: Credentials,
+    env: Map<str, str>,
+    cache: CommandCache,
+) -> std.Result<Option<Auth>, str> needs { std.sys.Process } {
+    if !creds.override_key.is_empty() { return .Ok(.Some(Auth { api_key: creds.override_key.clone(), env: env.clone() })) }
+    let entry = child(creds.stored, provider)
+    let stored = word(entry, "key", "")
+    if word(entry, "type", "") == "api_key" && !stored.is_empty() {
+        if config_value(stored, env, cache) is .Some(key) { return .Ok(.Some(Auth { api_key: key.clone(), env: env.clone() })) }
+    }
+    // A stored sign-in owns its provider: no other source is used in its place.
+    if is_oauth_entry(entry) && has_oauth(provider) { return .Ok(.Some(oauth_auth(provider, entry, env))) }
+    if !setup.api_key.is_empty() {
+        let key = resolved(setup.api_key, "API key for provider \"$provider\"", env, cache)?
+        return .Ok(.Some(Auth { api_key: key, env: env.clone() }))
+    }
+    if provider == "anthropic" {
+        let token = env_value(env, "ANTHROPIC_AUTH_TOKEN")
+        if !token.is_empty() {
+            let bearer: Vec<Header> = [Header { name: "authorization", value: "Bearer $token" }]
+            return .Ok(.Some(Auth { headers: bearer, env: env.clone() }))
+        }
+    }
+    let key = env_api_key(provider, env)
+    if !key.is_empty() { return .Ok(.Some(Auth { api_key: key, env: env.clone() })) }
+    // Bedrock reads its token or keys when it builds the request.
+    if provider == "amazon-bedrock" && has_aws_environment(env) { return .Ok(.Some(Auth { env: env.clone() })) }
+    if provider == "anthropic" && !env_value(env, "ANTHROPIC_OAUTH_TOKEN").is_empty() {
+        return .Err(SUBSCRIPTION_REFUSED)
+    }
+    if is_oauth_entry(entry) {
+        return .Err(if provider == "anthropic" { SUBSCRIPTION_REFUSED } else { "$NO_LOGIN ($provider)." })
+    }
+    .Ok(.None)
+}
+
+// The gateway takes the Cloudflare key in its own header and no provider key.
+priv fn use_gateway_header(mut auth: Auth) {
+    set_header(mut auth.headers, "cf-aig-authorization", "Bearer ${auth.api_key}")
+    set_header(mut auth.headers, "authorization", "")
+    set_header(mut auth.headers, "x-api-key", "")
+    auth.api_key = ""
+}
+
+/// Replaces Cloudflare's `{NAME}` placeholders in a base URL.
+pub fn fill_base_url(url: str, env: Map<str, str>) -> str {
+    let out = url.clone()
+    for name in ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"] {
+        let value = env_value(env, name)
+        if !value.is_empty() { out = std.text.replace(out, "{$name}", value) }
+    }
+    out
+}

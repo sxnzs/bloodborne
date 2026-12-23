@@ -1,0 +1,94 @@
+// A position in the token list, with the small reads the parser is made of.
+namespace vm
+
+const KEYWORDS: [str; 20] = [
+    "fn", "priv", "pub", "namespace", "for", "in", "const", "let", "mut", "return", "if", "else",
+    "while", "loop", "break", "continue", "true", "false", "needs", "unsafe",
+]
+
+pub struct Cursor {
+    pub tokens: Vec<Token>
+    pub at: u64
+}
+
+/// A copy of the current token.
+pub fn Cursor.peek(c: Cursor) -> Token {
+    Token {
+        text: c.tokens[c.at].text.clone(),
+        line: c.tokens[c.at].line,
+        column: c.tokens[c.at].column,
+        start: c.tokens[c.at].start,
+    }
+}
+
+pub fn Cursor.peek_is(c: Cursor, text: str) -> bool {
+    c.tokens[c.at].text == text
+}
+
+/// The token just taken.
+pub fn Cursor.previous(c: Cursor) -> Token {
+    Token {
+        text: c.tokens[c.at - 1].text.clone(),
+        line: c.tokens[c.at - 1].line,
+        column: c.tokens[c.at - 1].column,
+        start: c.tokens[c.at - 1].start,
+    }
+}
+
+/// Take the current token, refusing at the end of the source.
+pub fn Cursor.take(mut c: Cursor) -> Token fails { Rejected } {
+    let t = c.peek()
+    if t.text == "" { fail refuse_at(t, "unexpected end of file") }
+    c.at += 1
+    t
+}
+
+/// Take the current token when it is `text`.
+pub fn Cursor.eat(mut c: Cursor, text: str) -> bool {
+    if c.tokens[c.at].text != text { return false }
+    c.at += 1
+    true
+}
+
+pub fn Cursor.want(mut c: Cursor, text: str) fails { Rejected } {
+    if !c.eat(text) { fail refuse_at(c.peek(), "expected `$text`") }
+}
+
+pub fn Cursor.ident(mut c: Cursor) -> str fails { Rejected } {
+    let t = c.take()?
+    let first = t.text.byte(0)
+    let reserved = false
+    for keyword in KEYWORDS {
+        if keyword == t.text { reserved = true }
+    }
+    if is_digit_byte(first) || !is_word_byte(first) || reserved { fail refuse_at(t, "expected identifier") }
+    t.text.clone()
+}
+
+/// A type as written: a scalar, `()` or `simd<u8, 32>`.
+pub fn Cursor.value_type(mut c: Cursor) -> Ty fails { Rejected } {
+    if c.eat("simd") {
+        for part in ["<", "u8", ",", "32", ">"] {
+            c.want(part)?
+        }
+        return .U8x32
+    }
+    if c.eat("(") {
+        c.want(")")?
+        return .Unit
+    }
+    let t = c.take()?
+    match t.text {
+        "u8" => .U8,
+        "u32" => .U32,
+        "u64" => .U64,
+        "i32" => .I32,
+        "i64" => .I64,
+        "bool" => .Bool,
+        "str" => .Str,
+        _ => {
+            let name = t.text.clone()
+            fail refuse_at(t, "unsupported type `$name`")
+        }
+    }
+}

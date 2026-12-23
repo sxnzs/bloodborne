@@ -1,0 +1,35 @@
+// The packed model data: what goes in comes out, and what the program carries is usable.
+namespace ai
+
+test "packed model data comes back whole and damage is refused" {
+    let data = ModelData { generated_ms: .Some(1_700_000_000_000), files: [
+        ModelFile { provider: "a", json: "{\"api\": {\"chat:x\": {\"id\": \"x\", \"name\": \"caf\u{E9} \\n\"}}}" },
+        ModelFile { provider: "b-c", json: "{}" },
+    ] }
+    let packed = pack_catalog(data)?
+    let back = unpack_catalog("\n${packed[0..10]}\n${packed[10..packed.len()]}\n")?
+    assert back.generated_ms == .Some(1_700_000_000_000) && back.files.len() == 2
+    assert back.files[0].provider == "a" && back.files[1].provider == "b-c"
+    assert std.json.Value.parse(back.files[0].json)?.encode() == std.json.Value.parse(data.files[0].json)?.encode()
+    assert (try unpack_catalog("AAAA")).is_err()
+    assert (try pack_catalog(ModelData { files: data.files.clone() })).is_err()
+}
+
+test "the program carries a dated catalog without the providers it must not offer" {
+    let data = unpack_catalog(PACKED_CATALOG)?
+    assert data.generated_ms is .Some(_)
+    let names: Vec<str> = []
+    for f in data.files { names.push(f.provider.clone()) }
+    for wanted in ["anthropic", "openai", "google", "openrouter"] { assert names.contains(wanted) }
+    assert !names.contains("google-ai-ultra") && !names.contains("github-copilot")
+}
+
+test "a folder wins over the built-in data, and a missing one is reported" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.write_text("/d/anthropic.json", DATA_ANTHROPIC)?
+        assert load_catalog(CatalogFiles { data_dir: .Some("/d") })?.entries.len() == 2
+        assert load_catalog(CatalogFiles {})?.entries.len() > 100
+        assert (try load_catalog(CatalogFiles { data_dir: .Some("/none") })).is_err()
+    }
+}

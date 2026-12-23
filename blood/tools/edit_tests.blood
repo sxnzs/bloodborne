@@ -1,0 +1,222 @@
+// Editing: matching, refusals, line endings, BOM, diffs and the argument shapes models send.
+namespace tools
+
+priv fn run_edit_raw(dir: str, raw: str) -> Result<wire.ToolOutcome, Refusal>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, wire.Abort } {
+    let turns = std.sync.Mutex.new(Turns {})
+    let result = try {
+        let args = decode_args("edit", EDIT_SCHEMA, prepare_edit_args(raw))?
+        edit_tool(setup_in(dir), turns, args)?
+    }
+    let _ = std.sync.Mutex.into_inner(move turns)
+    result
+}
+
+priv fn edit_json(path: str, edits: Vec<(str, str)>) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("path", path)
+        w.field_array("edits") { mut w =>
+            for (old, new) in edits {
+                w.object() { mut w =>
+                    w.field_str("oldText", old)
+                    w.field_str("newText", new)
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// What a file held before and after an edit, and the answer.
+priv struct Edited {
+    result: str
+    content: str
+    diff: str = ""
+    patch: str = ""
+}
+
+priv fn edited(before: str, edits: Vec<(str, str)>) -> Edited
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, wire.Abort }
+    fails { std.sys.IoError } {
+    let temp = std.test.TempDir.with_prefix("tools-edit")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let dir = temp.path().clone()
+    put("$dir/f.txt", before)?
+    let result = run_edit_raw(dir, edit_json("f.txt", edits))
+    let content = contents("$dir/f.txt")
+    match result {
+        .Ok(outcome) => {
+            let details = details_of(outcome)
+            Edited {
+                result: said(outcome), content, diff: str_arg(details, "diff"),
+                patch: str_arg(details, "patch"),
+            }
+        }
+        .Err(refusal) => Edited { result: refusal.message.clone(), content },
+    }
+}
+
+priv fn patched(before: str, patch: str) -> str {
+    try {
+        let out = diff.apply_unified(std.bytes.of_str(before).view_of(), std.bytes.of_str(patch).view_of())?
+        std.text.from_utf8_lossy(out.view_of())
+    } catch {
+        _ => "<patch did not apply>",
+    }
+}
+
+test "edit replaces text and returns both diffs" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let got = edited("Hello, world!", [("world", "testing")])?
+        assert got.result == "Successfully replaced 1 block(s) in f.txt."
+        assert got.content == "Hello, testing!"
+        assert got.diff == "-1 Hello, world!\n+1 Hello, testing!"
+        assert got.patch.starts_with("--- f.txt\n+++ f.txt\n@@ -1,1 +1,1 @@\n")
+        assert got.patch.contains("\\ No newline at end of file")
+        assert patched("Hello, world!", got.patch) == "Hello, testing!"
+    }
+}
+
+test "edit reports what it could not do and leaves the file alone" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let missing = edited("Hello, world!", [("nonexistent", "x")])?
+        assert missing.result == "Could not find the exact text in f.txt. The old text must match exactly including all whitespace and newlines."
+        assert missing.content == "Hello, world!"
+        assert edited("foo foo foo", [("foo", "bar")])?.result.starts_with("Found 3 occurrences of the text in f.txt.")
+        assert edited("aaa", [("aa", "b")])?.result.starts_with("Found 2 occurrences")
+        let partial = edited("alpha\nbeta\n", [("alpha\n", "A\n"), ("missing\n", "M\n")])?
+        assert partial.result.starts_with("Could not find edits[1] in f.txt.")
+        assert partial.content == "alpha\nbeta\n"
+        assert edited("one\ntwo\nthree\n", [("one\ntwo\n", "1\n"), ("two\nthree\n", "2\n")])?.result == "edits[0] and edits[1] overlap in f.txt. Merge them into one edit or target disjoint regions."
+        assert edited("x", [("", "y")])?.result == "oldText must not be empty in f.txt."
+        assert edited("x", [("x", "x")])?.result.starts_with("No changes made to f.txt. The replacement produced identical content.")
+        assert edited("x", [])?.result == "Edit tool input is invalid. edits must contain at least one replacement."
+    }
+}
+
+test "edit applies several regions against the original" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let got = edited("foo\nbar\nbaz\n", [("foo\n", "foo bar\n"), ("bar\n", "BAR\n")])?
+        assert got.result == "Successfully replaced 2 block(s) in f.txt."
+        assert got.content == "foo bar\nBAR\nbaz\n"
+    }
+}
+
+test "large unchanged gaps collapse in the display diff" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let lines: Vec<str> = []
+        for i in 1u64..601 { lines.push("line $i") }
+        let joined = std.text.join(lines, "\n")
+        let got = edited("$joined\n", [("line 100\n", "LINE 100\n"), ("line 300\n", "LINE 300\n")])?
+        assert got.diff.contains("+100 LINE 100")
+        assert got.diff.contains("+300 LINE 300")
+        assert got.diff.contains("     ...")
+        assert !got.diff.contains("line 200")
+        assert got.diff.split("\n").len() < 30
+        assert got.diff.starts_with("     ...\n  96 line 96\n")
+        assert patched("$joined\n", got.patch) == got.content
+    }
+}
+
+test "fuzzy matching folds typography without rewriting other lines" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        assert edited("line one   \nline two  \nline three\n", [("line one\nline two\n", "replaced\n")])?.content == "replaced\nline three\n"
+        assert edited("\u{4F60}\u{597D}\u{FF0C}\u{4E16}\u{FF08}\u{FF09}\n", [("\u{4F60}\u{597D},\u{4E16}()\n", "hi\n")])?.content == "hi\n"
+        assert edited("\u{FF21}\u{FF22}\u{FF23}\ncafe\u{301}\n", [("ABC\ncaf\u{E9}\n", "XYZ\n")])?.content == "XYZ\n"
+        assert edited("log(\u{2018}hello\u{2019});\n", [("log('hello');", "log('world');")])?.content == "log('world');\n"
+        assert edited("say \u{201C}Hi\u{201D};\n", [("say \"Hi\";", "say \"Bye\";")])?.content == "say \"Bye\";\n"
+        assert edited("1\u{2013}5 a\u{2014}b\n", [("1-5 a-b", "10-50")])?.content == "10-50\n"
+        assert edited("hello\u{A0}world\n", [("hello world", "hello there")])?.content == "hello there\n"
+        assert edited("\u{2018}a\u{2019} \u{2018}tail\u{2019}\n", [("'a'", "b")])?.content == "b \u{2018}tail\u{2019}\n"
+        assert edited("x = 'exact';\n", [("x = 'exact';", "x = 'new';")])?.content == "x = 'new';\n"
+        assert edited("hello world   \nhello world\n", [("hello world", "r")])?.result.starts_with("Found 2 occurrences")
+        assert edited("\u{FB01}le\n", [("f", "F")])?.result == "Cannot split a normalized character in f.txt. Use the original text."
+    }
+}
+
+test "fuzzy edits keep untouched lines and the patch applies" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let before = "keep before  \nfirst target  \nfirst after\nkeep middle   \nsecond target  \nsecond after\nkeep after  \n"
+        let got = edited(before, [("first target\nfirst after", "FIRST"), ("second target\nsecond after", "SECOND")])?
+        let want = "keep before  \nFIRST\nkeep middle   \nSECOND\nkeep after  \n"
+        assert got.content == want
+        assert patched(before, got.patch) == want
+    }
+}
+
+test "line endings and the BOM survive an edit" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        assert edited("first\r\nsecond\r\nthird\r\n", [("second\n", "REPLACED\n")])?.content == "first\r\nREPLACED\r\nthird\r\n"
+        assert edited("\u{FEFF}first\r\nsecond\r\n", [("second\n", "2\n")])?.content == "\u{FEFF}first\r\n2\r\n"
+        assert edited("first\r\nsecond\r\nthird", [("second\nthird", "2a\r\n2b\nthird!")])?.content == "first\r\n2a\r\n2b\r\nthird!"
+        assert edited("first\nsecond\nthird", [("second\nthird", "2a\r\n2b\nthird!")])?.content == "first\n2a\n2b\nthird!"
+        assert edited("hello\r\nworld\r\n---\r\nhello\nworld\n", [("hello\nworld\n", "r\n")])?.result.starts_with("Found 2 occurrences")
+        assert edited("a\nb\r\nX = 1\r\n", [("X = 1", "X = 2")])?.content == "a\nb\r\nX = 2\r\n"
+        assert edited("a\r\nb\nc", [("c", "C")])?.content == "a\r\nb\nC"
+        assert edited("a\rb\nX = 1\n", [("X = 1", "X = 2")])?.content == "a\rb\nX = 2\n"
+        assert edited("lf1\nlf2\ncr1\r\ncr2\r\n", [("lf1\n", "A\nB\n"), ("cr1\n", "C\nD\n")])?.content == "A\nB\nlf2\nC\r\nD\r\ncr2\r\n"
+        assert edited("a\r\nfoo   \r\nb\n", [("foo\n", "FOO\n")])?.content == "a\r\nFOO\r\nb\n"
+        assert edited("a\rb\nc", [("b", "\nB")])?.content == "a\r\n\nB\nc"
+        assert edited("a\rb\nc", [("b", "")])?.content == "a\r\n\nc"
+    }
+}
+
+test "written bytes normalize to what was diffed, for mixed line endings" {
+    let seed: u64 = 1
+    let endings = ["\n", "\r\n", "\r", ""]
+    let news = ["", "\n", "X\n", "\nY", "\r", "Z"]
+    for run in 0u64..600 {
+        let original = ""
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let lines = seed / 179000000 + 1
+        for line in 0u64..lines {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let word = seed / 21474837
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let ending = endings[seed / 536870912]
+            original.push("w$word$ending")
+        }
+        let normal = normalize_to_lf(original)
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let start = seed % normal.len
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let end = start + 1 + seed % 12
+        let old = normal[start..if end < normal.len { end } else { normal.len }].clone()
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let new = news[seed / 357913942]
+        let outcome = try {
+            let found = match_edits(normal, [EditPair { old: old.clone(), new: new.clone() }], "f")?
+            let changed = apply_replacements(normal, found, "f")?
+            assert normalize_to_lf(apply_to_original(original, found)) == changed
+        }
+        match outcome {
+            .Ok(checked) => {}
+            .Err(refusal) => {}
+        }
+    }
+}
+
+test "non-UTF-8, missing and read-only files are refused" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-edit-refuse")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        assert settled(run_edit_raw(dir, edit_json("nope.txt", [("a", "b")]))) == "Could not edit file: nope.txt. Error code: ENOENT."
+        std.sys.Fs.write("$dir/bin", [0x61u8, 0xFFu8])?
+        assert settled(run_edit_raw(dir, edit_json("bin", [("a", "b")]))) == "Cannot safely edit non-UTF-8 file bin."
+        put("$dir/locked", "hello\n")?
+        chmod("0444", "$dir/locked")?
+        assert settled(run_edit_raw(dir, edit_json("locked", [("hello", "bye")]))) == "Could not edit file: locked. Error code: EACCES."
+        assert contents("$dir/locked") == "hello\n"
+    }
+}
+
+test "legacy and stringified edit arguments are folded into edits" {
+    assert prepare_edit_args("{\"path\":\"f\",\"oldText\":\"before\",\"newText\":\"after\"}") == "{\"path\":\"f\",\"edits\":[{\"oldText\":\"before\",\"newText\":\"after\"}]}"
+    assert prepare_edit_args("{\"path\":\"f\",\"edits\":[{\"oldText\":\"a\",\"newText\":\"b\"}],\"oldText\":\"c\",\"newText\":\"d\"}") == "{\"path\":\"f\",\"edits\":[{\"oldText\":\"a\",\"newText\":\"b\"},{\"oldText\":\"c\",\"newText\":\"d\"}]}"
+    assert prepare_edit_args("{\"path\":\"f\",\"edits\":{\"oldText\":\"a\",\"newText\":\"b\"}}") == "{\"path\":\"f\",\"edits\":[{\"oldText\":\"a\",\"newText\":\"b\"}]}"
+    assert prepare_edit_args("{\"path\":\"f\",\"edits\":\"[{\\\"oldText\\\":\\\"a\\\",\\\"newText\\\":\\\"b\\\"}]\"}") == "{\"path\":\"f\",\"edits\":[{\"oldText\":\"a\",\"newText\":\"b\"}]}"
+    assert prepare_edit_args("garbage") == "garbage"
+    assert prepare_edit_args("{\"path\":\"f\",\"edits\":[]}") == "{\"path\":\"f\",\"edits\":[]}"
+}

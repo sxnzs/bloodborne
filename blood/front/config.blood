@@ -1,0 +1,63 @@
+// The user's keybindings.json and theme files under the agent directory.
+namespace front
+
+/// The defaults with `<agent_dir>/keybindings.json` over them, and what was wrong with it.
+pub fn load_keybindings(agent_dir: str) -> (Keybindings, Vec<str>) needs { std.sys.Fs } {
+    let keys = default_keybindings()
+    let path = "$agent_dir/keybindings.json"
+    let found: Option<str> = try std.sys.Fs.read_text(path)
+    let problems: Vec<str> = []
+    if found is .Some(text) { problems = keys.apply_json(text) }
+    (keys, problems)
+}
+
+/// The theme called `name`: `dark`, `light`, or one of `files`, which maps names to paths. Any other value,
+/// and a file that cannot be used, gives the built-in theme that suits the background.
+pub fn load_theme(files: Map<str, str>, name: str, light_background: bool) -> (Theme, Option<str>) needs { std.sys.Fs } {
+    // A "light/dark" pair names one theme per background.
+    let parts = std.text.split(name, "/")
+    let side: u64 = if light_background { 0 } else { 1 }
+    let chosen: str = if parts.len() == 2 { parts[side].clone() } else { name.clone() }
+    let fallback = builtin_theme(!light_background)
+    if chosen.is_empty() || chosen == "system" { return (fallback, .None) }
+    if chosen == "dark" { return (builtin_theme(true), .None) }
+    if chosen == "light" { return (builtin_theme(false), .None) }
+    let .Some(path) = files.lookup(chosen) else { return (fallback, .Some("Theme not found: $chosen")) }
+    let found: Option<str> = try std.sys.Fs.read_text(path)
+    if found is .Some(text) {
+        let parsed = (try theme_from_json(text))
+        match parsed {
+            .Ok(theme) => return (theme.clone(), .None),
+            .Err(problem) => {
+                let reason = problem.text.clone()
+                return (fallback, .Some("Theme $chosen: $reason"))
+            }
+        }
+    }
+    (fallback, .Some("Theme not found: $chosen"))
+}
+
+/// The names `/theme` offers: the built-in pair and those of `files`.
+pub fn list_themes(files: Map<str, str>) -> Vec<str> {
+    let names: Vec<str> = ["dark", "light"]
+    for name in files.keys() { if !names.contains(name) { names.push(name.clone()) } }
+    names.sort()
+    names
+}
+
+/// The theme files directly in `<agent_dir>/themes`, by name.
+pub fn themes_in(agent_dir: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    for entry in std.sys.Fs.list("$agent_dir/themes") ?? [] {
+        if entry.name.ends_with(".json") { out.insert(entry.name[..entry.name.len() - 5].clone(), "$agent_dir/themes/${entry.name}") }
+    }
+    out
+}
+
+/// Whether `COLORFGBG` ("15;0", "0;default;15") says the background is light.
+pub fn light_from_colorfgbg(value: str) -> bool {
+    let parts = std.text.split(value, ";")
+    if parts.is_empty() { return false }
+    let last = parts[parts.len() - 1].clone()
+    last == "7" || last == "15"
+}

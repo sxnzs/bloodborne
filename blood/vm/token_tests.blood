@@ -1,0 +1,74 @@
+// The scanner against recorded output of the Rust one, and against the trusted scanner written in the
+// subset and run by this machine.
+namespace vm
+
+/// One line per token as `start:end:line:column:text`, or `ERR message`.
+priv fn records(source: str) -> str {
+    let tried = try lex(source)
+    match tried {
+        .Ok(tokens) => {
+            let out = ""
+            for token in tokens {
+                let start = token.start
+                let end = start + token.text.len()
+                let line = token.line
+                let column = token.column
+                let text = token.text.clone()
+                out.push("$start:$end:$line:$column:$text\n")
+            }
+            out
+        }
+        .Err(refused) => {
+            let message = refused.message
+            "ERR $message\n"
+        }
+    }
+}
+
+/// Name, source and the records the Rust scanner gives for it.
+priv fn cases() -> Vec<(str, str, str)> {
+    [
+        ("empty", "", "0:0:1:1:\n"),
+        ("one newline", "\n", "1:1:2:1:\n"),
+        ("two newlines", "\n\n", "2:2:3:1:\n"),
+        ("crlf", "a\r\nb\r\n", "0:1:1:1:a\n3:4:2:1:b\n6:6:3:1:\n"),
+        ("crlf empty line", "a\r\n\r\nb", "0:1:1:1:a\n5:6:3:1:b\n6:6:4:1:\n"),
+        ("lone carriage return", "a\rb", "0:1:1:1:a\n2:3:1:3:b\n3:3:2:1:\n"),
+        ("whitespace only", "  \t  ", "5:5:2:1:\n"),
+        ("unicode spaces", "\u{85}a\u{a0}b\u{1680}c\u{2000}d\u{200a}e\u{2028}f\u{2029}g\u{202f}h\u{205f}i\u{3000}// end", "2:3:1:3:a\n5:6:1:6:b\n9:10:1:10:c\n13:14:1:14:d\n17:18:1:18:e\n21:22:1:22:f\n25:26:1:26:g\n29:30:1:30:h\n33:34:1:34:i\n43:43:2:1:\n"),
+        ("zero width space is not whitespace", "a\u{200b}b", "ERR 1:2: unexpected character\n"),
+        ("unicode space before invalid token", "x\n\u{a0}\u{2003}~", "ERR 2:6: unexpected character\n"),
+        ("byte literals", "'0' '\"' '\\\\' '\\t' '\\''", "0:3:1:1:'0'\n4:7:1:5:'\"'\n8:12:1:9:'\\\\'\n13:17:1:14:'\\t'\n18:22:1:19:'\\''\n22:22:2:1:\n"),
+        ("unterminated byte", "'a", "ERR 1:1: unterminated string\n"),
+        ("ranges and patterns", "@derive(Copy) 0..s.len .Some(x) => f()? ?? '?'", "0:1:1:1:@\n1:7:1:2:derive\n7:8:1:8:(\n8:12:1:9:Copy\n12:13:1:13:)\n14:15:1:15:0\n15:17:1:16:..\n17:18:1:18:s\n18:19:1:19:.\n19:22:1:20:len\n23:24:1:24:.\n24:28:1:25:Some\n28:29:1:29:(\n29:30:1:30:x\n30:31:1:31:)\n32:34:1:33:=>\n35:36:1:36:f\n36:37:1:37:(\n37:38:1:38:)\n38:39:1:39:?\n40:42:1:41:??\n43:46:1:44:'?'\n46:46:2:1:\n"),
+        ("comment only", "// only comment", "15:15:2:1:\n"),
+        ("comment tail", "x // tail\n y", "0:1:1:1:x\n11:12:2:2:y\n12:12:3:1:\n"),
+        ("string escapes", "let s = \"hi\\n\\t\\\"\"", "0:3:1:1:let\n4:5:1:5:s\n6:7:1:7:=\n8:18:1:9:\"hi\\n\\t\\\"\"\n18:18:2:1:\n"),
+        ("unicode string", "let s = \"λ☃\"", "0:3:1:1:let\n4:5:1:5:s\n6:7:1:7:=\n8:15:1:9:\"λ☃\"\n15:15:2:1:\n"),
+        ("operators", "a && b || c << 2 >> 1 -> x += 1 != 2 <= 3 >= 4 /= 5", "0:1:1:1:a\n2:4:1:3:&&\n5:6:1:6:b\n7:9:1:8:||\n10:11:1:11:c\n12:14:1:13:<<\n15:16:1:16:2\n17:19:1:18:>>\n20:21:1:21:1\n22:24:1:23:->\n25:26:1:26:x\n27:29:1:28:+=\n30:31:1:31:1\n32:34:1:33:!=\n35:36:1:36:2\n37:39:1:38:<=\n40:41:1:41:3\n42:44:1:43:>=\n45:46:1:46:4\n47:49:1:48:/=\n50:51:1:51:5\n51:51:2:1:\n"),
+        ("numbers and suffixes", "0x1f_u8 42i64 1_000", "0:7:1:1:0x1f_u8\n8:13:1:9:42i64\n14:19:1:15:1_000\n19:19:2:1:\n"),
+        ("punctuation", "{}[](),.:;+-*/%=<>!&|^", "0:1:1:1:{\n1:2:1:2:}\n2:3:1:3:[\n3:4:1:4:]\n4:5:1:5:(\n5:6:1:6:)\n6:7:1:7:,\n7:8:1:8:.\n8:9:1:9::\n9:10:1:10:;\n10:11:1:11:+\n11:12:1:12:-\n12:13:1:13:*\n13:14:1:14:/\n14:16:1:15:%=\n16:17:1:17:<\n17:18:1:18:>\n18:19:1:19:!\n19:20:1:20:&\n20:21:1:21:|\n21:22:1:22:^\n22:22:2:1:\n"),
+        ("slash star", "a/*b", "0:1:1:1:a\n1:2:1:2:/\n2:3:1:3:*\n3:4:1:4:b\n4:4:2:1:\n"),
+        ("tabs and crlf comment", "\tfn\tmain()\t// x\r\n", "1:3:1:2:fn\n4:8:1:5:main\n8:9:1:9:(\n9:10:1:10:)\n17:17:2:1:\n"),
+        ("string then newline", "\"a\nb\"", "ERR 1:1: unterminated string\n"),
+        ("snowman outside token", "fn main(){☃}", "ERR 1:11: unexpected character\n"),
+        ("unicode outside token", "λ", "ERR 1:1: unexpected character\n"),
+        ("unterminated string", "fn main(){let a=\"x}", "ERR 1:17: unterminated string\n"),
+        ("unterminated string at eof", "\"abc", "ERR 1:1: unterminated string\n"),
+        ("backslash at eof", "\"a\\", "ERR 1:1: unterminated string\n"),
+    ]
+}
+
+test "the scanner gives the recorded tokens and messages for edge and malformed input" {
+    for case in cases() {
+        let (name, source, expected) = case.clone()
+        assert records(source) == expected
+    }
+}
+
+test "the scanner written in the subset agrees when this machine runs it" {
+    for case in cases() {
+        let (name, source, expected) = case.clone()
+        assert output_of(SCANNER, source) == expected
+    }
+}

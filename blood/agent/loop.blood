@@ -1,0 +1,152 @@
+// The agent loop: ask the model, run its tools, put in queued messages, and stop when the policy says so.
+namespace agent
+
+/// How a run ended.
+pub struct RunEnd {
+    /// The last response, unless the run was over before the model answered.
+    pub last: Option<wire.AssistantMessage> = .None
+    /// The session entry that holds `last`.
+    pub last_id: str = ""
+}
+
+/// Runs turns until the policy ends them. `prompts` are new user messages; with none, the run
+/// continues from the context. `poll_first` is false when the caller already took the steering queue.
+pub fn run_agent(mut core: Core, prompts: Vec<wire.Message>, poll_first: bool) -> RunEnd
+    needs { Host, wire.Provider, wire.Toolbox, wire.Abort, Pause, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { SessionError } {
+    let end = RunEnd {}
+    Host.emit(.AgentStart)
+    Host.emit(.TurnStart)
+    put_in(mut core, prompts)?
+    let pending: Vec<Queued> = if poll_first { Host.take_steering() } else { [] }
+    let turn: u64 = 0
+    let more = true
+    while more || !pending.is_empty() {
+        if turn > 0 {
+            compact_if_full(mut core)
+            // The queue was read after the last turn. Look again only if it was empty then.
+            if pending.is_empty() { pending = Host.take_steering() }
+            Host.emit(.TurnStart)
+        }
+        put_in(mut core, as_users(pending))?
+        pending = []
+
+        // The caller declared the prompt for the first request, ahead of the user's message.
+        if turn > 0 { core.declare_prompt()? }
+        turn += 1
+        let message = ask_model(core)
+        end.last_id = core.keep(.Assistant(message.clone()))?
+        end.last = .Some(message.clone())
+        note_reply(mut core, message)
+        let calls = calls_of(message)
+        let action = after_response(message.stop, !calls.is_empty())
+        let results: Vec<wire.ToolResult> = []
+        more = false
+        if action is .Dispatch || action is .Truncate {
+            // Refused calls always need another turn.
+            let batch = if action is .Truncate { Batch { results: refuse_truncated(calls) } } else { run_tools(calls, core.sequential_tools, core.tool_context()) }
+            results = batch.results.clone()
+            more = batch_wants_more(batch.stops)
+            for r in results { let _ = core.keep(.ToolResult(r.clone()))? }
+        }
+        Host.emit(.TurnEnd { message: message.clone(), results: results.clone() })
+        if action is .Halt { break }
+        let step = after_turn(more)
+        pending = step.messages
+        if step.done { break }
+    }
+    let will_retry = if end.last is .Some(m) { !wire.Abort.requested() && core.can_retry(m) } else { false }
+    Host.emit(.AgentEnd { will_retry })
+    end
+}
+
+// A good response ends a series of retries, so the next fault gets the full number again.
+priv fn note_reply(mut core: Core, m: wire.AssistantMessage) needs { Host } {
+    if m.stop is .Error { return }
+    if !(m.stop is .Length) { core.recovered = false }
+    if core.attempt > 0 {
+        core.attempt = 0
+        Host.emit(.RetryEnd { ok: true })
+    }
+}
+
+priv struct Step {
+    done: bool = false
+    messages: Vec<Queued> = []
+}
+
+// Reading a queue empties it, so a queue is read only when the policy asks for it.
+priv fn after_turn(more: bool) -> Step needs { Host } {
+    let steering: Vec<Queued> = []
+    let next = schedule(.NoHook, more, .Unread, .Unread)
+    if next is .Steering {
+        steering = Host.take_steering()
+        next = schedule(.NoHook, more, queue_state(steering), .Unread)
+    }
+    if !steering.is_empty() { return Step { messages: steering } }
+    if next is .FollowUp {
+        let later = Host.take_follow_up()
+        next = schedule(.NoHook, more, .Empty, queue_state(later))
+        if !later.is_empty() { return Step { messages: later } }
+    }
+    Step { done: next is .End }
+}
+
+priv fn queue_state(queue: Vec<Queued>) -> Seen { if queue.is_empty() { .Empty } else { .Waiting } }
+
+priv fn as_users(queue: Vec<Queued>) -> Vec<wire.Message> needs { std.sys.Clock } {
+    let out: Vec<wire.Message> = []
+    for q in queue {
+        let content: Vec<wire.Block> = [.Text { text: q.text.clone() }]
+        for i in q.images { content.push(i.clone()) }
+        out.push(.User { content, at_ms: now_ms() })
+    }
+    out
+}
+
+priv fn put_in(mut core: Core, messages: Vec<wire.Message>) needs { Host, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    for m in messages {
+        Host.emit(.MessageStart(m.clone()))
+        Host.emit(.MessageEnd(m.clone()))
+        let _ = core.keep(m)?
+    }
+}
+
+/// Every tool call in a response, in order.
+pub fn calls_of(m: wire.AssistantMessage) -> Vec<wire.ToolCall> {
+    let out: Vec<wire.ToolCall> = []
+    for b in m.content {
+        if b is .Call(c) { out.push(c.clone()) }
+    }
+    out
+}
+
+// Streams one response. A provider that fails before it starts still gets a start event.
+priv fn ask_model(core: Core) -> wire.AssistantMessage needs { Host, wire.Provider, wire.Toolbox, std.sys.Clock } {
+    let req = wire.Request {
+        model: core.model.clone(),
+        system: core.system.clone(),
+        messages: core.session.messages(),
+        tools: wire.Toolbox.specs(),
+        thinking: core.thinking,
+        session_id: core.session.header.id.clone(),
+    }
+    let started = false
+    let message = wire.Provider.stream(req) { d =>
+        if d is .Start {
+            started = true
+            Host.emit(.MessageStart(.Assistant(empty_response(core.model))))
+        } else if started {
+            Host.emit(.MessageDelta(d.clone()))
+        }
+    }
+    if message.at_ms == 0 { message.at_ms = now_ms() }
+    message.thinking = .Some(core.thinking)
+    if !started { Host.emit(.MessageStart(.Assistant(message.clone()))) }
+    Host.emit(.MessageEnd(.Assistant(message.clone())))
+    message
+}
+
+priv fn empty_response(model: wire.Model) -> wire.AssistantMessage needs { std.sys.Clock } {
+    wire.AssistantMessage { api: model.api.clone(), provider: model.provider.clone(), model: model.id.clone(), at_ms: now_ms() }
+}

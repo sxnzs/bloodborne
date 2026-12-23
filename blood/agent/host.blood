@@ -1,0 +1,11 @@
+// What the agent loop needs from whoever runs it: a place for events and the queued messages.
+namespace agent
+
+/// Receives events and hands out queued user messages. Tools running in parallel emit through it too.
+pub shareable service Host {
+    fn emit(e: wire.Event)
+    /// Messages to put in before the next model request. Taking them empties what was taken.
+    fn take_steering() -> Vec<Queued>
+    /// Messages to send once the agent would otherwise stop.
+    fn take_follow_up() -> Vec<Queued>
+}

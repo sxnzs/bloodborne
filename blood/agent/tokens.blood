@@ -1,0 +1,91 @@
+// How full the context is: exact counts from the provider where they still hold, estimates elsewhere.
+namespace agent
+
+const IMAGE_CHARS: u64 = 4800
+
+/// The context size a response reported.
+pub fn context_tokens(u: wire.Usage) -> u64 {
+    if u.total > 0 { u.total } else { u.input + u.output + u.cache_read + u.cache_write }
+}
+
+priv fn content_chars(content: Vec<wire.Block>) -> u64 {
+    let n: u64 = 0
+    for b in content {
+        match b {
+            .Text { text, .. } => { n += utf16_len(text) }
+            .Thinking { text, .. } => { n += utf16_len(text) }
+            .Image { .. } => { n += IMAGE_CHARS }
+            .Call(c) => { n += utf16_len(c.name) + utf16_len(c.args) }
+        }
+    }
+    n
+}
+
+/// About four characters a token, rounded up.
+pub fn message_tokens(m: wire.Message) -> u64 {
+    let chars = match m {
+        .System { text, .. } => utf16_len(text),
+        .User { content, .. } => content_chars(content),
+        .Assistant(a) => content_chars(a.content),
+        .ToolResult(r) => content_chars(r.content),
+        .Shell(run) => utf16_len(run.command) + utf16_len(run.output),
+        .Summary(s) => utf16_len(s.text),
+    }
+    (chars + 3) / 4
+}
+
+/// The size of what one entry adds. Summaries and shell runs count their own text, not the words around it.
+pub fn Session.projected_tokens(s: Session, p: Projected) -> u64 {
+    let .Some(m) = p.message else { return 0 }
+    match s.entries[p.index].kind {
+        .Shell { chars, .. } => (chars + 3) / 4,
+        .BranchSummary { summary, .. } => (utf16_len(summary) + 3) / 4,
+        .Compaction(c) => (utf16_len(c.summary) + 3) / 4,
+        _ => message_tokens(m),
+    }
+}
+
+/// A context size and whether a provider's count is part of it.
+@derive(Copy)
+pub struct Estimate {
+    pub tokens: u64
+    /// The assistant entry whose count was used.
+    pub counted_at: Option<u64> = .None
+}
+
+/// The context size now. A provider's count is used only if no edit or compaction came after it.
+pub fn Session.estimate(s: Session, view_of: Vec<Projected>) -> Estimate {
+    let trailing: u64 = 0
+    let i = view_of.len()
+    while i > 0 {
+        i -= 1
+        let p = view_of[i].clone()
+        if p.message is .Some(.Assistant(a)) {
+            if has_count(a) {
+                if s.changed_after(p.index) { break }
+                return Estimate { tokens: context_tokens(a.usage) + trailing, counted_at: .Some(p.index) }
+            }
+        }
+        trailing += s.projected_tokens(p)
+    }
+    let tokens = s.prompt_state().tokens()
+    for p in view_of { tokens += s.projected_tokens(p) }
+    Estimate { tokens }
+}
+
+/// Whether a response carries a usable token count.
+pub fn has_count(a: wire.AssistantMessage) -> bool {
+    !(a.stop is .Aborted) && !(a.stop is .Error) && context_tokens(a.usage) > 0
+}
+
+priv fn Session.changed_after(s: Session, index: u64) -> bool {
+    let branch = s.branch()
+    let i = branch.len()
+    while i > 0 {
+        i -= 1
+        if branch[i] == index { return false }
+        let kind = s.entries[branch[i]].kind.clone()
+        if kind is .ContextEdit { .. } || kind is .Compaction(_) { return true }
+    }
+    true
+}

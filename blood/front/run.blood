@@ -1,0 +1,369 @@
+// The interactive mode on a real terminal: wait for input and core events, redraw, act.
+namespace front
+
+// Redraw interval while the spinner turns.
+priv const SPIN_NS: u64 = 80_000_000
+
+/// What the interactive mode is started with.
+pub struct InteractiveOptions {
+    pub cwd: str
+    pub home: str = ""
+    /// Where `keybindings.json` is.
+    pub agent_dir: str
+    /// The theme files that may be used: names and paths.
+    pub theme_files: Map<str, str> = Map.new()
+    /// Whether to show the title and key hints, and the lines below them.
+    pub show_header: bool = true
+    pub details: Vec<str> = []
+    /// The `theme` setting.
+    pub theme: str = ""
+    /// The `externalEditor` setting.
+    pub external_editor: str = ""
+    /// The `doubleEscapeAction` setting.
+    pub double_escape: str = ""
+    /// The regular mode (`tuiMode: "regular"`): the session stays in the terminal's scrollback.
+    pub regular: bool = false
+    /// The settings `terminal.images`, `terminal.showImages` and `terminal.imageWidthCells`.
+    pub images: str = ""
+    pub show_images: bool = true
+    pub image_width: u64 = 60
+    /// Prompts given on the command line, sent at start.
+    pub prompts: Vec<Prompt> = []
+    /// Only pick a session: show the list at start and leave when it closes.
+    pub pick_session: bool = false
+}
+
+priv enum Msg { Nothing }
+
+// Why the terminal was given back.
+priv enum Leave {
+    End(u8)
+    Edit(str)
+    Suspend
+}
+
+priv struct Session {
+    ui: Ui
+    theme: Theme
+    /// The theme files, the theme asked for, and whether the terminal's background is light.
+    theme_files: Map<str, str>
+    wanted_theme: str
+    light: bool
+    external_editor: str
+    /// Set in the regular mode.
+    scrollback: Option<Scrollback>
+    pictures: Pictures
+    transcript: Transcript
+    /// The room of the last frame, which vertical movement works with.
+    room: Room
+    /// The window size the grid was made for.
+    cols: u16
+    rows: u16
+    dirty: bool
+    copies: Vec<str>
+    closed: bool
+    /// Set when the terminal has to be given back for something else.
+    leave: Option<Leave>
+    /// Leave as soon as no selector is open.
+    picking: bool = false
+}
+
+priv fn session_for(move ui: Ui, move theme: Theme, options: InteractiveOptions, light: bool) -> Session {
+    Session {
+        ui, theme,
+        theme_files: options.theme_files.clone(), wanted_theme: options.theme.clone(), light,
+        external_editor: options.external_editor.clone(),
+        scrollback: if options.regular { .Some(Scrollback.new()) } else { .None },
+        pictures: Pictures {},
+        transcript: Transcript {}, room: Room {}, cols: 0, rows: 0, dirty: true, copies: [], closed: false, leave: .None,
+    }
+}
+
+/// Runs until the user quits or the core closes, and returns the exit code. The terminal is
+/// restored on every way out.
+///
+/// A package `main` cannot get these services from its `needs` row; it has to `provide` them
+/// (and declare `ffi: Ffi {}` for `std.os.Libc`).
+pub fn run_interactive(
+    commands: std.sync.Channel<wire.Command>,
+    events: std.sync.Channel<wire.Event>,
+    move options: InteractiveOptions,
+) -> u8 needs { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("Interactive mode needs a terminal. Use --print or --mode json.")
+        let _ = commands.send(.Quit)
+        return 1
+    }
+    let background: str = std.sys.Env.var("COLORFGBG") ?? ""
+    let light = light_from_colorfgbg(background)
+    let (theme, theme_problem) = load_theme(options.theme_files, options.theme, light)
+    let (keys, key_problems) = load_keybindings(options.agent_dir)
+    let ui = Ui.new(options.cwd, options.home, move keys)
+    ui.themes = list_themes(options.theme_files)
+    ui.show_header = options.show_header
+    ui.theme_name = theme.name.clone()
+    ui.double_escape = options.double_escape.clone()
+    ui.branch = git_branch(options.cwd)
+    ui.scrollback = options.regular
+    ui.images = if options.show_images { image_protocol(options.images) } else { .None }
+    ui.image_width = options.image_width
+    for text in options.details { ui.view.note(text, false) }
+    if theme_problem is .Some(problem) { ui.view.note(problem, true) }
+    for problem in key_problems { ui.view.note(problem, true) }
+    let session = session_for(move ui, move theme, options, light)
+    // The footer names the provider when the models come from more than one.
+    let _ = commands.send(.ListModels)
+    if options.pick_session {
+        session.picking = true
+        let effects: Vec<Effect> = []
+        open_sessions(mut session.ui, mut effects)
+        perform(mut session, commands, effects)
+    }
+    for prompt in options.prompts {
+        let _ = commands.send(.Prompt { text: prompt.text.clone(), images: prompt.images.clone() })
+    }
+    let inbox: std.sync.Channel<wire.Event> = std.sync.Channel.unbounded()
+    let wake = terminal.WakeChannel.open()
+    let waker = wake.waker()
+    let code: u8 = 0
+    scope {
+        let forwarder = fork { forward(events, inbox, waker) }
+        code = serve_terminal(mut session, commands, inbox, wake)
+        // The core answers Quit with Closed, which also ends the forwarder.
+        if !session.closed { let _ = commands.send(.Quit) }
+        let _ = forwarder.join()
+    }
+    terminal.WakeChannel.close(move wake)
+    std.sync.Channel.release(move inbox)
+    code
+}
+
+// Moves core events to a channel and wakes the terminal wait for each.
+priv fn forward(events: std.sync.Channel<wire.Event>, inbox: std.sync.Channel<wire.Event>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    loop {
+        let event: wire.Event = events.recv() catch { std.sync.ChannelClosed => .Closed }
+        let last = event is .Closed
+        let _ = inbox.send(event)
+        let _ = waker.wake()
+        if last { return }
+    }
+}
+
+// Draws and reads until the end, giving the terminal back for an editor or a suspension.
+priv fn serve_terminal(mut session: Session, commands: std.sync.Channel<wire.Command>, inbox: std.sync.Channel<wire.Event>, wake: terminal.WakeChannel) -> u8 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    loop {
+        match drive(mut session, commands, inbox, wake) {
+            .End(code) => return code,
+            .Edit(content) => {
+                let command = editor_command(session.external_editor)
+                session.ui.edited(edit_externally(command, content))
+            }
+            .Suspend => {
+                // The whole group stops, as with ctrl+z in a shell, and continues here on `fg`.
+                let _ = try std.sys.ProcSys.send_signal(0, std.os.SIGTSTP)
+            }
+        }
+        // The new screen is drawn from nothing.
+        if session.scrollback is .Some(screen) {
+            let next = screen.clone()
+            next.reset()
+            session.scrollback = .Some(next)
+        }
+        session.pictures.forget_places()
+        session.cols = 0
+        session.rows = 0
+        session.dirty = true
+    }
+}
+
+priv fn perform(mut session: Session, commands: std.sync.Channel<wire.Command>, effects: Vec<Effect>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    for effect in effects {
+        match effect.clone() {
+            .Send(command) => {
+                if commands.send(command.clone()).is_err() { session.closed = true }
+            }
+            .Copy(text) => session.copies.push(text.clone()),
+            .LoadTheme(name) => change_theme(mut session, name),
+            .Export(path) => {
+                let format: str = if path.ends_with(".jsonl") { "jsonl" } else { "html" }
+                commands.send(.Export { path: path.clone(), format, theme: export_theme(session.theme) })
+            }
+            .ListFiles => session.ui.set_files(list_files(session.ui.view.status.cwd)),
+            .EditExternally(content) => session.leave = .Some(.Edit(content.clone())),
+            .PasteClipboard => {
+                let more = session.ui.pasted(read_clipboard())
+                perform(mut session, commands, more)
+            }
+            .Suspend => session.leave = .Some(.Suspend),
+        }
+    }
+}
+
+// The whole transcript is drawn from the theme each frame, so nothing else has to change.
+priv fn change_theme(mut session: Session, name: str) needs { std.sys.Fs } {
+    let (theme, problem) = load_theme(session.theme_files, name, session.light)
+    if problem is .Some(text) {
+        session.ui.view.note(text, true)
+        return
+    }
+    session.theme = theme.clone()
+    session.wanted_theme = name.clone()
+    session.ui.theme_name = name.clone()
+    session.ui.view.note("Theme: $name", false)
+}
+
+// The terminal said what its background is: a theme that follows it changes with it.
+priv fn follow_background(mut session: Session, light: bool) needs { std.sys.Fs } {
+    if light == session.light { return }
+    session.light = light
+    let (theme, _) = load_theme(session.theme_files, session.wanted_theme, light)
+    session.theme = theme.clone()
+    session.ui.theme_name = theme.name.clone()
+}
+
+priv fn take_events(mut session: Session, commands: std.sync.Channel<wire.Command>, inbox: std.sync.Channel<wire.Event>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    loop {
+        let found = inbox.try_recv()
+        let .Ok(event) = found else { return }
+        if event is .Closed { session.closed = true }
+        session.ui.now_unix_ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+        // A run may have switched branches.
+        if event is .Settled { .. } { session.ui.branch = git_branch(session.ui.view.status.cwd) }
+        let effects = session.ui.event(event.clone())
+        perform(mut session, commands, effects)
+        session.dirty = true
+    }
+}
+
+// One stretch of owning the terminal.
+priv fn drive(mut session: Session, commands: std.sync.Channel<wire.Command>, inbox: std.sync.Channel<wire.Event>, wake: terminal.WakeChannel) -> Leave needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    // The regular mode draws on the main screen; the host then reserves one row and takes no mouse.
+    let config = tui.RunConfig { title: "bloodborne", alt_screen: session.scrollback is .None, inline_rows: 1 }
+    let rt = tui.Runtime.new<Msg>(80, 24, .Dark, terminal.caps_from_env(), config)
+    let host = tui.open_host(config)
+    if !host.is_tty() || !wake.is_open() {
+        let _ = terminal.Host.close(move host)
+        return .End(1)
+    }
+    let scratch: [u8; 4096] = [0; 4096]
+    let inputs: Vec<terminal.Event> = []
+    let failed = false
+    loop {
+        take_events(mut session, commands, inbox)
+        if session.ui.quit || session.closed || session.leave is .Some(_) { break }
+        if session.picking && session.ui.screen is .None { break }
+        if rt.modes.want != 0 && !host.apply(mut rt.modes) {
+            failed = true
+            break
+        }
+        // The regular mode draws nothing through the runtime, so only our own state counts there.
+        if session.dirty || (session.scrollback is .None && rt.is_dirty()) {
+            if !draw(mut session, mut rt, mut host) {
+                failed = true
+                break
+            }
+        }
+        for text in session.copies {
+            if !host.write(std.bytes.of_str(terminal.clip_seq(text))) { failed = true }
+        }
+        session.copies = []
+        let now = host.now()
+        let spinning = session.ui.view.busy()
+        let tick = if spinning { now + SPIN_NS } else { 0 }
+        let deadline = rt.keys.wait_deadline(tick)
+        rt.compact_rx()
+        let ready = rt.poll_host(mut host, wake, deadline, mut scratch)
+        if ready < 0 {
+            // The terminal is gone (hangup) or cannot be read.
+            failed = true
+            break
+        }
+        inputs.clear()
+        rt.step_bytes(b"", host.now(), mut inputs)
+        host.sync_input_deadline(rt.keys.deadline)
+        // A terminal without the Kitty protocol sends ctrl+j as a line feed, which the decoder
+        // reads as Enter. Raw mode sends a carriage return for Enter, so the byte tells them apart.
+        let line_feed = inputs.len() == 1 && rt.rx.view_of() == b"\n"
+        for input in inputs {
+            take_input(mut session, commands, rt.rx.view_of(), if line_feed { ctrl_j() } else { input })
+        }
+        if spinning && host.now() / SPIN_NS != now / SPIN_NS { session.dirty = true }
+        if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 { session.dirty = true }
+    }
+    // Pictures would stay over whatever the shell prints next.
+    if session.scrollback is .None && session.ui.images == .Some(.Kitty) {
+        let _ = host.write(std.bytes.of_str(kitty_forget()))
+    }
+    session.pictures = Pictures {}
+    let status = terminal.Host.close(move host)
+    if failed || status != 0 { return .End(1) }
+    let leave = session.leave.clone()
+    session.leave = .None
+    leave ?? .End(0)
+}
+
+priv fn take_input(mut session: Session, commands: std.sync.Channel<wire.Command>, received: [u8], input: terminal.Event) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    let effects: Vec<Effect> = []
+    match input {
+        .Paste { span } => effects = session.ui.paste(str.from_utf8_lossy(received[span.off..span.off + span.len])),
+        .Key { .. } | .Mouse { .. } => effects = session.ui.key(input, session.room, std.sys.Clock.now() / 1_000_000),
+        .Resize { .. } => {},
+        .Background { light, rgb: _ } => follow_background(mut session, light),
+        _ => return,
+    }
+    session.dirty = true
+    perform(mut session, commands, effects)
+}
+
+priv fn ctrl_j() -> terminal.Event {
+    let j: u32 = 'j'
+    .Key { code: j, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: j }
+}
+
+priv fn draw(mut session: Session, mut rt: tui.Runtime<Msg>, mut host: terminal.Host) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock } {
+    let size = host.size()
+    // The grid follows the window before anything is laid out for it.
+    if size.ws_col != session.cols || size.ws_row != session.rows {
+        session.cols = size.ws_col
+        session.rows = size.ws_row
+        rt.resize(size.ws_col, size.ws_row)
+        rt.note_host_size(size)
+        session.pictures.forget_places()
+        if size.ws_col > 0 && size.ws_row > 0 {
+            session.ui.cell = CellSize { width: size.ws_xpixel.to_u64() / size.ws_col.to_u64(), height: size.ws_ypixel.to_u64() / size.ws_row.to_u64() }
+        }
+    }
+    let (width, height) = (size.ws_col.to_u64(), size.ws_row.to_u64())
+    let now = std.sys.Clock.now() / 1_000_000
+    if session.scrollback is .Some(screen) { return draw_scrollback(mut session, screen.clone(), mut host, rt.caps.color, width, height, now) }
+    let frame = compose(mut session.ui, mut session.transcript, width, height, now)
+    session.room = frame.room
+    session.dirty = false
+    let pictures = if session.ui.images is .Some(protocol) {
+        session.pictures.update(protocol, session.ui.view, frame.rows)
+    } else {
+        PictureUpdate {}
+    }
+    if !pictures.before.is_empty() && !host.write(std.bytes.of_str(pictures.before)) { return false }
+    if pictures.repaint { terminal.redraw(mut rt.grid, mut rt.enc) }
+    let _ = rt.render_with_canvas(host.now(), { mut v => v.canvas("screen") }, { _, _, mut grid => paint(mut grid, frame, session.theme) })
+    if !rt.flush(mut host) { return false }
+    pictures.after.is_empty() || host.write(std.bytes.of_str(pictures.after))
+}
+
+priv fn draw_scrollback(mut session: Session, move screen: Scrollback, mut host: terminal.Host, depth: terminal.ColorDepth, width: u64, height: u64, now_ms: u64) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let frame = compose_scrollback(mut session.ui, mut session.transcript, width, height, now_ms)
+    session.room = frame.room
+    session.dirty = false
+    let rows: Vec<str> = []
+    for row in frame.rows {
+        let text = encode_row(session.theme, depth, row, width)
+        if session.ui.images is .Some(protocol) && row.image is .Some(image) {
+            text.push(inline_picture(protocol, session.ui.view, image))
+        }
+        rows.push(text)
+    }
+    let bytes = screen.update(rows, frame.cursor, width, height)
+    session.scrollback = .Some(screen)
+    host.write(std.bytes.of_str(bytes))
+}

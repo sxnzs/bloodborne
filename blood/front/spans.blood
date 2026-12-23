@@ -1,0 +1,74 @@
+// Cutting the spans of a screen row at display columns, to mark a part or lay something over it.
+namespace front
+
+// The spans before and from a column. A wide character that straddles it becomes spaces.
+priv fn split_at(spans: Vec<Span>, column: u64) -> (Vec<Span>, Vec<Span>) {
+    let left: Vec<Span> = []
+    let right: Vec<Span> = []
+    let at: u64 = 0
+    for span in spans {
+        let width = cells(span.text)
+        if at + width <= column {
+            left.push(span.clone())
+        } else if at >= column {
+            right.push(span.clone())
+        } else {
+            let head: str = ""
+            let tail: str = ""
+            let used = at
+            let i: u64 = 0
+            while i < span.text.len() {
+                let next = std.text.next_grapheme(span.text, i)
+                let piece = span.text[i..next].clone()
+                let size = cells(piece)
+                if used + size <= column {
+                    head.push(piece)
+                } else if used >= column {
+                    tail.push(piece)
+                } else {
+                    head.push(" ".repeat(column - used))
+                    tail.push(" ".repeat(used + size - column))
+                }
+                used += size
+                i = next
+            }
+            if !head.is_empty() { left.push(Span { text: head, color: span.color, attr: span.attr, mark: span.mark }) }
+            if !tail.is_empty() { right.push(Span { text: tail, color: span.color, attr: span.attr, mark: span.mark }) }
+        }
+        at += width
+    }
+    (left, right)
+}
+
+/// Marks the columns `from..to` of a row.
+pub fn Line.mark(mut l: Line, from: u64, to: u64, mark: Mark) {
+    if to <= from { return }
+    let (before, rest) = split_at(l.spans, from)
+    let (middle, after) = split_at(rest, to - from)
+    let spans = before.clone()
+    for span in middle {
+        spans.push(Span { text: span.text.clone(), color: span.color, attr: span.attr, mark })
+    }
+    for span in after { spans.push(span.clone()) }
+    l.spans = spans
+}
+
+/// Draws `over`, `width` columns wide, on top of a row from `column`.
+pub fn Line.overlay(mut l: Line, column: u64, width: u64, over: Vec<Span>) {
+    let (before, rest) = split_at(l.spans, column)
+    let spans = before.clone()
+    let have: u64 = 0
+    for span in before { have += cells(span.text) }
+    if have < column { spans.push(Span { text: " ".repeat(column - have) }) }
+    let used: u64 = 0
+    for span in over {
+        used += cells(span.text)
+        spans.push(span.clone())
+    }
+    if used < width { spans.push(Span { text: " ".repeat(width - used) }) }
+    let (_, after) = split_at(rest, width)
+    for span in after { spans.push(span.clone()) }
+    l.spans = spans
+    // A picture would be drawn over what is laid here.
+    l.image = .None
+}

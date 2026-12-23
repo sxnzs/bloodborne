@@ -1,0 +1,63 @@
+// A conversation written out as plain text, so a summary model reads it and does not continue it.
+namespace agent
+
+const RESULT_LIMIT: u64 = 2000
+
+/// Writes messages with a label each. Thinking is left out and long tool results are cut.
+pub fn transcript_text(messages: Vec<wire.Message>) -> str {
+    let parts: Vec<str> = []
+    for m in messages {
+        match m {
+            .User { content, .. } => {
+                let text = content_text(content, "")
+                if !text.is_empty() { parts.push("[User]: $text") }
+            }
+            .Assistant(a) => {
+                if has_text(a.content) { parts.push("[Assistant]: ${content_text(a.content, "\n")}") }
+                let calls: Vec<str> = []
+                for c in calls_of(a) { calls.push("${c.name}(${arguments_text(c.args)})") }
+                if !calls.is_empty() { parts.push("[Assistant tool calls]: ${std.text.join(calls, "; ")}") }
+            }
+            .ToolResult(r) => {
+                let text = content_text(r.content, "")
+                if !text.is_empty() { parts.push("[Tool result]: ${cut_result(text)}") }
+            }
+            // `Session.messages` has already turned the last two into user messages.
+            .System { .. } | .Shell(_) | .Summary(_) => {}
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn has_text(content: Vec<wire.Block>) -> bool {
+    for b in content {
+        if b is .Text { .. } { return true }
+    }
+    false
+}
+
+priv fn cut_result(text: str) -> str {
+    let len = utf16_len(text)
+    if len <= RESULT_LIMIT { return text.clone() }
+    "${utf16_head(text, RESULT_LIMIT)}\n\n[... ${len - RESULT_LIMIT} more characters truncated]"
+}
+
+priv fn arguments_text(args: str) -> str {
+    let out: Vec<str> = []
+    // Broken arguments show the fields before the fault.
+    let _ = try push_arguments(mut out, args)
+    std.text.join(out, ", ")
+}
+
+priv fn push_arguments(mut out: Vec<str>, args: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(args)
+    while c.next_field()? is .Some(f) { out.push("${f.key_str()?}=${std.text.from_utf8_lossy(f.value.raw()?)}") }
+}
+
+/// The file lists that follow a summary, or nothing if both are empty.
+pub fn file_lists(read: Vec<str>, modified: Vec<str>) -> str {
+    let out: str = ""
+    if !read.is_empty() { out.push("\n\n<read-files>\n${std.text.join(read, "\n")}\n</read-files>") }
+    if !modified.is_empty() { out.push("\n\n<modified-files>\n${std.text.join(modified, "\n")}\n</modified-files>") }
+    out
+}

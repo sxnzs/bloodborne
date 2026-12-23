@@ -1,0 +1,341 @@
+// The Gemini `streamGenerateContent` request.
+namespace ai
+
+priv struct Turn2 {
+    role: str,
+    parts: Vec<str>,
+    // Holds function responses, so later ones join it.
+    results: bool = false,
+}
+
+/// The Generative Language API request for `req`.
+pub fn google_request(req: wire.Request, model: wire.Model, opts: Options) -> HttpCall {
+    let headers: Vec<Header> = [
+        Header { name: "content-type", value: "application/json" },
+    ]
+    for h in opts.identity { set_header(mut headers, h.name, h.value) }
+    if !opts.api_key.is_empty() { set_header(mut headers, "x-goog-api-key", opts.api_key) }
+    for h in opts.headers { set_header(mut headers, h.name, h.value) }
+    HttpCall {
+        url: "${without_trailing_slash(model.base_url)}/models/${model.id}:streamGenerateContent?alt=sse",
+        headers,
+        body: google_body(req, model, opts),
+    }
+}
+
+priv fn google_body(req: wire.Request, model: wire.Model, opts: Options) -> str {
+    let system = req.system.clone()
+    fold_system_updates(mut system, req.messages)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("contents")
+    put_contents(mut w, google_turns(req, model))
+    if !system.is_empty() {
+        w.key("systemInstruction")
+        w.begin_object()
+        w.field_str("role", "user")
+        w.key("parts")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("text", system)
+        w.end_object()
+        w.end_array()
+        w.end_object()
+    }
+    put_declarations(mut w, req.tools)
+    if !req.tools.is_empty() { put_calling_mode(mut w, req.tool_choice) }
+    put_generation(mut w, req, model)
+    w.end_object()
+    merge_members(w.finish(), opts.sampling)
+}
+
+priv fn google_turns(req: wire.Request, model: wire.Model) -> Vec<Turn2> {
+    let out: Vec<Turn2> = []
+    let ids = google_takes_ids(model.id)
+    for m in transform_messages(req.messages, model, .Google) {
+        match m {
+            .System { .. } => {}
+            .User { content, .. } => {
+                let parts: Vec<str> = []
+                for b in content {
+                    match b {
+                        .Text { text, .. } => parts.push(text_member(text)),
+                        .Image { data, mime } => parts.push(inline_data(data, mime)),
+                        _ => {}
+                    }
+                }
+                if !parts.is_empty() { out.push(Turn2 { role: "user", parts }) }
+            }
+            .Assistant(a) => {
+                let parts = model_parts(a, model, ids)
+                if !parts.is_empty() { out.push(Turn2 { role: "model", parts }) }
+            }
+            .ToolResult(r) => put_function_response(mut out, r, model, ids),
+            .Shell(_) | .Summary(_) => {}
+        }
+    }
+    out
+}
+
+priv fn text_member(text: str) -> str {
+    "{\"text\":${quoted(text)}}"
+}
+
+priv fn inline_data(data: str, mime: str) -> str {
+    "{\"inlineData\":{\"mimeType\":${quoted(mime)},\"data\":${quoted(data)}}}"
+}
+
+/// Whether a thought signature is the base64 Google accepts.
+pub fn is_thought_signature(s: str) -> bool {
+    if s.is_empty() || s.len() % 4 != 0 { return false }
+    let end = s.len()
+    if s.byte(end - 1) == '=' { end -= 1 }
+    if end > 0 && s.byte(end - 1) == '=' { end -= 1 }
+    if end == 0 { return false }
+    for i in 0..end {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '/'
+            || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn signed(mut part: str, same: bool, signature: str) -> str {
+    if !same || !is_thought_signature(signature) { return part.clone() }
+    with_member(part, "thoughtSignature", quoted(signature))
+}
+
+priv fn model_parts(a: wire.AssistantMessage, model: wire.Model, ids: bool) -> Vec<str> {
+    let same = a.provider == model.provider && a.model == model.id
+    let out: Vec<str> = []
+    for b in a.content {
+        match b {
+            .Text { text, signature } => {
+                let sig = signature ?? ""
+                // Gemini can sign an empty part and wants the signature back.
+                if std.text.trim(text).is_empty() && !(same && is_thought_signature(sig)) { continue }
+                let part = text_member(text)
+                out.push(signed(mut part, same, sig))
+            }
+            .Thinking { text, signature, .. } => {
+                let sig = signature ?? ""
+                if same {
+                    if std.text.trim(text).is_empty() && !is_thought_signature(sig) { continue }
+                    let part = with_member(text_member(text), "thought", "true")
+                    out.push(signed(mut part, same, sig))
+                } else if !std.text.trim(text).is_empty() {
+                    out.push(text_member(text))
+                }
+            }
+            .Call(c) => {
+                let args = if is_json_object(c.args) { c.args.clone() } else { "{}" }
+                let call = with_member("{\"name\":${quoted(c.name)}}", "args", args)
+                if ids { call = with_member(call, "id", quoted(c.id)) }
+                let part = "{\"functionCall\":$call}"
+                out.push(signed(mut part, same, c.thought_signature ?? ""))
+            }
+            .Image { .. } => {}
+        }
+    }
+    out
+}
+
+priv fn put_function_response(mut out: Vec<Turn2>, r: wire.ToolResult, model: wire.Model, ids: bool) {
+    let text = joined_text(r.content, "\n")
+    let images: Vec<str> = []
+    if model.images {
+        for b in r.content {
+            if b is .Image { data, mime } { images.push(inline_data(data, mime)) }
+        }
+    }
+    let major = gemini_major(model.id)
+    // Gemini 3 takes images inside the response; older models need them in a turn of their own.
+    let nested = major == 0 || major >= 3
+    let value = if !std.text.trim(text).is_empty() { text } else if !images.is_empty() { "(see attached image)" } else { "" }
+    let key = if r.is_error { "error" } else { "output" }
+    let response = "{\"name\":${quoted(r.tool)},\"response\":{\"$key\":${quoted(value)}}}"
+    if !images.is_empty() && nested {
+        response = with_member(response, "parts", "[${std.text.join(images.clone(), ",")}]")
+    }
+    if ids { response = with_member(response, "id", quoted(r.call_id)) }
+    let part = "{\"functionResponse\":$response}"
+    let last = out.len()
+    if last > 0 && out[last - 1].results {
+        out[last - 1].parts.push(part)
+    } else {
+        out.push(Turn2 { role: "user", parts: [part], results: true })
+    }
+    if !images.is_empty() && !nested {
+        let parts: Vec<str> = [text_member("Tool result image:")]
+        for i in images { parts.push(i.clone()) }
+        out.push(Turn2 { role: "user", parts })
+    }
+}
+
+priv fn put_contents(mut w: std.json.Writer, turns: Vec<Turn2>) {
+    w.begin_array()
+    for t in turns {
+        w.begin_object()
+        w.field_str("role", t.role)
+        w.key("parts")
+        w.begin_array()
+        for p in t.parts { put_raw_json(mut w, p) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn put_declarations(mut w: std.json.Writer, tools: Vec<wire.ToolSpec>) {
+    if tools.is_empty() { return }
+    w.key("tools")
+    w.begin_array()
+    w.begin_object()
+    w.key("functionDeclarations")
+    w.begin_array()
+    for t in tools {
+        w.begin_object()
+        w.field_str("name", t.name)
+        w.field_str("description", t.description)
+        w.key("parametersJsonSchema")
+        put_value(mut w, const_as_enum(settings(t.schema), false))
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_array()
+}
+
+const SUBSCHEMA_KEYS: [str; 16] = [
+    "additionalProperties", "unevaluatedProperties", "propertyNames", "items", "prefixItems", "additionalItems",
+    "unevaluatedItems", "contains", "allOf", "anyOf", "oneOf", "not", "if", "then", "else", "contentSchema",
+]
+const NAME_MAP_KEYS: [str; 6] = [
+    "properties", "patternProperties", "$$defs", "definitions", "dependentSchemas", "dependencies",
+]
+
+priv fn one_of(names: [str], name: str) -> bool {
+    for n in names {
+        if n == name { return true }
+    }
+    false
+}
+
+// Gemini ignores `const` but honors a one-value `enum`. `named` is true where keys are
+// property names rather than schema keywords.
+priv fn const_as_enum(schema: std.json.Value, named: bool) -> std.json.Value {
+    if schema.is_array() {
+        let out: buf<std.json.Value> = std.buf.new()
+        for i in 0..schema.len() {
+            if schema.at_view(i) is .Some(item) { std.buf.push(mut out, const_as_enum(item.to_owned(), false)) }
+        }
+        return .List { items: out }
+    }
+    let std.json.Value.Object { keys, values } = schema.clone() else { return schema.clone() }
+    let out = std.json.object()
+    let has_enum = schema.get_view("enum") is .Some(_)
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let value = values[i].clone()
+        if !named && key == "const" && !has_enum && (value.is_str() || value.is_number()) {
+            let only: buf<std.json.Value> = std.buf.new()
+            std.buf.push(mut only, value)
+            out.push("enum", .List { items: only })
+        } else if named || one_of(SUBSCHEMA_KEYS, key) {
+            out.push(key, const_as_enum(value, false))
+        } else if one_of(NAME_MAP_KEYS, key) {
+            out.push(key, const_as_enum(value, true))
+        } else {
+            out.push(key, value)
+        }
+    }
+    out.finish()
+}
+
+// `Auto` is what Google does unasked.
+priv fn put_calling_mode(mut w: std.json.Writer, choice: wire.ToolChoice) {
+    let config = match choice {
+        .Auto => return,
+        .Any => "{\"mode\":\"ANY\"}",
+        .Never => "{\"mode\":\"NONE\"}",
+        .Only { name } => "{\"mode\":\"ANY\",\"allowedFunctionNames\":[${quoted(name)}]}",
+    }
+    w.key("toolConfig")
+    put_raw_json(mut w, "{\"functionCallingConfig\":$config}")
+}
+
+priv fn put_generation(mut w: std.json.Writer, req: wire.Request, model: wire.Model) {
+    let limit = output_limit(req, model)
+    let thinking = google_thinking(model, request_level(model, req.thinking))
+    if limit == 0 && thinking.is_empty() && req.temperature is .None { return }
+    w.key("generationConfig")
+    w.begin_object()
+    if limit > 0 { w.field_u64("maxOutputTokens", limit) }
+    if req.temperature is .Some(t) { w.field_f64("temperature", t) }
+    if !thinking.is_empty() {
+        w.key("thinkingConfig")
+        put_raw_json(mut w, thinking)
+    }
+    w.end_object()
+}
+
+/// Whether the model takes a named `thinkingLevel` rather than a token budget.
+pub fn uses_thinking_level(model_id: str) -> bool {
+    let id = lower(model_id)
+    if id == "gemini-flash-latest" || id == "gemini-flash-lite-latest" || id.contains("gemma-4") || id.contains("gemma4") {
+        return true
+    }
+    let major = gemini_major(id)
+    if major >= 4 { return true }
+    if major != 3 { return false }
+    // `gemini-3(.x)-pro` or `-flash`.
+    let found: Option<u64> = try id.find("gemini-3")
+    let at = (found ?? 0) + 8
+    if id[at..].starts_with(".") {
+        at += 1
+        while at < id.len() && id.byte(at) >= '0' && id.byte(at) <= '9' { at += 1 }
+    }
+    id[at..].starts_with("-pro") || id[at..].starts_with("-flash")
+}
+
+// Google's name for a level: the model's map may rename it, to one of Google's own.
+priv fn google_level(model: wire.Model, level: wire.Thinking) -> str {
+    let name = lower(effort_name(model, level, level.name()))
+    if name == "minimal" || name == "low" || name == "medium" || name == "high" || name == "xhigh" { return name }
+    "high"
+}
+
+priv fn google_budget(model: wire.Model, level: str) -> str {
+    let tier = if level == "minimal" { 0u64 } else if level == "low" { 1 } else if level == "medium" { 2 } else { 3 }
+    let budgets: [u64; 4] = if model.id.contains("2.5-pro") {
+        [128, 2048, 8192, 32768]
+    } else if model.id.contains("2.5-flash-lite") {
+        [512, 2048, 8192, 24576]
+    } else if model.id.contains("2.5-flash") {
+        [128, 2048, 8192, 24576]
+    } else {
+        return "-1"
+    }
+    "${budgets[tier]}"
+}
+
+priv fn upper(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() { out.push_byte(std.text.ascii_upper(name.byte(i))) }
+    out.into_str_lossy()
+}
+
+priv fn google_thinking(model: wire.Model, level: wire.Thinking) -> str {
+    if !model.reasoning { return "" }
+    let by_level = uses_thinking_level(model.id)
+    if level == .Off {
+        // Models that cannot stop thinking get their lowest level instead.
+        let lowest = clamp_level(model, .Off)
+        if !by_level || lowest == .Off { return "{\"thinkingBudget\":0}" }
+        return "{\"thinkingLevel\":\"${upper(google_level(model, lowest))}\"}"
+    }
+    let name = google_level(model, level)
+    if by_level { return "{\"includeThoughts\":true,\"thinkingLevel\":\"${upper(name)}\"}" }
+    "{\"includeThoughts\":true,\"thinkingBudget\":${google_budget(model, name)}}"
+}

@@ -1,0 +1,80 @@
+// The typed bytecode the compiler emits and the machine runs.
+namespace vm
+
+/// The tool names a program can call, in the order `Op.Tool` numbers them.
+pub const PI_TOOLS: [str; 6] = ["bgrep", "bfd", "bdu", "bjq", "bawk", "read"]
+
+@derive(Copy, Eq)
+pub enum Bin {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+@derive(Copy)
+pub enum Builtin {
+    Input,
+    Print(Ty),
+    Println(Ty),
+    Len,
+    Index,
+    Slice,
+    Split,
+    UnpackSplit,
+    Cast(Ty, Ty),
+    Zeros(Ty),
+    Ones(Ty),
+    Splat,
+    Load32,
+    Bitmask,
+    Assert,
+}
+
+@derive(Copy)
+pub enum Op {
+    Num(u64),
+    /// An index into `Program.strings`.
+    Str(u64),
+    Load(u64),
+    Store(u64),
+    Discard,
+    Jump(u64),
+    JumpFalse(u64),
+    Call(u64),
+    Tool { tool: u64, piped: bool, argc: u64 },
+    Intrinsic(Builtin),
+    Binary(Bin, Ty),
+    Ret,
+}
+
+@derive(Copy)
+pub struct Instr {
+    pub line: u64
+    pub op: Op
+}
+
+pub struct Function {
+    pub name: str
+    pub params: u64
+    pub locals: u64
+    pub code: Vec<Instr>
+}
+
+pub struct Program {
+    pub functions: Vec<Function>
+    pub main: u64
+    pub strings: Vec<str>
+}

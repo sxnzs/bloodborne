@@ -1,0 +1,11 @@
+// The check for a URL a server told the client to show as a link.
+namespace oauth
+
+/// The `http:` or `https:` URL `value` names, normalized, or `.None`. A server-supplied URL must not reach
+/// a `file:` path or a custom protocol handler; normalizing also percent-encodes control characters.
+pub fn trusted_http_url(value: str) -> Option<str> {
+    let parsed = try std.url.parse(value)
+    let .Ok(url) = move parsed else { return .None }
+    if url.scheme != "https" && url.scheme != "http" { return .None }
+    .Some(url.href())
+}

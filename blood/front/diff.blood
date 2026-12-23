@@ -1,0 +1,89 @@
+// Coloured display diffs ("+12 text", "-12 text", " 12 text") with the changed words inverted.
+namespace front
+
+/// The rows of a display diff. A single removed line followed by a single added line also marks
+/// the part that differs.
+pub fn diff_lines(diff: str) -> Vec<Line> {
+    let source = std.text.split(diff, "\n")
+    let out: Vec<Line> = []
+    let at: u64 = 0
+    while at < source.len() {
+        let removed = run_of(source, at, "-")
+        let added = if removed > 0 { run_of(source, at + removed, "+") } else { 0 }
+        if removed == 1 && added == 1 {
+            pair(mut out, source[at], source[at + 1])
+            at += 2
+            continue
+        }
+        let row = source[at].clone()
+        let color: Tok = if row.starts_with("+") {
+            .ToolDiffAdded
+        } else if row.starts_with("-") {
+            .ToolDiffRemoved
+        } else {
+            .ToolDiffContext
+        }
+        out.push(line(row, color))
+        at += 1
+    }
+    out
+}
+
+priv fn run_of(source: Vec<str>, from: u64, sign: str) -> u64 {
+    let count: u64 = 0
+    while from + count < source.len() && source[from + count].starts_with(sign) { count += 1 }
+    count
+}
+
+// Where the content starts: after the sign, the padded line number and one space.
+priv fn content_at(row: str) -> u64 {
+    let at: u64 = 1
+    let bytes = std.bytes.of_str(row)
+    while at < bytes.len() && bytes[at] == ' ' { at += 1 }
+    while at < bytes.len() && std.text.is_ascii_digit(bytes[at]) { at += 1 }
+    if at < bytes.len() && bytes[at] == ' ' { at += 1 }
+    at
+}
+
+priv struct Change {
+    start: u64
+    old_end: u64
+    new_end: u64
+}
+
+// The differing middle of two lines, widened to whole words.
+priv fn changed_part(old_text: str, new_text: str) -> Change {
+    let old = std.bytes.of_str(old_text)
+    let new = std.bytes.of_str(new_text)
+    let shortest = if old.len() < new.len() { old.len() } else { new.len() }
+    let start: u64 = 0
+    while start < shortest && old[start] == new[start] { start += 1 }
+    let tail: u64 = 0
+    while tail < shortest - start && old[old.len() - 1 - tail] == new[new.len() - 1 - tail] { tail += 1 }
+    while start > 0 && word_byte(old[start - 1]) { start -= 1 }
+    while tail > 0 && word_byte(old[old.len() - tail]) { tail -= 1 }
+    Change { start, old_end: old.len() - tail, new_end: new.len() - tail }
+}
+
+priv fn word_byte(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte == '_' || byte >= 128
+}
+
+priv fn pair(mut out: Vec<Line>, old_row: str, new_row: str) {
+    let old_at = content_at(old_row)
+    let new_at = content_at(new_row)
+    let old = old_row[old_at..].clone()
+    let new = new_row[new_at..].clone()
+    let change = changed_part(old, new)
+    out.push(marked(old_row[..old_at].clone(), old, change.start, change.old_end, .ToolDiffRemoved))
+    out.push(marked(new_row[..new_at].clone(), new, change.start, change.new_end, .ToolDiffAdded))
+}
+
+priv fn marked(number: str, content: str, start: u64, end: u64, color: Tok) -> Line {
+    let row = Line {}
+    row.add(number, color)
+    row.add(content[..start].clone(), color)
+    row.add(content[start..end].clone(), color, REVERSE)
+    row.add(content[end..].clone(), color)
+    row
+}

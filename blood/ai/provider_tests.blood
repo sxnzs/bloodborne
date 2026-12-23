@@ -1,0 +1,207 @@
+// `Provider.Live` end to end against the local server, over both transports.
+namespace ai
+
+priv struct Run {
+    text: str = "",
+    starts: u64 = 0,
+    first_ns: u64 = 0,
+    last_ns: u64 = 0,
+    took_ns: u64 = 0,
+    stop: wire.StopReason = .Stop,
+    error: str = "",
+    input: u64 = 0,
+    output: u64 = 0,
+}
+
+priv fn local_model(base: str) -> wire.Model {
+    let model = test_model("anthropic-messages", "anthropic", "claude-test")
+    model.base_url = base.clone()
+    model
+}
+
+priv fn settings_for(model: wire.Model, variable: str, key: str) -> ProviderConfig {
+    let env: Map<str, str> = Map.new()
+    if !variable.is_empty() { env.insert(variable.clone(), key.clone()) }
+    let catalog = Catalog {}
+    catalog.entries.push(Entry { model: model.clone() })
+    ProviderConfig { catalog, env }
+}
+
+// Asks once and records what arrived; with `pull` the abort switch is raised at the first text.
+priv fn ask(model: wire.Model, pull: bool) -> Run needs { wire.Provider, Switch, std.sys.Clock } {
+    let run = Run {}
+    let began = std.sys.Clock.now()
+    let req = wire.Request { model: model.clone(), system: "s", messages: [user("hi")] }
+    let message = wire.Provider.stream(req) { delta =>
+        match delta {
+            .Start => run.starts += 1,
+            .Text { text, .. } => {
+                run.text.push(text)
+                run.last_ns = std.sys.Clock.now()
+                if run.first_ns == 0 { run.first_ns = run.last_ns }
+                if pull { Switch.pull() }
+            }
+            _ => {}
+        }
+    }
+    run.took_ns = std.sys.Clock.now() - began
+    run.stop = message.stop
+    run.error = message.error ?? ""
+    run.input = message.usage.input
+    run.output = message.usage.output
+    run
+}
+
+priv fn asked(config: ProviderConfig, model: wire.Model, pull: bool) -> Run
+    needs { Transport, wire.Abort, Switch, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    provide { ai.Provider.Live(config) } { ask(model, pull) }
+}
+
+priv fn check_stream_and_retry(base: str)
+    needs { Transport, wire.Abort, Switch, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.test.Asserts } {
+    let plain = local_model(base)
+    let run = asked(settings_for(plain, "ANTHROPIC_API_KEY", "made-up-key"), plain, false)
+    assert run.error == "" && run.stop == .Stop
+    assert run.text == "Hello from the server" && run.starts == 1
+    assert run.input == 12 && run.output == 5
+    // Five pieces 120 ms apart: a buffered response would deliver them together.
+    assert run.last_ns - run.first_ns > 300_000_000
+
+    let flaky = local_model("$base/retry")
+    let config = settings_for(flaky, "ANTHROPIC_API_KEY", "made-up-key")
+    config.max_retries = 1
+    let second = asked(config, flaky, false)
+    assert second.error == "" && second.text == "Hello from the server" && second.starts == 1
+}
+
+priv fn check_errors(base: str)
+    needs { Transport, wire.Abort, Switch, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.test.Asserts } {
+    let flaky = local_model("$base/retry/again")
+    let refused = asked(settings_for(flaky, "ANTHROPIC_API_KEY", "made-up-key"), flaky, false)
+    assert refused.stop == .Error && refused.error.starts_with("529 {") && refused.error.contains("Overloaded")
+
+    let denied = local_model("$base/deny")
+    let echoed = asked(settings_for(denied, "ANTHROPIC_API_KEY", "made-up-secret-key"), denied, false)
+    assert echoed.error.contains("bad key [redacted]") && !echoed.error.contains("made-up-secret-key")
+
+    let nowhere = local_model("http://127.0.0.1:1")
+    let lost = asked(settings_for(nowhere, "ANTHROPIC_API_KEY", "made-up-secret-key"), nowhere, false)
+    assert lost.error.starts_with("Connection error: ") && !lost.error.contains("made-up-secret-key")
+}
+
+priv fn check_abort(model: wire.Model)
+    needs { Transport, wire.Abort, Switch, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.test.Asserts } {
+    let run = asked(settings_for(model, "ANTHROPIC_API_KEY", "made-up-key"), model, true)
+    assert run.stop == .Aborted && run.error == "Request was aborted"
+    assert run.text == "Hel"
+    assert run.took_ns < 2_000_000_000
+}
+
+test "over curl a response streams, retries and reports refusals" {
+    provide { std.sys.Host, std.tasks.PoolTasks, AbortSwitch, Transport.Curl } {
+        let (listener, base) = listen_local()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener, stop) }
+            check_stream_and_retry(base)
+            check_errors(base)
+            stop.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "over curl abort leaves a response that has gone silent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, AbortSwitch, Transport.Curl } {
+        let (listener, base) = listen_local()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener, stop) }
+            check_abort(local_model("$base/hang"))
+            stop.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "over the native transport a response streams, retries and reports refusals" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        AbortSwitch,
+        Transport.Native,
+    } {
+        let (listener, base) = listen_local()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener, stop) }
+            check_stream_and_retry(base)
+            check_errors(base)
+            check_abort(local_model(base))
+            stop.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+// Counts what would have been sent.
+priv shareable service Sends {
+    fn count() -> u64;
+}
+
+priv layer NoNetwork: Transport, Sends {
+    let sent: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn send(call: HttpCall, on: Received -> bool) fails { TransportError } {
+        let _ = sent.fetch_add(1, .SeqCst)
+        let _ = on(.Head { status: 200, headers: [] })
+        fail .Network { detail: call.url.clone() }
+    }
+    fn count() -> u64 {
+        sent.load(.SeqCst)
+    }
+}
+
+test "a subscription token is refused before anything is sent" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, AbortSwitch, NoNetwork } {
+        let model = local_model("https://api.example")
+        let token = "sk-ant-oat01-made-up"
+        for variable in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN"] {
+            let run = asked(settings_for(model, variable, token), model, false)
+            assert run.stop == .Error && run.error == SUBSCRIPTION_REFUSED
+        }
+        let flagged = settings_for(model, "", "")
+        flagged.api_key = token.clone()
+        flagged.api_key_provider = "anthropic"
+        assert asked(flagged, model, false).error == SUBSCRIPTION_REFUSED
+
+        let login = "{\"anthropic\":{\"type\":\"oauth\",\"access\":\"$token\",\"refresh\":\"r\",\"expires\":1}}"
+        std.sys.Fs.write("/auth.json", std.bytes.of_str(login))?
+        let stored = settings_for(model, "", "")
+        stored.auth_path = "/auth.json"
+        assert asked(stored, model, false).error == SUBSCRIPTION_REFUSED
+
+        assert asked(settings_for(model, "", ""), model, false).error == "No API key for provider: anthropic"
+        assert Sends.count() == 0
+        assert !SUBSCRIPTION_REFUSED.contains("sk-ant-oat01") && SUBSCRIPTION_REFUSED.contains("ANTHROPIC_API_KEY")
+    }
+}
+
+priv fn listed(config: ProviderConfig) -> u64
+    needs { Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    provide { ai.Provider.Live(config) } { wire.Provider.models().len() }
+}
+
+test "only models with a credential and a ported API are listed" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, AbortSwitch, NoNetwork } {
+        let model = local_model("https://api.example")
+        let config = settings_for(model, "ANTHROPIC_API_KEY", "made-up-key")
+        config.catalog.entries.push(Entry { model: test_model("made-up-api", "anthropic", "other") })
+        assert listed(config) == 1
+        assert listed(settings_for(model, "", "")) == 0
+    }
+}

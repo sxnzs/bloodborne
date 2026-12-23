@@ -1,0 +1,42 @@
+// A lock other programs respect: a folder named `<path>.lock`, as the TypeScript pi takes it.
+namespace agent
+
+const LOCK_TRIES: u64 = 10
+const LOCK_WAIT_MS: u64 = 20
+// A lock this old was left behind by a program that died.
+const LOCK_STALE_MS: u64 = 10_000
+
+/// The file is in use by another program, or its folder cannot be written.
+pub struct Locked {
+    pub reason: str
+}
+
+/// Takes the lock for `path`. The caller gives it back with `unlock_file`.
+pub fn lock_file(path: str) needs { Pause, std.sys.Clock, std.sys.Fs } fails { Locked } {
+    let lock = "$path.lock"
+    for n in 0..LOCK_TRIES {
+        let made = try std.sys.Fs.create_dir(lock)
+        let .Err(e) = made else { return }
+        if !(e.kind is .Exists) { fail Locked { reason: "$lock: ${e.kind.message()}" } }
+        if is_stale(lock) {
+            unlock_file(path)
+            continue
+        }
+        if n + 1 < LOCK_TRIES && !Pause.wait(LOCK_WAIT_MS) { break }
+    }
+    fail Locked { reason: "$path is in use by another program" }
+}
+
+/// Gives the lock back.
+pub fn unlock_file(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree("$path.lock") }
+
+priv fn is_stale(lock: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(st) = (try std.sys.Fs.stat(lock)).ok() else { return false }
+    st.modified.ns / 1_000_000 + LOCK_STALE_MS.to_i64() < now_ms().to_i64()
+}
+
+/// Replaces the file at `path` in one step. A link stays a link, and the file it names is replaced.
+pub fn replace_config(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = std.sys.Fs.resolve(path) ?? path.clone()
+    std.sys.Fs.write_atomic(real, std.bytes.of_str(text))?
+}

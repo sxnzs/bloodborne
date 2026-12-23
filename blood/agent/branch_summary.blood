@@ -1,0 +1,150 @@
+// Moving in the session tree: what the user leaves behind is summarised at the place they go to.
+namespace agent
+
+/// Goes to another entry. A user message is left out and handed back for the editor. Returns whether the user stopped it.
+priv fn navigate(mut e: Engine, id: str, summarize: bool, instructions: str)
+    needs { Host, wire.Provider, wire.Abort, Pause, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    let .Some(entry) = e.core.session.entry(id) else { fail .NoEntry { id: id.clone() } }
+    let target: Option<str> = .Some(id.clone())
+    let draft: Option<str> = .None
+    match entry.kind {
+        .Chat(.User { content, .. }) | .Custom { content, .. } => {
+            target = entry.parent.clone()
+            draft = .Some(content_text(content, ""))
+        }
+        _ => {}
+    }
+    if target != e.core.session.leaf {
+        let left = left_behind(e.core.session, target)
+        if summarize && !left.is_empty() {
+            if !e.has_model { return Host.emit(.Notice { text: "No model available for summarization", is_error: true }) }
+            let reserve = e.setup.settings.branch_reserve()
+            let .Some(done) = branch_summary(e.core, left, instructions, reserve) else { return }
+            go_with_summary(mut e.core.session, target, done)?
+        } else {
+            e.core.session.leaf = target
+        }
+        Host.emit(.Reset { messages: e.core.session.shown_messages() })
+    }
+    if draft is .Some(text) { Host.emit(.Draft { text }) }
+}
+
+/// The entries on the way to the leaf that are not on the way to `target`, oldest first.
+priv fn left_behind(s: Session, target: Option<str>) -> Vec<u64> {
+    let kept: Vec<u64> = if target is .Some(t) { s.path_to(t) } else { [] }
+    let out: Vec<u64> = []
+    for i in s.branch() { if !kept.contains(i) { out.push(i) } }
+    out
+}
+
+/// A finished summary of a branch.
+priv struct BranchDone {
+    text: str
+    read_files: Vec<str> = []
+    modified_files: Vec<str> = []
+    usage: Option<wire.Usage> = .None
+}
+
+// Progress and failure are reported here. Without a result the session stays where it is.
+priv fn branch_summary(core: Core, left: Vec<u64>, instructions: str, reserve: u64) -> Option<BranchDone>
+    needs { Host, wire.Provider, wire.Abort, Pause, std.sys.Clock, std.sys.Random } {
+    Host.emit(.CompactionStart { reason: "branch" })
+    let done = try summarize_branch(core, left, instructions, reserve)
+    match move done {
+        .Ok(d) => {
+            Host.emit(.CompactionEnd { summary: .Some(d.text.clone()), error: .None })
+            .Some(d)
+        }
+        .Err(err) => {
+            let why: Option<str> = if err is .Failed { reason } { .Some(reason.clone()) } else { .None }
+            Host.emit(.CompactionEnd { summary: .None, error: why, aborted: err is .Cancelled })
+            .None
+        }
+    }
+}
+
+priv fn summarize_branch(core: Core, left: Vec<u64>, instructions: str, reserve: u64) -> BranchDone
+    needs { wire.Provider, wire.Abort, Pause, std.sys.Clock, std.sys.Random } fails { CompactError } {
+    let window = if core.model.context_window == 0 { 128_000 } else { core.model.context_window }
+    let plan = branch_plan(core.session, left, if window > reserve { window - reserve } else { 0 })
+    if plan.history.is_empty() { return BranchDone { text: "No content to summarize" } }
+    let focus = if instructions.is_empty() { "" } else { "\n\nAdditional focus: $instructions" }
+    let said = ask(core, "<conversation>\n${transcript_text(plan.history)}\n</conversation>\n\n$BRANCH_REQUEST$focus", "Branch summarization")?
+    if wire.Abort.requested() { fail .Cancelled }
+    BranchDone {
+        text: "$BRANCH_PREAMBLE${said.text}${file_lists(plan.read_files, plan.modified_files)}",
+        read_files: plan.read_files.clone(),
+        modified_files: plan.modified_files.clone(),
+        usage: .Some(said.usage),
+    }
+}
+
+/// The newest messages that fit in `budget` tokens (0 for no limit), and the files the whole branch touched.
+priv fn branch_plan(s: Session, left: Vec<u64>, budget: u64) -> Plan {
+    let plan = Plan { first_kept: "" }
+    let edits: Map<str, u64> = Map.new()
+    for i in left {
+        if s.entries[i].kind is .ContextEdit { target, .. } { edits.insert(target.clone(), i) }
+        if s.entries[i].kind is .BranchSummary { .. } { note_nested(mut plan, s.entries[i].line) }
+    }
+    let newest_first: Vec<wire.Message> = []
+    let used: u64 = 0
+    let at = left.len()
+    while at > 0 {
+        at -= 1
+        let e = s.entries[left[at]].clone()
+        let .Some(m) = message_after_edit(s, e, edits) else { continue }
+        if m is .ToolResult(_) { continue }
+        let cost = message_tokens(m)
+        if budget > 0 && used + cost > budget {
+            // An earlier summary stands for much more than its length, so it may go a little over.
+            let is_summary = e.kind is .Compaction(_) || e.kind is .BranchSummary { .. }
+            if is_summary && used * 10 < budget * 9 { newest_first.push(m) }
+            break
+        }
+        newest_first.push(m)
+        used += cost
+    }
+    newest_first.reverse()
+    plan.history = newest_first
+    note_files(mut plan)
+    plan
+}
+
+priv fn message_after_edit(s: Session, e: Entry, edits: Map<str, u64>) -> Option<wire.Message> {
+    let .Some(i) = edits.lookup(e.id) else { return e.message() }
+    if s.entries[i].kind is .ContextEdit { content: .Some(c), .. } { return e.edited(c) }
+    .None
+}
+
+// Summaries made by an extension have details of their own kind, so they are not read.
+priv fn note_nested(mut plan: Plan, line: str) {
+    let c = std.json.Cursor.new(line)
+    if c.bool_or("fromHook", false) ?? false { return }
+    let .Some(d) = c.opt_field("details") ?? .None else { return }
+    for f in strings_of(d, "readFiles") ?? [] { plan.read_files.push(f.clone()) }
+    for f in strings_of(d, "modifiedFiles") ?? [] { plan.modified_files.push(f.clone()) }
+}
+
+// If the entry cannot be written, the session goes back to where it was.
+priv fn go_with_summary(mut s: Session, target: Option<str>, done: BranchDone) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    let from = s.leaf.clone()
+    let details = details_json(Plan { first_kept: "", read_files: done.read_files.clone(), modified_files: done.modified_files.clone() })
+    let usage: Option<str> = if done.usage is .Some(u) { .Some(u.to_json()) } else { .None }
+    s.leaf = target.clone()
+    let kept = try s.append("branch_summary") { mut w =>
+        w.field_str("fromId", from ?? "root")
+        w.field_str("summary", done.text)
+        w.key("details")
+        w.raw(details) ?? w.null()
+        if usage is .Some(u) {
+            w.key("usage")
+            w.raw(u) ?? w.null()
+        }
+        w.field_bool("fromHook", false)
+    }
+    if kept is .Err(err) {
+        s.leaf = from
+        fail err.clone()
+    }
+}

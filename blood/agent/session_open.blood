@@ -1,0 +1,113 @@
+// Opening a session the way the command line names it: a path, an id, the newest one, or a copy.
+namespace agent
+
+const HEADER_CHUNK: u64 = 4096
+const HEADER_LIMIT: u64 = 1_048_576
+
+/// The header of the session file at `path`, reading no further than its first JSON line.
+/// Nothing for a file that is not a session, or whose start is longer than a mebibyte.
+pub fn session_header(path: str) -> Option<Header> needs { std.sys.Fs } {
+    let .Some(line) = first_json_line(path) else { return .None }
+    (try header_from(line, path)).ok()
+}
+
+priv fn first_json_line(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(fd) = (try std.sys.Fs.open(path, .Read)).ok() else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let held = std.bytes.Bytes.new()
+    let from: u64 = 0
+    let ended = false
+    while !ended && held.len() < HEADER_LIMIT {
+        let got = std.sys.Fs.read_at(fd, held.len(), HEADER_CHUNK, mut held) ?? 0
+        ended = got == 0
+        let bytes = held.view_of()
+        for i in from..bytes.len() {
+            if bytes[i] != '\n' { continue }
+            if json_line(bytes[from..i]) is .Some(line) { return .Some(line.clone()) }
+            from = i + 1
+        }
+    }
+    if !ended { return .None }
+    let bytes = held.view_of()
+    json_line(bytes[from..bytes.len()])
+}
+
+priv fn json_line(bytes: [u8]) -> Option<str> {
+    let line: str = std.text.from_utf8_lossy(bytes).trim().clone()
+    if (try std.json.Value.parse(line)).is_ok() { .Some(line) } else { .None }
+}
+
+/// Opens `path` as `--session` does. A missing file becomes a new session there, an empty one gets a
+/// header, and any other file that is not a session is refused and left as it is.
+pub fn Session.open(path: str, cwd: str) -> Session needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    let .Some(stat) = (try std.sys.Fs.stat(path)).ok() else {
+        let s = Session.start(cwd, .None, new_session_id(), .None)
+        s.path = .Some(path.clone())
+        return s
+    }
+    if stat.len == 0 {
+        let s = Session.start(cwd, .None, new_session_id(), .None)
+        append_text(path, "${s.header_line}\n")?
+        s.path = .Some(path.clone())
+        s.flushed = true
+        return s
+    }
+    let s = Session.load(path)?
+    // A header without a folder leaves the session where it was opened.
+    if s.header.cwd.is_empty() { s.header.cwd = cwd.clone() }
+    s
+}
+
+/// The folder to filter sessions by: a directory shared between projects shows only the ones of `cwd`.
+pub fn cwd_filter(agent_dir: str, dir: str, cwd: str) -> Option<str> {
+    if std.path.normalize(dir) == std.path.normalize(session_dir(agent_dir, cwd)) { .None } else { .Some(cwd.clone()) }
+}
+
+/// Whether a session started in `cwd` passes the filter.
+pub fn cwd_matches(cwd: str, only: Option<str>) -> bool {
+    let .Some(wanted) = only else { return true }
+    !cwd.is_empty() && std.path.normalize(cwd) == std.path.normalize(wanted)
+}
+
+/// The sessions of one directory that pass the filter, newest activity first.
+pub fn sessions_in(dir: str, only_cwd: Option<str>) -> Vec<wire.SessionInfo> needs { std.sys.Fs } {
+    let out = list_sessions(dir)
+    out.retain { i => cwd_matches(i.cwd, only_cwd) }
+    out
+}
+
+/// The file in `dir` whose header has exactly this id.
+pub fn find_session_by_id(dir: str, id: str, only_cwd: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    for path in session_files(dir) {
+        let .Some(header) = session_header(path) else { continue }
+        if header.id == id && cwd_matches(header.cwd, only_cwd) { return .Some(path.clone()) }
+    }
+    .None
+}
+
+/// Copies every entry of the session at `source` into a new one in `dir`, as `--fork` does. The source is not changed.
+pub fn fork_file(source: str, cwd: str, dir: str, id: str) -> Session needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    let read = try Session.read(source)
+    let from = match move read {
+        .Ok(found) => found,
+        .Err(e) => match e {
+            .NotASession { .. } => fail .CannotFork { path: source.clone() },
+            .Io { .. } => fail .CannotFork { path: source.clone() },
+            _ => fail e.clone(),
+        },
+    }
+    let out = Session.start(cwd, .Some(dir.clone()), id, .Some(source.clone()))
+    for e in from.entries { remember(mut out, e.clone()) }
+    let .Some(path) = out.path else { return out }
+    write_new(path, out.whole_text())?
+    out.flushed = true
+    out
+}
+
+/// What a session picker lists: this folder's sessions, or with `all_dirs` every project's. A session
+/// directory of the user's own holds every project's sessions itself.
+pub fn sessions_listing(agent_dir: str, dir: str, cwd: str, all_dirs: bool) -> Vec<wire.SessionInfo> needs { std.sys.Fs } {
+    let only = cwd_filter(agent_dir, dir, cwd)
+    if !all_dirs { return sessions_in(dir, only) }
+    if only is .Some(_) { list_sessions(dir) } else { list_all_sessions(agent_dir) }
+}

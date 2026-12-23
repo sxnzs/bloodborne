@@ -1,0 +1,31 @@
+// Which thinking levels a model offers, and the nearest one to a level it does not.
+namespace wire
+
+/// The levels a model offers, lowest first. `xhigh` and `max` only exist where its thinking map names them.
+pub fn Model.levels(m: Model) -> Vec<Thinking> {
+    if !m.reasoning { return [.Off] }
+    let map = std.json.Value.parse(m.thinking_map) catch { std.json.Bad { .. } => .Null }
+    let out: Vec<Thinking> = []
+    for level in LEVELS {
+        let found = map.get_view(level.name())
+        if found is .Some(v) && v.is_null() { continue }
+        let named = found is .Some(v) && v.is_str()
+        if (level == .XHigh || level == .Max) && !named { continue }
+        out.push(level)
+    }
+    out
+}
+
+/// `level` if the model offers it, else the next higher one it offers, else the next lower.
+pub fn Model.nearest_level(m: Model, level: Thinking) -> Thinking {
+    let lower: Thinking = .Off
+    let reached = false
+    let offered = m.levels()
+    for l in LEVELS {
+        if l == level { reached = true }
+        if !offered.contains(l) { continue }
+        if reached { return l }
+        lower = l
+    }
+    lower
+}

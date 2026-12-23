@@ -1,0 +1,219 @@
+// Pictures in the terminal: which protocol it speaks, how large a picture is drawn, and the Kitty
+// and iTerm2 escape sequences.
+namespace front
+
+@derive(Copy, Eq)
+pub enum ImageProtocol { Kitty, Iterm2 }
+
+/// The most of one base64 chunk in a Kitty sequence.
+priv const KITTY_CHUNK: u64 = 4096
+/// Pixels of one cell, for a terminal that does not say.
+priv const CELL_PIXELS: CellSize = CellSize { width: 9, height: 18 }
+
+/// The pixels of one cell, zero when the terminal does not say.
+@derive(Copy, Eq)
+pub struct CellSize {
+    pub width: u64 = 0
+    pub height: u64 = 0
+}
+
+/// One picture of a tool result.
+pub struct ToolImage {
+    pub data: str
+    pub mime: str
+}
+
+/// The protocol to draw with. `setting` is `terminal.images`: `kitty`, `iterm2`, `none`, or empty
+/// and `auto` to go by the environment. `PI_IMAGE_PROTOCOL` overrides both.
+pub fn image_protocol(setting: str) -> Option<ImageProtocol> needs { std.sys.Env } {
+    let forced: str = std.sys.Env.var("PI_IMAGE_PROTOCOL") ?? ""
+    for choice in [std.text.lower(forced), setting.clone()] {
+        match choice {
+            "kitty" => return .Some(.Kitty),
+            "iterm2" => return .Some(.Iterm2),
+            "none" | "0" | "false" => return .None,
+            _ => {},
+        }
+    }
+    detected_protocol()
+}
+
+priv fn has_var(name: str) -> bool needs { std.sys.Env } {
+    let value: str = std.sys.Env.var(name) ?? ""
+    !value.is_empty()
+}
+
+priv fn detected_protocol() -> Option<ImageProtocol> needs { std.sys.Env } {
+    let program_var: str = std.sys.Env.var("TERM_PROGRAM") ?? ""
+    let program = std.text.lower(program_var)
+    let term_var: str = std.sys.Env.var("TERM") ?? ""
+    let term = std.text.lower(term_var)
+    // A multiplexer in between does not pass pictures through reliably.
+    if has_var("TMUX") || term.starts_with("tmux") || term.starts_with("screen") { return .None }
+    let orca: str = std.sys.Env.var("ORCA_IMAGE_PROTOCOL") ?? ""
+    if program == "herdr" || program == "rex" || (program == "orca" && orca == "kitty") { return .Some(.Kitty) }
+    if program == "kitty" || program == "ghostty" || program == "wezterm" || program == "warpterminal" || term.contains("ghostty") {
+        return .Some(.Kitty)
+    }
+    for name in ["KITTY_WINDOW_ID", "GHOSTTY_RESOURCES_DIR", "WEZTERM_PANE", "WARP_SESSION_ID", "WARP_TERMINAL_SESSION_UUID"] {
+        if has_var(name) { return .Some(.Kitty) }
+    }
+    if program == "iterm.app" || has_var("ITERM_SESSION_ID") { return .Some(.Iterm2) }
+    .None
+}
+
+// Only the base64 alphabet may go inside an escape sequence: anything else could end it early.
+priv fn is_base64(data: str) -> bool {
+    if data.is_empty() { return false }
+    for i in 0..data.len() {
+        let b = data.byte(i)
+        let plain = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !plain && b != '+' && b != '/' && b != '=' { return false }
+    }
+    true
+}
+
+priv fn be16(bytes: [u8], at: u64) -> u64 { bytes[at].to_u64() * 256 + bytes[at + 1].to_u64() }
+priv fn le16(bytes: [u8], at: u64) -> u64 { bytes[at + 1].to_u64() * 256 + bytes[at].to_u64() }
+priv fn be32(bytes: [u8], at: u64) -> u64 { be16(bytes, at) * 65536 + be16(bytes, at + 2) }
+priv fn le24(bytes: [u8], at: u64) -> u64 { le16(bytes, at) + bytes[at + 2].to_u64() * 65536 }
+
+priv fn starts(bytes: [u8], at: u64, text: str) -> bool {
+    if bytes.len() < at + text.len() { return false }
+    for i in 0..text.len() {
+        if bytes[at + i] != text.byte(i) { return false }
+    }
+    true
+}
+
+/// Width and height in pixels, read from the header of a PNG, JPEG, GIF or WebP file.
+pub fn image_size(bytes: [u8], mime: str) -> Option<(u64, u64)> {
+    let n = bytes.len()
+    match mime {
+        "image/png" => {
+            if n < 24 || bytes[0] != 0x89 || !starts(bytes, 1, "PNG") { return .None }
+            .Some((be32(bytes, 16), be32(bytes, 20)))
+        }
+        "image/jpeg" => jpeg_size(bytes),
+        "image/gif" => {
+            if n < 10 || !(starts(bytes, 0, "GIF87a") || starts(bytes, 0, "GIF89a")) { return .None }
+            .Some((le16(bytes, 6), le16(bytes, 8)))
+        }
+        "image/webp" => webp_size(bytes),
+        _ => .None,
+    }
+}
+
+// The size is in the first start-of-frame segment.
+priv fn jpeg_size(bytes: [u8]) -> Option<(u64, u64)> {
+    let n = bytes.len()
+    if n < 2 || bytes[0] != 0xff || bytes[1] != 0xd8 { return .None }
+    let at: u64 = 2
+    while at + 9 < n {
+        if bytes[at] != 0xff {
+            at += 1
+            continue
+        }
+        let marker = bytes[at + 1]
+        if marker >= 0xc0 && marker <= 0xc2 { return .Some((be16(bytes, at + 7), be16(bytes, at + 5))) }
+        let length = be16(bytes, at + 2)
+        if length < 2 { return .None }
+        at += 2 + length
+    }
+    .None
+}
+
+priv fn webp_size(bytes: [u8]) -> Option<(u64, u64)> {
+    if bytes.len() < 30 || !starts(bytes, 0, "RIFF") || !starts(bytes, 8, "WEBP") { return .None }
+    if starts(bytes, 12, "VP8 ") { return .Some((le16(bytes, 26) % 16384, le16(bytes, 28) % 16384)) }
+    if starts(bytes, 12, "VP8L") {
+        let bits = le16(bytes, 21) + le16(bytes, 23) * 65536
+        return .Some((bits % 16384 + 1, bits / 16384 % 16384 + 1))
+    }
+    if starts(bytes, 12, "VP8X") { return .Some((le24(bytes, 24) + 1, le24(bytes, 27) + 1)) }
+    .None
+}
+
+priv fn ceil_cells(value: f64) -> u64 {
+    let whole = value.to_u64()
+    let cells: u64 = if value > whole.to_f64() + 0.000001 { whole + 1 } else { whole }
+    if cells == 0 { 1 } else { cells }
+}
+
+// One cell less when that distorts the picture less than rounding up did.
+priv fn less_distorted(upper: u64, ideal: f64) -> u64 {
+    if upper <= 1 { return upper }
+    let lower = upper - 1
+    let above = std.num.max<f64>(upper.to_f64() / ideal, ideal / upper.to_f64())
+    let below = std.num.max<f64>(lower.to_f64() / ideal, ideal / lower.to_f64())
+    if below < above { lower } else { upper }
+}
+
+/// The columns and rows a picture of `size` pixels is drawn in: at most `most` columns, and no
+/// taller than a square of that width. `exact` trims the rounding, for Kitty, which stretches to
+/// fill the cells.
+pub fn image_cells(size: (u64, u64), most: u64, cell: CellSize, exact: bool) -> (u64, u64) {
+    let max_columns = if most == 0 { 1 } else { most }
+    let known = if cell.width == 0 || cell.height == 0 { CELL_PIXELS } else { cell }
+    let (cell_w, cell_h) = (known.width, known.height)
+    let max_rows = ceil_cells((max_columns * cell_w).to_f64() / cell_h.to_f64())
+    let width = (if size.0 == 0 { 1 } else { size.0 }).to_f64()
+    let height = (if size.1 == 0 { 1 } else { size.1 }).to_f64()
+    let by_width = (max_columns * cell_w).to_f64() / width
+    let by_height = (max_rows * cell_h).to_f64() / height
+    let scale = std.num.min<f64>(by_width, by_height)
+    let columns = std.num.min<u64>(max_columns, ceil_cells(width * scale / cell_w.to_f64()))
+    let rows = std.num.min<u64>(max_rows, ceil_cells(height * scale / cell_h.to_f64()))
+    if !exact { return (columns, rows) }
+    if by_width <= by_height {
+        let ideal = (columns * cell_w).to_f64() * height / (width * cell_h.to_f64())
+        (columns, less_distorted(rows, ideal))
+    } else {
+        let ideal = (rows * cell_h).to_f64() * width / (height * cell_w.to_f64())
+        (less_distorted(columns, ideal), rows)
+    }
+}
+
+// Sends PNG data with the given keys, in chunks.
+priv fn kitty_data(keys: str, data: str) -> str {
+    if data.len() <= KITTY_CHUNK { return "\x1b_G$keys;$data\x1b\\" }
+    let out: str = ""
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min<u64>(at + KITTY_CHUNK, data.len())
+        let more: u64 = if end < data.len() { 1 } else { 0 }
+        let head: str = if at == 0 { "$keys,m=$more" } else { "m=$more" }
+        let chunk = data[at..end].clone()
+        out.push("\x1b_G$head;$chunk\x1b\\")
+        at = end
+    }
+    out
+}
+
+/// Stores a PNG in the terminal under `id` without showing it.
+pub fn kitty_store(id: u64, data: str) -> str {
+    kitty_data("a=t,f=100,q=2,i=$id", data)
+}
+
+/// Shows a PNG at the cursor without moving it.
+pub fn kitty_show(id: u64, data: str, columns: u64, rows: u64) -> str {
+    kitty_data("a=T,f=100,q=2,C=1,c=$columns,r=$rows,i=$id", data)
+}
+
+/// Shows the stored picture at the cursor: `rows` rows of the source from pixel row `y`, `h` high.
+pub fn kitty_place(id: u64, columns: u64, rows: u64, y: u64, h: u64) -> str {
+    "\x1b_Ga=p,q=2,C=1,i=$id,c=$columns,r=$rows,y=$y,h=$h\x1b\\"
+}
+
+/// Takes every placed picture off the screen and keeps the stored data.
+pub fn kitty_clear() -> str { "\x1b_Ga=d,d=a,q=2\x1b\\" }
+
+/// Takes every picture off the screen and frees it.
+pub fn kitty_forget() -> str { "\x1b_Ga=d,d=A,q=2\x1b\\" }
+
+/// Shows any supported file at the cursor, `columns` wide, keeping its shape.
+pub fn iterm2_show(data: str, columns: u64) -> str {
+    let pad: u64 = if data.ends_with("==") { 2 } else if data.ends_with("=") { 1 } else { 0 }
+    let size = (data.len() / 4 * 3).saturating_sub(pad)
+    "\x1b]1337;File=inline=1;size=$size;width=$columns;height=auto:$data\x07"
+}

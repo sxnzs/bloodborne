@@ -1,0 +1,9 @@
+Package {
+    name: "agent"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "wire", source: .Path { path: "../wire" } }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+    ]
+}

@@ -1,0 +1,55 @@
+// What the program was asked to be, and which of those may start another process.
+namespace front_harness
+
+// Set on every process this program starts: "1" by the driver, "2" by the guard.
+priv const CHILD: str = "DEMO_CHILD"
+
+@derive(Copy, Eq)
+priv enum Mode {
+    /// Starts the other modes and checks them.
+    Drive
+    /// Starts `Tui` and outlives it.
+    Guard
+    /// Starts `Tui` as a job it can see stop.
+    Shell
+    Tui
+    Print
+    Json
+    Rpc
+}
+
+// Only the exact names count: no argument, or an unknown one, is no mode.
+priv fn mode_of(argument: str) -> Option<Mode> {
+    match argument {
+        "drive" => .Some(.Drive),
+        "guard" => .Some(.Guard),
+        "shell" => .Some(.Shell),
+        "tui" => .Some(.Tui),
+        "print" => .Some(.Print),
+        "json" => .Some(.Json),
+        "rpc" => .Some(.Rpc),
+        _ => .None,
+    }
+}
+
+// The modes that start the harness again are each allowed at one depth only, so no chain of
+// starts can be longer than driver, guard or shell, front end. The other modes never start it.
+priv fn mode_allowed(mode: Mode, child: str) -> bool {
+    match mode {
+        .Drive => child.is_empty(),
+        .Guard | .Shell => child == "1",
+        .Tui | .Print | .Json | .Rpc => true,
+    }
+}
+
+// The environment for a process this program starts, carrying its depth marker.
+priv fn child_environment(depth: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for entry in std.sys.Env.vars() {
+        let name = entry.0.clone()
+        let value = entry.1.clone()
+        if name != CHILD { out.push("$name=$value") }
+    }
+    out.push("$CHILD=$depth")
+    out
+}

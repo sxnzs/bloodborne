@@ -1,0 +1,171 @@
+// A local server that plays the authorization servers, and a user that answers what a sign-in shows.
+namespace ai
+
+/// A Codex access token naming account `acct-1`; `tag` makes tokens differ.
+priv fn made_jwt(tag: str) -> str {
+    let payload = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct-1\"},\"t\":\"$tag\"}"
+    let encoded = std.enc.base64_str(std.bytes.of_str(payload).view_of(), .UrlNoPad)
+    "eyJhbGciOiJub25lIn0.$encoded.sig"
+}
+
+// Serves one authorization request at a time until `stop` is set. The first path segment picks how the
+// server behaves: `ok`, `pending`, `slow`, `deny`, `expired`, `dead`.
+priv fn serve_logins(listener: std.os.Fd, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    let hits: Map<str, u64> = Map.new()
+    let began = std.sys.Clock.now()
+    while !stop.load(.SeqCst) && std.sys.Clock.now() - began < 60_000_000_000 {
+        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(conn) = accepted else {
+            std.sys.Clock.sleep(std.time.millis(2))
+            continue
+        }
+        try { std.sys.Net.set_nonblocking(conn, false)? } catch { std.sys.IoError { .. } => {} }
+        let asked = read_request(conn)
+        let nth = 1u64
+        if hits.get_view(asked.path) is .Some(before) { nth = before.to_owned() + 1 }
+        hits.insert(asked.path.clone(), nth)
+        // Slow enough that a second renewal not held back by the lock would reach the server too.
+        if asked.body.contains("refresh_token=") { std.sys.Clock.sleep(std.time.millis(300)) }
+        let (status, body) = login_answer(asked, nth)
+        // The model endpoint streams only for the token a renewal of `dev-refresh-old` gives.
+        if asked.path == "/model/v1/messages" && asked.auth == "Bearer dev-access-1" {
+            let frames = ""
+            for frame in recorded_answer() { frames.push(frame) }
+            answer(conn, 200, [Header { name: "content-type", value: "text/event-stream" }], frames)
+        } else {
+            answer(conn, status, [Header { name: "content-type", value: "application/json" }], body)
+        }
+        std.sys.Net.close(move conn) ?? ()
+    }
+}
+
+priv fn login_answer(asked: Asked, nth: u64) -> (u16, str) {
+    let parts = asked.path.split("/")
+    let mode = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let path = asked.path[mode.len() + 1..].clone()
+    if path == "/oauth/token" { return codex_answer(asked, mode, nth) }
+    if path == "/api/accounts/oauth/token" { return chatgpt_answer(asked, nth) }
+    if path == "/api/accounts/deviceauth/usercode" {
+        return (200, r#"{"device_auth_id":"dev-1","user_code":"AB-CD","interval":"0"}"#)
+    }
+    if path == "/api/accounts/deviceauth/token" {
+        if mode == "pending" && nth == 1 { return (403, "{}") }
+        if mode == "deny" { return (400, r#"{"error":{"code":"access_denied"}}"#) }
+        return (200, r#"{"authorization_code":"good-code","code_verifier":"ver-1"}"#)
+    }
+    if path == "/api/v1/auth/keys" {
+        if !asked.body.contains("\"code\":\"good-code\"") { return (403, r#"{"error":{"message":"bad code"}}"#) }
+        return (200, r#"{"key":"sk-or-made-up"}"#)
+    }
+    if path == "/oauth2/device/code" {
+        return (200, r#"{"device_code":"dc-1","user_code":"XY-12","verification_uri":"https://x.example/device","expires_in":600,"interval":1}"#)
+    }
+    if path == "/api/oauth/device_authorization" {
+        return (200, r#"{"device_code":"dc-2","user_code":"KI-MI","verification_uri":"https://k.example/d","verification_uri_complete":"https://k.example/d?c=KI-MI","expires_in":600,"interval":1}"#)
+    }
+    if path == "/oidc/device/authorization/" {
+        return (200, r#"{"device_code":"dc-3","user_code":"ME-TA","verification_uri":"https://m.example/d","expires_in":600,"interval":1}"#)
+    }
+    if path == "/oauth2/token" || path == "/api/oauth/token" || path == "/oidc/device/token/" {
+        return device_answer(mode, nth)
+    }
+    if path == "/muse-code/key" {
+        if mode == "dead" {
+            let echoed = std.text.replace(asked.auth, "Bearer ", "")
+            return (401, "{\"detail\":\"token $echoed is expired\"}")
+        }
+        return (200, "{\"api_key\":\"meta-key-$nth\"}")
+    }
+    (404, "{}")
+}
+
+priv fn codex_answer(asked: Asked, mode: str, nth: u64) -> (u16, str) {
+    if mode == "dead" {
+        return (400, r#"{"error":"invalid_grant","error_description":"token old-refresh is revoked"}"#)
+    }
+    if asked.body.contains("grant_type=authorization_code") && !asked.body.contains("code=good-code") {
+        return (400, r#"{"error_description":"bad code"}"#)
+    }
+    let access = made_jwt("$nth")
+    (200, "{\"access_token\":\"$access\",\"refresh_token\":\"refresh-$nth\",\"expires_in\":3600}")
+}
+
+priv fn chatgpt_answer(asked: Asked, nth: u64) -> (u16, str) {
+    if !asked.body.contains("client_id=issued-7") { return (400, r#"{"error":"invalid_client"}"#) }
+    let scope = "openid offline_access chatgpt.tokens.use.direct"
+    (200, "{\"access_token\":\"gpt-access-$nth\",\"refresh_token\":\"gpt-refresh-$nth\",\"expires_in\":3600,\"id_token\":\"id\",\"scope\":\"$scope\"}")
+}
+
+// The token endpoint of a device flow, and its refresh grant.
+priv fn device_answer(mode: str, nth: u64) -> (u16, str) {
+    if mode == "deny" { return (400, r#"{"error":"access_denied"}"#) }
+    if mode == "expired" { return (400, r#"{"error":"expired_token"}"#) }
+    if mode == "dead" { return (401, r#"{"error":"invalid_grant","error_description":"gone"}"#) }
+    if mode == "pending" && nth == 1 { return (400, r#"{"error":"authorization_pending"}"#) }
+    if mode == "slow" && nth == 1 { return (400, r#"{"error":"slow_down","interval":1}"#) }
+    (200, "{\"access_token\":\"dev-access-$nth\",\"refresh_token\":\"dev-refresh-$nth\",\"expires_in\":3600}")
+}
+
+priv struct Dialog {
+    steps: Vec<wire.LoginStep> = [],
+    /// Each is given once, in order, to whoever asks.
+    inputs: Vec<wire.LoginReply> = [],
+}
+
+/// The user at the other end of a sign-in.
+priv shareable service User {
+    fn saw(step: wire.LoginStep);
+    fn reply() -> wire.LoginReply;
+    fn type_in(reply: wire.LoginReply);
+    fn links() -> Vec<str>;
+    fn codes() -> Vec<str>;
+    fn forget();
+}
+
+priv layer QuietUser: User {
+    let dialog: std.sync.Shared<std.sync.Mutex<Dialog>> = std.sync.Shared.new(std.sync.Mutex.new(Dialog {}))
+
+    fn saw(step: wire.LoginStep) {
+        dialog.with_mutex(|mut held| held.steps.push(step.clone()))
+    }
+    fn reply() -> wire.LoginReply {
+        dialog.with_mutex(|mut held| if held.inputs.len() > 0 {
+            let taken = try held.inputs.remove(0)
+            match taken {
+                .Ok(reply) => reply.clone(),
+                .Err(_) => .Waiting,
+            }
+        } else {
+            .Waiting
+        })
+    }
+    fn type_in(reply: wire.LoginReply) {
+        dialog.with_mutex(|mut held| held.inputs.push(reply.clone()))
+    }
+    fn links() -> Vec<str> {
+        dialog.with_mutex(|held| {
+            let out: Vec<str> = []
+            for step in held.steps {
+                if step.url is .Some(url) { out.push(url.clone()) }
+            }
+            out
+        })
+    }
+    fn codes() -> Vec<str> {
+        dialog.with_mutex(|held| {
+            let out: Vec<str> = []
+            for step in held.steps {
+                if step.code is .Some(code) { out.push(code.clone()) }
+            }
+            out
+        })
+    }
+    fn forget() {
+        dialog.with_mutex(|mut held| {
+            held.steps = []
+            held.inputs = []
+        })
+    }
+}

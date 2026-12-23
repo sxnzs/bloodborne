@@ -1,0 +1,719 @@
+// The RPC protocol as a state machine: command lines and core events in, records and core
+// commands out (packages/coding-agent/docs/rpc.md and rpc-commands.md).
+namespace front
+
+/// What one input makes happen.
+pub struct RpcStep {
+    /// Records for stdout, each without its line feed.
+    pub out: Vec<str> = []
+    pub send: Vec<wire.Command> = []
+}
+
+// What a response still waits for.
+priv enum RpcWait {
+    Models(RpcModelUse)
+    /// The conversation is replaced: a `Reset`, or an error notice.
+    Replaced
+    Compaction { job: u64 }
+    /// The shell command of a `bash` request and, once it ran, its result.
+    Shell { job: u64, call_id: str, result: Option<wire.ToolResult> }
+    Settled
+}
+
+priv enum RpcModelUse {
+    List
+    Set { provider: str, id: str }
+    Cycle
+}
+
+priv struct RpcPending {
+    id: Option<str>
+    command: str
+    wait: RpcWait
+}
+
+/// What RPC mode knows about the session, kept from the events.
+pub struct RpcSession {
+    priv records: RecordStream = RecordStream.new()
+    priv status: wire.Status = wire.Status { cwd: "" }
+    priv messages: Vec<wire.Message> = []
+    priv commands: Vec<wire.SlashCommand> = []
+    priv pending: Vec<RpcPending> = []
+    /// Commands sent that each end in one `Settled`, oldest first. The core runs them in order.
+    priv jobs: Vec<u64> = []
+    priv next_job: u64 = 0
+    priv compacting: bool = false
+    priv compaction_reason: str = ""
+    priv notice: str = ""
+    priv input_ended: bool = false
+    priv quit_sent: bool = false
+    pub closed: bool = false
+}
+
+// Commands of the reference that the core contract cannot express yet.
+priv const RPC_UNAVAILABLE: [str; 11] = [
+    "clear_queue", "set_steering_mode", "set_follow_up_mode", "set_auto_compaction", "set_auto_retry",
+    "abort_retry", "export_html", "clone", "get_fork_messages", "get_entries", "get_tree",
+]
+
+priv const BUSY_PROMPT: str = "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
+
+/// Handles one line of input. The line has no line feed; a trailing carriage return is ignored.
+pub fn RpcSession.line(mut rpc: RpcSession, line: str) -> RpcStep {
+    let step = RpcStep {}
+    let text = if line.ends_with("\r") { line[..line.len() - 1].clone() } else { line.clone() }
+    if text.trim().is_empty() { return step }
+    let request = std.json.Value.parse(text) catch { std.json.Bad { .. } => .Null }
+    if !request.is_object() {
+        step.out.push(rpc_failure(.None, "parse", "Failed to parse command: expected one JSON object"))
+        return step
+    }
+    let id = rpc_text(request, "id")
+    let kind: str = rpc_text(request, "type") ?? ""
+    if rpc.closed {
+        step.out.push(rpc_failure(id, kind, "The agent stopped"))
+        return step
+    }
+    rpc_command(mut rpc, id, kind, request, mut step)
+    step
+}
+
+/// Standard input closed: the core quits once nothing is left to answer.
+pub fn RpcSession.end(mut rpc: RpcSession) -> RpcStep {
+    let step = RpcStep {}
+    rpc.input_ended = true
+    rpc_finish(mut rpc, mut step)
+    step
+}
+
+/// Applies one core event. `now_ms` is a monotonic clock for tool durations.
+pub fn RpcSession.event(mut rpc: RpcSession, event: wire.Event, now_ms: u64) -> RpcStep {
+    let step = RpcStep {}
+    for record in rpc.records.encode(event, now_ms) { step.out.push(record.clone()) }
+    match event {
+        .Status(status) => {
+            rpc.status = status.clone()
+        }
+        .SlashCommands(commands) => rpc.commands = commands.clone(),
+        .Reset { messages } => {
+            rpc.messages = messages.clone()
+            rpc_replaced(mut rpc, .None, mut step)
+        }
+        .MessageEnd(message) => rpc.messages.push(message.clone()),
+        .Models(models) => rpc_models(mut rpc, models, mut step),
+        .Notice { text, is_error } => {
+            if is_error {
+                rpc.notice = text.clone()
+                rpc_replaced(mut rpc, .Some(text.clone()), mut step)
+            }
+        }
+        .CompactionStart { reason } => {
+            rpc.compacting = true
+            rpc.compaction_reason = reason.clone()
+        }
+        .CompactionEnd { summary, error, .. } => {
+            rpc.compacting = false
+            // Automatic compactions answer no request.
+            if rpc.compaction_reason == "manual" { rpc_compacted(mut rpc, summary, error, mut step) }
+        }
+        .ToolStart(call) => rpc_shell_started(mut rpc, call),
+        .ToolEnd(result) => rpc_shell_ended(mut rpc, result),
+        .Settled { aborted } => {
+            let done: Option<u64> = try rpc.jobs.remove(0)
+            rpc_settled(mut rpc, done, aborted, mut step)
+        }
+        .Closed => {
+            rpc.closed = true
+            for waiting in rpc.pending { step.out.push(rpc_failure(waiting.id, waiting.command, "The agent stopped")) }
+            rpc.pending = []
+        }
+        _ => {},
+    }
+    rpc_finish(mut rpc, mut step)
+    step
+}
+
+priv fn rpc_finish(mut rpc: RpcSession, mut step: RpcStep) {
+    if rpc.input_ended && !rpc_running(rpc) && rpc.pending.is_empty() && !rpc.quit_sent && !rpc.closed {
+        rpc.quit_sent = true
+        step.send.push(.Quit)
+    }
+}
+
+priv fn rpc_running(rpc: RpcSession) -> bool { !rpc.jobs.is_empty() }
+
+priv fn rpc_job(mut rpc: RpcSession) -> u64 {
+    let job = rpc.next_job
+    rpc.next_job += 1
+    rpc.jobs.push(job)
+    job
+}
+
+priv fn rpc_command(mut rpc: RpcSession, id: Option<str>, kind: str, request: std.json.Value, mut step: RpcStep) {
+    match kind {
+        "prompt" => rpc_prompt(mut rpc, id, request, mut step),
+        "steer" | "follow_up" => rpc_queue(mut rpc, id, kind, request, mut step),
+        "abort" => {
+            step.send.push(.Abort)
+            if rpc_running(rpc) { rpc_wait(mut rpc, id, kind, .Settled) } else { step.out.push(rpc_success(id, kind, "")) }
+        }
+        "abort_bash" => rpc_abort_bash(mut rpc, id, mut step),
+        "new_session" => {
+            if rpc_text(request, "parentSession") is .Some(_) {
+                step.out.push(rpc_failure(id, kind, "parentSession is not available in this build"))
+                return
+            }
+            rpc_replace(mut rpc, id, kind, .NewSession, mut step)
+        }
+        "switch_session" => {
+            let .Some(path) = rpc_text(request, "sessionPath") else { return rpc_missing(id, kind, "sessionPath", mut step) }
+            rpc_replace(mut rpc, id, kind, .Resume { path }, mut step)
+        }
+        "fork" => {
+            let .Some(entry) = rpc_text(request, "entryId") else { return rpc_missing(id, kind, "entryId", mut step) }
+            rpc_replace(mut rpc, id, kind, .Fork { entry_id: entry }, mut step)
+        }
+        "set_model" => {
+            let .Some(provider) = rpc_text(request, "provider") else { return rpc_missing(id, kind, "provider", mut step) }
+            let .Some(model) = rpc_text(request, "modelId") else { return rpc_missing(id, kind, "modelId", mut step) }
+            rpc_wait(mut rpc, id, kind, .Models(.Set { provider, id: model }))
+            step.send.push(.ListModels)
+        }
+        "cycle_model" => {
+            rpc_wait(mut rpc, id, kind, .Models(.Cycle))
+            step.send.push(.ListModels)
+        }
+        "get_available_models" => {
+            rpc_wait(mut rpc, id, kind, .Models(.List))
+            step.send.push(.ListModels)
+        }
+        "set_thinking_level" => {
+            let name: str = rpc_text(request, "level") ?? ""
+            let .Some(level) = wire.thinking_from(name) else {
+                step.out.push(rpc_failure(id, kind, "Unknown thinking level: $name"))
+                return
+            }
+            rpc.status.thinking = level
+            step.send.push(.SetThinking(level))
+            step.out.push(rpc_success(id, kind, ""))
+        }
+        "cycle_thinking_level" => rpc_cycle_thinking(mut rpc, id, mut step),
+        "get_available_thinking_levels" => {
+            let w = std.json.Writer.new()
+            w.object() { mut w =>
+                w.field_array("levels") { mut w =>
+                    for level in thinking_levels(rpc.status.model) { w.str(level.name()) }
+                }
+            }
+            step.out.push(rpc_success(id, kind, w.finish()))
+        }
+        "compact" => {
+            let instructions: str = rpc_text(request, "customInstructions") ?? ""
+            // The core stops the current run to compact.
+            let job = rpc_job(mut rpc)
+            rpc_wait(mut rpc, id, kind, .Compaction { job })
+            step.send.push(.Compact { instructions })
+        }
+        "bash" => {
+            let .Some(line) = rpc_text(request, "command") else { return rpc_missing(id, kind, "command", mut step) }
+            let exclude = request.get("excludeFromContext") ?? .Null
+            let job = rpc_job(mut rpc)
+            rpc_wait(mut rpc, id, kind, .Shell { job, call_id: "", result: .None })
+            step.send.push(.Shell { line, hidden: exclude.as_bool() ?? false })
+        }
+        "set_session_name" => {
+            let name: str = rpc_text(request, "name") ?? ""
+            let trimmed = name.trim()
+            if trimmed.is_empty() {
+                step.out.push(rpc_failure(id, kind, "Session name cannot be empty"))
+                return
+            }
+            step.send.push(.SetName { name: trimmed })
+            step.out.push(rpc_success(id, kind, ""))
+        }
+        "get_state" => step.out.push(rpc_success(id, kind, rpc_state(rpc))),
+        "get_messages" => step.out.push(rpc_success(id, kind, rpc_messages(rpc.messages))),
+        "get_session_stats" => step.out.push(rpc_success(id, kind, rpc_stats(rpc))),
+        "get_commands" => step.out.push(rpc_success(id, kind, rpc_command_list(rpc.commands))),
+        "get_last_assistant_text" => step.out.push(rpc_success(id, kind, rpc_last_text(rpc.messages))),
+        _ => {
+            for known in RPC_UNAVAILABLE {
+                if known == kind {
+                    step.out.push(rpc_failure(id, kind, "$kind is not available in this build"))
+                    return
+                }
+            }
+            step.out.push(rpc_failure(id, kind, "Unknown command: $kind"))
+        }
+    }
+}
+
+priv fn rpc_wait(mut rpc: RpcSession, id: Option<str>, command: str, move wait: RpcWait) {
+    rpc.pending.push(RpcPending { id: id.clone(), command: command.clone(), wait })
+}
+
+priv fn rpc_missing(id: Option<str>, command: str, field: str, mut step: RpcStep) {
+    step.out.push(rpc_failure(id, command, "$command requires a string $field"))
+}
+
+priv fn rpc_text(value: std.json.Value, name: str) -> Option<str> {
+    let found = value.get(name) ?? .Null
+    let text: str = found.as_str() ?? return .None
+    .Some(text.clone())
+}
+
+// The images of a prompt as content blocks. `.None` when one is not an image block.
+priv fn rpc_images(request: std.json.Value) -> Option<Vec<wire.Block>> {
+    let images: Vec<wire.Block> = []
+    let list = request.get("images") ?? .Null
+    if list.is_null() { return .Some(images) }
+    if !list.is_array() { return .None }
+    for i in 0..list.len() {
+        let item = list.at(i) ?? .Null
+        let .Some(data) = rpc_text(item, "data") else { return .None }
+        let .Some(mime) = rpc_text(item, "mimeType") else { return .None }
+        images.push(.Image { data, mime })
+    }
+    .Some(images)
+}
+
+priv fn rpc_prompt(mut rpc: RpcSession, id: Option<str>, request: std.json.Value, mut step: RpcStep) {
+    let .Some(message) = rpc_text(request, "message") else { return rpc_missing(id, "prompt", "message", mut step) }
+    let .Some(images) = rpc_images(request) else {
+        step.out.push(rpc_failure(id, "prompt", "images must be a list of image blocks"))
+        return
+    }
+    if !rpc_running(rpc) {
+        let _ = rpc_job(mut rpc)
+        step.send.push(.Prompt { text: message, images })
+        step.out.push(rpc_success(id, "prompt", "{\"disposition\":\"started\"}"))
+        return
+    }
+    let behavior: str = rpc_text(request, "streamingBehavior") ?? ""
+    if behavior != "steer" && behavior != "followUp" {
+        step.out.push(rpc_failure(id, "prompt", BUSY_PROMPT))
+        return
+    }
+    if !images.is_empty() {
+        step.out.push(rpc_failure(id, "prompt", "Images on a queued message are not available in this build"))
+        return
+    }
+    step.send.push(if behavior == "steer" { .Steer { text: message } } else { .FollowUp { text: message } })
+    step.out.push(rpc_success(id, "prompt", "{\"disposition\":\"queued\"}"))
+}
+
+priv fn rpc_queue(mut rpc: RpcSession, id: Option<str>, kind: str, request: std.json.Value, mut step: RpcStep) {
+    let .Some(message) = rpc_text(request, "message") else { return rpc_missing(id, kind, "message", mut step) }
+    let images = request.get("images") ?? .Null
+    if !images.is_null() && images.len() > 0 {
+        step.out.push(rpc_failure(id, kind, "Images on a queued message are not available in this build"))
+        return
+    }
+    // With nothing running, the core takes a queued message as a new prompt.
+    if !rpc_running(rpc) { let _ = rpc_job(mut rpc) }
+    step.send.push(if kind == "steer" { .Steer { text: message } } else { .FollowUp { text: message } })
+    step.out.push(rpc_success(id, kind, "{\"disposition\":\"queued\"}"))
+}
+
+// A run in progress is stopped first, as the reference does when the session changes.
+priv fn rpc_replace(mut rpc: RpcSession, id: Option<str>, kind: str, move command: wire.Command, mut step: RpcStep) {
+    if rpc_running(rpc) { step.send.push(.Abort) }
+    rpc_wait(mut rpc, id, kind, .Replaced)
+    step.send.push(command)
+}
+
+// The core has one abort, which stops a bash command only when nothing else is running.
+priv fn rpc_abort_bash(mut rpc: RpcSession, id: Option<str>, mut step: RpcStep) {
+    let shells: u64 = 0
+    let others: u64 = 0
+    for waiting in rpc.pending {
+        if waiting.wait is .Shell { .. } { shells += 1 } else { others += 1 }
+    }
+    if shells == 0 {
+        step.out.push(rpc_success(id, "abort_bash", ""))
+    } else if others > 0 {
+        step.out.push(rpc_failure(id, "abort_bash", "abort_bash cannot stop only the shell command in this build"))
+    } else {
+        step.send.push(.Abort)
+        step.out.push(rpc_success(id, "abort_bash", ""))
+    }
+}
+
+priv fn rpc_cycle_thinking(mut rpc: RpcSession, id: Option<str>, mut step: RpcStep) {
+    let levels = thinking_levels(rpc.status.model)
+    if levels.len() < 2 {
+        step.out.push(rpc_success(id, "cycle_thinking_level", "null"))
+        return
+    }
+    let next: u64 = 0
+    for i in 0..levels.len() {
+        if levels[i] == rpc.status.thinking { next = (i + 1) % levels.len() }
+    }
+    let level = levels[next]
+    rpc.status.thinking = level
+    step.send.push(.SetThinking(level))
+    let name = level.name()
+    step.out.push(rpc_success(id, "cycle_thinking_level", "{\"level\":\"$name\"}"))
+}
+
+// Answers every request that waited for the model list.
+priv fn rpc_models(mut rpc: RpcSession, models: Vec<wire.Model>, mut step: RpcStep) {
+    let rest: Vec<RpcPending> = []
+    for waiting in rpc.pending {
+        let .Models(use_as) = waiting.wait.clone() else {
+            rest.push(waiting.clone())
+            continue
+        }
+        match use_as {
+            .List => {
+                let w = std.json.Writer.new()
+                w.object() { mut w =>
+                    w.field_array("models") { mut w =>
+                        for model in models { write_model(mut w, model) }
+                    }
+                }
+                step.out.push(rpc_success(waiting.id, waiting.command, w.finish()))
+            }
+            .Set { provider, id } => {
+                let found: Option<wire.Model> = .None
+                for model in models {
+                    if model.provider == provider && model.id == id { found = .Some(model.clone()) }
+                }
+                if found is .Some(model) {
+                    step.send.push(.SetModel { provider: provider.clone(), id: id.clone() })
+                    rpc.status.model = .Some(model.clone())
+                    step.out.push(rpc_success(waiting.id, waiting.command, model_json(model)))
+                } else {
+                    step.out.push(rpc_failure(waiting.id, waiting.command, "Model not found: $provider/$id"))
+                }
+            }
+            .Cycle => rpc_cycle_model(mut rpc, waiting, models, mut step),
+        }
+    }
+    rpc.pending = rest
+}
+
+priv fn rpc_cycle_model(mut rpc: RpcSession, waiting: RpcPending, models: Vec<wire.Model>, mut step: RpcStep) {
+    let count = models.len()
+    if count < 2 {
+        step.out.push(rpc_success(waiting.id, waiting.command, "null"))
+        return
+    }
+    let at: u64 = 0
+    if rpc.status.model is .Some(current) {
+        for i in 0..count {
+            if models[i].id == current.id && models[i].provider == current.provider { at = i }
+        }
+    }
+    let next = models[(at + 1) % count].clone()
+    step.send.push(.SetModel { provider: next.provider.clone(), id: next.id.clone() })
+    rpc.status.model = .Some(next.clone())
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.key("model")
+        write_model(mut w, next)
+        w.field_str("thinkingLevel", rpc.status.thinking.name())
+        w.field_bool("isScoped", false)
+    }
+    step.out.push(rpc_success(waiting.id, waiting.command, w.finish()))
+}
+
+priv fn rpc_replaced(mut rpc: RpcSession, error: Option<str>, mut step: RpcStep) {
+    for i in 0..rpc.pending.len() {
+        if !(rpc.pending[i].wait is .Replaced) { continue }
+        let waiting = rpc.pending[i].clone()
+        if error is .Some(text) {
+            step.out.push(rpc_failure(waiting.id, waiting.command, text))
+        } else {
+            step.out.push(rpc_success(waiting.id, waiting.command, "{\"cancelled\":false}"))
+        }
+        let _ = try rpc.pending.remove(i)
+        return
+    }
+}
+
+priv fn rpc_compacted(mut rpc: RpcSession, summary: Option<str>, error: Option<str>, mut step: RpcStep) {
+    for i in 0..rpc.pending.len() {
+        if !(rpc.pending[i].wait is .Compaction { .. }) { continue }
+        let waiting = rpc.pending[i].clone()
+        if summary is .Some(text) {
+            let w = std.json.Writer.new()
+            w.object() { mut w => w.field_str("summary", text) }
+            step.out.push(rpc_success(waiting.id, waiting.command, w.finish()))
+        } else {
+            let reason: str = error.clone() ?? "Compaction cancelled"
+            step.out.push(rpc_failure(waiting.id, waiting.command, reason))
+        }
+        let _ = try rpc.pending.remove(i)
+        return
+    }
+}
+
+priv fn rpc_shell_started(mut rpc: RpcSession, call: wire.ToolCall) {
+    // The core marks the tool call of a user's shell command with this prefix.
+    if !call.id.starts_with("shell-") { return }
+    for waiting in mut rpc.pending {
+        if waiting.wait is .Shell { job, call_id, result: _ } && call_id.is_empty() {
+            waiting.wait = .Shell { job, call_id: call.id.clone(), result: .None }
+            return
+        }
+    }
+}
+
+priv fn rpc_shell_ended(mut rpc: RpcSession, result: wire.ToolResult) {
+    for waiting in mut rpc.pending {
+        if waiting.wait is .Shell { job, call_id, result: _ } && call_id == result.call_id {
+            waiting.wait = .Shell { job, call_id: result.call_id.clone(), result: .Some(result.clone()) }
+            return
+        }
+    }
+}
+
+// One run is over: answer the aborts, and the shell command or compaction that was that run.
+priv fn rpc_settled(mut rpc: RpcSession, done: Option<u64>, aborted: bool, mut step: RpcStep) {
+    let rest: Vec<RpcPending> = []
+    let notice = rpc.notice.clone()
+    for waiting in rpc.pending {
+        match waiting.wait.clone() {
+            .Settled => step.out.push(rpc_success(waiting.id, waiting.command, "")),
+            .Compaction { job } => {
+                if done is .Some(ended) && ended == job {
+                    step.out.push(rpc_failure(waiting.id, waiting.command, if notice.is_empty() { "Compaction failed" } else { notice }))
+                } else {
+                    rest.push(waiting.clone())
+                }
+            }
+            .Shell { job, call_id: _, result } => {
+                if done is .Some(ended) && ended == job {
+                    if result is .Some(found) {
+                        step.out.push(rpc_success(waiting.id, waiting.command, rpc_shell_result(found, aborted)))
+                    } else {
+                        step.out.push(rpc_failure(waiting.id, waiting.command, if notice.is_empty() { "The command did not run" } else { notice }))
+                    }
+                } else {
+                    rest.push(waiting.clone())
+                }
+            }
+            _ => rest.push(waiting.clone()),
+        }
+    }
+    rpc.pending = rest
+    rpc.notice = ""
+}
+
+priv fn rpc_shell_result(result: wire.ToolResult, cancelled: bool) -> str {
+    let output: str = ""
+    for block in result.content {
+        if block is .Text { text, .. } { output.push(text) }
+    }
+    // The shell tool reports a failing exit only in its text.
+    let code: Option<u64> = if result.is_error { exit_code_in(output) } else { .Some(0) }
+    let details = std.json.Value.parse(result.details) catch { std.json.Bad { .. } => .Null }
+    let full = rpc_text(details, "fullOutputPath")
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("output", output)
+        if !cancelled && code is .Some(value) { w.field_u64("exitCode", value) }
+        w.field_bool("cancelled", cancelled)
+        let cut = details.get("truncation") ?? .Null
+        w.field_bool("truncated", !cut.is_null())
+        if full is .Some(path) { w.field_str("fullOutputPath", path) }
+    }
+    w.finish()
+}
+
+priv fn exit_code_in(output: str) -> Option<u64> {
+    let marker = "Command exited with code "
+    let at = std.text.rfind(output, marker) catch { std.NotFound { .. } => return .None }
+    let digits: str = ""
+    for i in at + marker.len()..output.len() {
+        let b = output.byte(i)
+        if b < '0' || b > '9' { break }
+        digits.push(output[i..i + 1])
+    }
+    let value: u64 = std.text.parse_u64(digits) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(value)
+}
+
+priv fn rpc_state(rpc: RpcSession) -> str {
+    let status = rpc.status.clone()
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        if status.model is .Some(model) {
+            w.key("model")
+            write_model(mut w, model)
+        }
+        w.field_str("thinkingLevel", status.thinking.name())
+        w.field_bool("isStreaming", rpc_running(rpc) || status.busy)
+        w.field_bool("isCompacting", rpc.compacting)
+        if status.session_path is .Some(path) { w.field_str("sessionFile", path) }
+        w.field_str("sessionId", status.session_id)
+        if status.session_name is .Some(name) { w.field_str("sessionName", name) }
+        w.field_u64("messageCount", conversation(rpc.messages).len())
+        w.field_u64("pendingMessageCount", status.queued)
+    }
+    w.finish()
+}
+
+// The messages of the conversation, without the system prompt entries.
+priv fn conversation(messages: Vec<wire.Message>) -> Vec<wire.Message> {
+    let out: Vec<wire.Message> = []
+    for message in messages {
+        if !(message is .System { .. }) { out.push(message.clone()) }
+    }
+    out
+}
+
+priv fn rpc_messages(messages: Vec<wire.Message>) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_array("messages") { mut w =>
+            for message in conversation(messages) { put_json(mut w, message.to_json()) }
+        }
+    }
+    w.finish()
+}
+
+priv fn rpc_stats(rpc: RpcSession) -> str {
+    let users: u64 = 0
+    let assistants: u64 = 0
+    let calls: u64 = 0
+    let results: u64 = 0
+    for message in rpc.messages {
+        match message {
+            .User { .. } => users += 1,
+            .Assistant(reply) => {
+                assistants += 1
+                for block in reply.content {
+                    if block is .Call(_) { calls += 1 }
+                }
+            }
+            .ToolResult(_) => results += 1,
+            .System { .. } | .Shell(_) | .Summary(_) => {},
+        }
+    }
+    let status = rpc.status.clone()
+    let usage = status.usage
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        if status.session_path is .Some(path) { w.field_str("sessionFile", path) }
+        w.field_str("sessionId", status.session_id)
+        w.field_u64("userMessages", users)
+        w.field_u64("assistantMessages", assistants)
+        w.field_u64("toolCalls", calls)
+        w.field_u64("toolResults", results)
+        w.field_u64("totalMessages", conversation(rpc.messages).len())
+        w.field_object("tokens") { mut w =>
+            w.field_u64("input", usage.input)
+            w.field_u64("output", usage.output)
+            w.field_u64("cacheRead", usage.cache_read)
+            w.field_u64("cacheWrite", usage.cache_write)
+            w.field_u64("total", usage.input + usage.output + usage.cache_read + usage.cache_write)
+        }
+        w.field_f64("cost", usage.cost.total)
+        if status.model is .Some(model) && model.context_window > 0 {
+            w.field_object("contextUsage") { mut w =>
+                w.field_u64("tokens", status.context_tokens)
+                w.field_u64("contextWindow", model.context_window)
+                w.field_f64("percent", status.context_tokens.to_f64() * 100.0 / model.context_window.to_f64())
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn rpc_command_list(commands: Vec<wire.SlashCommand>) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_array("commands") { mut w =>
+            for command in commands {
+                w.object() { mut w =>
+                    w.field_str("name", command.name)
+                    w.field_str("description", command.description)
+                    let source: str = if command.name.starts_with("skill:") { "skill" } else { "prompt" }
+                    w.field_str("source", source)
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+// The text of the last assistant message that said anything.
+priv fn rpc_last_text(messages: Vec<wire.Message>) -> str {
+    let found: Option<str> = .None
+    for message in messages {
+        let .Assistant(reply) = message else { continue }
+        if reply.stop == .Aborted && reply.content.is_empty() { continue }
+        let text: str = ""
+        for block in reply.content {
+            if block is .Text { text: part, .. } { text.push(part) }
+        }
+        let trimmed = text.trim()
+        found = if trimmed.is_empty() { .None } else { .Some(trimmed) }
+    }
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        if found is .Some(text) { w.field_str("text", text) } else {
+            w.key("text")
+            w.null()
+        }
+    }
+    w.finish()
+}
+
+priv fn model_json(model: wire.Model) -> str {
+    let w = std.json.Writer.new()
+    write_model(mut w, model)
+    w.finish()
+}
+
+priv fn write_model(mut w: std.json.Writer, model: wire.Model) {
+    w.object() { mut w =>
+        w.field_str("id", model.id)
+        w.field_str("name", model.name)
+        w.field_str("api", model.api)
+        w.field_str("provider", model.provider)
+        w.field_str("baseUrl", model.base_url)
+        w.field_bool("reasoning", model.reasoning)
+        w.field_array("input") { mut w =>
+            w.str("text")
+            if model.images { w.str("image") }
+        }
+        w.field_u64("contextWindow", model.context_window)
+        w.field_u64("maxTokens", model.max_tokens)
+        w.field_object("cost") { mut w =>
+            w.field_f64("input", model.price.input)
+            w.field_f64("output", model.price.output)
+            w.field_f64("cacheRead", model.price.cache_read)
+            w.field_f64("cacheWrite", model.price.cache_write)
+        }
+    }
+}
+
+priv fn rpc_success(id: Option<str>, command: str, data: str) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        if id is .Some(value) { w.field_str("id", value) }
+        w.field_str("type", "response")
+        w.field_str("command", command)
+        w.field_bool("success", true)
+        if !data.is_empty() {
+            w.key("data")
+            put_json(mut w, data)
+        }
+    }
+    w.finish()
+}
+
+priv fn rpc_failure(id: Option<str>, command: str, error: str) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        if id is .Some(value) { w.field_str("id", value) }
+        w.field_str("type", "response")
+        w.field_str("command", command)
+        w.field_bool("success", false)
+        w.field_str("error", error)
+    }
+    w.finish()
+}

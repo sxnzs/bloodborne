@@ -1,0 +1,63 @@
+// The screen that has taken the editor's place, and what reaches it.
+namespace front
+
+/// The open screen.
+pub enum Screen {
+    Sessions(SessionScreen)
+}
+
+/// A key while a screen is open.
+pub fn Ui.screen_key(mut ui: Ui, event: terminal.Event, mut effects: Vec<Effect>) {
+    let .Some(open) = std.mem.replace(mut ui.screen, .None) else { return }
+    let after = open.key(mut ui, event, mut effects)
+    // The key may have opened another screen itself.
+    if ui.screen is .None { ui.screen = after }
+}
+
+/// Pasted text while a screen is open.
+pub fn Ui.screen_paste(mut ui: Ui, text: str) {
+    let .Some(open) = std.mem.replace(mut ui.screen, .None) else { return }
+    ui.screen = open.paste(ui, text)
+}
+
+/// Lets the open screen see a core event the view has already applied.
+pub fn Ui.screen_event(mut ui: Ui, event: wire.Event, mut effects: Vec<Effect>) {
+    let .Some(open) = std.mem.replace(mut ui.screen, .None) else { return }
+    let after = open.event(mut ui, event, mut effects)
+    if ui.screen is .None { ui.screen = after }
+}
+
+priv fn Screen.key(move screen: Screen, mut ui: Ui, event: terminal.Event, mut effects: Vec<Effect>) -> Option<Screen> {
+    match move screen {
+        .Sessions(open) => {
+            let list = open
+            if list.key(mut ui, event, mut effects) { .Some(.Sessions(list)) } else { .None }
+        }
+    }
+}
+
+priv fn Screen.paste(move screen: Screen, ui: Ui, text: str) -> Option<Screen> {
+    match move screen {
+        .Sessions(open) => {
+            let list = open
+            list.paste(ui.view, text)
+            .Some(.Sessions(list))
+        }
+    }
+}
+
+priv fn Screen.event(move screen: Screen, mut ui: Ui, event: wire.Event, mut effects: Vec<Effect>) -> Option<Screen> {
+    match move screen {
+        .Sessions(open) => {
+            let list = open
+            if list.event(ui.view, event) { .Some(.Sessions(list)) } else { .None }
+        }
+    }
+}
+
+/// The rows of the open screen.
+pub fn screen_panel(ui: Ui, screen: Screen, width: u64, height: u64) -> Panel {
+    match screen {
+        .Sessions(list) => list.panel(ui, width, height),
+    }
+}

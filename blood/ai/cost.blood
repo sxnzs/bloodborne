@@ -1,0 +1,63 @@
+// What a response cost, from the model's prices per million tokens.
+namespace ai
+
+/// Prices that replace a model's own once the input passes `above` tokens.
+pub struct Tier {
+    pub above: u64,
+    pub price: wire.Price,
+}
+
+/// Token counts as a provider reported them. `cache_write_1h` is the part of `cache_write` kept
+/// for an hour.
+@derive(Copy)
+pub struct Counts {
+    pub input: u64 = 0,
+    pub output: u64 = 0,
+    pub cache_read: u64 = 0,
+    pub cache_write: u64 = 0,
+    pub cache_write_1h: Option<u64> = .None,
+    /// The part of `output` spent on reasoning, when reported.
+    pub reasoning: Option<u64> = .None,
+    pub total: u64 = 0,
+}
+
+/// Counts with their price worked out. Hour-long cache writes cost twice the input price.
+pub fn priced(counts: Counts, base: wire.Price, tiers: Vec<Tier>) -> wire.Usage {
+    let price = rates_for(counts, base, tiers)
+    let long = std.num.min(counts.cache_write_1h ?? 0, counts.cache_write)
+    let short = counts.cache_write - long
+    let cost = wire.Cost {
+        input: per_million(price.input, counts.input),
+        output: per_million(price.output, counts.output),
+        cache_read: per_million(price.cache_read, counts.cache_read),
+        cache_write: per_million(price.cache_write, short) + per_million(price.input * 2.0, long),
+    }
+    cost.total = cost.input + cost.output + cost.cache_read + cost.cache_write
+    wire.Usage {
+        input: counts.input,
+        output: counts.output,
+        cache_read: counts.cache_read,
+        cache_write: counts.cache_write,
+        total: counts.total,
+        cache_write_1h: counts.cache_write_1h,
+        reasoning: counts.reasoning,
+        cost,
+    }
+}
+
+priv fn rates_for(counts: Counts, base: wire.Price, tiers: Vec<Tier>) -> wire.Price {
+    let input = counts.input + counts.cache_read + counts.cache_write
+    let price = base
+    let matched = 0u64
+    for tier in tiers {
+        if input > tier.above && tier.above >= matched {
+            matched = tier.above
+            price = tier.price
+        }
+    }
+    price
+}
+
+priv fn per_million(price: f64, tokens: u64) -> f64 {
+    price / 1_000_000.0 * tokens.to_f64()
+}

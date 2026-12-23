@@ -1,0 +1,78 @@
+// Exposure rules, with the cases of the TypeScript tests.
+namespace mcp
+
+priv fn json(text: str) -> std.json.Value {
+    let parsed = try std.json.Value.parse(text)
+    match move parsed {
+        .Ok(value) => value,
+        .Err(_) => .Null,
+    }
+}
+
+priv fn exposures_of(text: str) -> Exposures {
+    match read_exposures(json(text)) {
+        .Ok(found) => found.clone(),
+        .Err(_) => Exposures { server: .Hidden },
+    }
+}
+
+priv fn exposure_error(text: str) -> str {
+    match read_exposures(json(text)) {
+        .Ok(_found) => "",
+        .Err(message) => message.clone(),
+    }
+}
+
+test "exact names win over patterns, patterns apply in order" {
+    let found = exposures_of("{\"exposure\":\"deferred\",\"toolExposure\":{\"get_*\":\"codemode\",\"get_me\":\"direct\",\"*delete*\":\"hidden\",\"get_file.*\":\"direct\"}}")
+    assert found.of("get_me") == .Direct
+    assert found.of("get_issue") == .Codemode
+    assert found.of("get_delete_hint") == .Codemode
+    assert found.of("delete_repo") == .Hidden
+    assert found.of("list_issues") == .Deferred
+    let dotted = exposures_of("{\"toolExposure\":{\"get_file.*\":\"direct\"}}")
+    assert dotted.of("get_file_x") == .Codemode
+    assert dotted.of("get_file.x") == .Direct
+}
+
+test "patterns match whole names" {
+    assert matches_tool_pattern("a*b*c", "aXXbYc")
+    assert matches_tool_pattern("*", "")
+    assert matches_tool_pattern("a*", "a")
+    assert !matches_tool_pattern("a*a", "a")
+    assert !matches_tool_pattern("a*b*c", "acb")
+    assert !matches_tool_pattern("get", "get_me")
+}
+
+test "the older codemode name is accepted and unknown values are refused" {
+    assert exposures_of("{\"exposure\":\"codemode-deferred\"}").server == .Codemode
+    let names = "\"codemode\", \"deferred\", \"direct\", \"hidden\""
+    assert exposure_error("{\"exposure\":\"visible\"}") == "exposure must be one of $names"
+    assert exposure_error("{\"toolExposure\":{\"a\":\"visible\"}}") == "toolExposure \"a\" must be one of $names"
+    assert exposure_error("{\"toolExposure\":[]}") == "toolExposure must map tool names to exposures"
+}
+
+priv fn auth_of(entry: str, url: str) -> str {
+    match read_auth_provider(json(entry), url) {
+        .Ok(found) => found.clone() ?? "none",
+        .Err(message) => message.clone(),
+    }
+}
+
+test "provider auth needs a name and a safe URL" {
+    let entry = "{\"auth\":{\"provider\":\"radius\"}}"
+    assert auth_of(entry, "https://radius.example/mcp") == "radius"
+    assert auth_of(entry, "http://localhost:8788/mcp") == "radius"
+    assert auth_of(entry, "http://[::1]:8788/mcp") == "radius"
+    let unsafe = "auth requires an https URL, or http on localhost, 127.0.0.1, or [::1]"
+    assert auth_of(entry, "http://radius.example/mcp") == unsafe
+    assert auth_of(entry, "http://localhost.evil.example/mcp") == unsafe
+    assert auth_of("{\"auth\":{\"provider\":\"\"}}", "https://a.example") == "auth.provider must be a provider name"
+    assert auth_of("{}", "http://a.example") == "none"
+}
+
+test "server and resource tools are told apart from built-in ones" {
+    assert is_mcp_tool_name("mcp__docs__search")
+    assert is_mcp_tool_name("read_mcp_resource")
+    assert !is_mcp_tool_name("read")
+}

@@ -1,0 +1,62 @@
+// Changing one value in a settings file, with everything else in the file kept as it was.
+namespace agent
+
+/// A setting that could not be changed. The text is for the user.
+pub struct SettingRefused {
+    pub reason: str
+}
+
+/// Sets `key` in the file at `path`. `value` is JSON, and `null` removes the key. Nested keys are written with dots.
+pub fn write_setting(path: str, key: str, value: str) needs { Pause, std.sys.Clock, std.sys.Fs } fails { SettingRefused } {
+    let v = try { std.json.Value.parse(value)? } catch { std.json.Bad { .. } => fail SettingRefused { reason: "The value for $key is not JSON" } }
+    if v.is_null() {
+        if rule_for(key) is .None { fail SettingRefused { reason: "Unknown setting: $key" } }
+    } else if setting_problem(key, v) is .Some(problem) {
+        fail SettingRefused { reason: problem.clone() }
+    }
+    let made = try std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")
+    if made is .Err(e) { fail SettingRefused { reason: "$path: ${e.kind.message()}" } }
+    try { lock_file(path)? } catch { Locked { reason } => fail SettingRefused { reason: reason.clone() } }
+    defer unlock_file(path)
+    let next: Option<str> = if v.is_null() { .None } else { .Some(value.clone()) }
+    change_file(path, key, next)?
+}
+
+// The file is read again under the lock, so a change another program just made is kept.
+priv fn change_file(path: str, key: str, value: Option<str>) needs { std.sys.Fs } fails { SettingRefused } {
+    let old = try { read_settings_file(path)? } catch { BadSettings { path: p, reason } => fail SettingRefused { reason: "Could not change $p: $reason" } }
+    let next = try { std.json.format_pretty(set_at(old, key.split("."), value)?)? } catch { std.json.Bad { .. } => fail SettingRefused { reason: "Could not change $path: not JSON" } }
+    let wrote = try replace_config(path, next)
+    if wrote is .Err(e) { fail SettingRefused { reason: "$path: ${e.kind.message()}" } }
+}
+
+/// `raw` with the value at `keys` replaced, or removed without a `value`. Other fields keep their order and text.
+pub fn set_at(raw: str, keys: Vec<str>, value: Option<str>) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let found = false
+    let c = std.json.Cursor.new(raw)
+    while c.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let mine = std.text.from_utf8_lossy(f.value.raw()?)
+        if key != keys[0] {
+            w.field_raw(key, mine)?
+            continue
+        }
+        found = true
+        let below = if f.value.kind()? is .Object { mine } else { "{}" }
+        if changed_value(below, keys, value)? is .Some(next) { w.field_raw(key, next)? }
+    }
+    if !found { if changed_value("{}", keys, value)? is .Some(next) { w.field_raw(keys[0], next)? } }
+    w.end_object()
+    w.finish()
+}
+
+// A group that becomes empty is removed with its last field.
+priv fn changed_value(below: str, keys: Vec<str>, value: Option<str>) -> Option<str> fails { std.json.Bad } {
+    if keys.len() == 1 { return value.clone() }
+    let rest: Vec<str> = []
+    for i in 1..keys.len() { rest.push(keys[i].clone()) }
+    let inner = set_at(below, rest, value)?
+    if inner == "{}" { .None } else { .Some(inner) }
+}

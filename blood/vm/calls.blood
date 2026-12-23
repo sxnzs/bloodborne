@@ -1,0 +1,211 @@
+// What can be called: methods, `std`, builtins, the program's functions and the tools.
+namespace vm
+
+/// The most arguments one tool call takes.
+const MAX_TOOL_ARGUMENTS: u64 = 64
+
+/// Whether a method on text is served by the `std.text` library.
+pub fn is_text_method(name: str) -> bool {
+    name == "starts_with" || name == "ends_with" || name == "contains" || name == "split"
+}
+
+/// The id of a function of the appended `std.text` source.
+pub fn library_function(cc: Compiler, name: str) -> u64 {
+    cc.symbols.text_ids.lookup_str(name) ?? 0
+}
+
+/// `.name` or `.name(..)` on a value of type `ty`, after the `.`.
+pub fn method(mut cc: Compiler, ty: Ty, depth: u64) -> Ty fails { Rejected } {
+    let name = cc.c.take()?
+    if ty == .Split && name.text == "len" {
+        if cc.c.eat("(") { cc.c.want(")")? }
+        cc.emit(name.line, .Intrinsic(.UnpackSplit))
+        cc.emit(name.line, .Call(library_function(cc, "part_count")))
+        return .U64
+    }
+    if ty == .Str && name.text == "len" && !cc.c.peek_is("(") {
+        cc.emit(name.line, .Intrinsic(.Len))
+        return .U64
+    }
+    cc.c.want("(")?
+    if ty == .Str && is_text_method(name.text) { return text_method(mut cc, name, depth)? }
+    if ty == .Str && name.text == "clone" {
+        // Text borrows storage that lives for the whole run.
+        cc.c.want(")")?
+        return ty
+    }
+    let builtin: Builtin = .Len
+    let result: Ty = .U64
+    if ty == .Str && name.text == "byte" {
+        typed(mut cc, .U64, depth)?
+        builtin = .Index
+        result = .U8
+    } else if ty == .Str && name.text == "slice" {
+        typed(mut cc, .U64, depth)?
+        cc.c.want(",")?
+        typed(mut cc, .U64, depth)?
+        builtin = .Slice
+        result = .Str
+    } else if ty == .Str && name.text == "len" {
+        builtin = .Len
+    } else if ty == .Mask && name.text == "bitmask" {
+        builtin = .Bitmask
+        result = .U32
+    } else if is_integer(ty) && name.text == "trailing_zeros" {
+        builtin = .Zeros(ty)
+    } else if is_integer(ty) && name.text == "count_ones" {
+        builtin = .Ones(ty)
+    } else if is_integer(ty) && name.text.starts_with("to_") {
+        result = match name.text {
+            "to_u64" => Ty.U64,
+            "to_u32" => Ty.U32,
+            "to_u8" => Ty.U8,
+            "to_i64" => Ty.I64,
+            "to_i32" => Ty.I32,
+            _ => { fail refuse_at(name, "unknown conversion") }
+        }
+        builtin = .Cast(ty, result)
+    } else {
+        let type_name = ty_name(ty)
+        fail refuse_at(name, "unsupported method on $type_name")
+    }
+    cc.c.want(")")?
+    cc.emit(name.line, .Intrinsic(builtin))
+    result
+}
+
+/// The argument and `)` of a text method whose receiver is on the stack.
+priv fn text_method(mut cc: Compiler, name: Token, depth: u64) -> Ty fails { Rejected } {
+    typed(mut cc, .Str, depth)?
+    cc.c.eat(",")
+    cc.c.want(")")?
+    if name.text == "split" {
+        cc.emit(name.line, .Intrinsic(.Split))
+        return .Split
+    }
+    cc.emit(name.line, .Call(library_function(cc, name.text)))
+    .Bool
+}
+
+/// `std.text.name(..)` or `std.simd.u8x32.name(..)`, after `std`.
+pub fn standard_call(mut cc: Compiler, t: Token, depth: u64) -> Ty fails { Rejected } {
+    cc.c.want(".")?
+    if cc.c.eat("text") {
+        cc.c.want(".")?
+        let name = cc.c.take()?
+        if name.text == "split" {
+            cc.c.want("(")?
+            typed(mut cc, .Str, depth)?
+            cc.c.want(",")?
+            return text_method(mut cc, name, depth)?
+        }
+        let id = match cc.symbols.text_ids.lookup_str(name.text) {
+            .Some(found) if cc.symbols.functions[found].public => found,
+            _ => { fail refuse_at(name, "unknown std.text function") }
+        }
+        cc.c.want("(")?
+        return invoke(mut cc, name, id, depth)?
+    }
+    for part in ["simd", ".", "u8x32", "."] {
+        cc.c.want(part)?
+    }
+    let name = cc.c.take()?
+    cc.c.want("(")?
+    let builtin: Builtin = .Splat
+    if name.text == "splat" {
+        typed(mut cc, .U8, depth)?
+    } else if name.text == "load" {
+        typed(mut cc, .Str, depth)?
+        cc.c.want(",")?
+        typed(mut cc, .U64, depth)?
+        builtin = .Load32
+    } else {
+        fail refuse_at(name, "unknown SIMD operation")
+    }
+    cc.c.want(")")?
+    cc.emit(t.line, .Intrinsic(builtin))
+    .U8x32
+}
+
+/// `name(..)` after the `(`: a builtin, else a function.
+pub fn call(mut cc: Compiler, t: Token, depth: u64) -> Ty fails { Rejected } {
+    let builtin: Builtin = .Input
+    let result: Ty = .Str
+    let writes = false
+    if t.text == "print" || t.text == "println" {
+        let ty = expression(mut cc, 0, .None, depth + 1)?
+        if !is_integer(ty) && ty != .Bool && ty != .Str { fail refuse_at(t, "expected printable scalar") }
+        builtin = if t.text == "print" { .Print(ty) } else { .Println(ty) }
+        result = .Unit
+        writes = true
+    } else if t.text == "assert" {
+        typed(mut cc, .Bool, depth)?
+        builtin = .Assert
+        result = .Unit
+    } else if t.text != "input" {
+        let name = t.text.clone()
+        let found = if cc.library { cc.symbols.text_ids.lookup_str(name) } else { cc.symbols.ids.lookup_str(name) }
+        match found {
+            .Some(id) => { return invoke(mut cc, t, id, depth)? }
+            .None => { fail refuse_at(t, "unknown function `$name`") }
+        }
+    }
+    cc.c.want(")")?
+    if writes && !cc.output { fail refuse_at(t, "call requires needs { Output }") }
+    cc.emit(t.line, .Intrinsic(builtin))
+    result
+}
+
+/// The arguments of a call to function `id`, whose effects the caller must declare.
+priv fn invoke(mut cc: Compiler, t: Token, id: u64, depth: u64) -> Ty fails { Rejected } {
+    if cc.symbols.functions[id].tools && !cc.tools { fail refuse_at(t, "call requires needs { Tools }") }
+    if cc.symbols.functions[id].output && !cc.output { fail refuse_at(t, "call requires needs { Output }") }
+    let params = cc.symbols.functions[id].params.len()
+    for i in 0u64..params {
+        if i > 0 { cc.c.want(",")? }
+        typed(mut cc, cc.symbols.functions[id].params[i].ty, depth)?
+    }
+    if params > 0 { cc.c.eat(",") }
+    cc.c.want(")")?
+    cc.emit(t.line, .Call(id))
+    cc.symbols.functions[id].result
+}
+
+/// `pi.name(..)` or `pi.pipe_name(..)`, after `pi`.
+pub fn tool_call(mut cc: Compiler, t: Token, depth: u64) -> Ty fails { Rejected } {
+    if !cc.tools { fail refuse_at(t, "call requires needs { Tools } in Pi Code Mode") }
+    cc.c.want(".")?
+    let method_name = cc.c.take()?
+    let piped = method_name.text.starts_with("pipe_")
+    let requested = if piped { method_name.text[5..].clone() } else { method_name.text.clone() }
+    let tool = match tool_number(requested) {
+        .Some(found) => found,
+        .None => { fail refuse_at(method_name, "unknown Pi Blood tool") }
+    }
+    if piped && (requested == "bfd" || requested == "bdu" || requested == "read") {
+        fail refuse_at(method_name, "this tool expects a filesystem path, not piped input")
+    }
+    cc.c.want("(")?
+    let argc: u64 = 0
+    while !cc.c.eat(")") {
+        if argc >= MAX_TOOL_ARGUMENTS { fail refuse_at(t, "too many tool arguments") }
+        typed(mut cc, .Str, depth)?
+        argc += 1
+        if !cc.c.eat(",") {
+            cc.c.want(")")?
+            break
+        }
+    }
+    if argc == 0 && piped { fail refuse_at(method_name, "expected text to pipe") }
+    cc.emit(t.line, .Tool { tool, piped, argc })
+    .Str
+}
+
+priv fn tool_number(name: str) -> Option<u64> {
+    let number: u64 = 0
+    for tool in PI_TOOLS {
+        if tool == name { return .Some(number) }
+        number += 1
+    }
+    .None
+}

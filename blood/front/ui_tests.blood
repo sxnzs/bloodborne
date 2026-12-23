@@ -1,0 +1,405 @@
+// Keys, commands, menus, selectors and whole frames against the interactive state.
+namespace front
+
+priv fn code_key(code: u32, mods: u8) -> terminal.Event {
+    .Key { code, mods, kind: terminal.KEY_PRESS, key: code }
+}
+
+priv fn enter() -> terminal.Event { code_key(terminal.KEY_ENTER, 0) }
+
+priv fn escape() -> terminal.Event { code_key(terminal.KEY_ESCAPE, 0) }
+
+priv fn ctrl(letter: str) -> terminal.Event { code_key(letter.byte(0).to_u32(), terminal.MOD_CTRL) }
+
+priv fn press(mut ui: Ui, event: terminal.Event, now_ms: u64) -> Vec<Effect> {
+    ui.key(event, Room {}, now_ms)
+}
+
+// Types text one character at a time, as a terminal delivers it.
+priv fn keys_in(mut ui: Ui, text: str) -> Vec<Effect> {
+    let all: Vec<Effect> = []
+    for i in 0..text.len() {
+        for effect in press(mut ui, code_key(text.byte(i).to_u32(), 0), 0) { all.push(effect.clone()) }
+    }
+    all
+}
+
+priv fn model_of(id: str, reasoning: bool) -> wire.Model {
+    wire.Model { id: id.clone(), name: id.clone(), api: "a", provider: "p", base_url: "", reasoning, context_window: 200000 }
+}
+
+priv fn ready_ui() -> Ui {
+    let ui = Ui.new("/home/u/p", "/home/u", default_keybindings())
+    ui.themes = ["dark", "light", "Gruvbox"]
+    ui.theme_name = "dark"
+    let _ = ui.event(.Status(wire.Status { cwd: "/home/u/p", model: .Some(model_of("alpha", true)), thinking: .Medium }))
+    ui
+}
+
+priv fn sent(effects: Vec<Effect>) -> Vec<str> {
+    let out: Vec<str> = []
+    for effect in effects {
+        match effect.clone() {
+            .Send(command) => out.push(command_name(command)),
+            .LoadTheme(name) => out.push("theme $name"),
+            .Copy(text) => out.push("copy $text"),
+            .ListFiles => out.push("files"),
+            .EditExternally(content) => out.push("edit $content"),
+            .PasteClipboard => out.push("paste"),
+            .Suspend => out.push("suspend"),
+            .Export(path) => out.push("export $path"),
+        }
+    }
+    out
+}
+
+priv fn command_name(command: wire.Command) -> str {
+    match command {
+        .Prompt { text, .. } => "prompt $text",
+        .Steer { text, .. } => "steer $text",
+        .FollowUp { text, .. } => "follow_up $text",
+        .Abort => "abort",
+        .ClearQueue => "clear_queue",
+        .Quit => "quit",
+        .SetModel { id, .. } => "model $id",
+        .SetThinking(level) => "thinking ${level.name()}",
+        .ListModels => "list_models",
+        .ListSessions { all_dirs } => "list_sessions $all_dirs",
+        .Resume { path } => "resume $path",
+        .Shell { line, hidden } => "shell $line $hidden",
+        .NewSession => "new",
+        .Compact { instructions } => "compact $instructions",
+        .SetName { name } => "name $name",
+        .DeleteSession { path } => "delete $path",
+        .RenameSession { path, name } => "rename $path $name",
+        _ => "other",
+    }
+}
+
+priv fn warnings(ui: Ui) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in ui.view.items {
+        if item.entry is .Warning { text } { out.push(text.clone()) }
+    }
+    out
+}
+
+test "enter prompts when idle and steers while busy" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "hello")
+    assert sent(press(mut ui, enter(), 0)) == ["prompt hello"]
+    let _ = ui.event(.AgentStart)
+    let _ = keys_in(mut ui, "more")
+    assert sent(press(mut ui, enter(), 0)) == ["steer more"]
+    let _ = keys_in(mut ui, "later")
+    assert sent(press(mut ui, code_key(terminal.KEY_ENTER, terminal.MOD_ALT), 0)) == ["follow_up later"]
+    // The queue on screen is the one the core reports.
+    assert ui.queued.is_empty() && ui.editor.is_empty()
+    let _ = ui.event(.Queue { steering: ["more"], follow_up: ["later"] })
+    assert ui.queued.len() == 2 && !ui.queued[0].follow_up && ui.queued[1].follow_up
+}
+
+test "queued messages come back to the editor on escape and on the dequeue key" {
+    let ui = ready_ui()
+    let _ = ui.event(.AgentStart)
+    let _ = ui.event(.Queue { steering: ["one"], follow_up: ["two"] })
+    let _ = keys_in(mut ui, "draft")
+    assert sent(press(mut ui, escape(), 0)) == ["clear_queue", "abort"]
+    let _ = ui.event(.Dequeued { steering: ["one"], follow_up: ["two"] })
+    assert ui.editor.text == "one\n\ntwo\n\ndraft"
+    assert notices(ui) == []
+    let again = ready_ui()
+    assert sent(press(mut again, code_key(terminal.KEY_UP, terminal.MOD_ALT), 0)) == ["clear_queue"]
+    let _ = again.event(.Dequeued { steering: [], follow_up: [] })
+    assert notices(again) == ["No queued messages to restore"]
+}
+
+test "escape aborts only while busy" {
+    let ui = ready_ui()
+    assert press(mut ui, escape(), 0).is_empty()
+    let _ = ui.event(.AgentStart)
+    assert sent(press(mut ui, escape(), 0)) == ["abort"]
+}
+
+test "ctrl+c clears, and twice quickly quits" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "draft")
+    assert press(mut ui, ctrl("c"), 1000).is_empty() && ui.editor.is_empty()
+    assert press(mut ui, ctrl("c"), 2000).is_empty() && !ui.quit
+    assert sent(press(mut ui, ctrl("c"), 2200)) == ["quit"] && ui.quit
+}
+
+test "ctrl+d quits only on an empty editor" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "x")
+    assert press(mut ui, ctrl("d"), 0).is_empty() && !ui.quit
+    let _ = press(mut ui, code_key(terminal.KEY_BACKSPACE, 0), 0)
+    assert sent(press(mut ui, ctrl("d"), 0)) == ["quit"]
+}
+
+test "shell lines and the built-in commands reach the core" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "!!ls -a")
+    assert sent(press(mut ui, enter(), 0)) == ["shell ls -a true"]
+    let _ = keys_in(mut ui, "/name  my work")
+    assert sent(press(mut ui, enter(), 0)) == ["name my work"]
+    let _ = keys_in(mut ui, "/compact keep the plan")
+    assert sent(press(mut ui, enter(), 0)) == ["compact keep the plan"]
+    let _ = keys_in(mut ui, "/unknown thing")
+    assert sent(press(mut ui, enter(), 0)) == ["prompt /unknown thing"]
+}
+
+test "the slash menu narrows as you type and tab completes it" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "/th")
+    let found = ui.completion.clone()
+    assert found is .Some(menu) && menu.picker.current() is .Some(item) && item.value == "thinking"
+    let _ = keys_in(mut ui, "em")
+    assert press(mut ui, code_key(terminal.KEY_TAB, 0), 0).is_empty()
+    assert ui.editor.text == "/theme "
+}
+
+test "slash theme opens a list with the current one marked" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "/theme")
+    assert press(mut ui, enter(), 0).is_empty()
+    let open = ui.overlay.clone()
+    assert open is .Some(overlay) && overlay.kind == .Themes
+    assert open is .Some(overlay2) && overlay2.picker.current() is .Some(item) && item.value == "dark" && item.detail == "✓ current"
+    let _ = press(mut ui, code_key(terminal.KEY_DOWN, 0), 0)
+    assert sent(press(mut ui, enter(), 0)) == ["theme light"] && ui.overlay is .None
+}
+
+test "slash theme with a name switches, matching without case" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "/theme gruvBOX")
+    // Enter takes the completed name and runs it.
+    assert sent(press(mut ui, enter(), 0)) == ["theme Gruvbox"]
+}
+
+test "theme names complete while typing" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "/theme gr")
+    assert ui.completion is .Some(menu) && menu.kind == .Theme && menu.picker.current() is .Some(item) && item.value == "Gruvbox"
+    let _ = press(mut ui, code_key(terminal.KEY_TAB, 0), 0)
+    assert ui.editor.text == "/theme Gruvbox"
+}
+
+test "an unknown theme warns and points to the list" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "/theme nope")
+    assert press(mut ui, enter(), 0).is_empty()
+    assert warnings(ui) == ["Unknown theme \"nope\". Use /theme to see the available themes."]
+}
+
+test "the model list filters fuzzily and chooses" {
+    let ui = ready_ui()
+    assert sent(press(mut ui, ctrl("l"), 0)) == ["list_models"]
+    let _ = ui.event(.Models([model_of("alpha", true), model_of("beta-large", false)]))
+    let _ = keys_in(mut ui, "btl")
+    assert sent(press(mut ui, enter(), 0)) == ["model beta-large"]
+}
+
+test "an exact model reference switches without the list" {
+    let ui = ready_ui()
+    let _ = ui.event(.Models([model_of("alpha", true), model_of("beta", false)]))
+    let _ = keys_in(mut ui, "/model p/beta")
+    assert sent(press(mut ui, enter(), 0)) == ["model beta"]
+}
+
+test "cycling models asks for the list and then moves on" {
+    let ui = ready_ui()
+    assert sent(press(mut ui, ctrl("p"), 0)) == ["list_models"]
+    let after = ui.event(.Models([model_of("alpha", true), model_of("beta", false)]))
+    assert sent(after) == ["model beta"]
+}
+
+test "shift+tab cycles the thinking level and /thinking sets one" {
+    let ui = ready_ui()
+    assert sent(press(mut ui, code_key(terminal.KEY_TAB, terminal.MOD_SHIFT), 0)) == ["thinking high"]
+    let _ = keys_in(mut ui, "/thinking low")
+    assert sent(press(mut ui, enter(), 0)) == ["thinking low"]
+    let _ = keys_in(mut ui, "/thinking max")
+    assert press(mut ui, enter(), 0).is_empty()
+}
+
+test "the session list shows names and resumes the chosen one" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "/resume")
+    assert sent(press(mut ui, enter(), 0)) == ["list_sessions false"]
+    let _ = ui.event(.Sessions([
+        wire.SessionInfo { path: "/s/1", id: "1", cwd: "/w", first_prompt: "fix the bug" },
+        wire.SessionInfo { path: "/s/2", id: "2", cwd: "/w", name: .Some("release") },
+    ]))
+    let _ = keys_in(mut ui, "relea")
+    assert sent(press(mut ui, enter(), 0)) == ["resume /s/2"]
+}
+
+test "an at sign lists files once and completes a path" {
+    let ui = ready_ui()
+    assert sent(keys_in(mut ui, "see @")) == ["files"]
+    ui.set_files(["docs/", "src/main.rs", "my file.txt"])
+    let _ = keys_in(mut ui, "main")
+    assert press(mut ui, code_key(terminal.KEY_TAB, 0), 0).is_empty()
+    assert ui.editor.text == "see @src/main.rs "
+    let _ = keys_in(mut ui, "@myfi")
+    ui.set_files(["my file.txt"])
+    let _ = press(mut ui, enter(), 0)
+    assert ui.editor.text == "see @src/main.rs @\"my file.txt\" "
+}
+
+test "a user keybindings file replaces the default keys" {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.create_dir("/agent")
+        let _ = try std.sys.Fs.write("/agent/keybindings.json", std.bytes.of_str("{\"tui.input.submit\": \"ctrl+s\", \"app.clear\": 5}"))
+        let (keys, problems) = load_keybindings("/agent")
+        assert !problems.is_empty()
+        let ui = Ui.new("/w", "", move keys)
+        let _ = keys_in(mut ui, "hi")
+        assert press(mut ui, enter(), 0).is_empty()
+        assert sent(press(mut ui, ctrl("s"), 0)) == ["prompt hi"]
+    }
+}
+
+test "theme files are listed and loaded, with a built-in fallback" {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.create_dir("/agent")
+        let _ = try std.sys.Fs.create_dir("/agent/themes")
+        let _ = try std.sys.Fs.write("/agent/themes/dusk.json", std.bytes.of_str("{\"name\":\"dusk\",\"colors\":{}}"))
+        let _ = try std.sys.Fs.write("/agent/themes/notes.txt", std.bytes.of_str(""))
+        assert list_themes(themes_in("/agent")) == ["dark", "dusk", "light"]
+        let files = themes_in("/agent")
+        let (_, incomplete) = load_theme(files, "dusk", false)
+        assert incomplete == .Some("Theme dusk: muted: not a color")
+        let (missing, problem) = load_theme(files, "nothing", false)
+        assert problem is .Some && missing.name == "dark"
+        let (paired, _) = load_theme(files, "light/dark", true)
+        assert paired.name == "light"
+        let (_, escaped) = load_theme(files, "../x", false)
+        assert escaped is .Some
+    }
+}
+
+test "a background reading comes from COLORFGBG" {
+    assert light_from_colorfgbg("0;15") && light_from_colorfgbg("0;default;7")
+    assert !light_from_colorfgbg("15;0") && !light_from_colorfgbg("")
+}
+
+test "a frame fills the screen with transcript, editor and footer" {
+    let ui = ready_ui()
+    let _ = ui.event(.MessageStart(.User { content: [.Text { text: "question" }], at_ms: 1 }))
+    let _ = keys_in(mut ui, "draft")
+    let cache = Transcript {}
+    let frame = compose(mut ui, mut cache, 80, 24, 0)
+    assert frame.rows.len() == 24
+    let screen = joined(frame.rows)
+    assert screen.contains("question") && screen.contains("draft")
+    assert screen.contains("~/p") && screen.contains("alpha • medium")
+    assert frame.cursor is .Some
+}
+
+test "an open selector replaces the editor, and file names cannot escape it" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "/resume")
+    let _ = press(mut ui, enter(), 0)
+    let _ = ui.event(.Sessions([wire.SessionInfo { path: "/s/1", id: "1", cwd: "/w", name: .Some("a\x1b]0;owned\x07b") }]))
+    let cache = Transcript {}
+    let frame = compose(mut ui, mut cache, 60, 20, 0)
+    assert joined(frame.rows).contains("Resume Session") && !hazard(frame.rows)
+}
+
+test "tiny screens still compose without overflowing" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "/")
+    let sizes: Vec<(u64, u64)> = [(1, 1), (10, 3), (20, 5), (3, 40)]
+    for size in sizes {
+        let cache = Transcript {}
+        let frame = compose(mut ui, mut cache, size.0, size.1, 0)
+        assert frame.rows.len() <= size.1
+        for row in frame.rows { assert row.width() <= size.0 || size.0 < 4 }
+    }
+}
+
+test "footer token counts use short forms" {
+    assert format_tokens(950) == "950" && format_tokens(1234) == "1.2k"
+    assert format_tokens(12500) == "13k" && format_tokens(1500000) == "1.5M"
+}
+
+test "thinking levels follow the model" {
+    assert thinking_levels(.None) == [.Off]
+    let model = model_of("m", true)
+    assert thinking_levels(.Some(model.clone())) == [.Off, .Minimal, .Low, .Medium, .High]
+    model.thinking_map = "{\"off\":null,\"xhigh\":\"max\"}"
+    assert thinking_levels(.Some(model)) == [.Minimal, .Low, .Medium, .High, .XHigh]
+}
+
+priv fn notices(ui: Ui) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in ui.view.items {
+        if item.entry is .Notice { text, .. } { out.push(text.clone()) }
+    }
+    out
+}
+
+test "a double escape on an empty editor asks for the tree or the fork list, or nothing" {
+    let ui = ready_ui()
+    let _ = press(mut ui, escape(), 1000)
+    let _ = press(mut ui, escape(), 1600)
+    assert notices(ui).is_empty()
+    let _ = press(mut ui, escape(), 1700)
+    assert notices(ui).len() == 1 && notices(ui)[0].contains("/tree")
+    ui.double_escape = "fork"
+    let _ = press(mut ui, escape(), 5000)
+    let _ = press(mut ui, escape(), 5100)
+    assert notices(ui).len() == 2 && notices(ui)[1].contains("/fork")
+    ui.double_escape = "none"
+    let _ = press(mut ui, escape(), 9000)
+    let _ = press(mut ui, escape(), 9100)
+    assert notices(ui).len() == 2
+}
+
+test "escape with text in the editor does not count towards a double escape" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "x")
+    let _ = press(mut ui, escape(), 1000)
+    let _ = press(mut ui, escape(), 1100)
+    assert notices(ui).is_empty() && ui.editor.text == "x"
+}
+
+test "ctrl+g hands the whole prompt to the editor and takes the result back" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "draft")
+    assert sent(press(mut ui, ctrl("g"), 0)) == ["edit draft"]
+    ui.edited(.Text("changed\nlines"))
+    assert ui.editor.text == "changed\nlines"
+    ui.edited(.Failed("External editor exited with code 1; prompt unchanged"))
+    assert ui.editor.text == "changed\nlines"
+}
+
+test "clipboard text and image paths are inserted whole, without control characters" {
+    let ui = ready_ui()
+    assert sent(press(mut ui, ctrl("v"), 0)) == ["paste"]
+    let _ = ui.pasted(.Text("one\r\ntwo\x1b[2J"))
+    assert ui.editor.text == "one\ntwo"
+    ui.editor.clear()
+    let _ = ui.pasted(.Image("/tmp/x/pi-clipboard.png"))
+    assert ui.editor.text == "/tmp/x/pi-clipboard.png"
+    let _ = ui.pasted(.Nothing)
+    assert ui.editor.text == "/tmp/x/pi-clipboard.png"
+}
+
+test "the preferred image type is asked for, whatever the clipboard lists first" {
+    assert image_type("text/plain\nimage/bmp\nimage/jpeg\nimage/png") == .Some(("image/png", "png"))
+    assert image_type("IMAGE/JPEG;q=1\ntext/html") == .Some(("IMAGE/JPEG;q=1", "jpg"))
+    assert image_type("image/bmp\ntext/plain") is .None
+}
+
+test "the wheel scrolls three rows a notch and ignores clicks" {
+    let ui = ready_ui()
+    let _ = press(mut ui, .Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0, col: 1, row: 1, mods: 0 }, 0)
+    let _ = press(mut ui, .Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0, col: 1, row: 1, mods: 0 }, 0)
+    assert ui.scroll == 6
+    let _ = press(mut ui, .Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 1, row: 1, mods: 0 }, 0)
+    let _ = press(mut ui, .Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 1, row: 1, mods: 0 }, 0)
+    assert ui.scroll == 3
+}

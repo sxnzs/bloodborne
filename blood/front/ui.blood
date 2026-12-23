@@ -1,0 +1,561 @@
+// The interactive state: what a key, a paste or a core event changes, and what has to be done.
+namespace front
+
+// A second ctrl+c or escape within this time counts as a double press.
+priv const DOUBLE_PRESS_MS: u64 = 500
+priv const WHEEL_ROWS: u64 = 3
+
+/// What the terminal loop has to do after an input.
+pub enum Effect {
+    Send(wire.Command)
+    /// Put this text on the clipboard.
+    Copy(str)
+    /// Load the theme of this name and draw with it.
+    LoadTheme(str)
+    /// Export the session to this path, "" for the default name, in the colors of the theme.
+    Export(str)
+    /// Collect the files under the working directory and pass them to `set_files`.
+    ListFiles
+    /// Let the user change this prompt in their editor and pass the result to `edited`.
+    EditExternally(str)
+    /// Read the clipboard and pass what it holds to `pasted`.
+    PasteClipboard
+    /// Stop the process until the shell continues it.
+    Suspend
+}
+
+/// The room the last frame gave the editor and the transcript.
+@derive(Copy)
+pub struct Room {
+    pub editor: u64 = 80
+    pub transcript: u64 = 20
+}
+
+/// A message sent while the agent was working and not yet taken.
+pub struct Queued {
+    pub text: str
+    pub follow_up: bool
+}
+
+/// Everything the interactive front end holds.
+pub struct Ui {
+    pub view: View
+    pub editor: Editor = Editor.new()
+    pub keys: Keybindings
+    pub overlay: Option<Overlay> = .None
+    pub screen: Option<Screen> = .None
+    /// Wall-clock time, for ages in lists. Zero until the loop sets it.
+    pub now_unix_ms: u64 = 0
+    pub search: Option<Search> = .None
+    pub completion: Option<Completion> = .None
+    pub expanded: bool = false
+    pub show_thinking: bool = true
+    /// Transcript rows below the visible ones. Zero follows new output.
+    pub scroll: u64 = 0
+    pub queued: Vec<Queued> = []
+    /// Transcript rows of the last frame, so that a scrolled view stays where it is.
+    pub seen_rows: u64 = 0
+    /// The first transcript row of the last frame.
+    pub first_row: u64 = 0
+    pub home: str = ""
+    /// The branch checked out in the session's directory.
+    pub branch: Option<str> = .None
+    /// The themes `/theme` offers and the one in use.
+    pub themes: Vec<str> = []
+    pub theme_name: str = ""
+    /// Whether the title and key hints are shown.
+    pub show_header: bool = true
+    /// The `doubleEscapeAction` setting: `tree` (also when empty), `fork` or `none`.
+    pub double_escape: str = ""
+    /// The terminal scrolls the session itself, so there is nothing to scroll or search here.
+    pub scrollback: bool = false
+    /// How pictures are drawn, their widest in cells, and the pixels of a cell.
+    pub images: Option<ImageProtocol> = .None
+    pub image_width: u64 = 60
+    pub cell: CellSize = CellSize {}
+    pub quit: bool = false
+    /// Files under the working directory while an `@` completion is in use.
+    priv files: Option<Vec<str>> = .None
+    priv cleared_ms: Option<u64> = .None
+    priv escaped_ms: Option<u64> = .None
+    /// The next typed character is a jump target; true jumps forward.
+    priv jump: Option<bool> = .None
+    /// The dequeue key was pressed, so say what came back.
+    priv dequeue_asked: bool = false
+    /// A model cycle waiting for the model list; true cycles forward.
+    priv cycling: Option<bool> = .None
+}
+
+/// A fresh state for a session in `cwd`.
+pub fn Ui.new(cwd: str, home: str, move keys: Keybindings) -> Ui {
+    Ui { view: View.new(cwd), keys, home: home.clone() }
+}
+
+/// Applies one core event.
+pub fn Ui.event(mut ui: Ui, move event: wire.Event) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    match event {
+        .Queue { steering, follow_up } => ui.queued = queued_from(steering, follow_up),
+        .Dequeued { steering, follow_up } => dequeued(mut ui, steering, follow_up),
+        .Reset { messages: _ } => {
+            ui.queued = []
+            ui.scroll = 0
+        }
+        .Closed => ui.quit = true,
+        _ => {},
+    }
+    let models = ui.view.models.count
+    let seen = event.clone()
+    ui.view.apply(move event)
+    if ui.view.models.count != models { models_arrived(mut ui, mut effects) }
+    ui.screen_event(seen, mut effects)
+    effects
+}
+
+// Messages taken back from the queue go in front of what is being written.
+priv fn dequeued(mut ui: Ui, steering: Vec<str>, follow_up: Vec<str>) {
+    let parts: Vec<str> = []
+    for text in steering { parts.push(text.clone()) }
+    for text in follow_up { parts.push(text.clone()) }
+    let restored = parts.len()
+    // Escape takes the queue back without a word about it.
+    let asked = ui.dequeue_asked
+    ui.dequeue_asked = false
+    if restored == 0 {
+        if asked { ui.view.note("No queued messages to restore", false) }
+        return
+    }
+    parts.push(ui.editor.expanded())
+    let written: Vec<str> = []
+    for part in parts {
+        if !part.trim().is_empty() { written.push(part.clone()) }
+    }
+    ui.editor.set_text(std.text.join(written, "\n\n"))
+    if asked {
+        let plural: str = if restored > 1 { "s" } else { "" }
+        ui.view.note("Restored $restored queued message$plural to editor", false)
+    }
+}
+
+priv fn queued_from(steering: Vec<str>, follow_up: Vec<str>) -> Vec<Queued> {
+    let queued: Vec<Queued> = []
+    for text in steering { queued.push(Queued { text: text.clone(), follow_up: false }) }
+    for text in follow_up { queued.push(Queued { text: text.clone(), follow_up: true }) }
+    queued
+}
+
+/// Pasted text goes into the list filter or the editor.
+pub fn Ui.paste(mut ui: Ui, text: str) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    if ui.screen is .Some(_) {
+        ui.screen_paste(text)
+        return effects
+    }
+    if ui.overlay is .Some(_) {
+        let typed = safe_one(text)
+        overlay_type(mut ui, typed)
+        return effects
+    }
+    if ui.search is .Some(_) {
+        search_type(mut ui, safe_one(text))
+        return effects
+    }
+    ui.editor.paste(text)
+    complete(mut ui, mut effects)
+    effects
+}
+
+/// The answer to `Effect.ListFiles`.
+pub fn Ui.set_files(mut ui: Ui, move files: Vec<str>) {
+    ui.files = .Some(files)
+    let none: Vec<Effect> = []
+    complete(mut ui, mut none)
+}
+
+/// The answer to `Effect.EditExternally`.
+pub fn Ui.edited(mut ui: Ui, result: Edited) {
+    match result {
+        .Text(text) => ui.editor.set_text(text),
+        .Failed(reason) => ui.view.note(reason.clone(), false),
+    }
+}
+
+/// The answer to `Effect.PasteClipboard`.
+pub fn Ui.pasted(mut ui: Ui, result: Pasted) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    match result {
+        .Image(path) => ui.editor.insert_text(path),
+        .Text(text) => ui.editor.insert_text(text),
+        .Nothing => return effects,
+        .Failed(reason) => {
+            ui.view.note(reason.clone(), true)
+            return effects
+        }
+    }
+    complete(mut ui, mut effects)
+    effects
+}
+
+/// Applies one key or wheel event. `now_ms` is a monotonic clock.
+pub fn Ui.key(mut ui: Ui, event: terminal.Event, room: Room, now_ms: u64) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    if event is .Mouse { kind, .. } {
+        if kind == terminal.MOUSE_SCROLL_UP { ui.scroll += WHEEL_ROWS }
+        if kind == terminal.MOUSE_SCROLL_DOWN { ui.scroll = ui.scroll.saturating_sub(WHEEL_ROWS) }
+        return effects
+    }
+    let typed = typed_text(event)
+    if chord_of(event) is .None && typed is .None { return effects }
+    if ui.screen is .Some(_) {
+        ui.screen_key(event, mut effects)
+        return effects
+    }
+    if ui.overlay is .Some(_) {
+        overlay_key(mut ui, event, mut effects)
+        return effects
+    }
+    if !ui.scrollback && ui.keys.is(event, "tui.altScreen.search") {
+        ui.search = if ui.search is .None { .Some(Search.open(ui.first_row)) } else { .None }
+        close_completion(mut ui)
+        return effects
+    }
+    if ui.search is .Some(_) {
+        search_key(mut ui, event, room)
+        return effects
+    }
+    if completion_key(mut ui, event, mut effects) { return effects }
+    if app_key(mut ui, event, room, now_ms, mut effects) { return effects }
+    if !ui.scrollback && scroll_key(mut ui, event, room) { return effects }
+    if ui.jump is .Some(forward) {
+        ui.jump = .None
+        if typed is .Some(target) {
+            jump_to(mut ui.editor, target, forward)
+            return effects
+        }
+    }
+    if editor_key(mut ui, event, room, mut effects) {
+        complete(mut ui, mut effects)
+        return effects
+    }
+    if typed is .Some(text) {
+        ui.editor.insert(text)
+        complete(mut ui, mut effects)
+    }
+    effects
+}
+
+// While searching, keys edit the query, move between matches or scroll. Nothing else gets them.
+priv fn search_key(mut ui: Ui, event: terminal.Event, room: Room) {
+    let keys = ui.keys.clone()
+    if keys.is(event, "tui.altScreen.searchClose") {
+        ui.search = .None
+        return
+    }
+    let previous = keys.is(event, "tui.altScreen.searchPrevious")
+    if previous || keys.is(event, "tui.altScreen.searchNext") {
+        if ui.search is .Some(found) {
+            let next = found.clone()
+            next.move_selection(!previous)
+            ui.search = .Some(next)
+        }
+        return
+    }
+    if scroll_key(mut ui, event, room) { return }
+    let .Some(search) = ui.search.clone() else { return }
+    let query = search.query.clone()
+    if keys.is(event, "tui.editor.deleteCharBackward") {
+        if !query.is_empty() { query = query[..std.text.prev_grapheme(query, query.len())].clone() }
+    } else if keys.is(event, "tui.editor.deleteWordBackward") {
+        let kept = query.trim_end()
+        let space = std.text.rfind(kept, " ") catch { std.NotFound { .. } => 0 }
+        query = kept[..space].clone()
+    } else if keys.is(event, "tui.editor.deleteToLineStart") {
+        query = ""
+    } else if typed_text(event) is .Some(text) {
+        query.push(text)
+    } else {
+        return
+    }
+    search.set_query(query)
+    ui.search = .Some(search)
+}
+
+priv fn search_type(mut ui: Ui, text: str) {
+    let .Some(search) = ui.search.clone() else { return }
+    let query = search.query.clone()
+    query.push(text)
+    search.set_query(query)
+    ui.search = .Some(search)
+}
+
+priv fn completion_key(mut ui: Ui, event: terminal.Event, mut effects: Vec<Effect>) -> bool {
+    if ui.completion is .None { return false }
+    let keys = ui.keys.clone()
+    if keys.is(event, "tui.select.up") || keys.is(event, "tui.select.down") {
+        let up = keys.is(event, "tui.select.up")
+        if ui.completion is .Some(found) {
+            let next = found.clone()
+            next.picker.step(if up { 0 } else { 1 }, if up { 1 } else { 0 })
+            ui.completion = .Some(next)
+        }
+        return true
+    }
+    if keys.is(event, "app.interrupt") {
+        close_completion(mut ui)
+        return true
+    }
+    let tab = keys.is(event, "tui.input.tab")
+    let confirm = keys.is(event, "tui.select.confirm")
+    if !tab && !confirm { return false }
+    let .Some(found) = ui.completion.clone() else { return false }
+    if found.picker.current() is .None {
+        close_completion(mut ui)
+        return false
+    }
+    apply_completion(mut ui.editor, found)
+    close_completion(mut ui)
+    // Enter on a command or its argument runs it at once; on a file it only inserts the name.
+    if confirm && found.kind != .File {
+        submit(mut ui, false, mut effects)
+    } else {
+        complete(mut ui, mut effects)
+    }
+    true
+}
+
+priv fn close_completion(mut ui: Ui) {
+    ui.completion = .None
+}
+
+// Opens, narrows or closes the completion menu after an edit.
+priv fn complete(mut ui: Ui, mut effects: Vec<Effect>) {
+    let found = completion_at(ui.editor)
+    let .Some((kind, start, query)) = found else {
+        ui.completion = .None
+        ui.files = .None
+        return
+    }
+    if ui.editor.is_browsing() {
+        ui.completion = .None
+        return
+    }
+    let picker = if kind == .Command {
+        command_picker(ui.view.commands, query)
+    } else if kind == .Theme {
+        theme_picker(ui.themes, query)
+    } else if ui.files is .Some(files) {
+        file_picker(files, query)
+    } else {
+        // Ask once; the menu opens when the list arrives.
+        ui.files = .Some([])
+        effects.push(.ListFiles)
+        Picker {}
+    }
+    if picker.shown.is_empty() {
+        ui.completion = .None
+    } else {
+        ui.completion = .Some(Completion { kind, start, picker })
+    }
+}
+
+priv fn app_key(mut ui: Ui, event: terminal.Event, room: Room, now_ms: u64, mut effects: Vec<Effect>) -> bool {
+    let keys = ui.keys.clone()
+    if keys.is(event, "app.interrupt") {
+        if ui.view.busy() {
+            // What was waiting comes back to the editor instead of being sent.
+            if !ui.queued.is_empty() { effects.push(.Send(.ClearQueue)) }
+            effects.push(.Send(.Abort))
+        } else if ui.editor.text.starts_with("!") {
+            ui.editor.clear()
+        } else if ui.editor.text.trim().is_empty() {
+            escape_twice(mut ui, now_ms, mut effects)
+        }
+        return true
+    }
+    if keys.is(event, "app.clear") {
+        let again = if ui.cleared_ms is .Some(at) { now_ms.saturating_sub(at) <= DOUBLE_PRESS_MS } else { false }
+        if again {
+            quit(mut ui, mut effects)
+        } else {
+            ui.editor.clear()
+            close_completion(mut ui)
+            ui.cleared_ms = .Some(now_ms)
+        }
+        return true
+    }
+    if keys.is(event, "app.exit") && ui.editor.is_empty() {
+        quit(mut ui, mut effects)
+        return true
+    }
+    if keys.is(event, "app.suspend") {
+        effects.push(.Suspend)
+    } else if keys.is(event, "app.editor.external") {
+        effects.push(.EditExternally(ui.editor.expanded()))
+    } else if keys.is(event, "app.clipboard.pasteImage") {
+        effects.push(.PasteClipboard)
+    } else if keys.is(event, "app.model.select") {
+        open_models(mut ui, "", mut effects)
+    } else if keys.is(event, "app.model.cycleForward") {
+        cycle_model(mut ui, true, mut effects)
+    } else if keys.is(event, "app.model.cycleBackward") {
+        cycle_model(mut ui, false, mut effects)
+    } else if keys.is(event, "app.thinking.cycle") {
+        cycle_thinking(mut ui, mut effects)
+    } else if keys.is(event, "app.thinking.toggle") {
+        ui.show_thinking = !ui.show_thinking
+    } else if keys.is(event, "app.tools.expand") {
+        ui.expanded = !ui.expanded
+    } else if keys.is(event, "app.message.copy") {
+        copy_last(mut ui, mut effects)
+    } else if keys.is(event, "app.message.followUp") {
+        submit(mut ui, true, mut effects)
+    } else if keys.is(event, "app.message.dequeue") {
+        ui.dequeue_asked = true
+        effects.push(.Send(.ClearQueue))
+    } else if keys.is(event, "app.session.new") {
+        effects.push(.Send(.NewSession))
+    } else if keys.is(event, "app.session.resume") {
+        open_sessions(mut ui, mut effects)
+    } else {
+        return false
+    }
+    true
+}
+
+// A second escape on an empty editor runs the command the setting names.
+priv fn escape_twice(mut ui: Ui, now_ms: u64, mut effects: Vec<Effect>) {
+    if ui.double_escape == "none" { return }
+    let again = if ui.escaped_ms is .Some(at) { now_ms.saturating_sub(at) < DOUBLE_PRESS_MS } else { false }
+    if !again {
+        ui.escaped_ms = .Some(now_ms)
+        return
+    }
+    ui.escaped_ms = .None
+    let command: str = if ui.double_escape == "fork" { "/fork" } else { "/tree" }
+    let _ = slash_command(mut ui, command, mut effects)
+}
+
+priv fn quit(mut ui: Ui, mut effects: Vec<Effect>) {
+    ui.quit = true
+    effects.push(.Send(.Quit))
+}
+
+priv fn scroll_key(mut ui: Ui, event: terminal.Event, room: Room) -> bool {
+    let page = if room.transcript > 1 { room.transcript - 1 } else { 1 }
+    let keys = ui.keys.clone()
+    if keys.is(event, "tui.altScreen.pageUp") {
+        ui.scroll += page
+    } else if keys.is(event, "tui.altScreen.pageDown") {
+        ui.scroll = ui.scroll.saturating_sub(page)
+    } else if keys.is(event, "tui.altScreen.halfPageUp") {
+        ui.scroll += page / 2
+    } else if keys.is(event, "tui.altScreen.halfPageDown") {
+        ui.scroll = ui.scroll.saturating_sub(page / 2)
+    } else if keys.is(event, "tui.altScreen.lineUp") {
+        ui.scroll += 1
+    } else if keys.is(event, "tui.altScreen.lineDown") {
+        ui.scroll = ui.scroll.saturating_sub(1)
+    } else if keys.is(event, "tui.altScreen.top") {
+        // The frame clamps this to the first row.
+        ui.scroll = 1_000_000_000
+    } else if keys.is(event, "tui.altScreen.bottom") {
+        ui.scroll = 0
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn editor_key(mut ui: Ui, event: terminal.Event, room: Room, mut effects: Vec<Effect>) -> bool {
+    let keys = ui.keys.clone()
+    if keys.is(event, "tui.input.newLine") {
+        ui.editor.newline()
+    } else if keys.is(event, "tui.input.submit") {
+        // A backslash before the cursor turns Enter into a line break.
+        if ui.editor.text[..ui.editor.cursor].ends_with("\\") {
+            ui.editor.backspace()
+            ui.editor.newline()
+        } else {
+            submit(mut ui, false, mut effects)
+        }
+    } else if keys.is(event, "tui.editor.historyPrevious") {
+        ui.editor.history_back()
+    } else if keys.is(event, "tui.editor.historyNext") {
+        ui.editor.history_forward()
+    } else if keys.is(event, "tui.editor.cursorUp") {
+        ui.editor.up(room.editor)
+    } else if keys.is(event, "tui.editor.cursorDown") {
+        ui.editor.down(room.editor)
+    } else if keys.is(event, "tui.editor.cursorWordLeft") {
+        ui.editor.word_left()
+    } else if keys.is(event, "tui.editor.cursorWordRight") {
+        ui.editor.word_right()
+    } else if keys.is(event, "tui.editor.cursorLeft") {
+        ui.editor.left()
+    } else if keys.is(event, "tui.editor.cursorRight") {
+        ui.editor.right()
+    } else if keys.is(event, "tui.editor.cursorLineStart") {
+        ui.editor.home()
+    } else if keys.is(event, "tui.editor.cursorLineEnd") {
+        ui.editor.end()
+    } else if keys.is(event, "tui.editor.jumpForward") {
+        ui.jump = .Some(true)
+    } else if keys.is(event, "tui.editor.jumpBackward") {
+        ui.jump = .Some(false)
+    } else if keys.is(event, "tui.editor.deleteWordBackward") {
+        ui.editor.delete_word_back()
+    } else if keys.is(event, "tui.editor.deleteWordForward") {
+        ui.editor.delete_word_forward()
+    } else if keys.is(event, "tui.editor.deleteCharBackward") {
+        ui.editor.backspace()
+    } else if keys.is(event, "tui.editor.deleteCharForward") {
+        ui.editor.delete()
+    } else if keys.is(event, "tui.editor.deleteToLineStart") {
+        ui.editor.delete_to_line_start()
+    } else if keys.is(event, "tui.editor.deleteToLineEnd") {
+        ui.editor.delete_to_line_end()
+    } else if keys.is(event, "tui.editor.yank") {
+        ui.editor.yank()
+    } else if keys.is(event, "tui.editor.yankPop") {
+        ui.editor.yank_pop()
+    } else if keys.is(event, "tui.editor.undo") {
+        ui.editor.undo()
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn jump_to(mut editor: Editor, target: str, forward: bool) {
+    if forward {
+        let from = if editor.cursor < editor.text.len() { std.text.next_grapheme(editor.text, editor.cursor) } else { editor.cursor }
+        let at = std.text.find_from(editor.text, target, from) catch { std.NotFound { .. } => return }
+        editor.move_to(at)
+    } else {
+        let before = editor.text[..editor.cursor].clone()
+        let at = std.text.rfind(before, target) catch { std.NotFound { .. } => return }
+        editor.move_to(at)
+    }
+}
+
+/// Sends what is written: a slash command, a shell line or a prompt.
+priv fn submit(mut ui: Ui, follow_up: bool, mut effects: Vec<Effect>) {
+    let text = ui.editor.expanded().trim()
+    if text.is_empty() { return }
+    ui.editor.add_history(text)
+    ui.editor.clear()
+    close_completion(mut ui)
+    ui.scroll = 0
+    if text.starts_with("!") {
+        let hidden = text.starts_with("!!")
+        let command = text[if hidden { 2 } else { 1 }..].trim()
+        if !command.is_empty() { effects.push(.Send(.Shell { line: command, hidden })) }
+        return
+    }
+    if text.starts_with("/") && slash_command(mut ui, text, mut effects) { return }
+    if ui.view.busy() {
+        effects.push(.Send(if follow_up { .FollowUp { text } } else { .Steer { text } }))
+    } else {
+        effects.push(.Send(.Prompt { text, images: [] }))
+    }
+}

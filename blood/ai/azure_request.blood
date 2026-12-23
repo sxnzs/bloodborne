@@ -1,0 +1,19 @@
+// The Azure OpenAI Responses request: Azure's endpoint and headers, and the Responses body with
+// Azure's differences.
+namespace ai
+
+/// The Azure OpenAI Responses request for `req`.
+pub fn azure_request(req: wire.Request, model: wire.Model, opts: Options, config: AzureConfig) -> HttpCall {
+    let headers: Vec<Header> = [
+        Header { name: "content-type", value: "application/json" },
+        Header { name: "accept", value: "application/json" },
+    ]
+    for h in opts.identity { set_header(mut headers, h.name, h.value) }
+    if !opts.api_key.is_empty() { set_header(mut headers, "api-key", opts.api_key) }
+    for h in opts.headers { set_header(mut headers, h.name, h.value) }
+    HttpCall {
+        url: "${without_trailing_slash(config.base_url)}/responses?api-version=${config.api_version}",
+        headers,
+        body: azure_responses_body(req, model, opts, config.deployment_name),
+    }
+}

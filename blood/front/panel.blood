@@ -1,0 +1,185 @@
+// What the screens that replace the editor share: the frame, lists, one-line input and key hints.
+namespace front
+
+/// The rows of a panel and the cursor cell inside it.
+pub struct Panel {
+    pub rows: Vec<Line> = []
+    pub cursor: Option<(u64, u64)> = .None
+}
+
+/// A panel that starts with a border and its title.
+pub fn Panel.titled(width: u64, title: str) -> Panel {
+    let panel = Panel {}
+    panel.rows.push(border(width, .BorderAccent, ""))
+    panel.wrapped(width, title, .Accent)
+    panel
+}
+
+/// One row of `text`, cut to the width.
+pub fn Panel.note(mut panel: Panel, width: u64, text: str, color: Tok) {
+    panel.rows.push(line(clip(" ${safe_one(text)}", width), color))
+}
+
+/// `text` over as many rows as it needs.
+pub fn Panel.wrapped(mut panel: Panel, width: u64, text: str, color: Tok) {
+    let room = width.saturating_sub(1)
+    for row in wrap(line(safe_one(text), color), if room > 0 { room } else { 1 }) {
+        let indented = Line {}
+        indented.add(" ", color)
+        for span in row.spans { indented.add(span.text, span.color, span.attr) }
+        panel.rows.push(move indented)
+    }
+}
+
+/// Short segments joined by dots, broken between segments so that none is cut.
+pub fn Panel.segments(mut panel: Panel, width: u64, segments: Vec<str>, color: Tok) {
+    let row: str = ""
+    for segment in segments {
+        if segment.is_empty() { continue }
+        let joined: str = if row.is_empty() { segment.clone() } else { "$row · $segment" }
+        if cells(joined) + 2 > width && !row.is_empty() {
+            panel.note(width, row, color)
+            row = segment.clone()
+        } else {
+            row = joined
+        }
+    }
+    if !row.is_empty() { panel.note(width, row, color) }
+}
+
+/// A one-line input with the cursor in it. The text scrolls so that the cursor stays visible.
+pub fn Panel.input(mut panel: Panel, width: u64, prompt: str, field: Editor) {
+    let lead = cells(prompt) + 1
+    let room = width.saturating_sub(lead)
+    let before = safe_one(field.text[..field.cursor].clone())
+    let after = safe_one(field.text[field.cursor..].clone())
+    while cells(before) + 1 > room && !before.is_empty() {
+        before = before[std.text.next_grapheme(before, 0)..].clone()
+    }
+    let column = lead + cells(before)
+    panel.cursor = .Some((if column < width { column } else { width.saturating_sub(1) }, panel.rows.len()))
+    panel.rows.push(line(clip(" $prompt$before$after", width), .Text))
+}
+
+/// A one-line input that hides what is typed.
+pub fn Panel.secret(mut panel: Panel, width: u64, prompt: str, field: Editor) {
+    let hidden: str = "•".repeat(count_graphemes(field.text))
+    let shown = Editor.new()
+    shown.set_text(hidden)
+    panel.input(width, prompt, shown)
+}
+
+priv fn count_graphemes(text: str) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        at = std.text.next_grapheme(text, at)
+        count += 1
+    }
+    count
+}
+
+/// The closing border.
+pub fn Panel.close(mut panel: Panel, width: u64) {
+    panel.rows.push(border(width, .BorderAccent, ""))
+}
+
+/// A horizontal rule with an optional label in it.
+pub fn border(width: u64, color: Tok, label: str) -> Line {
+    let used = cells(label)
+    if label.is_empty() || used + 4 > width { return line("─".repeat(width), color) }
+    let rest = "─".repeat(width - used - 4)
+    line("── $label $rest", color)
+}
+
+/// "keys what" for the keys of an action, empty when it has none.
+pub fn key_hint(keys: Keybindings, action: str, what: str) -> str {
+    let label = keys.label(action)
+    if label.is_empty() { "" } else { "$label $what" }
+}
+
+/// The first and the number of the rows to show so that `selected` is among at most `most`.
+pub fn list_window(count: u64, selected: u64, most: u64) -> (u64, u64) {
+    let visible = if count < most { count } else if most < 1 { 1 } else { most }
+    let first = if selected < visible / 2 {
+        0
+    } else if selected - visible / 2 + visible > count {
+        count - visible
+    } else {
+        selected - visible / 2
+    }
+    (first, visible)
+}
+
+/// The rows left for a list when the panel has `fixed` other rows: the footer and one row of the
+/// transcript stay, and there is always room for one.
+pub fn list_room(height: u64, fixed: u64, most: u64) -> u64 {
+    let room = height.saturating_sub(fixed + 3)
+    if room < 1 { 1 } else if room < most { room } else { most }
+}
+
+/// Where the selection goes for a list key: up and down wrap, pages stop at the ends.
+/// `.None` when the key does not move.
+pub fn list_move(keys: Keybindings, event: terminal.Event, selected: u64, count: u64, page: u64) -> Option<u64> {
+    let last = count.saturating_sub(1)
+    if keys.is(event, "tui.select.up") {
+        return .Some(if selected == 0 { last } else { selected - 1 })
+    }
+    if keys.is(event, "tui.select.down") {
+        return .Some(if selected >= last { 0 } else { selected + 1 })
+    }
+    if keys.is(event, "tui.select.pageUp") { return .Some(selected.saturating_sub(page)) }
+    if keys.is(event, "tui.select.pageDown") {
+        return .Some(if selected + page < last { selected + page } else { last })
+    }
+    .None
+}
+
+/// Applies an editing key or typed character to a one-line field. False when it is neither.
+pub fn field_key(mut field: Editor, keys: Keybindings, event: terminal.Event) -> bool {
+    if keys.is(event, "tui.editor.cursorWordLeft") {
+        field.word_left()
+    } else if keys.is(event, "tui.editor.cursorWordRight") {
+        field.word_right()
+    } else if keys.is(event, "tui.editor.cursorLeft") {
+        field.left()
+    } else if keys.is(event, "tui.editor.cursorRight") {
+        field.right()
+    } else if keys.is(event, "tui.editor.cursorLineStart") {
+        field.home()
+    } else if keys.is(event, "tui.editor.cursorLineEnd") {
+        field.end()
+    } else if keys.is(event, "tui.editor.deleteWordBackward") {
+        field.delete_word_back()
+    } else if keys.is(event, "tui.editor.deleteWordForward") {
+        field.delete_word_forward()
+    } else if keys.is(event, "tui.editor.deleteCharBackward") {
+        field.backspace()
+    } else if keys.is(event, "tui.editor.deleteCharForward") {
+        field.delete()
+    } else if keys.is(event, "tui.editor.deleteToLineStart") {
+        field.delete_to_line_start()
+    } else if keys.is(event, "tui.editor.deleteToLineEnd") {
+        field.delete_to_line_end()
+    } else if keys.is(event, "tui.editor.yank") {
+        field.yank()
+    } else if keys.is(event, "tui.editor.undo") {
+        field.undo()
+    } else if typed_text(event) is .Some(text) {
+        field.insert(text)
+    } else {
+        return false
+    }
+    true
+}
+
+/// Pasted text in a one-line field: line breaks become spaces.
+pub fn field_paste(mut field: Editor, text: str) {
+    field.insert(safe_one(text))
+}
+
+/// The last `max` cells of `text`, starting in an ellipsis when something was cut.
+pub fn clip_start(text: str, max: u64) -> str {
+    if cells(text) <= max { return text.clone() }
+    ui.tokens.fit_with(text, max, .Left, .Unicode)
+}

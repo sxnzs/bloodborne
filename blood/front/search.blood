@@ -1,0 +1,177 @@
+// Finding text in the transcript: the words of its rows, where a query occurs, and which match is
+// the current one.
+namespace front
+
+/// The part of one row that a match covers, in display columns.
+@derive(Copy)
+pub struct Segment {
+    pub row: u64
+    pub start: u64
+    pub end: u64
+}
+
+/// One occurrence, which can run over several rows.
+pub struct Match {
+    pub segments: Vec<Segment>
+}
+
+// One visible character: its bytes in the searchable text and its cells on screen.
+@derive(Copy)
+priv struct Glyph {
+    at: u64
+    end: u64
+    row: u64
+    column: u64
+    width: u64
+}
+
+// Lower case, with runs of white space and the ends of rows as one space.
+priv struct Corpus {
+    text: str = ""
+    glyphs: Vec<Glyph> = []
+}
+
+priv fn corpus_of(rows: Vec<str>) -> Corpus {
+    let corpus = Corpus {}
+    let space = false
+    for row in 0..rows.len() {
+        let line = rows[row].clone()
+        let column: u64 = 0
+        let i: u64 = 0
+        while i < line.len() {
+            let next = std.text.next_grapheme(line, i)
+            let piece = line[i..next].clone()
+            let width = cells(piece)
+            if piece.trim().is_empty() {
+                space = !corpus.text.is_empty()
+            } else {
+                if space { corpus.text.push(" ") }
+                space = false
+                let at = corpus.text.len()
+                corpus.text.push(std.text.lower(piece))
+                corpus.glyphs.push(Glyph { at, end: corpus.text.len(), row, column, width })
+            }
+            column += width
+            i = next
+        }
+        space = !corpus.text.is_empty()
+    }
+    corpus
+}
+
+// What is looked for: lower case, with white space collapsed as in the corpus.
+priv fn normalized(query: str) -> str {
+    std.text.lower(std.text.join(std.text.split_whitespace(query), " "))
+}
+
+priv fn find(corpus: Corpus, query: str) -> Vec<Match> {
+    let wanted = normalized(query)
+    let found: Vec<Match> = []
+    if wanted.is_empty() { return found }
+    let from: u64 = 0
+    let glyph: u64 = 0
+    while from < corpus.text.len() {
+        let at = std.text.find_from(corpus.text, wanted, from) catch { std.NotFound { .. } => break }
+        let end = at + wanted.len()
+        while glyph < corpus.glyphs.len() && corpus.glyphs[glyph].end <= at { glyph += 1 }
+        let segments: Vec<Segment> = []
+        let i = glyph
+        while i < corpus.glyphs.len() && corpus.glyphs[i].at < end {
+            let g = corpus.glyphs[i]
+            let stop = g.column + g.width
+            let last = segments.len()
+            if last > 0 && segments[last - 1].row == g.row && g.column <= segments[last - 1].end {
+                segments[last - 1].end = stop
+            } else {
+                segments.push(Segment { row: g.row, start: g.column, end: stop })
+            }
+            i += 1
+        }
+        if !segments.is_empty() { found.push(Match { segments }) }
+        from = end
+    }
+    found
+}
+
+// What the next frame has to do about the selection.
+@derive(Copy, Eq)
+priv enum Step {
+    /// The query changed: take the first match from the anchor on.
+    Query
+    Next
+    Previous
+    Stay
+}
+
+/// An open transcript search.
+pub struct Search {
+    pub query: str = ""
+    pub matches: Vec<Match> = []
+    /// The current match, while there is one.
+    pub selected: u64 = 0
+    /// The row the next query starts looking from.
+    priv anchor: u64 = 0
+    priv step: Step = .Stay
+    priv corpus: Corpus = Corpus {}
+    /// What the corpus was built from.
+    priv stamp: Option<(u64, u64)> = .None
+}
+
+/// A search that starts looking at the row now at the top of the screen.
+pub fn Search.open(top: u64) -> Search { Search { anchor: top } }
+
+/// Changes what is looked for.
+pub fn Search.set_query(mut search: Search, query: str) {
+    if search.query == query { return }
+    if search.selected < search.matches.len() { search.anchor = search.matches[search.selected].segments[0].row }
+    search.query = query.clone()
+    search.step = .Query
+}
+
+/// Moves to the next or previous match at the next frame.
+pub fn Search.move_selection(mut search: Search, forward: bool) {
+    if !search.query.is_empty() { search.step = if forward { .Next } else { .Previous } }
+}
+
+/// Whether the rows have to be collected again: they changed since the last `refresh`.
+pub fn Search.is_stale(search: Search, stamp: (u64, u64)) -> bool {
+    if search.stamp is .Some(seen) { return seen != stamp }
+    true
+}
+
+/// Takes new rows when they changed, finds the matches and settles the selection. Returns the
+/// match to bring into view, which there is only after the query or the selection moved.
+pub fn Search.refresh(mut search: Search, stamp: (u64, u64), rows: Option<Vec<str>>) -> Option<Segment> {
+    let changed = false
+    if rows is .Some(lines) {
+        search.corpus = corpus_of(lines)
+        search.stamp = .Some(stamp)
+        changed = true
+    }
+    let step = search.step
+    if !changed && step == .Stay { return .None }
+    search.step = .Stay
+    search.matches = find(search.corpus, search.query)
+    let count = search.matches.len()
+    if count == 0 {
+        search.selected = 0
+        return .None
+    }
+    let last = count - 1
+    let at = if search.selected > last { last } else { search.selected }
+    search.selected = match step {
+        .Query => first_from(search.matches, search.anchor),
+        .Next => (at + 1) % count,
+        .Previous => (at + last) % count,
+        .Stay => at,
+    }
+    if step == .Stay { return .None }
+    .Some(search.matches[search.selected].segments[0])
+}
+
+priv fn first_from(matches: Vec<Match>, row: u64) -> u64 {
+    for i in 0..matches.len() {
+        if matches[i].segments[0].row >= row { return i }
+    }
+    0
+}

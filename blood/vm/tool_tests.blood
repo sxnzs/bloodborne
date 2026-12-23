@@ -1,0 +1,183 @@
+// Tool calls: what a program may reach, what it asks for and the limits on it.
+namespace vm
+
+/// Run a tool program, answering calls from `replies` in turn. Answers each request as
+/// `tool|piped|argument|..` and then the output or the stop.
+priv fn conversation(source: str, allow: Vec<str>, replies: Vec<str>) -> Vec<str> {
+    let seen: Vec<str> = []
+    let compiled = try compile_tools(source)
+    let program = match move compiled {
+        .Ok(found) => found,
+        .Err(refused) => { return [refused.message] }
+    }
+    let started = try start(move program, "", allow.clone())
+    let run = match move started {
+        .Ok(found) => found,
+        .Err(refused) => { return [refused.message] }
+    }
+    let next: u64 = 0
+    loop {
+        let stepped = try run.resume()
+        match move stepped {
+            .Ok(found) => match move found {
+                .Call(request) => {
+                    let line = "${request.tool}|${request.piped}"
+                    for argument in request.arguments {
+                        line.push("|")
+                        line.push(argument)
+                    }
+                    seen.push(line)
+                    let reply = if next < replies.len() { replies[next].clone() } else { "" }
+                    next += 1
+                    let answered = try run.reply(move reply)
+                    if answered is .Err(trap) {
+                        seen.push(trap.message.clone())
+                        break
+                    }
+                }
+                .Busy => {}
+                .Done(output) => {
+                    seen.push(output)
+                    break
+                }
+            },
+            .Err(trap) => {
+                seen.push(trap.message)
+                break
+            }
+        }
+    }
+    seen
+}
+
+priv fn only(source: str, allow: Vec<str>, replies: Vec<str>) -> str {
+    let seen = conversation(source, allow, replies)
+    seen[seen.len() - 1].clone()
+}
+
+priv fn program(body: str) -> str {
+    "fn main() needs { Tools, Output } {\n$body\n}"
+}
+
+priv fn refused_tools(source: str) -> str {
+    let tried = try compile_tools(source)
+    match tried {
+        .Ok(_program) => "compiled",
+        .Err(refused) => refused.message,
+    }
+}
+
+test "line_count counts records within the step budget" {
+    let source = program(r#"println(line_count(search("x", ".")))"#)
+    let inputs: Vec<(str, u64)> = [
+        ("", 0),
+        ("a\nb", 2),
+        (std.text.repeat("λ\n", 11), 11),
+        (std.text.repeat("\n", 31), 31),
+        (std.text.repeat("\n", 32), 32),
+        (std.text.repeat("\n", 65536), 65536),
+        (std.text.repeat("x", 65536), 1),
+        (std.text.repeat("a\nb\n\nc\n", 8192), 32768),
+    ]
+    for case in inputs {
+        let (input, count) = case.clone()
+        assert only(source, ["bgrep"], [input]) == "$count\n"
+    }
+}
+
+test "tool effects are transitive and belong to tool programs" {
+    let source = r#"fn count() -> str needs { Tools } { fields(files(".", "."), "END { print NR }") }
+fn main() needs { Tools, Output } { print(count()) }"#
+    let plain = try compile(source)
+    assert plain.is_err()
+    assert refused_tools(source) == "compiled"
+    assert refused_tools(source.replace("Tools, Output", "Output")).contains("needs { Tools }")
+    assert refused_tools(source.replace("Tools, Output", "Tools")).contains("needs { Output }")
+    assert conversation(source, ["bfd", "bawk"], ["a\nb\n", "2\n"])
+        == ["bfd|false|-t|f|--|.|.", "bawk|true|a\nb\n|END { print NR }", "2\n"]
+}
+
+test "tool calls are typed and restricted" {
+    let cases = [
+        ("pi.bash(\"pwd\")", "unknown Pi Blood tool"),
+        ("pi.write(\"a\")", "unknown Pi Blood tool"),
+        ("pi.edit(\"a\")", "unknown Pi Blood tool"),
+        ("pi.pipe_bdu(\"test\")", "filesystem path"),
+        ("pi.pipe_read(\"test\")", "filesystem path"),
+        ("pi.pipe_bjq()", "text to pipe"),
+        ("pi.bgrep(1)", "expected Str"),
+        ("pi.bgrep(true)", "expected Str"),
+    ]
+    for case in cases {
+        let (expression, reason) = case.clone()
+        let found = refused_tools("fn main() needs { Tools } { let result = $expression }")
+        assert found.contains(reason)
+    }
+    let arguments = std.text.repeat("\"x\",", 65)
+    assert refused_tools("fn main() needs { Tools } { pi.bfd($arguments); }").contains("too many tool arguments")
+}
+
+test "the survey example compiles only as a tool program" {
+    assert refused_tools(SURVEY) == "compiled"
+    let plain = try compile(SURVEY)
+    assert plain.is_err()
+}
+
+test "the read helpers ask for read and are refused without it" {
+    let source = program("print(read_file(\"a.txt\"))\nprint(read_lines(\"a.txt\", \"2\", \"3\"))")
+    assert conversation(source, ["bgrep"], []) == ["Blood capability denied: read"]
+    assert conversation(source, ["read"], ["line1\n", "line2\n"])
+        == ["read|false|a.txt", "read|false|a.txt|2|3", "line1\nline2\n"]
+}
+
+test "a denied tool anywhere reachable refuses the program before any call" {
+    let source = r#"fn main() needs { Tools, Output } {
+    print(files("a", "."))
+    if false { later() }
+}
+fn later() needs { Tools } { deeper() }
+fn deeper() needs { Tools } { disk("."); }"#
+    assert conversation(source, ["bfd"], ["x"]) == ["Blood capability denied: bdu"]
+    assert conversation(source, ["bfd", "bdu"], ["x"]) == ["bfd|false|-t|f|--|a|.", "x"]
+}
+
+test "a function nobody calls needs no capability" {
+    let source = r#"fn main() needs { Output } { println(1) }
+fn unused() needs { Tools } { disk("."); }"#
+    assert conversation(source, [], []) == ["1\n"]
+}
+
+test "thirty-two calls run and the thirty-third traps" {
+    let source = program("for _ in 0..COUNT { disk(\".\"); }\nprint(\"end\")")
+    let allowed = conversation(source.replace("COUNT", "32"), ["bdu"], [])
+    assert allowed.len() == 33 && allowed[32] == "end"
+    let over = conversation(source.replace("COUNT", "33"), ["bdu"], [])
+    assert over.len() == 33
+    assert over[32].starts_with("blood trap: host_step_limit in disk at line ")
+}
+
+test "arguments and replies are bounded" {
+    let large = std.text.repeat("x", 65537)
+    let echo = program("print(files(files(\"a\", \".\"), \".\"))")
+    assert only(echo, ["bfd"], [large.clone()]).contains("tool_output_too_large")
+    // The helper passes six more bytes of its own, so 65530 still fits and one more does not.
+    assert only(echo, ["bfd"], [large[0..65530].clone(), "z"]) == "z"
+    assert only(echo, ["bfd"], [large[0..65531].clone()]).contains("tool_arguments_too_large")
+}
+
+test "a reply can be searched, split and printed, and output is bounded" {
+    let source = program(r#"let found = files("a", ".")
+for name in found.split("\n") { if name.ends_with(".rs") { println(name) } }"#)
+    assert only(source, ["bfd"], ["a.rs\nb.ts\nsrc/λ.rs\n"]) == "a.rs\nsrc/λ.rs\n"
+    let big = program("let data = files(\"a\", \".\")\nprint(data)\nprint(data)")
+    assert only(big, ["bfd"], [std.text.repeat("y", 40000)]).contains("host_memory_limit")
+}
+
+test "a tool source over 64 KiB is refused" {
+    let padding = std.text.repeat(" ", 65536)
+    assert refused_tools("fn main() {}$padding") == "source exceeds 64 KiB"
+}
+
+test "a program name clashing with a helper is refused" {
+    assert refused_tools("fn search() {}\nfn main() {}").contains("duplicate name `search`")
+}

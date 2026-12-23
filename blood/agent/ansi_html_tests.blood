@@ -1,0 +1,151 @@
+// The ANSI to HTML converter: colors, styles, links, escaping and line wrapping.
+namespace agent
+
+priv fn ansi_test_link(url: str, text: str) -> str {
+    "\u{001b}]8;;$url\u{001b}\\$text\u{001b}]8;;\u{001b}\\"
+}
+
+test "ansi html converts osc 8 hyperlinks to anchors" {
+    let linked = ansi_test_link("https://example.com/a?b=1&c=2", "\u{001b}[4mdocs\u{001b}[24m")
+    assert ansi_to_html("see $linked.") ==
+        "see <a href=\"https://example.com/a?b=1&amp;c=2\"><span style=\"text-decoration:underline\">docs</span></a>."
+    assert ansi_to_html("\u{001b}]8;;mailto:me@example.com\u{0007}mail\u{001b}]8;;\u{0007}") ==
+        "<a href=\"mailto:me@example.com\">mail</a>"
+}
+
+test "ansi html keeps styled text nested inside anchors and closes unterminated links" {
+    assert ansi_to_html("\u{001b}[31mred \u{001b}]8;;https://example.com\u{001b}\\link") ==
+        "<span style=\"color:#800000\">red </span><a href=\"https://example.com\"><span style=\"color:#800000\">link</span></a>"
+    assert ansi_to_html("\u{001b}]8;;https://example.com\u{0007}\u{001b}[31ma\u{001b}[32mb\u{001b}]8;;\u{0007}") ==
+        "<a href=\"https://example.com\"><span style=\"color:#800000\">a</span><span style=\"color:#008000\">b</span></a><span style=\"color:#008000\"></span>"
+    assert ansi_to_html("\u{001b}]8;;https://a.example\u{0007}x\u{001b}]8;;javascript:alert(1)\u{0007}z") ==
+        "<a href=\"https://a.example\">x</a>z"
+}
+
+test "ansi html drops unsafe links and other escape sequences" {
+    assert ansi_to_html(ansi_test_link("javascript:alert(1)", "x")) == "x"
+    assert ansi_to_html(ansi_test_link("java\u{0001}script:alert(1)", "x")) == "x"
+    assert ansi_to_html("\u{001b}]0;title\u{0007}a\u{001b}[2Kb\u{001b}]133;A\u{001b}\\c\u{001b}_pi:c\u{0007}d\u{001b}e") == "abcde"
+    assert ansi_to_html("a\u{001b}]8;id=1\u{0007}b") == "ab"
+    assert ansi_to_html("\u{001b}]8;;HTTP://example.com\u{0007}x\u{001b}]8;;\u{0007}") ==
+        "<a href=\"HTTP://example.com\">x</a>"
+    assert ansi_to_html("\u{001b}]8;;MailTo:me@example.com\u{0007}x\u{001b}]8;;\u{0007}") ==
+        "<a href=\"MailTo:me@example.com\">x</a>"
+    assert ansi_to_html("\u{001b}]8;;  https://example.com/a\u{0001}b  \u{0007}x") ==
+        "<a href=\"https://example.com/ab\">x</a>"
+}
+
+test "ansi html escapes markup in text and link targets" {
+    assert ansi_to_html("<b>\"'&</b>\u{001b}[31m<i>&'\"\u{001b}[0m") ==
+        "&lt;b&gt;&quot;&#039;&amp;&lt;/b&gt;<span style=\"color:#800000\">&lt;i&gt;&amp;&#039;&quot;</span>"
+    assert ansi_to_html(ansi_test_link("https://example.com/?a=1&b=\"2\"", "x")) ==
+        "<a href=\"https://example.com/?a=1&amp;b=&quot;2&quot;\">x</a>"
+    assert ansi_to_html(ansi_test_link("https://example.com/\"><script>alert(1)</script>", "x")) ==
+        "<a href=\"https://example.com/&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;\">x</a>"
+}
+
+test "ansi html maps the sixteen standard and bright colors" {
+    let palette: [str; 16] = [
+        "#000000", "#800000", "#008000", "#808000", "#000080", "#800080", "#008080", "#c0c0c0",
+        "#808080", "#ff0000", "#00ff00", "#ffff00", "#0000ff", "#ff00ff", "#00ffff", "#ffffff",
+    ]
+    for i in 0..8 {
+        let fg: str = palette[i]
+        let bright: str = palette[i + 8]
+        let fg_code = 30 + i
+        let bg_code = 40 + i
+        let bright_fg = 90 + i
+        let bright_bg = 100 + i
+        assert ansi_to_html("\u{001b}[${fg_code}mX") == "<span style=\"color:$fg\">X</span>"
+        assert ansi_to_html("\u{001b}[${bg_code}mX") == "<span style=\"background-color:$fg\">X</span>"
+        assert ansi_to_html("\u{001b}[${bright_fg}mX") == "<span style=\"color:$bright\">X</span>"
+        assert ansi_to_html("\u{001b}[${bright_bg}mX") == "<span style=\"background-color:$bright\">X</span>"
+    }
+}
+
+test "ansi html converts the 256 color palette" {
+    assert ansi_to_html("\u{001b}[38;5;0mX") == "<span style=\"color:#000000\">X</span>"
+    assert ansi_to_html("\u{001b}[38;5;15mX") == "<span style=\"color:#ffffff\">X</span>"
+    assert ansi_to_html("\u{001b}[38;5;16mX") == "<span style=\"color:#000000\">X</span>"
+    assert ansi_to_html("\u{001b}[38;5;17mX") == "<span style=\"color:#00005f\">X</span>"
+    assert ansi_to_html("\u{001b}[38;5;196mX") == "<span style=\"color:#ff0000\">X</span>"
+    assert ansi_to_html("\u{001b}[38;5;232mX") == "<span style=\"color:#080808\">X</span>"
+    assert ansi_to_html("\u{001b}[38;5;243mX") == "<span style=\"color:#767676\">X</span>"
+    assert ansi_to_html("\u{001b}[38;5;255mX") == "<span style=\"color:#eeeeee\">X</span>"
+    assert ansi_to_html("\u{001b}[48;5;21mX") == "<span style=\"background-color:#0000ff\">X</span>"
+    assert ansi_to_html("\u{001b}[48;5;231mX") == "<span style=\"background-color:#ffffff\">X</span>"
+}
+
+test "ansi html converts true color and ignores truncated extended colors" {
+    assert ansi_to_html("\u{001b}[38;2;255;0;128mX") == "<span style=\"color:rgb(255,0,128)\">X</span>"
+    assert ansi_to_html("\u{001b}[48;2;1;2;3mX") == "<span style=\"background-color:rgb(1,2,3)\">X</span>"
+    assert ansi_to_html("\u{001b}[38;2;9;8;7;4mX") ==
+        "<span style=\"color:rgb(9,8,7);text-decoration:underline\">X</span>"
+    assert ansi_to_html("\u{001b}[38;2;1;2mX") == "<span style=\"font-weight:bold;opacity:0.6\">X</span>"
+    assert ansi_to_html("\u{001b}[38;5mX") == "X"
+}
+
+test "ansi html applies and resets text attributes" {
+    assert ansi_to_html("\u{001b}[1;2;3;4mX") ==
+        "<span style=\"font-weight:bold;opacity:0.6;font-style:italic;text-decoration:underline\">X</span>"
+    assert ansi_to_html("\u{001b}[1;3;4mX\u{001b}[22mY\u{001b}[23mZ\u{001b}[24mW") ==
+        "<span style=\"font-weight:bold;font-style:italic;text-decoration:underline\">X</span><span style=\"font-style:italic;text-decoration:underline\">Y</span><span style=\"text-decoration:underline\">Z</span>W"
+    assert ansi_to_html("\u{001b}[31;1mX\u{001b}[0mY") == "<span style=\"color:#800000;font-weight:bold\">X</span>Y"
+    assert ansi_to_html("\u{001b}[31mX\u{001b}[39mY") == "<span style=\"color:#800000\">X</span>Y"
+    assert ansi_to_html("\u{001b}[44mX\u{001b}[49mY") == "<span style=\"background-color:#000080\">X</span>Y"
+}
+
+test "ansi html writes inline style parts in the reference order" {
+    assert ansi_to_html("\u{001b}[31;44;1;2;3;4mX") ==
+        "<span style=\"color:#800000;background-color:#000080;font-weight:bold;opacity:0.6;font-style:italic;text-decoration:underline\">X</span>"
+}
+
+test "ansi html treats empty and zero sgr parameters as a reset" {
+    assert ansi_to_html("\u{001b}[31m\u{001b}[mX") == "<span style=\"color:#800000\"></span>X"
+    assert ansi_to_html("\u{001b}[31;;1mX") == "<span style=\"font-weight:bold\">X</span>"
+    assert ansi_to_html("\u{001b}[031mX") == "<span style=\"color:#800000\">X</span>"
+    assert ansi_to_html("\u{001b}[31;mX") == "X"
+    assert ansi_to_html("\u{001b}[;mX") == "X"
+}
+
+test "ansi html preserves utf8 text and escapes html around it" {
+    assert ansi_to_html("\u{001b}[32m你好 & 'x' é\u{001b}[0m") ==
+        "<span style=\"color:#008000\">你好 &amp; &#039;x&#039; é</span>"
+}
+
+test "ansi html drops unknown csi, apc and stray escapes" {
+    assert ansi_to_html("a\u{001b}[?25lb") == "ab"
+    assert ansi_to_html("a\u{001b}_pi:c\u{001b}\\b") == "ab"
+    assert ansi_to_html("\u{001b}[38:5:1mX") == "X"
+    assert ansi_to_html("a\u{001b}[31") == "a[31"
+    assert ansi_to_html("a\u{001b}]8;;x") == "a]8;;x"
+    assert ansi_to_html("a\u{001b}(0x") == "a(0x"
+}
+
+test "ansi html handles empty input and open styles" {
+    assert ansi_to_html("") == ""
+    assert ansi_to_html("plain") == "plain"
+    assert ansi_to_html("\u{001b}") == ""
+    assert ansi_to_html("\u{001b}[31m") == "<span style=\"color:#800000\"></span>"
+    assert ansi_to_html("a\u{001b}b") == "ab"
+}
+
+test "strip ansi escapes removes recognized sequences and stray esc" {
+    assert strip_ansi_escapes("\u{001b}[31mred\u{001b}[0m") == "red"
+    assert strip_ansi_escapes("\u{001b}]8;;https://example.com\u{0007}link\u{001b}]8;;\u{0007}") == "link"
+    assert strip_ansi_escapes("\u{001b}]0;title\u{0007}a\u{001b}[2Kb\u{001b}]133;A\u{001b}\\c\u{001b}_pi:c\u{0007}d\u{001b}e") == "abcde"
+    assert strip_ansi_escapes("\u{001b}]0;title\u{001b}\\x") == "x"
+    assert strip_ansi_escapes("a\u{001b}]unterminated") == "a]unterminated"
+    assert strip_ansi_escapes("a\u{001b}[31") == "a[31"
+    assert strip_ansi_escapes("<b>&") == "<b>&"
+    assert strip_ansi_escapes("") == ""
+}
+
+test "ansi lines wrap every line and use nbsp for an empty line" {
+    assert ansi_lines_to_html(["one", "two"]) ==
+        "<div class=\"ansi-line\">one</div><div class=\"ansi-line\">two</div>"
+    assert ansi_lines_to_html([]) == ""
+    assert ansi_lines_to_html([""]) == "<div class=\"ansi-line\">&nbsp;</div>"
+    assert ansi_lines_to_html(["", "\u{001b}[31mone\u{001b}[0m", "two", "\u{001b}[0m\u{001b}]8;;\u{0007}"]) ==
+        "<div class=\"ansi-line\">&nbsp;</div><div class=\"ansi-line\"><span style=\"color:#800000\">one</span></div><div class=\"ansi-line\">two</div><div class=\"ansi-line\">&nbsp;</div>"
+}

@@ -1,0 +1,188 @@
+// The regular terminal mode: the whole session stays in the terminal's own scrollback, and only
+// the rows from the first change on are written again.
+namespace front
+
+/// What has been written to the terminal.
+pub struct Scrollback {
+    priv written: Vec<str> = []
+    priv width: u64 = 0
+    priv height: u64 = 0
+    /// The row of `written` the terminal cursor is on.
+    priv at: u64 = 0
+    /// The first row of `written` that can still be reached: the ones above have scrolled off.
+    priv top: u64 = 0
+    /// The next update starts from a cleared screen and scrollback.
+    priv clear: bool = false
+}
+
+/// A writer for a terminal it has not drawn on yet.
+pub fn Scrollback.new() -> Scrollback { Scrollback {} }
+
+/// Whatever is on the terminal now is not ours, so the next update clears it first.
+pub fn Scrollback.reset(mut screen: Scrollback) {
+    screen.written = []
+    screen.clear = true
+}
+
+/// The bytes that turn what is on the terminal into `rows`, with the cursor on the given column
+/// and row. Every byte of a row comes from `encode_row`.
+pub fn Scrollback.update(mut screen: Scrollback, rows: Vec<str>, cursor: Option<(u64, u64)>, width: u64, height: u64) -> str {
+    let out: str = "\x1b[?2026h\x1b[?25l"
+    let resized = !screen.written.is_empty() && (screen.width != width || screen.height != height)
+    screen.width = width
+    screen.height = height
+    let first = first_difference(screen.written, rows)
+    if screen.clear || resized || (first is .Some(row) && row < screen.top) || (!screen.written.is_empty() && rows.len() <= screen.top) {
+        out.push("\x1b[2J\x1b[H\x1b[3J")
+        write_all(mut screen, mut out, rows)
+    } else if screen.written.is_empty() {
+        out.push("\r")
+        write_all(mut screen, mut out, rows)
+    } else if first is .Some(row) {
+        rewrite(mut screen, mut out, rows, row)
+    }
+    screen.clear = false
+    screen.written = rows.clone()
+    // The host's teardown returns to this saved position and leaves the shell below it.
+    move_to(mut screen, mut out, if rows.is_empty() { 0 } else { rows.len() - 1 })
+    out.push("\x1b7")
+    if cursor is .Some((column, row)) && row >= screen.top && row < rows.len() {
+        move_to(mut screen, mut out, row)
+        out.push("\r")
+        if column > 0 { out.push("\x1b[${column}C") }
+        out.push("\x1b[?25h")
+    }
+    out.push("\x1b[?2026l")
+    out
+}
+
+priv fn first_difference(before: Vec<str>, after: Vec<str>) -> Option<u64> {
+    let shared = std.num.min<u64>(before.len(), after.len())
+    for i in 0..shared {
+        if before[i] != after[i] { return .Some(i) }
+    }
+    if before.len() == after.len() { return .None }
+    .Some(shared)
+}
+
+priv fn write_all(mut screen: Scrollback, mut out: str, rows: Vec<str>) {
+    for i in 0..rows.len() {
+        if i > 0 { out.push("\r\n") }
+        out.push("\x1b[2K")
+        out.push(rows[i])
+    }
+    screen.at = if rows.is_empty() { 0 } else { rows.len() - 1 }
+    screen.top = rows.len().saturating_sub(screen.height)
+}
+
+priv fn move_to(mut screen: Scrollback, mut out: str, row: u64) {
+    if row < screen.at {
+        let up = screen.at - row
+        out.push("\x1b[${up}A")
+    } else if row > screen.at {
+        let down = row - screen.at
+        out.push("\x1b[${down}B")
+    }
+    screen.at = row
+}
+
+// Writes the rows from `from` to the end, then blanks what the old content had below them.
+priv fn rewrite(mut screen: Scrollback, mut out: str, rows: Vec<str>, from: u64) {
+    let before = screen.written.len()
+    // A row to stand on has to exist already; appended rows are reached by line feeds.
+    let start = std.num.min<u64>(from, std.num.min<u64>(before, rows.len()).saturating_sub(1))
+    let begin = if start < screen.top { screen.top } else { start }
+    move_to(mut screen, mut out, begin)
+    out.push("\r")
+    for i in begin..rows.len() {
+        if i > begin { out.push("\r\n") }
+        out.push("\x1b[2K")
+        out.push(rows[i])
+        screen.at = i
+    }
+    if before > rows.len() {
+        for i in rows.len()..before {
+            out.push("\r\n\x1b[2K")
+            screen.at = i
+        }
+    }
+    screen.top = std.num.max<u64>(screen.top, rows.len().saturating_sub(screen.height))
+}
+
+/// One row as text and color sequences, no wider than the terminal.
+pub fn encode_row(theme: Theme, depth: terminal.ColorDepth, row: Line, width: u64) -> str {
+    let out: str = ""
+    let background = theme.color(row.bg)
+    let (spans, _) = split_at(row.spans, width)
+    let used: u64 = 0
+    for span in spans {
+        out.push(sgr(depth, theme.color(span.color), background, span.attr))
+        // Nothing with a control or escape byte reaches the terminal, whatever built the row.
+        let text = if terminal.has_term_hazard(span.text) { safe_one(span.text) } else { span.text.clone() }
+        used += cells(text)
+        out.push(text)
+    }
+    if row.bg != .Plain && used < width {
+        out.push(sgr(depth, .Default, background, 0))
+        out.push(" ".repeat(width - used))
+    }
+    out.push("\x1b[0m")
+    out
+}
+
+priv fn sgr(depth: terminal.ColorDepth, fg: terminal.Color, bg: terminal.Color, attr: u64) -> str {
+    let out: str = "\x1b[0"
+    if (attr & BOLD) != 0 { out.push(";1") }
+    if (attr & ITALIC) != 0 { out.push(";3") }
+    if (attr & UNDERLINE) != 0 { out.push(";4") }
+    if (attr & REVERSE) != 0 { out.push(";7") }
+    if (attr & STRIKE) != 0 { out.push(";9") }
+    out.push(color_code(depth, fg, 38))
+    out.push(color_code(depth, bg, 48))
+    out.push("m")
+    out
+}
+
+// `lead` is 38 for the text color and 48 for the background.
+priv fn color_code(depth: terminal.ColorDepth, color: terminal.Color, lead: u64) -> str {
+    if depth == .Mono || depth == .C16 { return "" }
+    match color {
+        .Default => "",
+        .Ansi { idx } => ";$lead;5;$idx",
+        .Palette { idx } => ";$lead;5;$idx",
+        .Rgb { r, g, b } => {
+            if depth == .Truecolor {
+                ";$lead;2;$r;$g;$b"
+            } else {
+                let index = nearest_256(r.to_u64(), g.to_u64(), b.to_u64())
+                ";$lead;5;$index"
+            }
+        }
+    }
+}
+
+priv const CUBE: [u64; 6] = [0, 95, 135, 175, 215, 255]
+
+priv fn distance(a: u64, b: u64) -> u64 {
+    let d = if a > b { a - b } else { b - a }
+    d * d
+}
+
+priv fn cube_step(value: u64) -> u64 {
+    let best: u64 = 0
+    for i in 1..6 {
+        if distance(CUBE[i], value) < distance(CUBE[best], value) { best = i }
+    }
+    best
+}
+
+// The closest of the 6x6x6 color cube and the gray ramp of the 256-color palette.
+priv fn nearest_256(r: u64, g: u64, b: u64) -> u64 {
+    let (cr, cg, cb) = (cube_step(r), cube_step(g), cube_step(b))
+    let cube = distance(CUBE[cr], r) + distance(CUBE[cg], g) + distance(CUBE[cb], b)
+    let average = (r + g + b) / 3
+    let step = if average > 238 { 23 } else { average.saturating_sub(3) / 10 }
+    let level = 8 + 10 * step
+    let gray = distance(level, r) + distance(level, g) + distance(level, b)
+    if gray < cube { 232 + step } else { 16 + 36 * cr + 6 * cg + cb }
+}

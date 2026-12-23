@@ -1,0 +1,195 @@
+// The engine served through its channels, with scripted providers and tools.
+namespace agent
+
+priv fn test_setup() -> Setup {
+    Setup {
+        cwd: "/w",
+        agent_dir: "/a",
+        prompt: PromptInputs { cwd: "/w" },
+        templates: [Template { name: "hi", body: "Say hi to $$1" }],
+        session_dir: .Some("/a/sessions/--w--"),
+        model: .Some(test_model()),
+    }
+}
+
+/// A system without a trash.
+priv layer NoTrash: Trash { fn put(path: str) {} }
+
+priv layer FakePause(stage: std.sync.Shared<std.sync.Mutex<Stage>>): Pause {
+    fn wait(ms: u64) -> bool {
+        std.sync.Shared.with_mutex(stage) { mut s => s.waits.push(ms) }
+        true
+    }
+}
+
+/// What a served session left behind.
+priv struct Served {
+    stage: Stage
+    events: Vec<wire.Event>
+    session: str
+}
+
+/// Serves `commands` in order, then the end of the channel.
+priv fn served(move stage: Stage, move setup: Setup, commands: Vec<wire.Command>) -> Served {
+    let shared = std.sync.Shared.new_mutex(stage)
+    defer std.sync.Shared.release_mutex(move shared)
+    let desk = std.sync.Shared.new_mutex(Desk {})
+    defer std.sync.Shared.release_mutex(move desk)
+    let input: std.sync.Channel<wire.Command> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move input)
+    let output: std.sync.Channel<wire.Event> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move output)
+    for c in commands { let _ = input.send(c.clone()) }
+    std.sync.Channel.close(input)
+    let file: str = ""
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+        let session = Session.start("/w", setup.session_dir, "sid", .None)
+        let path = session.path.clone() ?? ""
+        provide { DeskAbort(desk), DeskHost(desk, output) } {
+            provide { FakePause(shared), NoTrash, FakeProvider(shared), FakeAccounts(shared), FakeTools(shared) } { serve(input, desk, setup, session) }
+        }
+        file = std.sys.Fs.read_text(path) ?? ""
+    }
+    let events: Vec<wire.Event> = []
+    while output.try_recv() is .Ok(e) { events.push(e) }
+    Served { stage: std.sync.Shared.with_mutex(shared) { mut s => s.clone() }, events, session: file }
+}
+
+priv fn notices(s: Served) -> str {
+    let out: Vec<str> = []
+    for e in s.events { if e is .Notice { text, .. } { out.push(text.clone()) } }
+    std.text.join(out, "|")
+}
+
+test "a prompt is answered, saved and settled" {
+    let s = served(Stage {}, test_setup(), [.Prompt { text: "/hi bob", images: [] }])
+    assert s.stage.requests.len() == 1
+    let req = s.stage.requests[0].clone()
+    assert req.system.starts_with("You are a coding assistant") && req.system.contains("<cwd>\n/w\n</cwd>")
+    assert last_texts(s.stage) == "u:Say hi to bob"
+    assert s.session.contains("\"role\":\"system\"") && s.session.contains("\"thinkingLevel\":\"off\"")
+    let last = s.events[s.events.len() - 1].clone()
+    assert last is .Closed
+    let settled: u64 = 0
+    for e in s.events { if e is .Settled { aborted: false } { settled += 1 } }
+    assert settled == 1
+}
+
+test "the prompt is declared once while nothing changes" {
+    let s = served(Stage {}, test_setup(), [.Prompt { text: "a", images: [] }, .Prompt { text: "b", images: [] }])
+    assert s.stage.requests.len() == 2 && s.session.split("\"role\":\"system\"").len() == 2
+    assert s.stage.requests[1].system == s.stage.requests[0].system
+}
+
+test "steering with nothing running is a prompt" {
+    let s = served(Stage {}, test_setup(), [.Steer { text: "go" }])
+    assert last_texts(s.stage) == "u:go"
+}
+
+test "without a model a prompt explains itself" {
+    let setup = test_setup()
+    setup.model = .None
+    let s = served(Stage {}, setup, [.Prompt { text: "a", images: [] }, .SetModel { provider: "p", id: "zz" }])
+    assert s.stage.requests.is_empty()
+    assert notices(s) == "$NO_MODEL|Model p/zz not found"
+}
+
+test "a shell line joins the context unless hidden" {
+    let s = served(Stage {}, test_setup(), [
+        .Shell { line: "ls", hidden: false },
+        .Shell { line: "secret", hidden: true },
+        .Prompt { text: "go", images: [] },
+    ])
+    assert last_texts(s.stage) == "u:Ran `ls`\n```\nout bash\n```|u:go"
+    assert s.session.contains("\"excludeFromContext\":true")
+}
+
+test "a new session starts empty and a bad fork or resume only complains" {
+    let s = served(Stage {}, test_setup(), [
+        .Prompt { text: "one", images: [] },
+        .Resume { path: "/none" },
+        .Fork { entry_id: "zz" },
+        .NewSession,
+        .Prompt { text: "two", images: [] },
+    ])
+    assert last_texts(s.stage) == "u:two"
+    assert notices(s).ends_with("|Entry zz not found")
+}
+
+test "an abort on an idle engine does nothing" {
+    let s = served(Stage {}, test_setup(), [.Abort, .Prompt { text: "a", images: [] }])
+    assert s.stage.requests.len() == 1
+}
+
+test "a compaction with nothing to do says so" {
+    let s = served(Stage {}, test_setup(), [.Compact { instructions: "" }])
+    let found = false
+    for e in s.events { if e is .CompactionEnd { error: .Some(why), .. } { found = why == "Compaction failed: Nothing to compact (session too small)" } }
+    assert found
+}
+
+test "a message queued as a job ends is handed back, not lost" {
+    let desk = std.sync.Shared.new_mutex(Desk {})
+    defer std.sync.Shared.release_mutex(move desk)
+    assert !queue_message(desk, Queued { text: "x" }, true)
+    job_added(desk)
+    assert queue_message(desk, Queued { text: "late" }, false)
+    assert job_done(desk) is .Some(q) && q.text == "late"
+    assert job_done(desk) is .None
+    job_added(desk)
+    assert queue_message(desk, Queued { text: "kept" }, true)
+    ask_abort(desk)
+    assert job_done(desk) is .None
+    assert queued(desk) == 1
+}
+
+test "providers list, login input, login cancel and logout flow through Accounts" {
+    let desk = std.sync.Shared.new_mutex(Desk {})
+    defer std.sync.Shared.release_mutex(move desk)
+    begin_login(desk)
+    assert poll_login_reply(desk) is .Waiting
+    push_login_input(desk, "secret-key")
+    assert poll_login_reply(desk) is .Input { value } && value == "secret-key"
+    cancel_login(desk)
+    assert poll_login_reply(desk) is .Cancelled
+    end_login(desk)
+    assert poll_login_reply(desk) is .Waiting
+
+    let stage = Stage {
+        providers: [wire.ProviderInfo { id: "p", name: "Provider P", methods: ["api_key"], status: "" }],
+        models: [test_model()],
+        ask_login_input: true,
+    }
+    let s = served(stage, test_setup(), [
+        .ListProviders,
+        .Login { provider: "p", method: "api_key" },
+        .Logout { provider: "p" },
+    ])
+    assert s.stage.login_replies == ["<waiting>"]
+    assert s.stage.logged_out == ["p"]
+    let saw_providers = false
+    let saw_prompt = false
+    let saw_done = false
+    let saw_models = false
+    for e in s.events {
+        if e is .Providers(list) && list.len() == 1 { saw_providers = true }
+        if e is .LoginPrompt { request_id, wants_input: true, secret: true, .. } && request_id == "login-1" { saw_prompt = true }
+        if e is .LoginDone { provider, error: .None } && provider == "p" { saw_done = true }
+        if e is .Models(ms) && ms.len() == 1 { saw_models = true }
+    }
+    assert saw_providers && saw_prompt && saw_done && saw_models
+    assert notices(s).contains("Logged out of p")
+}
+
+test "the live pause waits out its time and stops at an abort" {
+    let desk = std.sync.Shared.new_mutex(Desk {})
+    defer std.sync.Shared.release_mutex(move desk)
+    provide { std.tasks.PoolTasks, DeskAbort(desk) } {
+        provide { Pause.Live } {
+            assert Pause.wait(60)
+            job_added(desk)
+            ask_abort(desk)
+            assert !Pause.wait(60000)
+        }
+    }
+}

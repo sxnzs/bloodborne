@@ -1,0 +1,53 @@
+// The HTTP seam: one request out, the response delivered as it arrives.
+namespace ai
+
+/// One request header.
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+/// One HTTP exchange to make. Header values and the body may hold secrets.
+pub struct HttpCall {
+    pub method: str = "POST",
+    pub url: str,
+    pub headers: Vec<Header> = [],
+    pub body: str = "",
+    /// Longest silence accepted once the request is sent; 0 means no limit.
+    pub idle_ms: u64 = 600_000,
+}
+
+/// What a transport hands over, in order: one head, then the body in pieces.
+pub enum Received {
+    Head { status: u16, headers: Vec<Header> },
+    Chunk { bytes: Vec<u8> },
+}
+
+/// Why an exchange did not finish.
+pub enum TransportError {
+    /// `wire.Abort` asked for it.
+    Aborted,
+    /// No response, or the connection broke.
+    Network { detail: str },
+}
+
+/// Sends HTTP requests. `wire.Abort` is checked between reads.
+pub shareable service Transport {
+    /// Delivers the response to `on`; `on` answering false stops reading. Error statuses are not
+    /// failures here: they arrive as the head.
+    fn send(call: HttpCall, on: Received -> bool) fails { TransportError };
+}
+
+/// The value of header `name`, matched without regard to case.
+pub fn header_value(headers: Vec<Header>, name: str) -> Option<str> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+/// Sets `name` to `value`, replacing a header of the same name in any case.
+pub fn set_header(mut headers: Vec<Header>, name: str, value: str) {
+    headers.retain(|h| !std.text.eq_ignore_ascii_case(h.name, name))
+    headers.push(Header { name: name.clone(), value: value.clone() })
+}

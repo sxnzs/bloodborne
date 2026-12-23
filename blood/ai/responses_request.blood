@@ -1,0 +1,398 @@
+// The OpenAI Responses request: headers and body.
+namespace ai
+
+// The API refuses a smaller max_output_tokens.
+const MIN_OUTPUT_TOKENS: u64 = 16
+
+/// The Responses request for `req`.
+pub fn responses_request(req: wire.Request, model: wire.Model, opts: Options) -> HttpCall {
+    HttpCall {
+        url: "${without_trailing_slash(model.base_url)}/responses",
+        headers: responses_headers(req, model, opts),
+        body: responses_body(req, model, opts, .OpenAI),
+    }
+}
+
+/// The body Azure is sent: `deployment` is its name for the model, and its parameters differ a little.
+pub fn azure_responses_body(req: wire.Request, model: wire.Model, opts: Options, deployment: str) -> str {
+    responses_body(req, model, opts, .Azure { deployment: deployment.clone() })
+}
+
+/// The body the Codex Responses backend expects: `instructions` top-level, non-system input items,
+/// `store: false`, `stream: true`, `tool_choice: "auto"`, and `parallel_tool_calls: true`.
+pub fn codex_responses_body(req: wire.Request, model: wire.Model, opts: Options) -> str {
+    let compat = settings(model.compat)
+    let strict = flag(compat, "supportsStrictMode", false)
+    let system = req.system.clone()
+    fold_system_updates(mut system, req.messages)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model.id)
+    w.field_bool("store", false)
+    w.field_bool("stream", true)
+    w.field_str("instructions", system)
+    w.key("input")
+    w.begin_array()
+    let index = 0u64
+    for m in transform_messages(req.messages, model, .Responses) {
+        match m {
+            .System { .. } => {},
+            .User { content, .. } => {
+                if !content.is_empty() {
+                    w.begin_object()
+                    w.field_str("role", "user")
+                    w.key("content")
+                    put_input_parts(mut w, content)
+                    w.end_object()
+                }
+            }
+            .Assistant(a) => put_output_items(mut w, a, model, index),
+            .ToolResult(r) => put_call_output(mut w, r, model),
+            .Shell(_) | .Summary(_) => {}
+        }
+        index += 1
+    }
+    w.end_array()
+    if !req.tools.is_empty() {
+        w.key("tools")
+        put_response_tools(mut w, req.tools, strict)
+        w.field_str("tool_choice", "auto")
+        w.field_bool("parallel_tool_calls", true)
+    }
+    put_effort_request(mut w, model, request_level(model, req.thinking))
+    if opts.retention != .Off && !req.session_id.is_empty() {
+        w.field_str("prompt_cache_key", cache_key(req.session_id))
+    }
+    w.end_object()
+    merge_members(w.finish(), opts.sampling)
+}
+
+// Which service a Responses body is written for.
+priv enum Dialect {
+    OpenAI,
+    Azure { deployment: str },
+}
+
+/// Whether the credential is a ChatGPT sign-in token, whose endpoint refuses some fields.
+pub fn is_chatgpt_sign_in(model: wire.Model, key: str) -> bool {
+    model.provider == "openai" && model.base_url == "https://api.openai.com/v1" && !key.is_empty()
+        && !key.starts_with("sk-")
+}
+
+priv fn responses_headers(req: wire.Request, model: wire.Model, opts: Options) -> Vec<Header> {
+    let out: Vec<Header> = [
+        Header { name: "content-type", value: "application/json" },
+        Header { name: "accept", value: "application/json" },
+    ]
+    for h in opts.identity { set_header(mut out, h.name, h.value) }
+    if !opts.api_key.is_empty() { set_header(mut out, "authorization", "Bearer ${opts.api_key}") }
+    if opts.retention != .Off && !req.session_id.is_empty() {
+        let openrouter = model.provider == "openrouter" || model.base_url.contains("openrouter.ai")
+        let format = word(settings(model.compat), "sessionAffinityFormat", if openrouter { "openrouter" } else { "openai" })
+        if format == "openrouter" {
+            set_header(mut out, "x-session-id", req.session_id)
+        } else {
+            if format == "openai" { set_header(mut out, "session-id", req.session_id) }
+            set_header(mut out, "x-client-request-id", req.session_id)
+        }
+    }
+    for h in opts.headers { set_header(mut out, h.name, h.value) }
+    out
+}
+
+priv fn responses_body(req: wire.Request, model: wire.Model, opts: Options, dialect: Dialect) -> str {
+    let compat = settings(model.compat)
+    let azure = dialect is .Azure { .. }
+    // Azure's tools are marked not strict unless the model says it cannot take the field.
+    let strict = flag(compat, "supportsStrictMode", azure)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let named: str = if dialect is .Azure { deployment } { deployment.clone() } else { model.id.clone() }
+    w.field_str("model", named)
+    w.key("input")
+    put_input(mut w, req, model, compat, strict)
+    w.field_bool("stream", true)
+    if azure { put_azure_cache_key(mut w, req, compat) } else { put_prompt_cache(mut w, req, model, opts, compat) }
+    w.field_bool("store", false)
+    let chatgpt = is_chatgpt_sign_in(model, opts.api_key)
+    if !chatgpt && (azure || flag(compat, "supportsMaxOutputTokens", true)) {
+        w.field_u64("max_output_tokens", std.num.max(output_limit(req, model), MIN_OUTPUT_TOKENS))
+    }
+    if !chatgpt && req.temperature is .Some(t) { w.field_f64("temperature", t) }
+    if !declares_tools_in_input(compat) && !req.tools.is_empty() {
+        w.key("tools")
+        put_response_tools(mut w, req.tools, strict)
+    }
+    if !req.tools.is_empty() { put_tool_choice(mut w, req.tool_choice, false) }
+    put_effort_request(mut w, model, request_level(model, req.thinking))
+    w.end_object()
+    merge_members(w.finish(), opts.sampling)
+}
+
+priv fn put_prompt_cache(
+    mut w: std.json.Writer,
+    req: wire.Request,
+    model: wire.Model,
+    opts: Options,
+    compat: std.json.Value,
+) {
+    if opts.retention != .Off && word(compat, "promptCacheKeyMode", "auto") != "disabled" && !req.session_id.is_empty() {
+        w.field_str("prompt_cache_key", cache_key(req.session_id))
+    }
+    if is_chatgpt_sign_in(model, opts.api_key) { return }
+    let explicit = flag(compat, "supportsExplicitPromptCacheMode", false)
+    let long = opts.retention == .Long && flag(compat, "supportsLongCacheRetention", true)
+    if long && !explicit { w.field_str("prompt_cache_retention", "24h") }
+    if !explicit { return }
+    if opts.retention == .Off {
+        w.key("prompt_cache_options")
+        put_raw_json(mut w, "{\"mode\":\"explicit\"}")
+    } else if long {
+        w.key("prompt_cache_options")
+        put_raw_json(mut w, "{\"ttl\":\"30m\"}")
+    }
+}
+
+// Azure is given the session's cache key whatever the retention, and nothing else about caching.
+priv fn put_azure_cache_key(mut w: std.json.Writer, req: wire.Request, compat: std.json.Value) {
+    if word(compat, "promptCacheKeyMode", "auto") != "disabled" && !req.session_id.is_empty() {
+        w.field_str("prompt_cache_key", cache_key(req.session_id))
+    }
+}
+
+priv fn put_effort_request(mut w: std.json.Writer, model: wire.Model, level: wire.Thinking) {
+    if !model.reasoning { return }
+    let encrypted = "[\"reasoning.encrypted_content\"]"
+    if level != .Off {
+        w.key("reasoning")
+        put_raw_json(mut w, "{\"effort\":${quoted(effort_name(model, level, level.name()))},\"summary\":\"auto\"}")
+    } else if !(mapped(model, .Off) is .Refused) {
+        w.key("reasoning")
+        put_raw_json(mut w, "{\"effort\":${quoted(effort_name(model, .Off, "none"))}}")
+    }
+    if level != .Off || model.provider == "xai" {
+        w.key("include")
+        put_raw_json(mut w, encrypted)
+    }
+}
+
+/// The OpenAI `tool_choice`. Chat Completions nests a forced function, Responses does not. `Auto` is the default.
+pub fn put_tool_choice(mut w: std.json.Writer, choice: wire.ToolChoice, nested: bool) {
+    let json = match choice {
+        .Auto => return,
+        .Any => quoted("required"),
+        .Never => quoted("none"),
+        .Only { name } => if nested { "{\"type\":\"function\",\"function\":{\"name\":${quoted(name)}}}" } else { "{\"type\":\"function\",\"name\":${quoted(name)}}" },
+    }
+    w.key("tool_choice")
+    put_raw_json(mut w, json)
+}
+
+// Models that can have tools added mid-conversation take all of them as input items, as the
+// TypeScript build does to keep the prompt cache when the set changes.
+priv fn declares_tools_in_input(compat: std.json.Value) -> bool {
+    flag(compat, "supportsMidConvoSystemMessages", false) && flag(compat, "supportsAdditionalTools", false)
+}
+
+priv fn put_response_tools(mut w: std.json.Writer, tools: Vec<wire.ToolSpec>, strict: bool) {
+    w.begin_array()
+    for t in tools {
+        w.begin_object()
+        w.field_str("type", "function")
+        w.field_str("name", t.name)
+        w.field_str("description", t.description)
+        w.key("parameters")
+        put_object(mut w, t.schema)
+        if strict { w.field_bool("strict", false) }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn put_input(
+    mut w: std.json.Writer,
+    req: wire.Request,
+    model: wire.Model,
+    compat: std.json.Value,
+    strict: bool,
+) {
+    let role = if model.reasoning && flag(compat, "supportsDeveloperRole", true) { "developer" } else { "system" }
+    let inline_system = flag(compat, "supportsMidConvoSystemMessages", false)
+    let system = req.system.clone()
+    if !inline_system { fold_system_updates(mut system, req.messages) }
+    w.begin_array()
+    if declares_tools_in_input(compat) && !req.tools.is_empty() {
+        w.begin_object()
+        w.field_str("type", "additional_tools")
+        w.field_str("role", "developer")
+        w.key("tools")
+        put_response_tools(mut w, req.tools, strict)
+        w.end_object()
+    }
+    if !system.is_empty() { put_instruction(mut w, role, system) }
+    let index = 0u64
+    for m in transform_messages(req.messages, model, .Responses) {
+        match m {
+            .System { text, .. } => if inline_system && !text.is_empty() { put_instruction(mut w, role, text) },
+            .User { content, .. } => {
+                if !content.is_empty() {
+                    w.begin_object()
+                    w.field_str("role", "user")
+                    w.key("content")
+                    put_input_parts(mut w, content)
+                    w.end_object()
+                }
+            }
+            .Assistant(a) => put_output_items(mut w, a, model, index),
+            .ToolResult(r) => put_call_output(mut w, r, model),
+            .Shell(_) | .Summary(_) => {}
+        }
+        index += 1
+    }
+    w.end_array()
+}
+
+priv fn put_instruction(mut w: std.json.Writer, role: str, text: str) {
+    w.begin_object()
+    w.field_str("role", role)
+    w.field_str("content", text)
+    w.end_object()
+}
+
+priv fn put_input_parts(mut w: std.json.Writer, content: Vec<wire.Block>) {
+    w.begin_array()
+    for b in content {
+        match b {
+            .Text { text, .. } => {
+                w.begin_object()
+                w.field_str("type", "input_text")
+                w.field_str("text", text)
+                w.end_object()
+            }
+            .Image { data, mime } => {
+                w.begin_object()
+                w.field_str("type", "input_image")
+                w.field_str("detail", "auto")
+                w.field_str("image_url", "data:$mime;base64,$data")
+                w.end_object()
+            }
+            _ => {}
+        }
+    }
+    w.end_array()
+}
+
+priv fn put_output_items(mut w: std.json.Writer, a: wire.AssistantMessage, model: wire.Model, index: u64) {
+    // Another model of the same API: its item ids are paired with reasoning this one never saw.
+    let other_model = a.provider == model.provider && a.api == model.api && a.model != model.id
+    let texts = 0u64
+    for b in a.content {
+        match b {
+            .Thinking { signature, .. } => {
+                let item = signature ?? ""
+                if is_json_object(item) { put_raw_json(mut w, item) }
+            }
+            .Text { text, signature } => {
+                let fallback = if texts == 0 { "msg_pi_$index" } else { "msg_pi_${index}_$texts" }
+                texts += 1
+                put_reply_text(mut w, text, signature ?? "", fallback)
+            }
+            .Call(c) => put_function_call(mut w, c, other_model),
+            .Image { .. } => {}
+        }
+    }
+}
+
+// A text signature is `{"v":1,"id":..,"phase"?:..}`, or in old sessions the bare item id.
+priv fn put_reply_text(mut w: std.json.Writer, text: str, signature: str, fallback: str) {
+    let id = signature.clone()
+    let phase = ""
+    if signature.starts_with("{") {
+        let stored = settings(signature)
+        if number(stored, "v", 0.0) == 1.0 && !word(stored, "id", "").is_empty() {
+            id = word(stored, "id", "")
+            let said = word(stored, "phase", "")
+            if said == "commentary" || said == "final_answer" { phase = said }
+        }
+    }
+    if id.is_empty() {
+        id = fallback.clone()
+    } else if id.len() > 64 {
+        id = "msg_${short_hash(id)}"
+    }
+    w.begin_object()
+    w.field_str("type", "message")
+    w.field_str("role", "assistant")
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "output_text")
+    w.field_str("text", text)
+    w.key("annotations")
+    put_raw_json(mut w, "[]")
+    w.end_object()
+    w.end_array()
+    w.field_str("status", "completed")
+    w.field_str("id", id)
+    if !phase.is_empty() { w.field_str("phase", phase) }
+    w.end_object()
+}
+
+// Tool call ids are stored as `call_id|item_id`.
+priv fn put_function_call(mut w: std.json.Writer, c: wire.ToolCall, other_model: bool) {
+    let (call_id, item_id) = split_call_id(c.id)
+    w.begin_object()
+    w.field_str("type", "function_call")
+    if !other_model && item_id.starts_with("fc_") { w.field_str("id", item_id) }
+    w.field_str("call_id", call_id)
+    w.field_str("name", c.name)
+    w.field_str("status", "completed")
+    w.field_str("arguments", if is_json_object(c.args) { c.args.clone() } else { "{}" })
+    w.end_object()
+}
+
+priv fn split_call_id(id: str) -> (str, str) {
+    let found: Option<u64> = try id.find("|")
+    let .Some(bar) = found else { return (id.clone(), "") }
+    let rest = id[bar + 1..]
+    let next: Option<u64> = try rest.find("|")
+    (id[0..bar].clone(), rest[0..next ?? rest.len()].clone())
+}
+
+priv fn put_call_output(mut w: std.json.Writer, r: wire.ToolResult, model: wire.Model) {
+    let (call_id, _) = split_call_id(r.call_id)
+    let text = joined_text(r.content, "\n")
+    let has_text = !std.text.trim(text).is_empty()
+    let images = 0u64
+    for b in r.content {
+        if b is .Image { .. } { images += 1 }
+    }
+    w.begin_object()
+    w.field_str("type", "function_call_output")
+    w.field_str("call_id", call_id)
+    w.key("output")
+    if images > 0 && model.images {
+        w.begin_array()
+        if has_text {
+            w.begin_object()
+            w.field_str("type", "input_text")
+            w.field_str("text", text)
+            w.end_object()
+        }
+        for b in r.content {
+            if b is .Image { data, mime } {
+                w.begin_object()
+                w.field_str("type", "input_image")
+                w.field_str("detail", "auto")
+                w.field_str("image_url", "data:$mime;base64,$data")
+                w.end_object()
+            }
+        }
+        w.end_array()
+    } else if has_text {
+        w.str(text)
+    } else {
+        w.str(if images > 0 { "(see attached image)" } else { "(no tool output)" })
+    }
+    w.end_object()
+}

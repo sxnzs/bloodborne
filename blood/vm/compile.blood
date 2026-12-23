@@ -1,0 +1,193 @@
+// Lowering: source to a checked `Program`, and the state shared while one function is compiled.
+namespace vm
+
+/// The deepest nesting of expressions and blocks, and the most local slots of one function.
+const MAX_NESTING: u64 = 48
+const MAX_LOCALS: u64 = 256
+
+@derive(Copy)
+pub struct Local {
+    pub slot: u64
+    pub ty: Ty
+    pub mutable: bool
+}
+
+pub struct Loop {
+    pub start: u64
+    /// The jumps to point past the loop once its end is known.
+    pub exits: Vec<u64>
+}
+
+pub struct Compiler {
+    pub c: Cursor
+    pub symbols: Symbols
+    /// Whether the function being compiled belongs to the trusted `std.text` source.
+    pub library: bool
+    pub result: Ty
+    pub output: bool
+    pub tools: bool
+    pub locals: u64
+    pub code: Vec<Instr>
+    pub scopes: Vec<Map<str, Local>>
+    pub loops: Vec<Loop>
+    pub strings: Vec<str>
+}
+
+/// Compile a whole source. `pi` allows the `Tools` effect and tool calls.
+pub fn lower(source: str, pi: bool) -> Program fails { Rejected } {
+    let tokens = lex(source)?
+    let end = tokens.len()
+    if uses_text_library(tokens) {
+        for token in move lex(TEXT_LIBRARY)? {
+            tokens.push(token)
+        }
+    }
+    let cc = Compiler {
+        c: Cursor { tokens, at: 0 },
+        symbols: Symbols {},
+        library: false,
+        result: .Unit,
+        output: false,
+        tools: false,
+        locals: 0,
+        code: [],
+        scopes: [],
+        loops: [],
+        strings: [],
+    }
+    // The program's end token and namespace stay separate from the trusted library's.
+    cc.symbols = declarations(mut cc.c, pi)?
+    if end < cc.c.tokens.len() {
+        cc.c.at = end
+        add_library(mut cc.symbols, declarations(mut cc.c, false)?)
+    }
+    let main = match cc.symbols.ids.lookup_str("main") {
+        .Some(found) => found,
+        .None => { fail Rejected { message: "1:1: missing fn main()" } }
+    }
+    if cc.symbols.functions[main].params.len() > 0 {
+        cc.c.at = cc.symbols.functions[main].body
+        fail refuse_at(cc.c.peek(), "main takes no arguments")
+    }
+    let functions: Vec<Function> = []
+    for index in 0u64..cc.symbols.functions.len() {
+        functions.push(compile_function(mut cc, index, cc.symbols.functions[index].body >= end)?)
+    }
+    let program = Program { functions, main, strings: cc.strings.clone() }
+    for function in program.functions {
+        verify_stack(program, function)?
+    }
+    program
+}
+
+/// Whether the source names `std.text` or calls one of its methods.
+priv fn uses_text_library(tokens: Vec<Token>) -> bool {
+    for i in 0u64..tokens.len() {
+        if i + 2 >= tokens.len() { break }
+        if tokens[i + 1].text != "." { continue }
+        let named = tokens[i].text == "std" && tokens[i + 2].text == "text"
+        if named || is_text_method(tokens[i + 2].text) { return true }
+    }
+    false
+}
+
+priv fn add_library(mut symbols: Symbols, move library: Symbols) {
+    for signature in move library.functions {
+        symbols.text_ids.insert(signature.name.clone(), symbols.functions.len())
+        symbols.functions.push(signature)
+    }
+}
+
+priv fn compile_function(mut cc: Compiler, index: u64, library: bool) -> Function fails { Rejected } {
+    cc.c.at = cc.symbols.functions[index].body
+    cc.library = library
+    cc.result = cc.symbols.functions[index].result
+    cc.output = cc.symbols.functions[index].output
+    cc.tools = cc.symbols.functions[index].tools
+    cc.locals = 0
+    cc.code = []
+    cc.scopes = [Map.new()]
+    cc.loops = []
+    let params = cc.symbols.functions[index].params.len()
+    for i in 0u64..params {
+        let name = cc.symbols.functions[index].params[i].name.clone()
+        let ty = cc.symbols.functions[index].params[i].ty
+        let mutable = cc.symbols.functions[index].params[i].mutable
+        cc.declare(name, ty, mutable)?
+    }
+    if block(mut cc, .Some(cc.result), 0)? is .Some(found) {
+        let end = cc.c.previous()
+        expect_type(end, cc.result, found)?
+        cc.emit(end.line, .Ret)
+    }
+    let own = cc.symbols.functions[index].name.clone()
+    let name = if library { "std.text.$own" } else { own }
+    Function { name, params, locals: cc.locals, code: cc.code.clone() }
+}
+
+pub fn Compiler.emit(mut cc: Compiler, line: u64, op: Op) {
+    cc.code.push(Instr { line, op })
+}
+
+/// Append a jump and return where it is, for `patch`.
+pub fn Compiler.emit_jump(mut cc: Compiler, line: u64, op: Op) -> u64 {
+    cc.emit(line, op)
+    cc.code.len() - 1
+}
+
+/// Point the jump at `at` to the next instruction.
+pub fn Compiler.patch(mut cc: Compiler, at: u64) {
+    let target = cc.code.len()
+    let op: Op = match cc.code[at].op {
+        .Jump(_to) => .Jump(target),
+        _ => .JumpFalse(target),
+    }
+    cc.code[at].op = op
+}
+
+/// A new local slot of the current function.
+pub fn Compiler.slot(mut cc: Compiler) -> u64 fails { Rejected } {
+    if cc.locals >= MAX_LOCALS { fail refuse_at(cc.c.previous(), "local variable limit exceeded") }
+    cc.locals += 1
+    cc.locals - 1
+}
+
+/// Name a new local in the innermost scope.
+pub fn Compiler.declare(mut cc: Compiler, move name: str, ty: Ty, mutable: bool) -> u64 fails { Rejected } {
+    let slot = cc.slot()?
+    let inner = cc.scopes.len() - 1
+    if cc.scopes[inner].contains_str(name) { fail refuse_at(cc.c.previous(), "duplicate local `$name`") }
+    cc.scopes[inner].insert(name, Local { slot, ty, mutable })
+    slot
+}
+
+/// The local `t` names, from the innermost scope outwards.
+pub fn Compiler.local(cc: Compiler, name: str) -> Option<Local> {
+    let depth = cc.scopes.len()
+    while depth > 0 {
+        depth -= 1
+        if cc.scopes[depth].lookup_str(name) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+pub fn Compiler.open_scope(mut cc: Compiler) {
+    cc.scopes.push(Map.new())
+}
+
+pub fn Compiler.close_scope(mut cc: Compiler) {
+    cc.scopes.truncate(cc.scopes.len() - 1)
+}
+
+pub fn expect_type(t: Token, wanted: Ty, got: Ty) fails { Rejected } {
+    if wanted != got {
+        let want = ty_name(wanted)
+        let found = ty_name(got)
+        fail refuse_at(t, "expected $want, found $found")
+    }
+}
+
+/// Refuse to recurse deeper than `MAX_NESTING`.
+pub fn check_nesting(t: Token, level: u64) fails { Rejected } {
+    if level > MAX_NESTING { fail refuse_at(t, "nesting limit exceeded") }
+}

@@ -1,0 +1,85 @@
+// `tool_search`: finds tools that were not declared to the model, so the next request declares them.
+namespace mcp
+
+pub const TOOL_SEARCH_NAME: str = "tool_search"
+pub const DEFAULT_SEARCH_LIMIT: u64 = 8
+
+const TOOL_SEARCH_DESCRIPTION: str = "# Tool discovery\n\nSearches over deferred tool metadata with BM25 and exposes matching tools for the next model call.\n\nSome of the tools, such as tools of MCP servers, may not have been provided to you upfront, and you should use this tool (`tool_search`) to search for the required tools. For MCP tool discovery, always use `tool_search`."
+
+const TOOL_SEARCH_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"query\"],\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query for deferred tools.\"},\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of tools to return. Defaults to 8.\"}}}"
+
+/// A tool the model can be given on demand, with the text of the server it comes from.
+pub struct DeferredTool {
+    pub spec: wire.ToolSpec
+    pub namespace_text: str = ""
+}
+
+/// The declaration of `tool_search`.
+pub fn tool_search_spec() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: TOOL_SEARCH_NAME.clone(), description: TOOL_SEARCH_DESCRIPTION.clone(),
+        schema: TOOL_SEARCH_SCHEMA.clone(), snippet: "Search for tools that are not loaded yet and load the matches",
+    }
+}
+
+/// Ranks the tools of `deferred` not yet in `loaded`, adds the matches to `loaded` and says which.
+pub fn run_tool_search(deferred: Vec<DeferredTool>, mut loaded: Vec<str>, args: str) -> wire.ToolOutcome {
+    let parsed = try std.json.Value.parse(args)
+    let input = match parsed {
+        .Ok(value) => value.clone(),
+        .Err(_) => std.json.Value.Null,
+    }
+    let query = member(input, "query").as_str() ?? ""
+    if std.text.trim(query).is_empty() { return search_failure("query must not be empty") }
+    let limit = DEFAULT_SEARCH_LIMIT
+    if member(input, "limit").as_f64() is .Some(wanted) {
+        if !(wanted > 0.0) || wanted != wanted.trunc() { return search_failure("limit must be a positive integer") }
+        limit = if wanted > 1000000.0 { 1000000 } else { wanted.to_u64() }
+    }
+    let documents: Vec<SearchDocument> = []
+    for tool in deferred {
+        if loaded.contains(tool.spec.name) || !is_declarable_schema(tool.spec.schema) { continue }
+        documents.push(SearchDocument {
+            name: tool.spec.name.clone(), text: tool_search_text(tool.spec.description, tool.spec.schema),
+            namespace_text: tool.namespace_text.clone(),
+        })
+    }
+    let matches = rank_documents(query, documents, limit)
+    let lines = ""
+    for name in matches {
+        for tool in deferred {
+            if tool.spec.name != name { continue }
+            lines.push("\n- $name: ${first_line(tool.spec.description)}")
+            break
+        }
+        loaded.push(name.clone())
+    }
+    let count = matches.len()
+    let noun = if count == 1 { "tool" } else { "tools" }
+    let text = if count == 0 {
+        "No matching tools found."
+    } else {
+        "Loaded $count $noun. They are available from your next call:$lines"
+    }
+    wire.ToolOutcome { content: [.Text { text }], details: loaded_details(matches) }
+}
+
+priv fn search_failure(message: str) -> wire.ToolOutcome {
+    wire.ToolOutcome { content: [.Text { text: message.clone() }], is_error: true }
+}
+
+priv fn first_line(text: str) -> str {
+    let lines = std.text.trim(text).split("\n")
+    std.text.trim(lines[0]).clone()
+}
+
+priv fn loaded_details(names: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("loaded")
+    w.begin_array()
+    for name in names { w.str(name) }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

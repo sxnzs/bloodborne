@@ -1,0 +1,421 @@
+// `wire.Provider` over the adapters: credentials, the request, retries and the decoded stream.
+namespace ai
+
+/// The APIs this build can speak.
+const PORTED_APIS: [str; 9] = [
+    "anthropic-messages", "openai-completions", "openai-responses", "openai-codex-responses",
+    "google-generative-ai", "google-vertex", "azure-openai-responses", "bedrock-converse-stream",
+    "mistral-conversations",
+]
+
+// An error body is only needed for its message.
+const ERROR_BODY_LIMIT: u64 = 65_536
+
+/// What `Provider.Live` works from. The catalog comes from `load_catalog`.
+pub struct ProviderConfig {
+    pub catalog: Catalog,
+    /// The process environment.
+    pub env: Map<str, str>,
+    /// auth.json, read again for every request; "" for none.
+    pub auth_path: str = "",
+    /// `--api-key` and the provider of the model it was given for.
+    pub api_key: str = "",
+    pub api_key_provider: str = "",
+    /// Sent as `User-Agent: bloodborne/<version>`.
+    pub version: str = "0.0.0",
+    /// Retries of one request before its error is reported; the agent retries on its own too.
+    pub max_retries: u64 = 0,
+    /// The longest wait a server may ask for; 0 for no limit.
+    pub max_retry_delay_ms: u64 = 60_000,
+    /// How long a response may be silent.
+    pub idle_ms: u64 = 600_000,
+    /// Where sign-ins and token renewals go; `.None` for the real servers, as `env` adjusts them.
+    pub oauth: Option<OAuthHosts> = .None,
+}
+
+/// Whether the environment asks for the native transport instead of curl.
+pub fn wants_native_transport(env: Map<str, str>) -> bool {
+    env_value(env, "BLOODBORNE_TRANSPORT") == "native"
+}
+
+/// Streams from the model's API through the `Transport` in scope.
+pub layer ai.Provider.Live(config: ProviderConfig): wire.Provider
+    needs { Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let commands: CommandCache = CommandCache {}
+    defer CommandCache.close(move commands)
+
+    fn stream(req: wire.Request, on: wire.Delta -> ()) -> wire.AssistantMessage {
+        live_stream(config, commands, req, on)
+    }
+    fn models() -> Vec<wire.Model> {
+        live_models(config)
+    }
+}
+
+priv fn credentials_of(config: ProviderConfig, provider: str, stored: std.json.Value) -> Credentials {
+    let key: str = if provider == config.api_key_provider { config.api_key.clone() } else { "" }
+    Credentials { env: config.env.clone(), stored: stored.clone(), override_key: key }
+}
+
+priv fn setup_for(config: ProviderConfig, provider: str) -> ProviderSetup {
+    let .Some(found) = config.catalog.setups.get_view(provider) else { return ProviderSetup {} }
+    found.to_owned()
+}
+
+priv fn is_ported(api: str) -> bool {
+    for known in PORTED_APIS {
+        if known == api { return true }
+    }
+    false
+}
+
+priv fn live_models(config: ProviderConfig) -> Vec<wire.Model> needs { std.sys.Fs } {
+    let read = read_auth_file(config.auth_path)
+    let stored = match read {
+        .Ok(value) => value.clone(),
+        .Err(_) => std.json.Value.Null,
+    }
+    let usable: Map<str, bool> = Map.new()
+    let out: Vec<wire.Model> = []
+    for entry in config.catalog.entries {
+        if !is_ported(entry.model.api) { continue }
+        let provider = entry.model.provider.clone()
+        if !usable.contains_str(provider) {
+            let ready = has_auth(provider, setup_for(config, provider), credentials_of(config, provider, stored))
+            usable.insert(provider.clone(), ready)
+        }
+        if usable.get_view(provider) is .Some(yes) && yes.to_owned() { out.push(entry.model.clone()) }
+    }
+    out
+}
+
+// The catalog's entry for the requested model. A custom id borrows its provider's headers and
+// prices, as the model it was made from had them.
+priv fn entry_for(catalog: Catalog, model: wire.Model) -> Entry {
+    if catalog.find(model.provider, model.id) is .Some(at) { return catalog.entries[at].clone() }
+    for entry in catalog.entries {
+        if entry.model.provider == model.provider && entry.model.api == model.api {
+            return Entry {
+                model: model.clone(),
+                headers: entry.headers.clone(),
+                tiers: entry.tiers.clone(),
+                sampling: entry.sampling.clone(),
+                sampling_by_level: entry.sampling_by_level.clone(),
+            }
+        }
+    }
+    Entry { model: model.clone() }
+}
+
+// A request ready to send, and what decoding its answer needs.
+priv struct Prepared {
+    call: HttpCall,
+    model: wire.Model,
+    tiers: Vec<Tier>,
+    /// Credential and configured header values, kept out of error messages.
+    secrets: Vec<str>,
+    /// The effort name the reply records.
+    effort: Option<str>,
+    /// Signs the call once the time it is sent at is known.
+    signer: Option<AwsSigner> = .None,
+}
+
+priv fn prepare(config: ProviderConfig, commands: CommandCache, req: wire.Request) -> std.Result<Prepared, str>
+    needs { std.sys.Fs, std.sys.Process } {
+    let model = req.model.clone()
+    if !is_ported(model.api) { return .Err("The ${model.api} API is not ported to this build") }
+    let stored = read_auth_file(config.auth_path)?
+    let creds = credentials_of(config, model.provider, stored)
+    let found = resolve_auth(model.provider, setup_for(config, model.provider), creds, commands)?
+    let .Some(auth) = found else { return .Err("No API key for provider: ${model.provider}") }
+    let entry = entry_for(config.catalog, model)
+    let headers = entry.headers.clone()
+    for h in auth.headers { set_header(mut headers, h.name, h.value) }
+    for h in model_header_values(model.provider, model.id, entry.configured, auth.env, commands)? {
+        set_header(mut headers, h.name, h.value)
+    }
+    if carries_subscription_token(auth.api_key, headers) { return .Err(SUBSCRIPTION_REFUSED) }
+    let secrets = secret_values(auth.api_key, headers)
+    model.base_url = fill_base_url(model.base_url, auth.env)
+    if model.api == "bedrock-converse-stream" {
+        let ask = BedrockAsk {
+            req: req.clone(),
+            model: model.clone(),
+            env: config.env.clone(),
+            stored: string_map(child(child(stored, model.provider), "env")),
+            api_key: auth.api_key.clone(),
+            headers: with_headers(identity_headers(model, req.session_id, config.version), headers),
+        }
+        let made = bedrock_call(ask)?
+        secrets.append_move(made.secrets.clone())
+        let call = made.call.clone()
+        call.idle_ms = config.idle_ms
+        let tiers = entry.tiers.clone()
+        return .Ok(Prepared { call, model, tiers, secrets, effort: .None, signer: made.signer.clone() })
+    }
+    let long = env_value(config.env, "PI_CACHE_RETENTION") == "long"
+    let opts = Options {
+        api_key: auth.api_key.clone(),
+        headers,
+        retention: req.cache ?? (if long { wire.CacheRetention.Long } else { wire.CacheRetention.Short }),
+        identity: identity_headers(model, req.session_id, config.version),
+        sampling: sampling_for(entry, clamp_level(model, req.thinking)),
+    }
+    let call = if model.api == "openai-codex-responses" {
+        let .Some(account_id) = codex_account_id(opts.api_key) else {
+            return .Err("Failed to extract chatgpt_account_id from Codex token")
+        }
+        codex_request(req, model, opts, account_id)
+    } else if model.api == "azure-openai-responses" || model.provider == "azure" {
+        // Azure's address and model name are the user's own.
+        azure_call(req, model, opts, resolve_azure_config(model, auth.env)?)
+    } else if model.api == "google-vertex" {
+        if !is_vertex_model_id(model.id) { return .Err("invalid model parameter") }
+        vertex_request(req, model, opts, vertex_target(auth.api_key, auth.env))
+    } else {
+        build_call(req, model, opts)
+    }
+    // An empty value stands for "do not send this header".
+    call.headers.retain(|h| !h.value.is_empty())
+    call.idle_ms = config.idle_ms
+    let effort = managed_effort(req, model, opts)
+    .Ok(Prepared { call, model, tiers: entry.tiers.clone(), secrets, effort })
+}
+
+// Azure serves Responses and, for other makers' models, Chat Completions.
+priv fn azure_call(req: wire.Request, model: wire.Model, opts: Options, config: AzureConfig) -> HttpCall {
+    if model.api == "azure-openai-responses" { return azure_request(req, model, opts, config) }
+    let served = model.clone()
+    served.base_url = config.base_url.clone()
+    let call = build_call(req, served, opts)
+    if config.deployment_name != model.id {
+        call.body = merge_members(call.body, "{\"model\":${quoted(config.deployment_name)}}")
+    }
+    call
+}
+
+priv fn renew_sign_in(config: ProviderConfig, provider: str) -> std.Result<(), str>
+    needs { Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let stored = read_auth_file(config.auth_path)?
+    let hosts: OAuthHosts = config.oauth ?? oauth_hosts(config.env)
+    let _ = renewed_credentials(config.auth_path, hosts, provider, stored)?
+    .Ok(())
+}
+
+priv fn with_headers(base: Vec<Header>, over: Vec<Header>) -> Vec<Header> {
+    let out = base.clone()
+    for h in over { set_header(mut out, h.name, h.value) }
+    out
+}
+
+priv fn string_map(object: std.json.Value) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for (name, value) in members(object) {
+        if value.as_str() is .Some(said) { out.insert(name.clone(), said.clone()) }
+    }
+    out
+}
+
+// The call of `ready` with its signature, when it takes one.
+priv fn aws_signed_ready(ready: Prepared, at_ms: u64) -> std.Result<Prepared, str> {
+    let out = ready.clone()
+    if ready.signer is .Some(signer) {
+        let headers = try aws_signed_headers(ready.call, signer.keys, signer.scope, (at_ms / 1000).to_i64())
+        let .Ok(found) = headers else { return .Err("Invalid Bedrock endpoint URL") }
+        out.call.headers = found.clone()
+    }
+    .Ok(out)
+}
+
+priv fn build_call(req: wire.Request, model: wire.Model, opts: Options) -> HttpCall {
+    if model.api == "anthropic-messages" { return anthropic_request(req, model, opts) }
+    if model.api == "openai-completions" { return completions_request(req, model, opts) }
+    if model.api == "openai-responses" { return responses_request(req, model, opts) }
+    if model.api == "mistral-conversations" { return mistral_request(req, model, opts) }
+    google_request(req, model, opts)
+}
+
+priv fn live_stream(
+    config: ProviderConfig,
+    commands: CommandCache,
+    req: wire.Request,
+    on: wire.Delta -> (),
+) -> wire.AssistantMessage
+    needs { Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let began = wall_ms()
+    // A sign-in that is about to expire is renewed before the credential is read.
+    let renewal = renew_sign_in(config, req.model.provider)
+    if renewal is .Err(problem) { return failed_message(req.model, began, problem.clone()) }
+    let prepared: std.Result<Prepared, str> = match prepare(config, commands, req) {
+        .Ok(ready) => aws_signed_ready(ready, began),
+        .Err(problem) => .Err(problem.clone()),
+    }
+    match prepared {
+        .Err(problem) => failed_message(req.model, began, problem),
+        .Ok(ready) => {
+            let message = send_with_retries(config, ready, began, on)
+            if message.error is .Some(problem) { message.error = .Some(redacted(problem, ready.secrets)) }
+            message.provider_thinking = ready.effort.clone()
+            message
+        }
+    }
+}
+
+// A provider or a tool in the way may repeat a credential in what it says.
+priv fn secret_values(api_key: str, headers: Vec<Header>) -> Vec<str> {
+    let out: Vec<str> = []
+    if !api_key.is_empty() { out.push(api_key.clone()) }
+    for h in headers {
+        let value: str = if h.value.starts_with("Bearer ") { h.value[7..].clone() } else { h.value.clone() }
+        if value.len() >= 8 { out.push(value) }
+    }
+    out
+}
+
+priv fn redacted(text: str, secrets: Vec<str>) -> str {
+    let out = text.clone()
+    for secret in secrets { out = std.text.replace(out, secret, "[redacted]") }
+    out
+}
+
+priv fn failed_message(model: wire.Model, at_ms: u64, problem: str) -> wire.AssistantMessage {
+    let d = Decoder.of(model)
+    d.reply.fail_with(problem)
+    d.message(at_ms)
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+}
+
+// How one attempt ended.
+priv enum Attempt {
+    Done { message: wire.AssistantMessage },
+    /// Nothing was streamed; `status` is None when no response arrived.
+    Refused { status: Option<u16>, headers: Vec<Header>, problem: str },
+}
+
+priv fn send_with_retries(config: ProviderConfig, ready: Prepared, began: u64, on: wire.Delta -> ())
+    -> wire.AssistantMessage needs { Transport, wire.Abort, std.sys.Clock, std.sys.Random } {
+    let tried = 0u64
+    loop {
+        match attempt(ready, began, on) {
+            .Done { message } => return message.clone(),
+            .Refused { status, headers, problem } => {
+                if tried >= config.max_retries || !retryable(status, headers) {
+                    return failed_message(ready.model, began, problem)
+                }
+                let wait = retry_delay(headers, tried, wall_ms().to_i64(), jitter())
+                let limit = config.max_retry_delay_ms
+                if wait.from_server && limit > 0 && wait.ms > limit {
+                    let asked = (wait.ms + 999) / 1000
+                    let most = (limit + 999) / 1000
+                    return failed_message(ready.model, began, "Server requested ${asked}s retry delay (max: ${most}s). $problem")
+                }
+                if !sleep_unless_aborted(wait.ms) {
+                    let unsent = Decoder.of(ready.model)
+                    return aborted(mut unsent, began)
+                }
+                tried += 1
+            }
+        }
+    }
+}
+
+priv fn jitter() -> u64 needs { std.sys.Random } {
+    let drawn = try std.sys.Random.bytes(2)
+    let .Ok(bytes) = drawn else { return 0 }
+    (bytes[0].to_u64() * 256 + bytes[1].to_u64()) % 1001
+}
+
+priv fn sleep_unless_aborted(ms: u64) -> bool needs { wire.Abort, std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < until {
+        if wire.Abort.requested() { return false }
+        let left = until - std.sys.Clock.now()
+        std.sys.Clock.sleep(std.time.millis(std.num.min(20u64, left / 1_000_000 + 1).to_i64()))
+    }
+    !wire.Abort.requested()
+}
+
+priv fn aborted(mut d: Decoder, at_ms: u64) -> wire.AssistantMessage {
+    d.reply.stop = .Some(.Aborted)
+    d.reply.error = .Some("Request was aborted")
+    d.message(at_ms)
+}
+
+// What has arrived of one response.
+priv struct Incoming {
+    decoder: Decoder,
+    frames: Frames,
+    status: Option<u16> = .None,
+    headers: Vec<Header> = [],
+    body: str = "",
+}
+
+priv fn is_success(status: Option<u16>) -> bool {
+    let .Some(code) = status else { return false }
+    code >= 200 && code < 300
+}
+
+priv fn attempt(ready: Prepared, began: u64, on: wire.Delta -> ()) -> Attempt
+    needs { Transport, wire.Abort, std.sys.Clock } {
+    let decoder = Decoder.of(ready.model)
+    decoder.tiers = ready.tiers.clone()
+    decoder.stamp = began
+    let got = Incoming { decoder, frames: Frames.of(ready.model.api) }
+    let lost = ""
+    let stopped = false
+    try {
+        Transport.send(ready.call) { received => take(mut got, received, on) }?
+    } catch {
+        TransportError.Aborted => { stopped = true }
+        TransportError.Network { detail } => { lost = "Connection error: $detail" }
+    }
+    if stopped || wire.Abort.requested() { return .Done { message: aborted(mut got.decoder, began) } }
+    if !is_success(got.status) {
+        let problem: str = if got.status is .Some(code) {
+            if ready.model.api == "bedrock-converse-stream" {
+                bedrock_http_error(code, got.headers, got.body)
+            } else {
+                http_error(ready.model, code, got.body)
+            }
+        } else if lost.is_empty() {
+            "Connection error: no response"
+        } else {
+            lost.clone()
+        }
+        return .Refused { status: got.status, headers: got.headers.clone(), problem }
+    }
+    if !lost.is_empty() {
+        got.decoder.reply.fail_with(lost)
+    } else {
+        for ev in got.frames.end() { report(got.decoder.feed(ev), on) }
+        report(got.decoder.finish(), on)
+    }
+    .Done { message: got.decoder.message(began) }
+}
+
+// Takes one piece of the response; false stops reading.
+priv fn take(mut got: Incoming, received: Received, on: wire.Delta -> ()) -> bool {
+    match received {
+        .Head { status, headers } => {
+            got.status = .Some(status)
+            got.headers = headers.clone()
+            if is_success(.Some(status)) { on(.Start) }
+        }
+        .Chunk { bytes } => {
+            if !is_success(got.status) {
+                if got.body.len() < ERROR_BODY_LIMIT { got.body.push(std.text.from_utf8_lossy(bytes.view_of())) }
+                return true
+            }
+            for ev in got.frames.push(bytes.view_of()) { report(got.decoder.feed(ev), on) }
+            if got.decoder.failed() { return false }
+        }
+    }
+    true
+}
+
+priv fn report(deltas: Vec<wire.Delta>, on: wire.Delta -> ()) {
+    for delta in deltas { on(delta.clone()) }
+}

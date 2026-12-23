@@ -1,0 +1,121 @@
+// Choosing a session from the command line, on an in-memory disk.
+namespace app
+
+priv fn save(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+priv fn read_back(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+
+priv fn stored(id: str, cwd: str, said: str) -> str {
+    std.text.join([
+        "{\"type\":\"session\",\"version\":3,\"id\":\"$id\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"$cwd\"}",
+        "{\"type\":\"message\",\"id\":\"aaaaaaaa\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"$said\",\"timestamp\":1}}",
+        "{\"type\":\"message\",\"id\":\"bbbbbbbb\",\"parentId\":\"aaaaaaaa\",\"timestamp\":\"2026-01-01T00:00:02.000Z\",\"message\":{\"role\":\"user\",\"content\":\"left branch\",\"timestamp\":2}}",
+        "{\"type\":\"custom\",\"id\":\"cccccccc\",\"parentId\":\"aaaaaaaa\",\"timestamp\":\"2026-01-01T00:00:03.000Z\",\"customType\":\"x\",\"data\":{ \"kept\" : 1 }}",
+        "",
+    ], "\n")
+}
+
+priv fn spot() -> Place { Place { cwd: "/w", home: "/h", agent_dir: "/a" } }
+
+priv fn open(words: Vec<str>, dir: Option<str>) -> agent.Session needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    open_session(parse_args(words), spot(), dir)?
+}
+
+priv fn refusal(words: Vec<str>, dir: str) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let made = try open(words, .Some(dir.clone()))
+    match made {
+        .Ok(_) => "",
+        .Err(e) => e.reason.clone(),
+    }
+}
+
+test "a session is opened by path or by the start of its id" {
+    provide { std.sys.Stdio.Null, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = agent.session_dir("/a", "/w")
+        save(std.path.join(dir, "one.jsonl"), stored("abc-123", "/w", "hi"))?
+        assert open(["--session", "abc"], .Some(dir.clone()))?.header.id == "abc-123"
+        assert open(["--session", std.path.join(dir, "one.jsonl")], .Some(dir.clone()))?.entries.len() == 3
+        assert open(["--session-id", "abc-123"], .Some(dir.clone()))?.entries.len() == 3
+        assert open(["--session-id", "abc"], .Some(dir.clone()))?.header.id == "abc"
+        assert refusal(["--session", "zzz"], dir) == "No session found matching 'zzz'"
+    }
+}
+
+test "another project's session is named and only forked" {
+    provide { std.sys.Stdio.Null, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = agent.session_dir("/a", "/w")
+        let other = std.path.join(agent.session_dir("/a", "/other"), "two.jsonl")
+        save(other, stored("def-456", "/other", "elsewhere"))?
+        assert refusal(["--session", "def"], dir).starts_with("Session found in different project: /other")
+        let copy = open(["--fork", "def", "--session-id", "mine"], .Some(dir.clone()))?
+        assert copy.header.id == "mine" && copy.header.cwd == "/w" && copy.header.parent_session == .Some(other.clone())
+        // Every entry comes along, both branches, with the text it had.
+        let lines = read_back(copy.path ?? "")?.split("\n")
+        assert lines.len() == 5 && lines[3].contains("\"data\":{ \"kept\" : 1 }")
+        assert read_back(other)? == stored("def-456", "/other", "elsewhere")
+        assert refusal(["--fork", "def", "--session-id", "mine"], dir) == "Session already exists with id 'mine'"
+    }
+}
+
+test "a new path becomes a session, an empty file gets a header, and anything else is left alone" {
+    provide { std.sys.Stdio.Null, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        let dir: str = "/s"
+        let fresh = open(["--session", "/s/new.jsonl"], .Some(dir.clone()))?
+        assert fresh.path == .Some("/s/new.jsonl") && !(std.sys.Fs.exists("/s/new.jsonl") ?? true)
+        save("/s/empty.jsonl", "")?
+        let empty = open(["--session", "/s/empty.jsonl"], .Some(dir.clone()))?
+        assert read_back("/s/empty.jsonl")? == "${empty.header_text()}\n"
+        save("/s/notes.jsonl", "shopping list\n")?
+        assert refusal(["--session", "/s/notes.jsonl"], dir) == "Session file is not a valid pi session: /s/notes.jsonl"
+        assert read_back("/s/notes.jsonl")? == "shopping list\n"
+        assert refusal(["--fork", "/s/notes.jsonl"], dir) == "Cannot fork: source session file is empty or invalid: /s/notes.jsonl"
+    }
+}
+
+test "a shared session directory continues and finds only this folder's sessions" {
+    provide { std.sys.Stdio.Null, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        save("/s/mine.jsonl", stored("m-1", "/w", "mine"))?
+        save("/s/theirs.jsonl", stored("t-1", "/other", "theirs"))?
+        assert open(["-c"], .Some("/s"))?.header.id == "m-1"
+        assert agent.sessions_listing("/a", "/s", "/w", false).len() == 1
+        assert agent.sessions_listing("/a", "/s", "/w", true).len() == 2
+        assert refusal(["--session", "t-1"], "/s").starts_with("Session found in different project")
+    }
+}
+
+test "without a directory nothing is opened or written" {
+    provide { std.sys.Stdio.Null, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        save("/s/mine.jsonl", stored("m-1", "/w", "mine"))?
+        let s = open(["--no-session", "--session", "/s/mine.jsonl", "--session-id", "x1"], .None)?
+        assert s.path is .None && s.entries.is_empty() && s.header.id == "x1"
+    }
+}
+
+test "a session whose folder is gone says which" {
+    provide { std.sys.Stdio.Null, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        save("/s/gone.jsonl", stored("g-1", "/nowhere", "x"))?
+        std.sys.Fs.make_dir_all("/w")?
+        let s = open(["--session", "/s/gone.jsonl"], .Some("/s"))?
+        assert gone_folder(s, "/w") == "Stored session working directory does not exist: /nowhere\nSession file: /s/gone.jsonl\nCurrent working directory: /w"
+    }
+}
+
+test "the picker is answered by the list and returns the choice" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        save("/s/mine.jsonl", stored("m-1", "/w", "mine"))?
+        let commands: std.sync.Channel<wire.Command> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move commands)
+        let events: std.sync.Channel<wire.Event> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move events)
+        let _ = commands.send(.ListSessions { all_dirs: false })
+        let _ = commands.send(.Resume { path: "/s/mine.jsonl" })
+        let _ = commands.send(.Quit)
+        assert list_for_picker(commands, events, spot(), "/s") == .Some("/s/mine.jsonl")
+        assert events.recv()? is .Sessions(found) && found.len() == 1
+        assert events.recv()? is .Closed
+    }
+}

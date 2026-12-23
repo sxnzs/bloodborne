@@ -1,0 +1,202 @@
+// Bedrock's reply events and errors. The expected messages were recorded from the TypeScript
+// adapter reading the same frames from a local server.
+namespace ai
+
+// One event-stream message with text headers, as @smithy/core's codec encodes it.
+priv fn eventstream(headers: [(str, str)], payload: str) -> Vec<u8> {
+    let block = std.bytes.Bytes.new()
+    for (name, value) in headers {
+        block.push_byte(name.len().to_u8())
+        block.push_str(name)
+        block.push_byte(7)
+        block.push_byte((value.len() >> 8).to_u8())
+        block.push_byte((value.len() & 255).to_u8())
+        block.push_str(value)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be((16 + block.len() + payload.len()).to_u32())
+    out.push_u32_be(block.len().to_u32())
+    out.push_u32_be(std.hash.crc32(out.view_of()))
+    out.push_bytes(block.view_of())
+    out.push_str(payload)
+    out.push_u32_be(std.hash.crc32(out.view_of()))
+    out.into_vec()
+}
+
+priv fn bedrock_message(kind: str, data: str) -> Vec<u8> {
+    eventstream([(":event-type", kind.clone()), (":content-type", "application/json"), (":message-type", "event")], data)
+}
+
+priv fn bedrock_thrown(kind: str, data: str) -> Vec<u8> {
+    eventstream([(":exception-type", kind.clone()), (":content-type", "application/json"), (":message-type", "exception")], data)
+}
+
+priv fn bedrock_started() -> Vec<u8> {
+    bedrock_message("messageStart", r#"{"role":"assistant"}"#)
+}
+
+priv fn bedrock_stopped(reason: str) -> Vec<u8> {
+    bedrock_message("messageStop", "{\"stopReason\":\"$reason\"}")
+}
+
+priv fn bedrock_part(index: u64, delta: str) -> Vec<u8> {
+    bedrock_message("contentBlockDelta", "{\"contentBlockIndex\":$index,\"delta\":$delta}")
+}
+
+priv fn bedrock_joined(frames: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for frame in frames { out.append_move(frame.clone()) }
+    out
+}
+
+priv fn bedrock_thought(block: wire.Block) -> str {
+    let .Thinking { text, signature, redacted } = block else { return "not reasoning" }
+    "$text / ${signature ?? ""} / $redacted"
+}
+
+// What one stream decodes to, fed in pieces of seven bytes.
+priv struct Decoded {
+    deltas: str,
+    message: wire.AssistantMessage,
+}
+
+priv fn bedrock_decoded(bytes: Vec<u8>) -> Decoded {
+    let model = test_model("bedrock-converse-stream", "amazon-bedrock", "us.anthropic.claude-opus-4-8")
+    let d = Decoder.of(model)
+    let frames = Frames.of(model.api)
+    let out: Vec<wire.Delta> = []
+    let at = 0u64
+    while at < bytes.len() {
+        let end = std.num.min(at + 7, bytes.len())
+        for ev in frames.push(bytes.view_of()[at..end]) {
+            for delta in d.feed(ev) { out.push(delta.clone()) }
+        }
+        at = end
+    }
+    for ev in frames.end() {
+        for delta in d.feed(ev) { out.push(delta.clone()) }
+    }
+    for delta in d.finish() { out.push(delta.clone()) }
+    Decoded { deltas: shape(out), message: d.message(0) }
+}
+
+priv fn bedrock_problem(frames: [Vec<u8>]) -> str {
+    let got = bedrock_decoded(bedrock_joined(frames))
+    got.message.error ?? ""
+}
+
+test "the test encoder writes what the AWS SDK's codec writes" {
+    let want = "000000760000005296d5fade0b3a6576656e742d7479706507000c6d65737361676553746172740d3a636f6e74656e742d747970650700106170706c69636174696f6e2f6a736f6e0d3a6d6573736167652d747970650700056576656e747b22726f6c65223a22617373697374616e74227d6fa8c599"
+    assert std.enc.hex_str(bedrock_started().view_of()) == want
+}
+
+test "reasoning, text and a tool call with their usage" {
+    let got = bedrock_decoded(bedrock_joined([
+        bedrock_started(),
+        bedrock_part(0, r#"{"reasoningContent":{"text":"pl"}}"#),
+        bedrock_part(0, r#"{"reasoningContent":{"text":"an"}}"#),
+        bedrock_part(0, r#"{"reasoningContent":{"signature":"c2ln"}}"#),
+        bedrock_message("contentBlockStop", r#"{"contentBlockIndex":0}"#),
+        bedrock_part(1, r#"{"text":"hi"}"#),
+        bedrock_message("contentBlockStop", r#"{"contentBlockIndex":1}"#),
+        bedrock_message("contentBlockStart", r#"{"contentBlockIndex":2,"start":{"toolUse":{"toolUseId":"t1","name":"read"}}}"#),
+        bedrock_part(2, r#"{"toolUse":{"input":"{\"path\":"}}"#),
+        bedrock_part(2, r#"{"toolUse":{"input":"\"a\",\"\":\"\"}"}}"#),
+        bedrock_message("contentBlockStop", r#"{"contentBlockIndex":2}"#),
+        bedrock_stopped("tool_use"),
+        bedrock_message("metadata", r#"{"usage":{"inputTokens":10,"outputTokens":5,"cacheReadInputTokens":3,"cacheWriteInputTokens":4,"totalTokens":22,"cacheDetails":[{"ttl":"1h","inputTokens":4}]}}"#),
+    ]))
+    assert got.deltas == "thinking 0 pl|thinking 0 an|end 0|text 1 hi|end 1|call 2 t1 read|args 2 {\"path\":|args 2 \"a\",\"\":\"\"}|end 2"
+    let m = got.message
+    assert m.stop == .ToolUse && m.error is .None
+    assert m.raw_stop is .Some(raw) && raw == "tool_use"
+    assert m.content.len() == 3
+    assert bedrock_thought(m.content[0]) == "plan / c2ln / false"
+    // An empty property name stays in what was streamed; only the replay drops it.
+    assert m.content[2] is .Call(call) && call.args == r#"{"path":"a","":""}"#
+    assert m.usage.input == 10 && m.usage.output == 5 && m.usage.cache_read == 3 && m.usage.cache_write == 4
+    assert m.usage.total == 22 && m.usage.cache_write_1h is .Some(hour) && hour == 4
+}
+
+test "encrypted reasoning is one placeholder and the bytes of all its pieces" {
+    // "secret" split after two bytes, each piece in its own base64.
+    let got = bedrock_decoded(bedrock_joined([
+        bedrock_started(),
+        bedrock_part(0, r#"{"reasoningContent":{"redactedContent":"c2U="}}"#),
+        bedrock_part(0, r#"{"reasoningContent":{"signature":"ignored"}}"#),
+        bedrock_part(0, r#"{"reasoningContent":{"redactedContent":"Y3JldA=="}}"#),
+        bedrock_stopped("end_turn"),
+    ]))
+    assert got.deltas == "thinking 0 [Reasoning redacted]"
+    assert bedrock_thought(got.message.content[0]) == "[Reasoning redacted] / c2VjcmV0 / true"
+}
+
+test "exceptions, error messages and unknown types are worded as the TypeScript words them" {
+    let cases = [
+        ("validationException", "bad input", "Validation error: bad input"),
+        ("throttlingException", "slow down", "Throttling error: slow down"),
+        ("internalServerException", "boom", "Internal server error: boom"),
+        ("modelStreamErrorException", "broke", "Model stream error: broke"),
+        ("serviceUnavailableException", "later", "Service unavailable: later"),
+    ]
+    for (kind, message, want) in cases {
+        let thrown = bedrock_thrown(kind, "{\"message\":\"$message\"}")
+        assert bedrock_problem([bedrock_started(), thrown]) == want
+    }
+    let unknown = bedrock_thrown("brandNewException", r#"{"message":"new thing"}"#)
+    assert bedrock_problem([bedrock_started(), unknown]) == r#"{"message":"new thing"}"#
+    let error = eventstream([(":error-code", "InternalError"), (":error-message", "it broke"), (":message-type", "error")], "")
+    assert bedrock_problem([bedrock_started(), error]) == "it broke"
+    let retention = bedrock_thrown("validationException", r#"{"message":"data retention mode 'default' is not available"}"#)
+    assert bedrock_problem([retention]) == "Validation error: data retention mode 'default' is not available See https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html for supported data retention modes."
+}
+
+test "a stream that does not end with an answer is an error" {
+    assert bedrock_problem([bedrock_started(), bedrock_part(0, r#"{"text":"hi"}"#)]) == "Bedrock stream ended without a stop reason"
+    assert bedrock_problem([bedrock_message("messageStart", r#"{"role":"user"}"#)]) == "Unexpected assistant message start but got user message start instead"
+    assert bedrock_problem([bedrock_started(), bedrock_message("messageStop", "{}")]) == "An unknown error occurred"
+    let whole = bedrock_part(0, r#"{"text":"hi"}"#)
+    assert bedrock_problem([bedrock_started(), whole.view_of()[0..20].to_vec()]) == "Truncated event message received."
+    let changed = whole.clone()
+    let last = changed.len() - 1
+    changed[last] = changed[last] ^ 1
+    assert bedrock_problem([bedrock_started(), changed]).starts_with("The message checksum (")
+}
+
+test "a stop reason that is not an answer still keeps the usage sent after it" {
+    let got = bedrock_decoded(bedrock_joined([
+        bedrock_started(),
+        bedrock_part(0, r#"{"text":"no"}"#),
+        bedrock_stopped("guardrail_intervened"),
+        bedrock_message("metadata", r#"{"usage":{"inputTokens":7,"outputTokens":2}}"#),
+    ]))
+    let m = got.message
+    assert m.stop == .Error
+    assert m.error is .Some(said) && said == "Provider stopped with: guardrail_intervened"
+    assert m.raw_stop is .Some(raw) && raw == "guardrail_intervened"
+    assert m.usage.input == 7 && m.usage.total == 9
+    for reason in ["max_tokens", "model_context_window_exceeded"] {
+        let cut = bedrock_decoded(bedrock_joined([bedrock_started(), bedrock_stopped(reason)]))
+        assert cut.message.stop == .Length
+    }
+}
+
+priv fn bedrock_refusal(status: u16, errortype: str, body: str) -> str {
+    let headers: Vec<Header> = if errortype.is_empty() { [] } else { [Header { name: "x-amzn-errortype", value: errortype.clone() }] }
+    bedrock_http_error(status, headers, body)
+}
+
+test "refused requests" {
+    let invalid = r#"{"message":"The provided model identifier is invalid."}"#
+    let typed = "ValidationException:http://internal.amazon.com/coral/com.amazon.bedrock/"
+    assert bedrock_refusal(400, typed, invalid) == "Validation error: The provided model identifier is invalid."
+    assert bedrock_refusal(403, "AccessDeniedException", r#"{"Message":"not allowed"}"#) == "AccessDeniedException: not allowed"
+    let typed_body = r#"{"__type":"com.amazon#UnrecognizedClientException","message":"bad token"}"#
+    assert bedrock_refusal(403, "", typed_body) == "UnrecognizedClientException: bad token"
+    assert bedrock_refusal(429, "ThrottlingException", r#"{"message":"Too many requests"}"#) == "Throttling error: Too many requests"
+    assert bedrock_refusal(403, "", r#"{"message":"Forbidden"}"#) == "Unknown: Forbidden"
+    // The SDK reports these two as parse noise and "Unknown: UnknownError"; the status says more.
+    assert bedrock_refusal(502, "", "<html>bad gateway</html>") == "502: <html>bad gateway</html>"
+    assert bedrock_refusal(503, "", "") == "503 status code (no body)"
+    assert bedrock_refusal(503, "ServiceUnavailableException", "") == "Service unavailable: 503 status code (no body)"
+}

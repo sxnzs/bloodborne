@@ -1,0 +1,22 @@
+// What tools answer with: a failure the model reads, and the shapes of a result.
+namespace tools
+
+/// A refused or failed call. `message` is the whole text the model sees.
+pub struct Refusal {
+    pub message: str
+}
+
+/// A result holding one block of text.
+pub fn text_outcome(text: str) -> wire.ToolOutcome {
+    wire.ToolOutcome { content: [.Text { text: text.clone() }] }
+}
+
+/// A result holding one block of text and a JSON `details` object.
+pub fn detailed_outcome(text: str, details: str) -> wire.ToolOutcome {
+    wire.ToolOutcome { content: [.Text { text: text.clone() }], details: details.clone() }
+}
+
+/// The result of a call that failed with `message`.
+pub fn error_outcome(message: str) -> wire.ToolOutcome {
+    wire.ToolOutcome { content: [.Text { text: message.clone() }], is_error: true }
+}

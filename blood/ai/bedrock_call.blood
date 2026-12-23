@@ -1,0 +1,184 @@
+// The HTTP request for one Bedrock reply: its region and endpoint, its headers, and what proves
+// who is asking.
+namespace ai
+
+const BEDROCK_SERVICE: str = "bedrock"
+
+/// What a Bedrock request is made from.
+pub struct BedrockAsk {
+    pub req: wire.Request,
+    /// The catalog's model, with its base URL.
+    pub model: wire.Model,
+    /// The process environment.
+    pub env: Map<str, str>,
+    /// The `env` of the provider's auth.json entry.
+    pub stored: Map<str, str> = Map.new(),
+    /// `--api-key`, or auth.json's or models.json's key: a bearer token; "" for none.
+    pub api_key: str = "",
+    /// The client's own headers and the configured ones.
+    pub headers: Vec<Header> = [],
+}
+
+/// The request, the signer it still needs unless a token speaks for it, and the values no error
+/// message may repeat.
+pub struct BedrockCall {
+    pub call: HttpCall,
+    pub signer: Option<AwsSigner> = .None,
+    pub secrets: Vec<str> = [],
+}
+
+/// Builds the request, reading the shared AWS files.
+pub fn bedrock_call(ask: BedrockAsk) -> std.Result<BedrockCall, str> needs { std.sys.Fs } {
+    let sources = AwsSources { env: ask.env.clone(), stored: ask.stored.clone(), profiles: aws_shared_files(ask.env) }
+    let r#region = bedrock_region(ask.model, sources)?
+    let flags = BedrockFlags {
+        retention: bedrock_retention(ask.req, sources),
+        gov_cloud: bedrock_gov_cloud(ask.model, sources),
+        force_cache: sources.value("AWS_BEDROCK_FORCE_CACHE") == "1",
+    }
+    let url = bedrock_url(ask.model, sources, r#region)
+    let checked = try std.url.parse(url)
+    if checked.is_err() { return .Err("Invalid Bedrock endpoint URL for ${ask.model.id}") }
+    let body = bedrock_body(ask.req, ask.model, flags)?
+    let out = BedrockCall { call: HttpCall { url, headers: bedrock_headers(ask.headers), body } }
+    let skip = sources.value("AWS_BEDROCK_SKIP_AUTH") == "1"
+    let bearer: str = if ask.api_key.is_empty() { sources.value("AWS_BEARER_TOKEN_BEDROCK") } else { ask.api_key.clone() }
+    if !skip && !bearer.is_empty() {
+        set_header(mut out.call.headers, "authorization", "Bearer $bearer")
+        out.secrets.push(bearer)
+        return .Ok(out)
+    }
+    let keys: AwsKeys = if skip {
+        // A proxy that needs no authentication still gets a signed request.
+        AwsKeys { access_key_id: "dummy-access-key", secret_access_key: "dummy-secret-key" }
+    } else {
+        aws_keys(sources)?
+    }
+    if !skip {
+        out.secrets.push(keys.secret_access_key.clone())
+        if !keys.session_token.is_empty() { out.secrets.push(keys.session_token.clone()) }
+    }
+    out.signer = .Some(AwsSigner { keys, scope: AwsScope { r#region, service: BEDROCK_SERVICE } })
+    .Ok(out)
+}
+
+// `content-type` and the given headers, without the ones that signing owns.
+priv fn bedrock_headers(headers: Vec<Header>) -> Vec<Header> {
+    let out: Vec<Header> = [Header { name: "content-type", value: "application/json" }]
+    for h in headers {
+        let name = lower(h.name)
+        if h.value.is_empty() || name == "authorization" || name == "host" || name.starts_with("x-amz-") { continue }
+        set_header(mut out, h.name, h.value)
+    }
+    out
+}
+
+priv fn bedrock_retention(req: wire.Request, sources: AwsSources) -> wire.CacheRetention {
+    if req.cache is .Some(asked) { return asked }
+    if sources.value("PI_CACHE_RETENTION") == "long" { .Long } else { .Short }
+}
+
+priv fn bedrock_configured_region(sources: AwsSources) -> str {
+    let named = sources.value("AWS_REGION")
+    if named.is_empty() { sources.value("AWS_DEFAULT_REGION") } else { named }
+}
+
+priv fn bedrock_gov_cloud(model: wire.Model, sources: AwsSources) -> bool {
+    let id = lower(model.id)
+    bedrock_configured_region(sources).starts_with("us-gov-") || id.starts_with("us-gov.")
+        || id.starts_with("arn:aws-us-gov:")
+}
+
+// Whether the model's own base URL is where the request goes. A standard AWS host gives way to a
+// configured region or profile, so that the catalog's us-east-1 does not override them.
+priv fn bedrock_uses_model_url(model: wire.Model, sources: AwsSources) -> bool {
+    if model.base_url.is_empty() { return false }
+    if bedrock_endpoint_region(model.base_url) is .None { return true }
+    bedrock_configured_region(sources).is_empty() && env_value(sources.env, "AWS_PROFILE").is_empty()
+}
+
+// The region that signs: an ARN's own, the configured one, the endpoint's, then us-east-1, or
+// with an ambient AWS_PROFILE that profile's.
+priv fn bedrock_region(model: wire.Model, sources: AwsSources) -> std.Result<str, str> {
+    if bedrock_arn_region(model.id) is .Some(found) { return .Ok(found.clone()) }
+    let configured = bedrock_configured_region(sources)
+    if !configured.is_empty() { return .Ok(configured) }
+    if bedrock_uses_model_url(model, sources) && bedrock_endpoint_region(model.base_url) is .Some(found) {
+        return .Ok(found.clone())
+    }
+    if env_value(sources.env, "AWS_PROFILE").is_empty() { return .Ok("us-east-1") }
+    let profiled = sources.setting("region")
+    if profiled.is_empty() {
+        return .Err("Region is missing: set AWS_REGION, or `region` in the AWS profile")
+    }
+    .Ok(profiled)
+}
+
+// `arn:aws[-partition]:bedrock:<region>:...`
+priv fn bedrock_arn_region(id: str) -> Option<str> {
+    let parts: Vec<str> = []
+    for part in id.split(":") { parts.push(part.clone()) }
+    if parts.len() < 5 || parts[0] != "arn" || parts[2] != "bedrock" || parts[3].is_empty() { return .None }
+    if parts[1] != "aws" && !parts[1].starts_with("aws-") { return .None }
+    .Some(parts[3].clone())
+}
+
+// The region of `bedrock-runtime[-fips].<region>.amazonaws.com[.cn]`, None for any other host.
+priv fn bedrock_endpoint_region(url: str) -> Option<str> {
+    let parsed = try std.url.parse(url)
+    let .Ok(found) = parsed else { return .None }
+    let labels: Vec<str> = []
+    for label in lower(found.host).split(".") { labels.push(label.clone()) }
+    let count = labels.len()
+    let china = count == 5 && labels[4] == "cn"
+    if count != 4 && !china { return .None }
+    if labels[0] != "bedrock-runtime" && labels[0] != "bedrock-runtime-fips" { return .None }
+    if labels[2] != "amazonaws" || labels[3] != "com" || labels[1].is_empty() { return .None }
+    .Some(labels[1].clone())
+}
+
+// The model id is one path segment, however many slashes an ARN holds.
+priv fn bedrock_url(model: wire.Model, sources: AwsSources, r#region: str) -> str {
+    let base: str = if bedrock_uses_model_url(model, sources) {
+        model.base_url.clone()
+    } else {
+        bedrock_sdk_endpoint(sources.env, r#region)
+    }
+    let id = ""
+    std.url.encode_component(mut id, model.id)
+    "${without_trailing_slash(base)}/model/$id/converse-stream"
+}
+
+// What the AWS SDK connects to when it is given no endpoint.
+priv fn bedrock_sdk_endpoint(env: Map<str, str>, r#region: str) -> str {
+    for name in ["AWS_ENDPOINT_URL_BEDROCK_RUNTIME", "AWS_ENDPOINT_URL"] {
+        let set = env_value(env, name)
+        if !set.is_empty() { return set }
+    }
+    let suffix: str = if r#region.starts_with("cn-") { ".cn" } else { "" }
+    "https://bedrock-runtime.${r#region}.amazonaws.com$suffix"
+}
+
+// The config and credentials files; one that cannot be read holds no profiles.
+priv fn aws_shared_files(env: Map<str, str>) -> Map<str, Map<str, str>> needs { std.sys.Fs } {
+    aws_profiles(
+        aws_shared_file(env, "AWS_CONFIG_FILE", "config"),
+        aws_shared_file(env, "AWS_SHARED_CREDENTIALS_FILE", "credentials"),
+    )
+}
+
+priv fn aws_shared_file(env: Map<str, str>, variable: str, name: str) -> str needs { std.sys.Fs } {
+    let home = env_value(env, "HOME")
+    let path = env_value(env, variable)
+    if path.is_empty() {
+        if home.is_empty() { return "" }
+        path = "$home/.aws/$name"
+    } else if path.starts_with("~/") && !home.is_empty() {
+        path = "$home/${path[2..]}"
+    }
+    let read = try std.sys.Fs.read(path)
+    match read {
+        .Ok(bytes) => std.text.from_utf8_lossy(bytes),
+        .Err(_) => "",
+    }
+}

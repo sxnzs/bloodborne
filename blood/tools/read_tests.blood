@@ -1,0 +1,166 @@
+// Reading: ranges, continuation notes, limits, images and refusals.
+namespace tools
+
+priv fn run_read(dir: str, json: str) -> Result<wire.ToolOutcome, Refusal>
+    needs { std.sys.Fs, wire.Abort } {
+    try {
+        let args = decode_args("read", READ_SCHEMA, json)?
+        read_tool(setup_in(dir), args)?
+    }
+}
+
+priv fn read_text_of(dir: str, json: str) -> str needs { std.sys.Fs, wire.Abort } {
+    match run_read(dir, json) {
+        .Ok(outcome) => said(outcome),
+        .Err(refusal) => refusal.message.clone(),
+    }
+}
+
+priv fn numbered_lines(n: u64) -> str {
+    let out = ""
+    for i in 1u64..n + 1 {
+        if i > 1 { out.push("\n") }
+        out.push("Line $i")
+    }
+    out
+}
+
+test "a file that fits is returned as it is" {
+    provide { std.sys.MemFs, wire.Abort.Never } {
+        put("/a.txt", "Hello, world!\nLine 2\nLine 3")?
+        assert read_text_of("/", "{\"path\":\"a.txt\"}") == "Hello, world!\nLine 2\nLine 3"
+        assert read_text_of("/", "{\"path\":\"missing\"}") == "ENOENT: no such file or directory, access '/missing'"
+        std.sys.Fs.create_dir("/d")?
+        assert read_text_of("/", "{\"path\":\"d\"}") == "EISDIR: illegal operation on a directory, read"
+    }
+}
+
+test "long files are cut with the offset to continue from" {
+    provide { std.sys.MemFs, wire.Abort.Never } {
+        put("/big.txt", numbered_lines(2500))?
+        let all = read_text_of("/", "{\"path\":\"big.txt\"}")
+        assert all.starts_with("Line 1\n")
+        assert all.contains("Line 2000")
+        assert !all.contains("Line 2001")
+        assert all.ends_with("\n\n[Showing lines 1-2000 of 2500. Use offset=2001 to continue.]")
+        let wide = ""
+        for i in 1u64..501 { wide.push("Line $i: ${std.text.repeat("x", 200)}\n") }
+        put("/wide.txt", wide)?
+        assert read_text_of("/", "{\"path\":\"wide.txt\"}").contains(" of 501 (50.0KB limit). Use offset=")
+    }
+}
+
+test "offset and limit select lines" {
+    provide { std.sys.MemFs, wire.Abort.Never } {
+        put("/f.txt", numbered_lines(100))?
+        let tail = read_text_of("/", "{\"path\":\"f.txt\",\"offset\":51}")
+        assert tail.starts_with("Line 51\n") && tail.ends_with("Line 100")
+        let head = read_text_of("/", "{\"path\":\"f.txt\",\"limit\":10}")
+        assert head.ends_with("Line 10\n\n[90 more lines in file. Use offset=11 to continue.]")
+        let middle = read_text_of("/", "{\"path\":\"f.txt\",\"offset\":41,\"limit\":\"20\"}")
+        assert middle.starts_with("Line 41\n")
+        assert middle.ends_with("Line 60\n\n[40 more lines in file. Use offset=61 to continue.]")
+        put("/short.txt", "Line 1\nLine 2\nLine 3")?
+        assert read_text_of("/", "{\"path\":\"short.txt\",\"offset\":100}") == "Offset 100 is beyond end of file (3 lines total)"
+        put("/ends.txt", "a\nb\n")?
+        assert read_text_of("/", "{\"path\":\"ends.txt\",\"offset\":3}") == ""
+        assert read_text_of("/", "{\"path\":\"ends.txt\",\"limit\":1}") == "a\n\n[2 more lines in file. Use offset=2 to continue.]"
+    }
+}
+
+test "truncation details travel with the result" {
+    provide { std.sys.MemFs, wire.Abort.Never } {
+        put("/big.txt", numbered_lines(2500))?
+        let outcome = match run_read("/", "{\"path\":\"big.txt\"}") {
+            .Ok(outcome) => outcome,
+            .Err(refusal) => wire.ToolOutcome {},
+        }
+        assert outcome.details.starts_with("{\"truncation\":{")
+        assert outcome.details.contains("\"truncatedBy\":\"lines\",\"totalLines\":2500,")
+        assert outcome.details.contains("\"outputLines\":2000,")
+    }
+}
+
+test "a first line over the limit points at bash" {
+    provide { std.sys.MemFs, wire.Abort.Never } {
+        put("/one.txt", std.text.repeat("y", 60000))?
+        assert read_text_of("/", "{\"path\":\"one.txt\"}") == "[Line 1 is 58.6KB, exceeds 50.0KB limit. Use bash: sed -n '1p' one.txt | head -c 51200]"
+    }
+}
+
+priv fn pixels(w: u32, h: u32) -> image.Image {
+    let data: Vec<u8> = []
+    for y in 0u32..h {
+        for x in 0u32..w {
+            data.push((x % 251u32).to_u8())
+            data.push((y % 241u32).to_u8())
+            data.push(10u8)
+            data.push(255u8)
+        }
+    }
+    image.Image { w, h, pixels: data }
+}
+
+priv fn blocks(dir: str, json: str) -> Vec<wire.Block> needs { std.sys.Fs, wire.Abort } {
+    match run_read(dir, json) {
+        .Ok(outcome) => outcome.content.clone(),
+        .Err(refusal) => [],
+    }
+}
+
+test "images are recognised by content and attached" {
+    provide { std.sys.MemFs, wire.Abort.Never } {
+        let png = image.png_encode(pixels(4u32, 3u32))?
+        std.sys.Fs.write("/shot.txt", png.clone())?
+        let got = blocks("/", "{\"path\":\"shot.txt\"}")
+        assert got.len() == 2
+        assert got[0u64] is .Text { text: "Read image file [image/png]", .. }
+        match got[1u64] {
+            .Image { data, mime } => {
+                assert mime == "image/png"
+                assert data == std.enc.base64_str(png.view_of(), .Standard)
+            }
+            _ => assert false,
+        }
+        put("/fake.png", "not an image")?
+        assert read_text_of("/", "{\"path\":\"fake.png\"}") == "not an image"
+    }
+}
+
+test "a BMP is sent as PNG and a large picture is shrunk" {
+    provide { std.sys.MemFs, wire.Abort.Never } {
+        std.sys.Fs.write("/a.bmp", image.bmp_encode(pixels(4u32, 3u32))?)?
+        let bmp = blocks("/", "{\"path\":\"a.bmp\"}")
+        assert bmp[0u64] is .Text { text: "Read image file [image/png]\n[Image converted from image/bmp to image/png.]", .. }
+        std.sys.Fs.write("/wide.png", image.png_encode(pixels(2400u32, 100u32))?)?
+        let wide = blocks("/", "{\"path\":\"wide.png\"}")
+        match wide[0u64] {
+            .Text { text, .. } => assert text.ends_with("[Image: original 2400x100, displayed at 2000x83. Multiply coordinates by 1.20 to map to original image.]"),
+            _ => assert false,
+        }
+        std.sys.Fs.write("/bad.gif", std.bytes.of_str("GIF89a but truncated"))?
+        assert read_text_of("/", "{\"path\":\"bad.gif\"}") == "Read image file [image/gif]\n[Image omitted: could not be resized below the inline image size limit.]"
+    }
+}
+
+test "image sniffing refuses animated PNG and odd BMP" {
+    let png = std.bytes.of_str("\u{89}PNG")
+    assert detect_image_type(png.view_of()).is_none()
+    assert detect_image_type([0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8]) == .Some("image/jpeg")
+    assert detect_image_type([0xFFu8, 0xD8u8, 0xFFu8, 0xF7u8]).is_none()
+    assert detect_image_type(std.bytes.of_str("RIFF0000WEBP").view_of()) == .Some("image/webp")
+    assert detect_image_type(std.bytes.of_str("BM is just text").view_of()).is_none()
+    let animated: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0u8, 0u8, 0u8, 13u8]
+    for byte in std.bytes.of_str("IHDR") { animated.push(byte) }
+    for i in 0u64..17 { animated.push(0u8) }
+    for byte in [0u8, 0u8, 0u8, 8u8] { animated.push(byte) }
+    for byte in std.bytes.of_str("acTL") { animated.push(byte) }
+    assert detect_image_type(animated.view_of()).is_none()
+}
+
+test "reading stops when asked to" {
+    provide { std.sys.MemFs, Stopped } {
+        put("/a", "x")?
+        assert read_text_of("/", "{\"path\":\"a\"}") == "Operation aborted"
+    }
+}

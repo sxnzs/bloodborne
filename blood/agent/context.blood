@@ -1,0 +1,109 @@
+// What the model sees of a session: compaction, context edits and settings applied along the branch.
+namespace agent
+
+/// One branch entry and the message it adds, if any. `index` is its position in `Session.entries`.
+pub struct Projected {
+    pub index: u64
+    pub message: Option<wire.Message>
+}
+
+/// The model and thinking level a branch was last using.
+pub struct BranchSettings {
+    pub provider: Option<str> = .None
+    pub model: Option<str> = .None
+    pub thinking: Option<str> = .None
+}
+
+/// The position in `branch` of its latest compaction.
+pub fn Session.latest_compaction(s: Session, branch: Vec<u64>) -> Option<u64> {
+    let i = branch.len()
+    while i > 0 {
+        i -= 1
+        if s.entries[branch[i]].kind is .Compaction(_) { return .Some(i) }
+    }
+    .None
+}
+
+/// The branch entries still in the context: the latest compaction, what it kept, and all that follows.
+/// System entries it kept are left out, because the compaction holds the prompt as it was.
+pub fn Session.context_entries(s: Session, branch: Vec<u64>) -> Vec<u64> {
+    let .Some(at) = s.latest_compaction(branch) else { return branch.clone() }
+    let first_kept: str = ""
+    if s.entries[branch[at]].kind is .Compaction(c) { first_kept = c.first_kept.clone() }
+    let out: Vec<u64> = [branch[at]]
+    let kept = false
+    for i in 0..at {
+        let .Some(e) = s.entries.get_view(branch[i]) else { continue }
+        if e.id == first_kept { kept = true }
+        if kept && !(e.kind is .System) { out.push(branch[i]) }
+    }
+    for i in at + 1..branch.len() { out.push(branch[i]) }
+    out
+}
+
+/// The context entries with the message each one adds after its latest edit.
+pub fn Session.project(s: Session) -> Vec<Projected> {
+    let entries = s.context_entries(s.branch())
+    let edits = Map.new<str, u64>()
+    for i in entries {
+        if s.entries[i].kind is .ContextEdit { target, .. } { edits.insert(target.clone(), i) }
+    }
+    let out: Vec<Projected> = []
+    for at in 0..entries.len() {
+        let i = entries[at]
+        out.push(Projected { index: i, message: s.projected_message(i, at, edits) })
+    }
+    out
+}
+
+// Only a compaction that leads the context adds its summary. An older one can sit in the kept range.
+priv fn Session.projected_message(s: Session, i: u64, at: u64, edits: Map<str, u64>) -> Option<wire.Message> {
+    let .Some(e) = s.entries.get_view(i) else { return .None }
+    if e.kind is .Compaction(_) && at > 0 { return .None }
+    let .Some(edit) = edits.lookup(e.id) else { return e.message() }
+    if s.entries[edit].kind is .ContextEdit { content: .Some(c), .. } { return e.edited(c) }
+    .None
+}
+
+/// The messages to send to the model, without system messages.
+pub fn Session.messages(s: Session) -> Vec<wire.Message> {
+    let out: Vec<wire.Message> = []
+    for p in s.project() {
+        if p.message is .Some(m) { out.push(m.clone()) }
+    }
+    out
+}
+
+/// What a front end shows for the session. Hidden shell runs are included, because the user ran them.
+pub fn Session.shown_messages(s: Session) -> Vec<wire.Message> {
+    let out: Vec<wire.Message> = []
+    for p in s.project() {
+        let e = s.entries[p.index].clone()
+        if p.message is .Some(m) {
+            out.push(e.shown(m))
+        } else if e.kind is .Shell { run, .. } {
+            out.push(.Shell(run.clone()))
+        }
+    }
+    out
+}
+
+/// The settings the branch was last using. An assistant message also names its model.
+pub fn Session.branch_settings(s: Session) -> BranchSettings {
+    let out = BranchSettings {}
+    for i in s.branch() {
+        match s.entries[i].kind {
+            .ThinkingChange { level } => { out.thinking = .Some(level.clone()) }
+            .ModelChange { provider, id } => {
+                out.provider = .Some(provider.clone())
+                out.model = .Some(id.clone())
+            }
+            .Chat(.Assistant(a)) => {
+                out.provider = .Some(a.provider.clone())
+                out.model = .Some(a.model.clone())
+            }
+            _ => {}
+        }
+    }
+    out
+}

@@ -1,0 +1,69 @@
+// Tool selection: the defaults, `--tools` in both forms, exclusions and the setting.
+namespace tools
+
+priv const STANDARD: str = "read bash edit write bgrep bfd bdu bjq bawk blood_scout"
+priv const STANDARD_WITHOUT_SCOUT: str = "read bash edit write bgrep bfd bdu bjq bawk"
+
+priv fn picked(flags: ToolFlags) -> str {
+    let done = try select_tools(flags)
+    match done {
+        .Ok(selection) => std.text.join(selection.active, " "),
+        .Err(refusal) => "refused: ${refusal.message}",
+    }
+}
+
+priv fn listed(entries: Vec<str>) -> ToolFlags {
+    ToolFlags { tools: .Some(entries.clone()) }
+}
+
+priv fn setting(entries: Vec<str>) -> ToolFlags {
+    ToolFlags { default_tools: .Some(entries.clone()) }
+}
+
+test "the standard tools are on and the VM tool is not" {
+    assert picked(ToolFlags {}) == STANDARD
+}
+
+test "a plain --tools list is an allow list, with patterns" {
+    assert picked(listed(["read", "bash"])) == "read bash"
+    assert picked(listed(["bawk", "read", "nothing"])) == "bawk read"
+    assert picked(listed(["b*"])) == "bash bgrep bfd bdu bjq bawk blood_scout blood"
+    assert picked(listed(["read", "b*k"])) == "read bawk"
+}
+
+test "+name and -name change the standard set" {
+    assert picked(listed(["-bash", "-write"])) == "read edit bgrep bfd bdu bjq bawk blood_scout"
+    assert picked(listed(["-blood_scout"])) == "read bash edit write bgrep bfd bdu bjq bawk"
+    assert picked(listed(["+read", "-nothing"])) == STANDARD
+}
+
+test "malformed lists are refused" {
+    assert picked(listed(["read", "-bash"])) == "refused: Invalid tools option: tool names cannot be mixed with +name or -name entries"
+    assert picked(listed(["-b*"])) == "refused: Invalid tools option: +name and -name entries take exact tool names, not patterns: -b*"
+}
+
+test "the VM tool is off until it is asked for" {
+    assert !picked(ToolFlags {}).contains(" blood ")
+    assert !picked(ToolFlags {}).ends_with(" blood")
+    assert picked(listed(["+blood"])) == "$STANDARD_WITHOUT_SCOUT blood blood_scout"
+    assert picked(listed(["blood", "read"])) == "blood read"
+    assert picked(setting(["+blood"])) == "$STANDARD_WITHOUT_SCOUT blood blood_scout"
+    assert picked(listed(["b*"])) == "bash bgrep bfd bdu bjq bawk blood_scout blood"
+    assert picked(ToolFlags { tools: .Some(["+blood"]), exclude: ["blood"] }) == STANDARD
+}
+
+test "exclusions and the no-tools flags remove tools" {
+    assert picked(ToolFlags { exclude: ["b*"] }) == "read edit write"
+    assert picked(ToolFlags { exclude: ["bash", "blood_scout"] }) == "read edit write bgrep bfd bdu bjq bawk"
+    assert picked(ToolFlags { no_tools: true }) == ""
+    assert picked(ToolFlags { no_tools: true, tools: .Some(["read"]) }) == "read"
+    assert picked(ToolFlags { no_tools: true, tools: .Some(["+read"]) }) == "read"
+    assert picked(ToolFlags { no_builtin_tools: true }) == "blood_scout"
+}
+
+test "the defaultTools setting replaces or modifies the standard set" {
+    assert picked(setting(["read", "bash"])) == "read bash blood_scout"
+    assert picked(setting(["-bash"])) == "read edit write bgrep bfd bdu bjq bawk blood_scout"
+    assert picked(setting(["read", "+bfd"])) == "read bfd blood_scout"
+    assert picked(setting([])) == "blood_scout"
+}

@@ -1,0 +1,46 @@
+// The mutation queue: calls that change the same file run one at a time, in the order they arrived.
+namespace tools
+
+/// Tickets handed out and served, per file.
+pub struct Turns {
+    pub issued: Map<str, u64> = Map.new()
+    pub served: Map<str, u64> = Map.new()
+}
+
+/// The key two spellings of one file share: its real path, or the path itself before it exists.
+pub fn queue_key(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+}
+
+/// Runs `body` once every earlier caller for `key` has finished.
+pub fn in_turn<R>(turns: view std.sync.Mutex<Turns>, key: str, body: || -> R from { body }) -> R
+    needs { std.sys.Clock } {
+    let ticket = turns.with { mut t => take_ticket(mut t, key) }
+    while !turns.with({ mut t => is_next(t, key, ticket) }) {
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    let result = body()
+    turns.with { mut t => finish_turn(mut t, key) }
+    result
+}
+
+priv fn take_ticket(mut turns: Turns, key: str) -> u64 {
+    let ticket = turns.issued.lookup(key) ?? 0
+    let _ = turns.issued.insert(key.clone(), ticket + 1)
+    ticket
+}
+
+priv fn is_next(turns: Turns, key: str, ticket: u64) -> bool {
+    (turns.served.lookup(key) ?? 0) == ticket
+}
+
+// The counters of an idle file are dropped, so the maps only hold files being changed.
+priv fn finish_turn(mut turns: Turns, key: str) {
+    let served = (turns.served.lookup(key) ?? 0) + 1
+    if served == (turns.issued.lookup(key) ?? 0) {
+        let _ = turns.issued.remove(key)
+        let _ = turns.served.remove(key)
+    } else {
+        let _ = turns.served.insert(key.clone(), served)
+    }
+}

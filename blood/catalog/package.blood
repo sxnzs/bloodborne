@@ -1,0 +1,9 @@
+// The build step that packs the model data into Blood source. The program does not depend on it.
+Package {
+    name: "catalog"
+    version: "0.1.0"
+    entry: "catalog.main"
+    deps: [
+        Dep { name: "ai", source: .Path { path: "../ai" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    ]
+}

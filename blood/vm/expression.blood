@@ -1,0 +1,236 @@
+// Expressions: operators by precedence, indexing, methods and atoms. Each leaves one value.
+namespace vm
+
+/// Unary `!` and `-` bind tighter than every binary operator.
+const UNARY_PRECEDENCE: u8 = 10
+
+@derive(Copy)
+pub struct Operator {
+    pub precedence: u8
+    pub bin: Bin
+}
+
+pub fn binary_operator(text: str) -> Option<Operator> {
+    match text {
+        "||" => operator(1, .Or),
+        "&&" => operator(2, .And),
+        "==" => operator(3, .Eq),
+        "!=" => operator(3, .Ne),
+        "<" => operator(3, .Lt),
+        "<=" => operator(3, .Le),
+        ">" => operator(3, .Gt),
+        ">=" => operator(3, .Ge),
+        "|" => operator(4, .Or),
+        "^" => operator(5, .Xor),
+        "&" => operator(6, .And),
+        "<<" => operator(7, .Shl),
+        ">>" => operator(7, .Shr),
+        "+" => operator(8, .Add),
+        "-" => operator(8, .Sub),
+        "*" => operator(9, .Mul),
+        "/" => operator(9, .Div),
+        "%" => operator(9, .Rem),
+        _ => .None,
+    }
+}
+
+priv fn operator(precedence: u8, bin: Bin) -> Option<Operator> {
+    .Some(Operator { precedence, bin })
+}
+
+/// Compile an expression that must have the type `wanted`.
+pub fn typed(mut cc: Compiler, wanted: Ty, depth: u64) fails { Rejected } {
+    let t = cc.c.peek()
+    let actual = expression(mut cc, 0, .Some(wanted), depth + 1)?
+    expect_type(t, wanted, actual)?
+}
+
+/// Compile operators binding at least as tightly as `least`. `hint` types an untyped literal.
+pub fn expression(mut cc: Compiler, least: u8, hint: Option<Ty>, depth: u64) -> Ty fails { Rejected } {
+    check_nesting(cc.c.peek(), depth)?
+    let ty = atom(mut cc, hint, depth)?
+    loop {
+        let t = cc.c.peek()
+        if cc.c.eat("[") {
+            ty = indexing(mut cc, t, ty, depth)?
+            continue
+        }
+        if cc.c.eat(".") {
+            ty = method(mut cc, ty, depth)?
+            continue
+        }
+        let operator = match binary_operator(t.text) {
+            .Some(found) => found,
+            .None => { break }
+        }
+        if operator.precedence < least { break }
+        cc.c.take()?
+        if t.text == "&&" || t.text == "||" {
+            short_circuit(mut cc, t, ty, operator.precedence, depth)?
+        } else {
+            let right = expression(mut cc, operator.precedence + 1, .Some(ty), depth + 1)?
+            ty = binary(mut cc, t, operator.bin, ty, right)?
+        }
+    }
+    ty
+}
+
+/// `[i]` or `[from..to]` after its `[`.
+priv fn indexing(mut cc: Compiler, t: Token, ty: Ty, depth: u64) -> Ty fails { Rejected } {
+    if ty == .Split {
+        cc.emit(t.line, .Intrinsic(.UnpackSplit))
+        typed(mut cc, .U64, depth)?
+        cc.c.want("]")?
+        cc.emit(t.line, .Call(library_function(cc, "part_at")))
+        return .Str
+    }
+    expect_type(t, .Str, ty)?
+    typed(mut cc, .U64, depth)?
+    let result: Ty = .Str
+    if cc.c.eat("..") {
+        typed(mut cc, .U64, depth)?
+        cc.emit(t.line, .Intrinsic(.Slice))
+    } else {
+        cc.emit(t.line, .Intrinsic(.Index))
+        result = .U8
+    }
+    cc.c.want("]")?
+    result
+}
+
+/// `&&` and `||`, which skip the right side when the left decides.
+priv fn short_circuit(
+    mut cc: Compiler, t: Token, left: Ty, precedence: u8, depth: u64,
+) fails { Rejected } {
+    expect_type(t, .Bool, left)?
+    let decided = cc.emit_jump(t.line, .JumpFalse(0))
+    if t.text == "&&" {
+        let right = expression(mut cc, precedence + 1, .Some(.Bool), depth + 1)?
+        expect_type(t, .Bool, right)?
+    } else {
+        cc.emit(t.line, .Num(1))
+    }
+    let skip = cc.emit_jump(t.line, .Jump(0))
+    cc.patch(decided)
+    if t.text == "||" {
+        let right = expression(mut cc, precedence + 1, .Some(.Bool), depth + 1)?
+        expect_type(t, .Bool, right)?
+    } else {
+        cc.emit(t.line, .Num(0))
+    }
+    cc.patch(skip)
+}
+
+/// Check an operator's types, emit it and answer the type of its result.
+pub fn binary(mut cc: Compiler, t: Token, bin: Bin, left: Ty, right: Ty) -> Ty fails { Rejected } {
+    expect_type(t, left, right)?
+    let lanes = bin == .And || bin == .Or
+    let equality = bin == .Eq || bin == .Ne
+    let result: Ty = left
+    if bin == .Eq && left == .U8x32 {
+        result = .Mask
+    } else if lanes && left == .Mask {
+        result = .Mask
+    } else if equality && (left == .Bool || left == .Str) {
+        result = .Bool
+    } else if !is_integer(left) {
+        let name = ty_name(left)
+        fail refuse_at(t, "invalid operator for $name")
+    } else if equality || bin == .Lt || bin == .Le || bin == .Gt || bin == .Ge {
+        result = .Bool
+    }
+    cc.emit(t.line, .Binary(bin, left))
+    result
+}
+
+priv fn atom(mut cc: Compiler, hint: Option<Ty>, depth: u64) -> Ty fails { Rejected } {
+    let t = cc.c.take()?
+    match t.text {
+        "(" => parenthesized(mut cc, t, hint, depth)?,
+        "if" => {
+            match branch(mut cc, t, hint, depth + 1)? {
+                .Some(found) => found,
+                .None => { fail refuse_at(t, "expected a value") }
+            }
+        }
+        "true" | "false" => {
+            cc.emit(t.line, .Num(if t.text == "true" { 1 } else { 0 }))
+            .Bool
+        }
+        "!" => negation(mut cc, t, depth)?,
+        "-" if !is_digit_byte(first_byte(cc.c.tokens[cc.c.at].text)) => minus(mut cc, t, hint, depth)?,
+        "pi" if cc.c.peek_is(".") => tool_call(mut cc, t, depth)?,
+        "std" => standard_call(mut cc, t, depth)?,
+        _ => literal_or_name(mut cc, t, hint, depth)?,
+    }
+}
+
+priv fn first_byte(text: str) -> u8 {
+    if text == "" { 0 } else { text.byte(0) }
+}
+
+priv fn parenthesized(
+    mut cc: Compiler, t: Token, hint: Option<Ty>, depth: u64,
+) -> Ty fails { Rejected } {
+    if cc.c.eat(")") {
+        cc.emit(t.line, .Num(0))
+        return .Unit
+    }
+    let ty = expression(mut cc, 0, hint, depth + 1)?
+    cc.c.want(")")?
+    ty
+}
+
+priv fn negation(mut cc: Compiler, t: Token, depth: u64) -> Ty fails { Rejected } {
+    let ty = expression(mut cc, UNARY_PRECEDENCE, .Some(.Bool), depth + 1)?
+    expect_type(t, .Bool, ty)?
+    cc.emit(t.line, .Num(0))
+    cc.emit(t.line, .Binary(.Eq, .Bool))
+    .Bool
+}
+
+priv fn minus(mut cc: Compiler, t: Token, hint: Option<Ty>, depth: u64) -> Ty fails { Rejected } {
+    cc.emit(t.line, .Num(0))
+    let ty = expression(mut cc, UNARY_PRECEDENCE, hint, depth + 1)?
+    if !is_signed(ty) { fail refuse_at(t, "expected signed integer") }
+    cc.emit(t.line, .Binary(.Sub, ty))
+    ty
+}
+
+priv fn literal_or_name(
+    mut cc: Compiler, t: Token, hint: Option<Ty>, depth: u64,
+) -> Ty fails { Rejected } {
+    let first = t.text.byte(0)
+    if t.text == "-" || is_digit_byte(first) {
+        let negative = t.text == "-"
+        let token = if negative { cc.c.take()? } else { cc.c.previous() }
+        let (ty, bits) = integer_value(token, negative, hint)?
+        cc.emit(t.line, .Num(bits))
+        return ty
+    }
+    if first == '"' {
+        let value = string_value(t)?
+        cc.emit(t.line, .Str(cc.strings.len()))
+        cc.strings.push(value)
+        return .Str
+    }
+    if first == '\'' {
+        let value = string_value(t)?
+        if value.len() != 1 { fail refuse_at(t, "expected a single byte") }
+        cc.emit(t.line, .Num(value.byte(0).to_u64()))
+        return .U8
+    }
+    if cc.c.eat("(") { return call(mut cc, t, depth)? }
+    let name = t.text.clone()
+    if cc.local(name) is .Some(local) {
+        cc.emit(t.line, .Load(local.slot))
+        return local.ty
+    }
+    match cc.symbols.constants.lookup_str(name) {
+        .Some(constant) => {
+            cc.emit(t.line, .Num(constant.bits))
+            constant.ty
+        }
+        .None => { fail refuse_at(t, "unknown variable `$name`") }
+    }
+}

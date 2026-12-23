@@ -1,0 +1,185 @@
+// The desk between the task that reads commands and the task that works: queues, the busy count and the abort flag.
+namespace agent
+
+/// A user message that waits for its turn.
+pub struct Queued {
+    pub text: str
+    pub images: Vec<wire.Block> = []
+}
+
+/// What the worker is doing, as far as a narrower abort needs to know.
+@derive(Copy, Eq)
+pub enum Phase { Other, Shell, Retry }
+
+/// What both tasks share, always under its lock.
+pub struct Desk {
+    steering: Vec<Queued> = []
+    follow_up: Vec<Queued> = []
+    /// Jobs handed to the worker and not finished.
+    jobs: u64 = 0
+    abort: bool = false
+    phase: Phase = .Other
+    steering_all: bool = false
+    follow_up_all: bool = false
+    login_inputs: Vec<str> = []
+    login_cancelled: bool = false
+    login_active: bool = false
+}
+
+/// Reports an abort the user asked for. Providers and tools poll it.
+pub layer DeskAbort(desk: std.sync.Shared<std.sync.Mutex<Desk>>): wire.Abort {
+    fn requested() -> bool { std.sync.Shared.with_mutex(desk) { mut d => d.abort } }
+}
+
+/// Sends events to the front end and hands out queued messages.
+pub layer DeskHost(desk: std.sync.Shared<std.sync.Mutex<Desk>>, events: std.sync.Channel<wire.Event>): Host {
+    fn emit(e: wire.Event) {
+        std.sync.Shared.with_mutex(desk) { mut d =>
+            if e is .RetryStart { .. } { d.phase = .Retry }
+            if e is .RetryEnd { .. } || e is .AgentStart { d.phase = .Other }
+        }
+        // A front end that has left no longer wants events. The work still finishes and is saved.
+        let _ = events.send(e.clone())
+    }
+    fn take_steering() -> Vec<Queued> {
+        let taken = std.sync.Shared.with_mutex(desk) { mut d =>
+            let all = d.steering_all
+            take(mut d.steering, all)
+        }
+        if !taken.is_empty() { let _ = events.send(queue_event(desk)) }
+        taken
+    }
+    fn take_follow_up() -> Vec<Queued> {
+        let taken = std.sync.Shared.with_mutex(desk) { mut d =>
+            let all = d.follow_up_all
+            take(mut d.follow_up, all)
+        }
+        if !taken.is_empty() { let _ = events.send(queue_event(desk)) }
+        taken
+    }
+}
+
+// One message at a time unless the settings say to send them together.
+priv fn take(mut queue: Vec<Queued>, all: bool) -> Vec<Queued> {
+    let out: Vec<Queued> = []
+    while !queue.is_empty() && (all || out.is_empty()) { out.push(queue.remove(0) ?? Queued { text: "" }) }
+    out
+}
+
+priv fn texts_of(queue: Vec<Queued>) -> Vec<str> {
+    let out: Vec<str> = []
+    for q in queue { out.push(q.text.clone()) }
+    out
+}
+
+/// The event that shows what waits now.
+pub fn queue_event(desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> wire.Event {
+    std.sync.Shared.with_mutex(desk) { mut d => wire.Event.Queue { steering: texts_of(d.steering), follow_up: texts_of(d.follow_up) } }
+}
+
+/// Empties both queues and returns the event that hands their messages back.
+pub fn clear_queue(desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> wire.Event {
+    std.sync.Shared.with_mutex(desk) { mut d =>
+        let steering = texts_of(d.steering)
+        let follow_up = texts_of(d.follow_up)
+        d.steering.clear()
+        d.follow_up.clear()
+        wire.Event.Dequeued { steering, follow_up }
+    }
+}
+
+/// Queues a message for the running agent. Returns false when nothing is running, so it is a prompt.
+pub fn queue_message(desk: std.sync.Shared<std.sync.Mutex<Desk>>, message: Queued, steer: bool) -> bool {
+    std.sync.Shared.with_mutex(desk) { mut d =>
+        if d.jobs == 0 { return false }
+        if steer { d.steering.push(message.clone()) } else { d.follow_up.push(message.clone()) }
+        true
+    }
+}
+
+/// Counts a job before it is handed over, so an abort right after it is not lost.
+pub fn job_added(desk: std.sync.Shared<std.sync.Mutex<Desk>>) { std.sync.Shared.with_mutex(desk) { mut d => d.jobs += 1 } }
+
+/// Ends a job and lowers the abort flag that belonged to it. Instead of ending, it hands back a message
+/// that was queued in the last moment, so none is left behind. After an abort the queue waits for the next prompt.
+pub fn job_done(desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Option<Queued> {
+    std.sync.Shared.with_mutex(desk) { mut d =>
+        if !d.abort {
+            if !d.steering.is_empty() { return .Some(d.steering.remove(0) ?? Queued { text: "" }) }
+            if !d.follow_up.is_empty() { return .Some(d.follow_up.remove(0) ?? Queued { text: "" }) }
+        }
+        d.jobs -= 1
+        d.abort = false
+        .None
+    }
+}
+
+/// Raises the abort flag if something is running.
+pub fn ask_abort(desk: std.sync.Shared<std.sync.Mutex<Desk>>) {
+    std.sync.Shared.with_mutex(desk) { mut d => if d.jobs > 0 { d.abort = true } }
+}
+
+/// Raises the abort flag only while the worker is in `phase`.
+pub fn ask_abort_in(desk: std.sync.Shared<std.sync.Mutex<Desk>>, phase: Phase) {
+    std.sync.Shared.with_mutex(desk) { mut d => if d.jobs > 0 && d.phase == phase { d.abort = true } }
+}
+
+/// Notes what the worker does now.
+pub fn set_phase(desk: std.sync.Shared<std.sync.Mutex<Desk>>, phase: Phase) { std.sync.Shared.with_mutex(desk) { mut d => d.phase = phase } }
+
+/// Whether steering and follow-up messages are handed out all at once.
+pub fn queue_modes(desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> (bool, bool) {
+    std.sync.Shared.with_mutex(desk) { mut d => (d.steering_all, d.follow_up_all) }
+}
+
+/// How many messages wait.
+pub fn queued(desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> u64 {
+    std.sync.Shared.with_mutex(desk) { mut d => d.steering.len() + d.follow_up.len() }
+}
+
+/// How queued messages are handed out.
+pub fn set_queue_modes(desk: std.sync.Shared<std.sync.Mutex<Desk>>, steering_all: bool, follow_up_all: bool) {
+    std.sync.Shared.with_mutex(desk) { mut d =>
+        d.steering_all = steering_all
+        d.follow_up_all = follow_up_all
+    }
+}
+
+/// Starts a login exchange on `desk`, clearing any leftover input or cancellation.
+pub fn begin_login(desk: std.sync.Shared<std.sync.Mutex<Desk>>) {
+    std.sync.Shared.with_mutex(desk) { mut d =>
+        d.login_inputs.clear()
+        d.login_cancelled = false
+        d.login_active = true
+    }
+}
+
+/// Ends a login exchange on `desk`.
+pub fn end_login(desk: std.sync.Shared<std.sync.Mutex<Desk>>) {
+    std.sync.Shared.with_mutex(desk) { mut d =>
+        d.login_active = false
+        d.login_inputs.clear()
+        d.login_cancelled = false
+    }
+}
+
+/// Queues one line of user input for an active login prompt.
+pub fn push_login_input(desk: std.sync.Shared<std.sync.Mutex<Desk>>, value: str) {
+    std.sync.Shared.with_mutex(desk) { mut d => d.login_inputs.push(value.clone()) }
+}
+
+/// Marks the active login exchange as cancelled.
+pub fn cancel_login(desk: std.sync.Shared<std.sync.Mutex<Desk>>) {
+    std.sync.Shared.with_mutex(desk) { mut d => d.login_cancelled = true }
+}
+
+/// Non-blocking poll for the next login reply.
+pub fn poll_login_reply(desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> wire.LoginReply {
+    std.sync.Shared.with_mutex(desk) { mut d =>
+        if d.login_cancelled || d.abort { return .Cancelled }
+        if !d.login_inputs.is_empty() {
+            return .Input { value: d.login_inputs.remove(0) ?? "" }
+        }
+        .Waiting
+    }
+}

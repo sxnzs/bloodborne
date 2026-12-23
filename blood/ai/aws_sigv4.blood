@@ -1,0 +1,146 @@
+// AWS Signature Version 4 for one request, by the steps in the AWS signing documentation.
+namespace ai
+
+/// The keys that sign AWS requests.
+pub struct AwsKeys {
+    pub access_key_id: str,
+    pub secret_access_key: str,
+    /// Set for temporary keys, else "".
+    pub session_token: str = "",
+}
+
+/// Where a signature is valid.
+pub struct AwsScope {
+    pub r#region: str,
+    pub service: str,
+}
+
+/// What signing a request takes, kept until the time it is sent.
+pub struct AwsSigner {
+    pub keys: AwsKeys,
+    pub scope: AwsScope,
+}
+
+// What AWS clients leave out of the signature, because proxies and HTTP stacks change it.
+const AWS_UNSIGNED_HEADERS: [str; 14] = [
+    "authorization", "cache-control", "connection", "expect", "from", "keep-alive", "max-forwards",
+    "pragma", "referer", "te", "trailer", "transfer-encoding", "upgrade", "user-agent",
+]
+
+/// `call`'s headers with what authenticates it when it is sent at `time_s` (Unix seconds). The
+/// signature covers the `host` that a transport derives from the URL.
+pub fn aws_signed_headers(call: HttpCall, keys: AwsKeys, scope: AwsScope, time_s: i64) -> Vec<Header>
+    fails { std.Malformed } {
+    let url = std.url.parse(call.url)?
+    let amz_date = aws_amz_date(time_s)
+    let out = call.headers.clone()
+    set_header(mut out, "x-amz-date", amz_date)
+    if !keys.session_token.is_empty() { set_header(mut out, "x-amz-security-token", keys.session_token) }
+    let signed = out.clone()
+    let host: str = if url.port is .Some(port) { "${url.host}:$port" } else { url.host.clone() }
+    set_header(mut signed, "host", host)
+    let names = aws_header_lines(signed)
+    let request = aws_canonical_request(call.method, url, names, call.body)
+    let date: view str = amz_date[0..8]
+    let credential_scope = "$date/${scope.r#region}/${scope.service}/aws4_request"
+    let to_sign = "AWS4-HMAC-SHA256\n$amz_date\n$credential_scope\n${std.enc.hex_str(std.crypto.sha256(request))}"
+    let key = aws_signing_key(keys.secret_access_key, date.to_owned(), scope)
+    let signature = std.enc.hex_str(std.crypto.hmac_sha256(key, to_sign))
+    let authorization = "AWS4-HMAC-SHA256 Credential=${keys.access_key_id}/$credential_scope, SignedHeaders=${names.signed}, Signature=$signature"
+    set_header(mut out, "authorization", authorization)
+    out
+}
+
+// The headers as they are signed: `name:value` lines, and the names alone.
+priv struct AwsHeaderLines {
+    lines: str,
+    signed: str,
+}
+
+priv fn aws_header_lines(headers: Vec<Header>) -> AwsHeaderLines {
+    let kept: Vec<Header> = []
+    for h in headers {
+        let name = lower(h.name)
+        if aws_unsigned(name) { continue }
+        kept.push(Header { name, value: aws_header_value(h.value) })
+    }
+    kept.sort_by { a, b => a.name.cmp(b.name) }
+    let lines = ""
+    let names: Vec<str> = []
+    for h in kept {
+        lines.push("${h.name}:${h.value}\n")
+        names.push(h.name.clone())
+    }
+    AwsHeaderLines { lines, signed: std.text.join(names, ";") }
+}
+
+priv fn aws_unsigned(name: str) -> bool {
+    for known in AWS_UNSIGNED_HEADERS {
+        if known == name { return true }
+    }
+    name.starts_with("proxy-") || name.starts_with("sec-") || name == "x-amzn-trace-id"
+}
+
+// Trimmed, with each run of blanks made one space.
+priv fn aws_header_value(value: str) -> str {
+    let words: Vec<str> = []
+    for part in value.replace("\t", " ").split(" ") {
+        if !part.is_empty() { words.push(part.clone()) }
+    }
+    std.text.join(words, " ")
+}
+
+priv fn aws_canonical_request(method: str, url: std.url.Url, headers: AwsHeaderLines, body: str) -> str {
+    let path = aws_canonical_path(url.path)
+    let query = aws_canonical_query(url.query ?? "")
+    let hash = std.enc.hex_str(std.crypto.sha256(body))
+    "$method\n$path\n$query\n${headers.lines}\n${headers.signed}\n$hash"
+}
+
+// Empty segments are dropped, and every segment is encoded as it stands in the URL, so an
+// escape in the URL is escaped once more. `std.url.parse` has already resolved dot segments.
+priv fn aws_canonical_path(path: str) -> str {
+    let out = ""
+    for segment in path.split("/") {
+        if segment.is_empty() { continue }
+        out.push("/")
+        std.url.encode_component(mut out, segment)
+    }
+    if out.is_empty() { return "/" }
+    if path.ends_with("/") { out.push("/") }
+    out
+}
+
+// Names and values encoded the AWS way, sorted by name and then value.
+priv fn aws_canonical_query(query: str) -> str {
+    let pairs: Vec<str> = []
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let found: Option<u64> = try part.find("=")
+        let at = found ?? part.len()
+        let value: str = if at < part.len() { part[at + 1..].clone() } else { "" }
+        // `=` sorts before every unreserved byte, so sorting the joined pairs sorts by name first.
+        pairs.push("${aws_reencoded(part[0..at].clone())}=${aws_reencoded(value)}")
+    }
+    pairs.sort()
+    std.text.join(pairs, "&")
+}
+
+priv fn aws_reencoded(text: str) -> str {
+    let plain = ""
+    std.enc.push_percent_decode_lossy(mut plain, text)
+    let out = ""
+    std.url.encode_component(mut out, plain)
+    out
+}
+
+priv fn aws_signing_key(secret: str, date: str, scope: AwsScope) -> [u8; 32] {
+    let date_key = std.crypto.hmac_sha256("AWS4$secret", date)
+    let region_key = std.crypto.hmac_sha256(date_key, scope.r#region)
+    let service_key = std.crypto.hmac_sha256(region_key, scope.service)
+    std.crypto.hmac_sha256(service_key, "aws4_request")
+}
+
+priv fn aws_amz_date(time_s: i64) -> str {
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns: time_s * 1_000_000_000 }), "%Y%m%dT%H%M%SZ")
+}

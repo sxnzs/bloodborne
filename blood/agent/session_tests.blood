@@ -1,0 +1,160 @@
+// Session files: load, append, tree walks and byte-for-byte retention, on sample files from docs/session-format.md.
+namespace agent
+
+const HEAD: str = r#"{"type":"session","version":3,"id":"s-1","timestamp":"2024-12-03T14:00:00.000Z","cwd":"/work"}"#
+const USER: str = r#"{"type":"message","id":"a1","parentId":null,"timestamp":"2024-12-03T14:00:01.000Z","message":{"role":"user","content":"Hello","timestamp":1733234401000}}"#
+const ANSWER: str = r#"{"type":"message","id":"b1","parentId":"a1","timestamp":"2024-12-03T14:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Hi!"}],"api":"x","provider":"p","model":"m","stopReason":"stop","timestamp":1733234402000,"extra":{"kept":  true}}}"#
+const FUTURE: str = r#"{"type":"from_the_future",  "id":"c1","parentId":"b1","odd":[1,  2]}"#
+const SIDE: str = r#"{"type":"message","id":"d1","parentId":"a1","timestamp":"2024-12-03T14:00:04.000Z","message":{"role":"user","content":"Other way","timestamp":1733234404000}}"#
+
+test "a loaded session follows parents, not file order" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.write_text("/s.jsonl", "$HEAD\n$USER\n$ANSWER\nnot json\n$FUTURE\n$SIDE\n")?
+        let s = Session.load("/s.jsonl")?
+        assert s.header.cwd == "/work" && s.entries.len() == 4
+        assert s.leaf == .Some("d1")
+        assert s.branch() == [0, 3]
+        assert s.path_to("c1") == [0, 1, 2]
+        assert s.path_to("nope").len() == 0
+    }
+}
+
+test "appending leaves every earlier byte alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let before = "$HEAD\n$USER\n$ANSWER\nnot json\n$FUTURE\n"
+        std.sys.write_text("/s.jsonl", before)?
+        let s = Session.load("/s.jsonl")?
+        let id = s.append("session_info") { mut w => w.field_str("name", "New name") }?
+        let after = std.sys.Fs.read_text("/s.jsonl")?
+        assert after.starts_with(before)
+        assert after.contains("\"parentId\":\"c1\"")
+        assert s.leaf == .Some(id)
+        assert s.name() == .Some("New name")
+        assert Session.load("/s.jsonl")?.entries.len() == 4
+    }
+}
+
+test "a missing final newline is repaired before the next append" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.write_text("/s.jsonl", "$HEAD\n$USER")?
+        let s = Session.load("/s.jsonl")?
+        let _ = s.append("session_info") { mut w => w.field_str("name", "n") }?
+        assert Session.load("/s.jsonl")?.entries.len() == 2
+    }
+}
+
+test "a new session gets a file only once it has a conversation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = Session.start("/work", .Some("/dir/deep"), "my-id", .None)
+        let path = s.path ?? ""
+        let _ = s.append("model_change") { mut w =>
+            w.field_str("provider", "p")
+            w.field_str("modelId", "m")
+        }?
+        assert !std.sys.Fs.exists(path)?
+        let msg = user_text("hi", 7).to_json()
+        let _ = s.append("message") { mut w => w.field_raw("message", msg) ?? () }?
+        let back = Session.load(path)?
+        assert back.header.id == "my-id" && back.entries.len() == 2
+        assert back.entries[1].parent == .Some(s.entries[0].id.clone())
+    }
+}
+
+test "files that are not version 3 sessions are refused and left alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.write_text("/x", "{\"type\":\"other\"}")?
+        assert (try Session.load("/x")) is .Err(.NotASession { .. })
+        assert std.sys.Fs.read_text("/x")? == "{\"type\":\"other\"}"
+    }
+}
+
+test "a parent loop in a damaged file ends the walk" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.write_text("/s", "$HEAD\n{\"type\":\"custom\",\"id\":\"a\",\"parentId\":\"b\"}\n{\"type\":\"custom\",\"id\":\"b\",\"parentId\":\"a\"}\n")?
+        assert Session.load("/s")?.branch().len() == 2
+    }
+}
+
+test "session ids" {
+    assert valid_session_id("a.b_c-1")
+    assert !valid_session_id("") && !valid_session_id("-a") && !valid_session_id("a/b")
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let id = new_session_id()
+        assert id.len() == 36 && id.byte(14) == '7' && valid_session_id(id)
+    }
+}
+
+test "entry ids stay unique when the random source repeats itself" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = Session.start("/w", .None, "id", .None)
+        for _ in 0u64..20 { let _ = s.append("custom") { mut w => w.field_str("customType", "t") }? }
+        assert s.branch().len() == 20
+        for i in 0..20u64 { assert s.by_id.lookup(s.entries[i].id) == .Some(i) }
+    }
+}
+
+/// Hands out zero bytes, except for one at `at`.
+priv layer OneByte(at: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> {
+        let out: Vec<u8> = []
+        for i in 0..n { out.push(if i == at { 0xFF } else { 0 }) }
+        out
+    }
+}
+
+test "the two random fields of a session id come from different bytes" {
+    let ids: Vec<str> = []
+    for at in 0u64..11 {
+        provide { std.sys.Clock.Fixed, OneByte(at) } { ids.push(new_session_id()) }
+    }
+    // Byte 10 is never drawn, so this id has only zero bits in both fields.
+    let zero = ids[10].clone()
+    assert zero[14..36] == "7000-8000-000000000000"
+    for at in 0u64..10 {
+        let first = ids[at][15..18] != zero[15..18]
+        let second = ids[at][19..36] != zero[19..36]
+        // Every byte reaches exactly one field.
+        assert first != second
+        assert first == (at < 2)
+    }
+}
+
+priv const OLD: str = "{\"type\":\"session\",\"id\":\"q\",\"cwd\":\"/w\",\"extra\":[1,  2]}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":1}}\n{\"type\":\"later_kind\",\"keep\":{ \"a\" : 1 }}"
+
+priv layer CutOff: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } { fail std.sys.IoError { path: to.clone(), kind: .Denied } }
+    ..
+}
+
+test "an old file is read without touching it and upgraded when it is opened" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.write_text("/s/old.jsonl", OLD)?
+        let read = Session.read("/s/old.jsonl")?
+        assert read.entries.len() == 2 && std.sys.Fs.read_text("/s/old.jsonl")? == OLD
+        let s = Session.load("/s/old.jsonl")?
+        assert s.header.version == 3 && s.leaf == .Some("00000001") && s.messages().len() == 1
+        let now = std.sys.Fs.read_text("/s/old.jsonl")?
+        assert now.contains("\"extra\":[1,  2],\"version\":3}\n") && now.contains("\"keep\":{ \"a\" : 1 }") && now.ends_with("}\n")
+        let held: str = ""
+        for f in std.sys.Fs.list("/s")? { held.push("${f.name} ") }
+        assert held == "old.jsonl "
+        // It goes on as version 3, and opening it again changes nothing.
+        let _ = s.append("session_info") { mut w => w.field_str("name", "n") }?
+        let after = std.sys.Fs.read_text("/s/old.jsonl")?
+        assert after.starts_with(now) && Session.load("/s/old.jsonl")?.entries.len() == 3
+        assert std.sys.Fs.read_text("/s/old.jsonl")? == after
+    }
+}
+
+test "an upgrade that cannot be finished leaves the old file and nothing else" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.write_text("/s/old.jsonl", OLD)?
+        provide { CutOff } {
+            assert (try Session.load("/s/old.jsonl")) is .Err(.Io { .. })
+        }
+        assert std.sys.Fs.read_text("/s/old.jsonl")? == OLD
+        assert std.sys.Fs.list("/s")?.len() == 1
+    }
+}

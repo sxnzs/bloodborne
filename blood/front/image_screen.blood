@@ -1,0 +1,139 @@
+// Keeping the pictures on the alternate screen in step with the rows that hold them.
+namespace front
+
+/// A run of rows of one picture that is on screen.
+@derive(Copy, Eq)
+pub struct Placement {
+    pub item: u64
+    pub picture: u64
+    /// The screen row of the first visible row, and how many rows of the picture are above it.
+    pub row: u64
+    pub hidden: u64
+    pub visible: u64
+    pub rows: u64
+    pub columns: u64
+}
+
+/// The column pictures start in: inside the margin of a tool block.
+priv const IMAGE_COLUMN: u64 = 1
+/// Kitty image ids from here on are ours: stored ones first, then those written into scrollback.
+priv const FIRST_ID: u64 = 7_100_000
+priv const FIRST_INLINE_ID: u64 = 7_600_000
+
+/// Which pictures the terminal has and where they are.
+pub struct Pictures {
+    priv shown: Vec<Placement> = []
+    /// Stored in the terminal, as (transcript generation, item, picture). The id is the position.
+    priv stored: Vec<(u64, u64, u64)> = []
+}
+
+/// What to write around drawing a frame.
+pub struct PictureUpdate {
+    /// Before the text: blanks over pictures that cannot be removed otherwise.
+    pub before: str = ""
+    /// After the text.
+    pub after: str = ""
+    /// The text has to be written again in full.
+    pub repaint: bool = false
+}
+
+/// The screen was cleared or written over, so every picture has to be placed again.
+pub fn Pictures.forget_places(mut pictures: Pictures) { pictures.shown = [] }
+
+priv fn placements(rows: Vec<Line>) -> Vec<Placement> {
+    let found: Vec<Placement> = []
+    for i in 0..rows.len() {
+        let .Some(image) = rows[i].image else { continue }
+        let n = found.len()
+        if n > 0 && found[n - 1].item == image.item && found[n - 1].picture == image.picture && found[n - 1].row + found[n - 1].visible == i {
+            found[n - 1].visible += 1
+        } else {
+            found.push(Placement { item: image.item, picture: image.picture, row: i, hidden: image.row, visible: 1, rows: image.rows, columns: image.columns })
+        }
+    }
+    found
+}
+
+priv fn picture_of(view: View, item: u64, picture: u64) -> Option<ToolImage> {
+    if item >= view.items.len() { return .None }
+    if view.items[item].entry is .Tool(tool) && picture < tool.pictures.len() {
+        let found = tool.pictures[picture].clone()
+        return .Some(found)
+    }
+    .None
+}
+
+// Cursor saved, moved to a screen cell, and restored after `body`.
+priv fn at_cell(row: u64, column: u64, body: str) -> str {
+    "\x1b7\x1b[${row + 1};${column + 1}H$body\x1b8"
+}
+
+/// What to write so that the terminal shows the pictures of `rows`. Nothing when they have not
+/// moved.
+pub fn Pictures.update(mut pictures: Pictures, protocol: ImageProtocol, view: View, rows: Vec<Line>) -> PictureUpdate {
+    let now = placements(rows)
+    let update = PictureUpdate {}
+    if now == pictures.shown { return update }
+    if protocol == .Kitty {
+        update.after = kitty_clear()
+        for place in now { update.after.push(place_kitty(mut pictures, view, place)) }
+    } else {
+        // iTerm2 pictures go away only when something is written over them.
+        for old in pictures.shown {
+            for r in old.row..old.row + old.visible {
+                update.before.push(at_cell(r, IMAGE_COLUMN, " ".repeat(old.columns)))
+                update.repaint = true
+            }
+        }
+        for place in now {
+            // It cannot be cut, so a partly scrolled picture waits until all of it is on screen.
+            if place.visible != place.rows { continue }
+            let .Some(picture) = picture_of(view, place.item, place.picture) else { continue }
+            update.after.push(at_cell(place.row, IMAGE_COLUMN, iterm2_show(picture.data, place.columns)))
+        }
+    }
+    pictures.shown = now.clone()
+    update
+}
+
+priv fn place_kitty(mut pictures: Pictures, view: View, place: Placement) -> str {
+    let .Some(picture) = picture_of(view, place.item, place.picture) else { return "" }
+    let key = (view.generation, place.item, place.picture)
+    let out: str = ""
+    let at = pictures.stored.len()
+    for i in 0..pictures.stored.len() {
+        if pictures.stored[i] == key { at = i }
+    }
+    if at == pictures.stored.len() {
+        pictures.stored.push(key)
+        out.push(kitty_store(FIRST_ID + at, picture.data))
+    }
+    // A picture partly off screen shows the matching strip of its pixels.
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(picture.data), .Standard) catch { std.Malformed { .. } => return out }
+    let .Some((_, height)) = image_size(bytes.view_of(), picture.mime) else { return out }
+    let (y, h) = source_strip(height, place)
+    out.push(at_cell(place.row, IMAGE_COLUMN, kitty_place(FIRST_ID + at, place.columns, place.visible, y, h)))
+    out
+}
+
+/// The first pixel row and the height of the strip of the source that the visible rows show.
+pub fn source_strip(height: u64, place: Placement) -> (u64, u64) {
+    let y = height * place.hidden / place.rows
+    let end = (height * (place.hidden + place.visible) + place.rows - 1) / place.rows
+    (y, std.num.max<u64>(end.saturating_sub(y), 1))
+}
+
+/// The bytes a row of a picture adds to its text in the regular mode, where the picture is written
+/// into the scrollback with its rows.
+pub fn inline_picture(protocol: ImageProtocol, view: View, image: ImageRow) -> str {
+    let .Some(picture) = picture_of(view, image.item, image.picture) else { return "" }
+    if protocol == .Kitty {
+        if image.row != 0 { return "" }
+        let id = FIRST_INLINE_ID + image.item * 100 + image.picture
+        return "\x1b7\r\x1b[${IMAGE_COLUMN}C${kitty_show(id, picture.data, image.columns, image.rows)}\x1b8"
+    }
+    // iTerm2 moves the cursor below what it draws, so it is drawn from the last row, upwards.
+    if image.row + 1 != image.rows { return "" }
+    let up: str = if image.rows > 1 { "\x1b[${image.rows - 1}A" } else { "" }
+    "\x1b7$up\r\x1b[${IMAGE_COLUMN}C${iterm2_show(picture.data, image.columns)}\x1b8"
+}

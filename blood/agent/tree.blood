@@ -1,0 +1,61 @@
+// The session tree as a front end shows it, and the entries that name parts of it.
+namespace agent
+
+/// Every entry of the session in file order.
+pub fn Session.tree(s: Session) -> Vec<wire.EntryInfo> {
+    let labels: Map<str, str> = Map.new()
+    for l in s.live_labels() { labels.insert(l.target.clone(), l.label.clone()) }
+    let out: Vec<wire.EntryInfo> = []
+    let calls: Map<str, str> = Map.new()
+    for e in s.entries {
+        let (kind, text) = e.summary_line()
+        let info = wire.EntryInfo { id: e.id.clone(), parent: e.parent.clone(), kind, text, label: labels.lookup(e.id), at_ms: e.at_ms }
+        if e.kind is .Chat(.Assistant(a)) {
+            for call in calls_of(a) { calls.insert(call.id.clone(), call.args.clone()) }
+            if a.stop == .Aborted { info.stop = "aborted" }
+            if a.stop == .Error { info.stop = "error" }
+            info.error = a.error.clone() ?? ""
+        }
+        if e.kind is .Chat(.ToolResult(r)) { info.args = calls.lookup(r.call_id) ?? "" }
+        out.push(move info)
+    }
+    out
+}
+
+/// Labels an entry. An empty label removes the one it has.
+pub fn Session.set_label(mut s: Session, id: str, label: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    if s.entry(id) is .None { fail .NoEntry { id: id.clone() } }
+    let text = label.trim()
+    let _ = s.append("label") { mut w =>
+        w.field_str("targetId", id)
+        if !text.is_empty() { w.field_str("label", text) }
+    }?
+}
+
+/// Names the session.
+pub fn Session.rename(mut s: Session, name: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    let _ = s.append("session_info") { mut w => w.field_str("name", name.trim()) }?
+}
+
+// The role or entry type, and the text that tells entries of one kind apart.
+priv fn Entry.summary_line(e: Entry) -> (str, str) {
+    match e.kind {
+        .System => ("system", ""),
+        .Chat(m) => match m {
+            .User { content, .. } => ("user", content_text(content, " ")),
+            .Assistant(a) => ("assistant", content_text(a.content, " ")),
+            .ToolResult(r) => ("toolResult", r.tool.clone()),
+            .System { .. } | .Shell(_) | .Summary(_) => ("message", ""),
+        },
+        .Shell { run, .. } => ("bashExecution", run.command.clone()),
+        .Custom { content, .. } => ("custom", content_text(content, " ")),
+        .BranchSummary { summary, .. } => ("branch_summary", summary.clone()),
+        .Compaction(c) => ("compaction", c.summary.clone()),
+        .ContextEdit { .. } => ("context_edit", ""),
+        .ModelChange { provider, id } => ("model_change", "$provider/$id"),
+        .ThinkingChange { level } => ("thinking_level_change", level.clone()),
+        .Label { label, .. } => ("label", label.clone() ?? ""),
+        .Name { name } => ("session_info", name.clone() ?? ""),
+        .Other => ("other", ""),
+    }
+}

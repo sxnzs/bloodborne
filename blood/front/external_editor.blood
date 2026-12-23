@@ -1,0 +1,66 @@
+// Editing the prompt in the user's own editor.
+namespace front
+
+/// How an edit ended.
+pub enum Edited {
+    Text(str)
+    /// Why the prompt is unchanged.
+    Failed(str)
+}
+
+/// The editor command: the `externalEditor` setting, else `$VISUAL`, `$EDITOR` or `nano`.
+pub fn editor_command(setting: str) -> str needs { std.sys.Env } {
+    if !setting.trim().is_empty() { return setting.clone() }
+    for name in ["VISUAL", "EDITOR"] {
+        let value: str = std.sys.Env.var(name) ?? ""
+        if !value.trim().is_empty() { return value }
+    }
+    "nano"
+}
+
+/// Runs the editor on `content` in a temporary file, on the caller's terminal, and waits for it.
+/// The command is split at spaces. The terminal must be restored before this is called.
+pub fn edit_externally(command: str, content: str) -> Edited needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let made: Result<str, std.os.Errno> = try std.os.temp_dir(std.sys.temp_dir(), "bloodborne-editor")
+    let directory = match made {
+        .Ok(path) => path,
+        .Err(_) => return .Failed("External editor failed: no temporary directory; prompt unchanged"),
+    }
+    let edited = edit_in(directory, command, content)
+    // Cleanup is best effort.
+    let _ = try std.sys.Fs.remove_tree(directory)
+    edited
+}
+
+priv fn edit_in(directory: str, command: str, content: str) -> Edited needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let path = "$directory/prompt.md"
+    let written = try std.sys.Fs.write_atomic(path, std.bytes.of_str(content))
+    if written.is_err() { return .Failed("External editor failed: cannot write the prompt file; prompt unchanged") }
+    let words: Vec<str> = []
+    for word in std.text.split(command, " ") {
+        if !word.is_empty() { words.push(word.clone()) }
+    }
+    if words.is_empty() { return .Failed("Failed to launch external editor: $command") }
+    let note = "Launching external editor: $command\nbloodborne will resume when the editor exits.\n"
+    let _ = try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(note))
+    let program = std.sys.command(words[0].clone())
+    for i in 1..words.len() { std.sys.arg(mut program, words[i].clone()) }
+    std.sys.arg(mut program, path.clone())
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(program, options) catch { std.sys.IoError { .. } => return .Failed("Failed to launch external editor: $command") }
+    let ended: Option<std.sys.Exit> = try child.close_exit()
+    let .Some(exit) = ended else { return .Failed("External editor failed; prompt unchanged") }
+    match exit {
+        .Code { code } => {
+            if code != 0 { return .Failed("External editor exited with code $code; prompt unchanged") }
+        }
+        .Signal { number } => return .Failed("External editor exited with signal $number; prompt unchanged"),
+        .Unknown => return .Failed("External editor failed; prompt unchanged"),
+    }
+    let found: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = found else { return .Failed("External editor failed: cannot read the prompt file; prompt unchanged") }
+    let kept = text.clone()
+    if kept.starts_with("\u{feff}") { kept = kept[3..].clone() }
+    if kept.ends_with("\n") { kept = kept[..kept.len() - 1].clone() }
+    .Text(kept)
+}

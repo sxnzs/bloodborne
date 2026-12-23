@@ -1,0 +1,100 @@
+// The values written in source: quoted text with its escapes, and typed integers.
+namespace vm
+
+const SUFFIXES: [str; 5] = ["u8", "u32", "u64", "i32", "i64"]
+
+/// The text of a quoted token. `$$` stands for one `$`.
+pub fn string_value(t: Token) -> str fails { Rejected } {
+    let quote = t.text.byte(0)
+    let end = t.text.len() - 1
+    let out = ""
+    let copied: u64 = 1
+    let at: u64 = 1
+    while at < end {
+        let byte = t.text.byte(at)
+        if byte == '\\' {
+            out.push(t.text[copied..at])
+            let escape = if at + 1 < end { t.text.byte(at + 1) } else { 0 }
+            out.push(match escape {
+                'n' => "\n",
+                'r' => "\r",
+                't' => "\t",
+                '0' => "\u{0}",
+                '\\' => "\\",
+                '"' => "\"",
+                '\'' if quote == '\'' => "'",
+                _ => { fail refuse_at(t, "invalid string escape") }
+            })
+            at += 2
+            copied = at
+        } else if byte == '$' && at + 1 < end && t.text.byte(at + 1) == '$' {
+            out.push(t.text[copied..at + 1])
+            at += 2
+            copied = at
+        } else {
+            at += 1
+        }
+    }
+    out.push(t.text[copied..end])
+    out
+}
+
+/// The type and bits of an integer token: its suffix, else the integer type asked for, else i64 for
+/// a negative literal and u64 for any other.
+pub fn integer_value(t: Token, negative: bool, hint: Option<Ty>) -> (Ty, u64) fails { Rejected } {
+    let digits_end = t.text.len()
+    let ty: Ty = if negative { .I64 } else { .U64 }
+    if hint is .Some(wanted) && is_integer(wanted) { ty = wanted }
+    for suffix in SUFFIXES {
+        if t.text.ends_with(suffix) {
+            digits_end -= suffix.len()
+            ty = suffix_type(suffix)
+            break
+        }
+    }
+    let radix: u64 = 10
+    let from: u64 = 0
+    if digits_end >= 2 && t.text.byte(0) == '0' && (t.text.byte(1) == 'x' || t.text.byte(1) == 'b') {
+        radix = if t.text.byte(1) == 'x' { 16 } else { 2 }
+        from = 2
+    }
+    let magnitude: u64 = 0
+    let digits: u64 = 0
+    let overflowed = false
+    for i in from..digits_end {
+        let byte = t.text.byte(i)
+        if byte == '_' { continue }
+        let digit = digit_value(byte)
+        if digit >= radix { fail refuse_at(t, "invalid integer") }
+        if magnitude > (18446744073709551615 - digit) / radix {
+            overflowed = true
+        } else {
+            magnitude = magnitude * radix + digit
+        }
+        digits += 1
+    }
+    if digits == 0 { fail refuse_at(t, "invalid integer") }
+    if overflowed || !fits(ty, negative, magnitude) {
+        let name = ty_name(ty)
+        fail refuse_at(t, "literal out of range for $name")
+    }
+    (ty, if negative { std.u64.wrapping_sub(0, magnitude) } else { magnitude })
+}
+
+priv fn suffix_type(suffix: str) -> Ty {
+    match suffix {
+        "u8" => .U8,
+        "u32" => .U32,
+        "u64" => .U64,
+        "i32" => .I32,
+        _ => .I64,
+    }
+}
+
+/// The value of a digit in any radix up to 16, or 16 for a byte that is none.
+priv fn digit_value(byte: u8) -> u64 {
+    if is_digit_byte(byte) { return (byte - '0').to_u64() }
+    if byte >= 'a' && byte <= 'f' { return (byte - 'a').to_u64() + 10 }
+    if byte >= 'A' && byte <= 'F' { return (byte - 'A').to_u64() + 10 }
+    16
+}

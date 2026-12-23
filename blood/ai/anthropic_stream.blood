@@ -1,0 +1,173 @@
+// The Anthropic Messages event stream.
+namespace ai
+
+/// Applies one event of a Messages stream.
+pub fn anthropic_event(mut d: Decoder, ev: SseEvent, mut out: Vec<wire.Delta>) {
+    if ev.name == "error" {
+        d.reply.fail_with(ev.data)
+        return
+    }
+    // Pings and event kinds added later carry nothing for the message.
+    if ev.name != "message_start" && ev.name != "message_delta" && ev.name != "message_stop"
+        && ev.name != "content_block_start" && ev.name != "content_block_delta" && ev.name != "content_block_stop" {
+        return
+    }
+    try {
+        apply(mut d, event_json(ev.data)?, mut out)?
+    } catch {
+        std.json.Bad { .. } => d.reply.fail_with("Could not parse Anthropic SSE event ${ev.name}: invalid JSON; data=${ev.data}")
+    }
+}
+
+/// Checks that the stream reached its end.
+pub fn anthropic_end(mut d: Decoder) {
+    if d.started && !d.ended {
+        d.reply.fail_with("Anthropic stream ended before message_stop")
+    } else if d.reply.stop is .None {
+        d.reply.fail_with("Anthropic stream ended without a stop reason")
+    }
+}
+
+priv fn apply(mut d: Decoder, json: str, mut out: Vec<wire.Delta>) fails { std.json.Bad } {
+    let event = std.json.Cursor.new(json)
+    let kind = event.str_or("type", "")?
+    if kind == "message_start" {
+        message_start(mut d, event.field("message")?)?
+    } else if kind == "content_block_start" {
+        block_start(mut d, event.u64_or("index", 0)?, event.field("content_block")?, mut out)?
+    } else if kind == "content_block_delta" {
+        let key = "${event.u64_or("index", 0)?}"
+        block_delta(mut d, key, event.field("delta")?, mut out)?
+    } else if kind == "content_block_stop" {
+        let key = "${event.u64_or("index", 0)?}"
+        if d.slots.get_view(key) is .Some(at) { out.push(.BlockEnd { index: at.to_owned() }) }
+        let _ = d.slots.remove(key)
+    } else if kind == "message_delta" {
+        message_delta(mut d, event)?
+    } else if kind == "message_stop" {
+        d.ended = true
+    }
+}
+
+priv fn message_start(mut d: Decoder, message: std.json.Cursor) fails { std.json.Bad } {
+    d.started = true
+    d.reply.response_id = message.opt_str("id")?
+    let answered = message.str_or("model", "")?
+    if !answered.is_empty() && answered != d.model.id {
+        d.reply.response_model = .Some(answered.clone())
+        if fallback_price(d.model, answered) is .Some(price) { d.price = price }
+    }
+    if message.opt_field("usage")? is .Some(usage) { read_usage(mut d.reply.counts, usage)? }
+}
+
+// Each member replaces the count only when present: proxies leave some out of later events.
+priv fn read_usage(mut counts: Counts, usage: std.json.Cursor) fails { std.json.Bad } {
+    if usage.opt_u64("input_tokens")? is .Some(n) { counts.input = n }
+    if usage.opt_u64("output_tokens")? is .Some(n) { counts.output = n }
+    if usage.opt_u64("cache_read_input_tokens")? is .Some(n) { counts.cache_read = n }
+    if usage.opt_u64("cache_creation_input_tokens")? is .Some(n) { counts.cache_write = n }
+    if usage.opt_field("output_tokens_details")? is .Some(details) && details.kind()? is .Object {
+        if details.opt_u64("thinking_tokens")? is .Some(n) { counts.reasoning = .Some(n) }
+    }
+    if usage.opt_field("cache_creation")? is .Some(created) && created.kind()? is .Object {
+        if created.opt_u64("ephemeral_1h_input_tokens")? is .Some(n) { counts.cache_write_1h = .Some(n) }
+    }
+}
+
+priv fn fallback_price(model: wire.Model, answered: str) -> Option<wire.Price> {
+    let compat = settings(model.compat)
+    let .Some(list) = compat.get_view("allowedFallbackModels") else { return .None }
+    for i in 0..list.len() {
+        let .Some(entry) = list.at_view(i) else { continue }
+        let one = entry.clone()
+        if word(one, "provider", "") != model.provider || word(one, "model", "") != answered { continue }
+        let .Some(cost) = one.get_view("cost") else { return .None }
+        return .Some(price_from(cost.clone()))
+    }
+    .None
+}
+
+/// The prices in a catalog `cost` object.
+pub fn price_from(cost: std.json.Value) -> wire.Price {
+    wire.Price {
+        input: number(cost, "input", 0.0),
+        output: number(cost, "output", 0.0),
+        cache_read: number(cost, "cacheRead", 0.0),
+        cache_write: number(cost, "cacheWrite", 0.0),
+    }
+}
+
+priv fn block_start(mut d: Decoder, index: u64, block: std.json.Cursor, mut out: Vec<wire.Delta>)
+    fails { std.json.Bad } {
+    let kind = block.str_or("type", "")?
+    let key = "$index"
+    if kind == "text" {
+        let at = d.reply.open(Draft { kind: .Text })
+        d.slots.insert(key, at)
+        d.reply.add_text(at, block.str_or("text", "")?, mut out)
+    } else if kind == "thinking" {
+        let at = d.reply.open(Draft { kind: .Thinking, signature: block.str_or("signature", "")? })
+        d.slots.insert(key, at)
+        d.reply.add_thinking(at, block.str_or("thinking", "")?, mut out)
+    } else if kind == "redacted_thinking" {
+        let at = d.reply.open(Draft { kind: .Thinking, signature: block.str_or("data", "")?, redacted: true })
+        d.slots.insert(key, at)
+        d.reply.add_thinking(at, "[Reasoning redacted]", mut out)
+    } else if kind == "tool_use" {
+        let name = block.str_or("name", "")?
+        let at = d.reply.open_call(block.str_or("id", "")?, name, mut out)
+        d.slots.insert(key, at)
+        if block.opt_field("input")? is .Some(input) {
+            d.reply.drafts[at].initial_args = std.text.from_utf8_lossy(input.raw()?)
+        }
+    } else if kind == "fallback" && !d.reply.drafts.is_empty() {
+        d.reply.fail_with("Anthropic performed an unsupported mid-output model fallback")
+    }
+}
+
+priv fn block_delta(mut d: Decoder, key: str, delta: std.json.Cursor, mut out: Vec<wire.Delta>)
+    fails { std.json.Bad } {
+    let .Some(slot) = d.slots.get_view(key) else { return }
+    let at = slot.to_owned()
+    let kind = delta.str_or("type", "")?
+    let block = d.reply.drafts[at].kind
+    if kind == "text_delta" && block == .Text {
+        d.reply.add_text(at, delta.str_or("text", "")?, mut out)
+    } else if kind == "thinking_delta" && block == .Thinking {
+        d.reply.add_thinking(at, delta.str_or("thinking", "")?, mut out)
+    } else if kind == "input_json_delta" && block == .Call {
+        d.reply.add_args(at, delta.str_or("partial_json", "")?, mut out)
+    } else if kind == "signature_delta" && block == .Thinking {
+        d.reply.drafts[at].signature.push(delta.str_or("signature", "")?)
+    }
+}
+
+priv fn message_delta(mut d: Decoder, event: std.json.Cursor) fails { std.json.Bad } {
+    if event.opt_field("delta")? is .Some(delta) {
+        if delta.opt_str("stop_reason")? is .Some(reason) {
+            d.reply.raw_stop = .Some(reason.clone())
+            stop_for(mut d.reply, reason, delta)?
+        }
+    }
+    if event.opt_field("usage")? is .Some(usage) { read_usage(mut d.reply.counts, usage)? }
+}
+
+priv fn stop_for(mut reply: Reply, reason: str, delta: std.json.Cursor) fails { std.json.Bad } {
+    if reason == "end_turn" || reason == "pause_turn" || reason == "stop_sequence" {
+        reply.stop = .Some(.Stop)
+    } else if reason == "max_tokens" {
+        reply.stop = .Some(.Length)
+    } else if reason == "tool_use" {
+        reply.stop = .Some(.ToolUse)
+    } else if reason == "refusal" {
+        let why = ""
+        if delta.opt_field("stop_details")? is .Some(details) && details.kind()? is .Object {
+            why = details.str_or("explanation", "")?
+        }
+        reply.fail_with(if why.is_empty() { "The model refused to complete the request" } else { why })
+    } else if reason == "sensitive" {
+        reply.fail_with("Provider stopped with: sensitive")
+    } else {
+        reply.fail_with("Unhandled stop reason: $reason")
+    }
+}

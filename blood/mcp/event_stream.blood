@@ -1,0 +1,109 @@
+// The server-sent events of a Streamable HTTP response, with the `id` and `retry` fields resumption needs.
+namespace mcp
+
+/// The largest message or event accepted from a server.
+pub const MAX_MESSAGE_BYTES: u64 = 16_777_216
+
+/// One event that carries data.
+pub struct ServerEvent {
+    /// The `event:` name, "" when the event has none.
+    pub name: str = ""
+    pub data: str
+}
+
+/// Parser state of one stream. `last_id` and `retry_ms` outlive the events that set them.
+pub struct EventStream {
+    pub max_bytes: u64 = MAX_MESSAGE_BYTES
+    /// The latest `id` field, also of events without data.
+    pub last_id: Option<str> = .None
+    /// The latest valid `retry` field.
+    pub retry_ms: Option<u64> = .None
+    line: std.bytes.Bytes = std.bytes.Bytes.new()
+    name: str = ""
+    data: str = ""
+    has_data: bool = false
+    // The last byte was CR, so a following LF belongs to the same line break.
+    after_cr: bool = false
+}
+
+/// An event or line grew past the limit.
+pub struct EventTooLarge {
+    pub limit: u64
+}
+
+/// Takes the next bytes of the stream and appends the events they complete to `out`.
+pub fn EventStream.feed(mut s: EventStream, bytes: [u8], mut out: Vec<ServerEvent>) fails { EventTooLarge } {
+    let from = 0u64
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if s.after_cr {
+            s.after_cr = false
+            if b == '\n' {
+                from = i + 1
+                continue
+            }
+        }
+        if b == '\n' || b == '\r' {
+            s.line.push_bytes(bytes[from..i])
+            take_line(mut s, mut out)?
+            s.after_cr = b == '\r'
+            from = i + 1
+        }
+    }
+    s.line.push_bytes(bytes[from..bytes.len])
+    if s.line.len() > s.max_bytes { fail EventTooLarge { limit: s.max_bytes } }
+}
+
+/// Ends the stream: an unterminated line and an unfinished event still count.
+pub fn EventStream.finish(mut s: EventStream, mut out: Vec<ServerEvent>) fails { EventTooLarge } {
+    if s.line.len() > 0 { take_line(mut s, mut out)? }
+    dispatch_event(mut s, mut out)
+    s.after_cr = false
+}
+
+priv fn take_line(mut s: EventStream, mut out: Vec<ServerEvent>) fails { EventTooLarge } {
+    let line = std.text.from_utf8_lossy(s.line.view_of())
+    s.line.clear()
+    if line.is_empty() {
+        dispatch_event(mut s, mut out)
+        return
+    }
+    if line.starts_with(":") { return }
+    let found: Option<u64> = try line.find(":")
+    let colon = found ?? line.len()
+    let field = line[0..colon]
+    let start = if colon < line.len() { colon + 1 } else { colon }
+    let value = line[start..line.len()]
+    if value.starts_with(" ") { value = value[1..value.len()] }
+    if field == "data" {
+        let joint = if s.has_data { 1u64 } else { 0u64 }
+        if s.data.len() + joint + value.len() > s.max_bytes { fail EventTooLarge { limit: s.max_bytes } }
+        if s.has_data { s.data.push("\n") }
+        s.data.push(value)
+        s.has_data = true
+    } else if field == "event" {
+        s.name = value.clone()
+    } else if field == "id" && !value.contains("\0") {
+        s.last_id = if value.is_empty() { .None } else { .Some(value.clone()) }
+    } else if field == "retry" {
+        if digits_of(value) is .Some(ms) { s.retry_ms = .Some(ms) }
+    }
+}
+
+// `parse_u64` also takes forms such as "+5"; the field is digits only.
+priv fn digits_of(value: str) -> Option<u64> {
+    if value.is_empty() { return .None }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let parsed: Option<u64> = try std.text.parse_u64(value)
+    parsed
+}
+
+priv fn dispatch_event(mut s: EventStream, mut out: Vec<ServerEvent>) {
+    if s.has_data { out.push(ServerEvent { name: s.name.clone(), data: s.data.clone() }) }
+    s.name = ""
+    s.data = ""
+    s.has_data = false
+}

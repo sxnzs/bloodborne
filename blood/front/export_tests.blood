@@ -1,0 +1,20 @@
+// The export and import commands and the colors an export takes from a theme.
+namespace front
+
+priv fn color_of(theme: wire.ExportTheme, name: str) -> str {
+    for c in theme.colors { if c.name == name { return c.value.clone() } }
+    ""
+}
+
+test "the built-in themes give every color and their export backgrounds" {
+    let dark = export_theme(builtin_theme(true))
+    assert dark.colors.len() == 56 && color_of(dark, "userMessageBg").starts_with("#") && color_of(dark, "userMessageBg").len() == 7
+    assert dark.page_bg is .Some(_) && dark.card_bg is .Some(_) && dark.info_bg is .Some(_)
+    assert export_theme(builtin_theme(false)).page_bg != dark.page_bg
+    assert palette_hex(196) == "#ff0000" && palette_hex(244) == "#808080" && palette_hex(9) == "#ff0000"
+}
+
+test "the path of a command is its first word or the quoted text" {
+    assert path_argument("") == "" && path_argument("a.jsonl b") == "a.jsonl"
+    assert path_argument("\"my file.html\" x") == "my file.html" && path_argument("'a b'") == "a b" && path_argument("\"open") == ""
+}

@@ -1,0 +1,99 @@
+// Path resolution: how a tool reads the path a model wrote.
+namespace tools
+
+/// `input` as an absolute path: odd spaces made plain, one leading "@" dropped, `~` and `file://`
+/// expanded, then joined to `cwd`.
+pub fn resolve_path(input: str, cwd: str, home: str) -> str {
+    let text = plain_spaces(input)
+    if text.starts_with("@") { text = text[1u64..text.len].clone() }
+    if text == "~" { return home.clone() }
+    if text.starts_with("~/") {
+        let rest = text[2u64..text.len]
+        return clean_path("$home/$rest")
+    }
+    if text.starts_with("file://") { text = file_url_path(text) }
+    if std.path.is_abs(text) { return clean_path(text) }
+    if text == "" { return clean_path(cwd) }
+    clean_path("$cwd/$text")
+}
+
+/// Like `resolve_path`, but when nothing is there, tries the spellings macOS gives file names:
+/// a narrow space before AM/PM, decomposed accents and a curly apostrophe.
+pub fn resolve_read_path(input: str, cwd: str, home: str) -> str needs { std.sys.Fs } {
+    let resolved = resolve_path(input, cwd, home)
+    if path_exists(resolved) { return resolved }
+    let decomposed = nfd(resolved)
+    let candidates: Vec<str> = [
+        narrow_am_pm(resolved),
+        decomposed.clone(),
+        curly_quotes(resolved),
+        curly_quotes(decomposed),
+    ]
+    for candidate in candidates {
+        if candidate != resolved && path_exists(candidate) { return candidate.clone() }
+    }
+    resolved
+}
+
+/// Whether something is at `path`; an unreadable parent counts as nothing there.
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+// `.` and `..` folded away and no trailing slash, as Node's `path.resolve` returns.
+priv fn clean_path(path: str) -> str {
+    let normal = std.path.normalize(path)
+    let end = normal.len
+    while end > 1 && normal.byte(end - 1) == '/' { end -= 1 }
+    normal[0u64..end].clone()
+}
+
+priv fn is_odd_space(cp: u32) -> bool {
+    cp == 0xA0u32 || (cp >= 0x2000u32 && cp <= 0x200Au32) || cp == 0x202Fu32 || cp == 0x205Fu32
+        || cp == 0x3000u32
+}
+
+priv fn plain_spaces(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len {
+        let (cp, width) = scalar_at(text, i)
+        if is_odd_space(cp) { out.push(" ") } else { out.push(text[i..i + width]) }
+        i += width
+    }
+    out
+}
+
+priv fn file_url_path(url: str) -> str {
+    // Skip the authority ("file:///a" and "file://localhost/a" both name /a).
+    let rest = url[7u64..url.len]
+    let slash = try { rest.find("/")? } catch { std.NotFound => return url.clone() }
+    let encoded = rest[slash..rest.len]
+    try {
+        std.text.from_utf8_lossy(std.enc.percent_decode_bytes(std.bytes.of_str(encoded).view_of())?.view_of())
+    } catch {
+        std.Malformed => encoded.clone(),
+    }
+}
+
+priv fn narrow_am_pm(path: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let copied: u64 = 0
+    while i + 3 < path.len {
+        let half = path.byte(i + 1) | 0x20u8
+        let m = path.byte(i + 2) | 0x20u8
+        if path.byte(i) == ' ' && (half == 'a' || half == 'p') && m == 'm' && path.byte(i + 3) == '.' {
+            out.push(path[copied..i])
+            out.push("\u{202F}")
+            copied = i + 1
+        }
+        i += 1
+    }
+    out.push(path[copied..path.len])
+    out
+}
+
+priv fn curly_quotes(path: str) -> str {
+    path.replace("'", "\u{2019}")
+}

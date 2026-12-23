@@ -1,0 +1,232 @@
+// Transport over /usr/bin/curl. URL, headers and body reach it on stdin, never in arguments.
+namespace ai
+
+const CURL: str = "/usr/bin/curl"
+
+// curl refuses a config line over 10 MiB, so a larger body goes through a private file.
+const INLINE_BODY_LIMIT: u64 = 8_000_000
+
+// How often a silent response is checked for abort.
+const POLL_NS: u64 = 50_000_000
+
+/// The default transport.
+pub layer Transport.Curl: Transport needs { std.sys.Process, std.sys.Fs, std.sys.Clock, wire.Abort } {
+    fn send(call: HttpCall, on: Received -> bool) fails { TransportError } {
+        curl_send(call, on)?
+    }
+}
+
+priv enum PumpEnd {
+    Eof,
+    Stopped,
+    Aborted,
+    Idle,
+    Broken { detail: str },
+}
+
+priv fn curl_send(call: HttpCall, on: Received -> bool)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, wire.Abort } fails { TransportError } {
+    if wire.Abort.requested() { fail .Aborted }
+    check_headers(call.headers)?
+    if call.body.len() <= INLINE_BODY_LIMIT {
+        return curl_run(curl_config(call, .None), call.idle_ms, on)?
+    }
+    let dir = spill_body(call.body)?
+    defer discard_spill(dir.clone())
+    curl_run(curl_config(call, .Some("$dir/body.json")), call.idle_ms, on)?
+}
+
+// A line break inside a header would let a value add headers of its own.
+priv fn check_headers(headers: Vec<Header>) fails { TransportError } {
+    for h in headers {
+        if h.name.contains("\n") || h.name.contains("\r") || h.value.contains("\n") || h.value.contains("\r") {
+            fail .Network { detail: "Invalid character in header ${h.name}" }
+        }
+    }
+}
+
+priv fn spill_body(body: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { TransportError } {
+    let dir = "/tmp/blood-ai-${std.sys.Clock.now()}-${std.sys.Clock.wall().ns}"
+    try {
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        std.sys.write_text("$dir/body.json", body)?
+    } catch {
+        std.sys.IoError { path, .. } => fail .Network { detail: "Cannot write request body to $path" }
+    }
+    dir
+}
+
+priv fn discard_spill(dir: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn curl_config(call: HttpCall, body_file: Option<str>) -> str {
+    let c = std.bytes.Bytes.new()
+    c.push_str("silent\nshow-error\nno-buffer\ninclude\nsuppress-connect-headers\ngloboff\n")
+    c.push_str("proto = \"=http,https\"\nconnect-timeout = 30\n")
+    put_option(mut c, "request", call.method)
+    put_option(mut c, "url", call.url)
+    for h in call.headers {
+        put_option(mut c, "header", "${h.name}: ${h.value}")
+    }
+    // Without this curl waits for "100 Continue" before sending a large body.
+    put_option(mut c, "header", "Expect:")
+    if body_file is .Some(path) {
+        put_option(mut c, "data-binary", "@$path")
+    } else if call.method == "POST" {
+        put_option(mut c, "data-raw", call.body)
+    }
+    c.into_str_lossy()
+}
+
+// curl reads a quoted value with backslash escapes.
+priv fn put_option(mut c: std.bytes.Bytes, name: str, value: str) {
+    c.push_str(name)
+    c.push_str(" = \"")
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '\\' || b == '"' {
+            c.push_byte('\\')
+            c.push_byte(b)
+        } else if b == '\n' {
+            c.push_str("\\n")
+        } else if b == '\r' {
+            c.push_str("\\r")
+        } else {
+            c.push_byte(b)
+        }
+    }
+    c.push_str("\"\n")
+}
+
+priv fn curl_run(config: str, idle_ms: u64, on: Received -> bool)
+    needs { std.sys.Process, wire.Abort } fails { TransportError } {
+    // curl leaving before it has read its config must not end this process.
+    std.sys.Process.ignore_sigpipe()
+    let cmd = std.sys.command(CURL)
+    // `-q` has to come first to keep ~/.curlrc out of the request.
+    cmd.args = ["-q", "--config", "-"]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let child = try { std.sys.spawn_stdin(cmd)? } catch {
+        std.sys.IoError { .. } => fail .Network { detail: "Cannot run $CURL" }
+    }
+    let got_head = false
+    let end = curl_pump(mut child, config, idle_ms, mut got_head, on)
+    match end {
+        .Eof => curl_finish(move child, got_head)?,
+        .Stopped => child.abort(),
+        .Aborted => {
+            child.abort()
+            fail .Aborted
+        }
+        .Idle => {
+            child.abort()
+            fail .Network { detail: "No data for ${idle_ms / 1000} seconds" }
+        }
+        .Broken { detail } => {
+            child.abort()
+            fail .Network { detail: detail.clone() }
+        }
+    }
+}
+
+priv fn curl_pump(
+    mut child: std.sys.PipeChild,
+    config: str,
+    idle_ms: u64,
+    mut got_head: bool,
+    on: Received -> bool,
+) -> PumpEnd needs { std.sys.Process, wire.Abort } {
+    try {
+        child.write_all(std.bytes.of_str(config).view_of())?
+        child.close_stdin()
+    } catch {
+        std.sys.IoError { .. } => return .Broken { detail: "curl did not accept the request" }
+    }
+    let pending = std.bytes.Bytes.new()
+    let silent_ns = 0u64
+    loop {
+        if wire.Abort.requested() { return .Aborted }
+        let read = try child.read_within(mut pending, POLL_NS)
+        match read {
+            .Ok(n) => {
+                if n == 0 { return .Eof }
+                silent_ns = 0
+                if !deliver(mut pending, mut got_head, on) { return .Stopped }
+            }
+            .Err(e) => {
+                if !(e.kind is .TimedOut) { return .Broken { detail: "Lost the connection to curl" } }
+                silent_ns += POLL_NS
+                if idle_ms > 0 && silent_ns / 1_000_000 >= idle_ms { return .Idle }
+            }
+        }
+    }
+    .Eof
+}
+
+// Hands over what has arrived: the head once it is whole, then body bytes as they are.
+priv fn deliver(mut pending: std.bytes.Bytes, mut got_head: bool, on: Received -> bool) -> bool {
+    while !got_head {
+        let .Some(end) = head_end(pending.view_of()) else { return true }
+        let block = std.text.from_utf8_lossy(pending.view_of()[0..end])
+        pending.consume(end)
+        let (status, headers) = parse_head(block)
+        // Interim responses such as "100 Continue" are not the answer.
+        if status < 200 { continue }
+        got_head = true
+        if !on(.Head { status, headers }) { return false }
+    }
+    if pending.len() == 0 { return true }
+    let bytes = pending.view_of().to_vec()
+    pending.clear()
+    on(.Chunk { bytes })
+}
+
+priv fn head_end(bytes: [u8]) -> Option<u64> {
+    if bytes.len < 4 { return .None }
+    for i in 0..bytes.len - 3 {
+        if bytes[i] == '\r' && bytes[i + 1] == '\n' && bytes[i + 2] == '\r' && bytes[i + 3] == '\n' {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+priv fn parse_head(block: str) -> (u16, Vec<Header>) {
+    let lines = std.text.split(block, "\r\n")
+    let status = if lines.is_empty() { 0u16 } else { status_of(lines[0]) }
+    (status, header_lines(block))
+}
+
+// The `Name: value` lines of a head; a status line has no colon before a space and is skipped.
+priv fn header_lines(block: str) -> Vec<Header> {
+    let headers: Vec<Header> = []
+    for line in std.text.split(block, "\r\n") {
+        if line.starts_with("HTTP/") { continue }
+        let found: Option<u64> = try line.find(":")
+        let .Some(colon) = found else { continue }
+        headers.push(Header { name: std.text.trim(line[0..colon]), value: std.text.trim(line[colon + 1..]) })
+    }
+    headers
+}
+
+priv fn status_of(line: str) -> u16 {
+    let parts = std.text.split(line, " ")
+    if parts.len() < 2 { return 0 }
+    let parsed: Option<u64> = try std.text.parse_u64(parts[1])
+    let code = parsed ?? 0
+    if code > 999 { return 0 }
+    code.to_u16()
+}
+
+priv fn curl_finish(move child: std.sys.PipeChild, got_head: bool)
+    needs { std.sys.Process } fails { TransportError } {
+    let out = try { child.close()? } catch {
+        std.sys.IoError { .. } => fail .Network { detail: "Lost the connection to curl" }
+    }
+    if out.status is .Code { code } && code == 0 && got_head { return }
+    let said = std.text.trim(std.text.from_utf8_lossy(out.stderr))
+    if said.is_empty() { fail .Network { detail: "curl ended without a response" } }
+    fail .Network { detail: said }
+}

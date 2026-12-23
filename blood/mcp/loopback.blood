@@ -1,0 +1,123 @@
+// How the authorization response reaches this machine: the callback server, or a pasted redirect URL.
+namespace mcp
+
+/// How long a sign-in waits for the browser.
+pub const SIGN_IN_TIMEOUT_MS: u64 = 300_000
+
+const PATIENCE_MS: u64 = 1_000
+
+/// A callback server and the redirect URI it serves. Close it when the sign-in ends.
+pub struct Loopback {
+    server: CallbackServer
+    /// Pass to both halves of the sign-in.
+    pub redirect_url: str
+    pub paths: Vec<str>
+}
+
+/// Listens where the settings say: the configured port, else the port of the stored client's redirect
+/// URI (so that client stays valid), else a free one. With documents, the server-specific path is served too.
+pub fn Loopback.listen(
+    settings: OAuthSettings, documents: Option<MetadataDocuments>, server_url: str, registered: Option<str>,
+) -> Loopback needs { std.sys.Net } fails { SignInRefused } {
+    let found = loopback_settings(settings)?
+    let preferred: Option<u16> = if found.port.is_some() { found.port } else { port_of(registered) }
+    let paths: Vec<str> = [found.path.clone()]
+    if offers_metadata_document(settings, documents, found.url) {
+        paths.push(server_specific_path(found.path, server_url))
+    }
+    let opened = try CallbackServer.listen(found.host, preferred ?? 0)
+    let server = match move opened {
+        .Ok(server) => server,
+        .Err(e) => {
+            // A configured port is required; the stored client's port is only preferred.
+            if found.port.is_some() || preferred.is_none() { fail listen_refused(e) }
+            let again = try CallbackServer.listen(found.host, 0)
+            match move again {
+                .Ok(server) => server,
+                .Err(other) => fail listen_refused(other),
+            }
+        }
+    }
+    let redirect_url = loopback_redirect_url(found, server.port)
+    Loopback { server, redirect_url, paths }
+}
+
+priv fn listen_refused(e: std.sys.IoError) -> SignInRefused {
+    SignInRefused { message: "Cannot listen for the sign-in callback: ${e.kind}" }
+}
+
+priv fn port_of(url: Option<str>) -> Option<u16> {
+    let .Some(text) = url else { return .None }
+    let parsed = try std.url.parse(text)
+    match move parsed {
+        .Ok(found) => found.port,
+        .Err(_) => .None,
+    }
+}
+
+pub fn Loopback.close(move loopback: Loopback) needs { std.sys.Net } {
+    let Loopback { server, .. } = loopback
+    server.close()
+}
+
+/// Waits for the callback or for a redirect URL the user pastes, whichever comes first. `pasted`
+/// returns `.None` while nothing has been typed; an empty line cancels. It must not block.
+pub fn Loopback.wait(
+    loopback: Loopback, state: str, authorization_redirect_url: str, timeout_ms: u64, pasted: () -> Option<str>,
+) -> AuthorizationResponse needs { std.sys.Net, std.sys.Clock, wire.Abort } fails { SignInRefused } {
+    let expected = path_of(authorization_redirect_url)
+    let started = std.sys.Clock.now()
+    loop {
+        if wire.Abort.requested() { fail SignInRefused { message: "Sign-in cancelled" } }
+        let served = loopback.server.serve_waiting(loopback.paths, state, expected, PATIENCE_MS)
+        if served is .Some(outcome) {
+            match outcome {
+                .Ok(response) => return response.clone(),
+                .Err(message) => fail SignInRefused { message: message.clone() },
+            }
+        }
+        if pasted() is .Some(line) {
+            if std.text.trim(line).is_empty() { fail SignInRefused { message: "Sign-in cancelled" } }
+            return response_from_redirect_url(line, state, authorization_redirect_url)?
+        }
+        if (std.sys.Clock.now() - started) / 1_000_000 >= timeout_ms {
+            fail SignInRefused { message: "OAuth callback timed out" }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail SignInRefused { message: "Sign-in cancelled" }
+}
+
+priv fn path_of(url: str) -> str {
+    let parsed = try std.url.parse(url)
+    match move parsed {
+        .Ok(found) => found.path.clone(),
+        .Err(_) => "",
+    }
+}
+
+/// The authorization response in a redirect URL copied from the browser address bar.
+pub fn response_from_redirect_url(input: str, state: str, redirect_url: str) -> AuthorizationResponse
+    fails { SignInRefused } {
+    let given = try std.url.parse(std.text.trim(input))
+    let .Ok(url) = move given else {
+        fail SignInRefused { message: "Expected the full redirect URL from the browser address bar" }
+    }
+    let expected = try std.url.parse(redirect_url)
+    let .Ok(redirect) = move expected else { fail SignInRefused { message: "Invalid redirect URI $redirect_url" } }
+    // A server-specific redirect URI tells authorization servers apart, so it must match exactly.
+    if url.origin() != redirect.origin() || url.path != redirect.path {
+        fail SignInRefused { message: "The redirect URL does not match this sign-in's redirect URI" }
+    }
+    let query = url.query.clone() ?? ""
+    if query_value(query, "error") is .Some(error) {
+        fail SignInRefused { message: query_value(query, "error_description") ?? error.clone() }
+    }
+    if query_value(query, "state") != .Some(state.clone()) {
+        fail SignInRefused { message: "The redirect URL belongs to a different sign-in" }
+    }
+    let .Some(code) = query_value(query, "code") else {
+        fail SignInRefused { message: "The redirect URL does not contain an authorization code" }
+    }
+    AuthorizationResponse { code, state: state.clone(), iss: query_value(query, "iss") }
+}

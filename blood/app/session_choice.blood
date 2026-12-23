@@ -1,0 +1,131 @@
+// The session the command line asks for: `--session`, `--fork`, `--continue`, `--session-id`, or a new one,
+// and the questions that have to be answered before it can be opened.
+namespace app
+
+/// Where a session argument points.
+priv enum Found {
+    Here(str)
+    /// A session of another project, known by its id.
+    Elsewhere { path: str, cwd: str }
+    Nowhere
+}
+
+// A path, or the start of an id: this project's sessions first, then all of them.
+priv fn find_session(what: str, place: Place, dir: str) -> Found needs { std.sys.Fs } {
+    if what.contains("/") || what.contains("\\") || what.ends_with(".jsonl") { return .Here(absolute(what, place.cwd, place.home)) }
+    let only = agent.cwd_filter(place.agent_dir, dir, place.cwd)
+    if agent.find_session_by_id(dir, what, only) is .Some(path) { return .Here(path.clone()) }
+    for s in agent.sessions_in(dir, only) {
+        if s.id.starts_with(what) { return .Here(s.path.clone()) }
+    }
+    let all = agent.sessions_listing(place.agent_dir, dir, place.cwd, true)
+    for s in all { if s.id == what { return .Elsewhere { path: s.path.clone(), cwd: s.cwd.clone() } } }
+    for s in all { if s.id.starts_with(what) { return .Elsewhere { path: s.path.clone(), cwd: s.cwd.clone() } } }
+    .Nowhere
+}
+
+priv fn no_match(what: str) -> Refused { Refused { reason: "No session found matching '$what'" } }
+
+/// Settles what only the user can settle: whether to copy another project's session here, and what to do
+/// when a session's folder is gone. False when the user gives up.
+pub fn settle_session(mut a: Args, place: Place) -> bool needs { std.sys.Stdio, std.sys.Fs } fails { Refused } {
+    if a.no_session || a.list_models || a.fork is .Some(_) { return true }
+    let .Some(what) = a.session.clone() else { return true }
+    let notices: Vec<str> = []
+    let (settings, _) = load_settings(sources_of(a, place), place.cwd, mut notices)?
+    let .Some(dir) = session_folder(a, place, settings) else { return true }
+    let path: str = ""
+    match find_session(what, place, dir) {
+        .Here(found) => { path = found.clone() }
+        .Elsewhere { path: found, cwd } => {
+            say("Session found in different project: $cwd\n")
+            if !answered_yes(ask("Fork this session into current directory? [y/N] ")) {
+                say("Aborted.\n")
+                return false
+            }
+            a.fork = .Some(found.clone())
+            a.session = .None
+            return true
+        }
+        .Nowhere => fail no_match(what),
+    }
+    a.session = .Some(path.clone())
+    let interactive = a.mode == .Text && !a.print && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    if !interactive { return true }
+    let .Some(header) = agent.session_header(path) else { return true }
+    if header.cwd.is_empty() || (std.sys.Fs.exists(header.cwd) ?? false) { return true }
+    say("Session cwd does not exist: ${header.cwd}\n  1) Continue in ${place.cwd} (asks again next time)\n  2) Fork into ${place.cwd} (new session ID, original kept)\n  3) Cancel\n")
+    match ask("Choice [1-3]: ").trim() {
+        "1" => { a.cwd_here = true }
+        "2" => {
+            a.fork = .Some(path.clone())
+            a.session = .None
+        }
+        _ => return false,
+    }
+    true
+}
+
+priv fn ask(question: str) -> str needs { std.sys.Stdio } {
+    say(question)
+    let reader = std.io.StdinLineReader.new(std.io.Options {})
+    let line = try { reader.next_line()? } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.io.TooLong { .. } => .None,
+    }
+    line ?? ""
+}
+
+priv fn answered_yes(answer: str) -> bool {
+    let word = answer.trim().lower()
+    word == "y" || word == "yes"
+}
+
+/// Opens the session the arguments ask for. Without `dir` it is kept in memory only.
+pub fn open_session(a: Args, place: Place, dir: Option<str>) -> agent.Session
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    let id = a.session_id.clone() ?? agent.new_session_id()
+    let .Some(d) = dir else { return agent.Session.start(place.cwd, .None, id, .None) }
+    if a.list_models { return agent.Session.start(place.cwd, .None, id, .None) }
+    let only = agent.cwd_filter(place.agent_dir, d, place.cwd)
+    if a.fork is .Some(what) {
+        if a.session_id is .Some(wanted) && agent.find_session_by_id(d, wanted, only) is .Some(_) {
+            fail Refused { reason: "Session already exists with id '$wanted'" }
+        }
+        let source = match find_session(what, place, d) {
+            .Here(path) => path.clone(),
+            .Elsewhere { path, .. } => path.clone(),
+            .Nowhere => fail no_match(what),
+        }
+        return opened(try agent.fork_file(source, place.cwd, d, id))?
+    }
+    if a.session is .Some(what) {
+        return match find_session(what, place, d) {
+            .Here(path) => opened(try agent.Session.open(path, place.cwd))?,
+            .Elsewhere { cwd, .. } => fail Refused { reason: "Session found in different project: $cwd. Use --fork to copy it here." },
+            .Nowhere => fail no_match(what),
+        }
+    }
+    if a.resume_last {
+        if agent.latest_session(d, only) is .Some(path) { return opened(try agent.Session.open(path, place.cwd))? }
+    } else if a.session_id is .Some(wanted) {
+        if agent.find_session_by_id(d, wanted, only) is .Some(path) { return opened(try agent.Session.open(path, place.cwd))? }
+        std.sys.Stdio.eprintln("Warning: No project session found with id '$wanted'; creating a new session with that id.")
+    }
+    agent.Session.start(place.cwd, .Some(d.clone()), id, .None)
+}
+
+priv fn opened(result: Result<agent.Session, agent.SessionError>) -> agent.Session fails { Refused } {
+    match result {
+        .Ok(found) => found.clone(),
+        .Err(e) => fail Refused { reason: e.text() },
+    }
+}
+
+/// The message for a session whose folder no longer exists.
+pub fn gone_folder(session: agent.Session, cwd: str) -> str {
+    let file: str = ""
+    if session.path is .Some(p) { file = "\nSession file: $p" }
+    "Stored session working directory does not exist: ${session.header.cwd}$file\nCurrent working directory: $cwd"
+}

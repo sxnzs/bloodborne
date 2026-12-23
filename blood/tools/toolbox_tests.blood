@@ -1,0 +1,117 @@
+// `Toolbox.Live` from the outside: what it offers, how it answers calls and how writes take turns.
+namespace tools
+
+priv fn call(name: str, args: str) -> wire.ToolCall {
+    wire.ToolCall { id: "1", name: name.clone(), args: args.clone(), thought_signature: .None }
+}
+
+priv fn ask(name: str, args: str) -> wire.ToolOutcome needs { wire.Toolbox } {
+    wire.Toolbox.run(call(name, args), wire.ToolContext {}) { text => {} }
+}
+
+priv fn offered() -> str needs { wire.Toolbox } {
+    let names: Vec<str> = []
+    for spec in wire.Toolbox.specs() { names.push(spec.name.clone()) }
+    std.text.join(names, " ")
+}
+
+test "specs follow the selection and carry schemas the models accept" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        provide { Toolbox.Live(setup_in("/tmp"), ["read", "bash", "edit", "write", "bgrep", "bfd", "bdu", "bjq", "bawk", "blood_scout"]) } {
+            assert offered() == "read bash edit write bgrep bfd bdu bjq bawk blood_scout"
+            for spec in wire.Toolbox.specs() {
+                assert spec.description.len > 0
+                assert (try std.json.Value.parse(spec.schema)).is_ok()
+                let writes = spec.name == "bash" || spec.name == "edit" || spec.name == "write"
+                assert spec.read_only == !writes
+            }
+        }
+        provide { Toolbox.Live(setup_in("/tmp"), ["bgrep", "blood_scout"]) } {
+            assert offered() == "bgrep"
+        }
+    }
+}
+
+test "only active tools run" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-box")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put("$dir/a.txt", "alpha\n")?
+        provide { Toolbox.Live(setup_in(dir), ["read"]) } {
+            let got = ask("read", "{\"path\":\"a.txt\"}")
+            assert said(got) == "alpha\n" && !got.is_error
+            let refused = ask("write", "{\"path\":\"a.txt\",\"content\":\"x\"}")
+            assert said(refused) == "Tool write not found" && refused.is_error
+            assert said(ask("bash", "{\"command\":\"touch ran\"}")) == "Tool bash not found"
+            assert said(ask("grep", "{}")) == "Tool grep not found"
+            assert said(ask("blood", "{}")) == "Tool blood not found"
+            assert said(ask("read", "{")).contains("Invalid arguments for tool \"read\"")
+            assert contents("$dir/a.txt") == "alpha\n"
+            assert contents("$dir/ran") == "<missing>"
+        }
+    }
+}
+
+test "every tool is reachable through the service" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-all")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        provide { Toolbox.Live(setup_in(dir), ["read", "bash", "edit", "write", "bgrep"]) } {
+            assert said(ask("write", "{\"path\":\"a\",\"content\":\"one\"}")) == "Successfully wrote to a"
+            assert said(ask("edit", "{\"path\":\"a\",\"oldText\":\"one\",\"newText\":\"two\"}")) == "Successfully replaced 1 block(s) in a."
+            assert said(ask("bash", "{\"command\":\"cat a\"}")) == "two"
+            let seen: Vec<str> = []
+            let _ = wire.Toolbox.run(call("bash", "{\"command\":\"echo hi\"}"), wire.ToolContext {}) { text => seen.push(text.clone()) }
+            assert seen.len() >= 2 && seen[seen.len() - 1] == "hi\n"
+            let missing = ask("bgrep", "{\"args\":[\"--self-update\"]}")
+            assert said(missing) == "Self-update is disabled" && missing.is_error
+        }
+    }
+}
+
+test "edits of one file made at once all land" {
+    provide { std.sys.Host, wire.Abort.Never, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("tools-turns")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let lines = ""
+        let numbers: Vec<u64> = []
+        for i in 10u64..26 {
+            lines.push("item $i = old\n")
+            numbers.push(i)
+        }
+        put("$dir/list", lines)?
+        std.sys.Fs.symlink("$dir/list", "$dir/alias")?
+        provide { Toolbox.Live(setup_in(dir), ["edit"]) } {
+            let results = std.tasks.par_map(numbers) { i =>
+                // Half go through a link: both names are one queue.
+                let path = if i % 2 == 0 { "list" } else { "alias" }
+                said(ask("edit", "{\"path\":\"$path\",\"edits\":[{\"oldText\":\"item $i = old\",\"newText\":\"item $i = new\"}]}"))
+            }
+            for result in results { assert result.starts_with("Successfully replaced 1 block(s) in ") }
+        }
+        let after = contents("$dir/list")
+        assert !after.contains("= old")
+        for i in 10u64..26 { assert after.contains("item $i = new\n") }
+    }
+}
+
+test "bash sees the session it runs in, and an unseen picture is noted for the user" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let c = wire.ToolContext { session_id: "s1", session_path: .Some("/s/1"), provider: "p", model: "m", thinking: .High }
+        provide { Toolbox.Live(setup_in("/tmp"), ["bash"]) } {
+            let o = wire.Toolbox.run(call("bash", "{\"command\":\"echo $$PI_SESSION_ID $$PI_SESSION_FILE $$PI_PROVIDER $$PI_MODEL $$PI_REASONING_LEVEL; exit 3\"}"), c) { _ => {} }
+            assert o.content[0] is .Text { text, .. } && text.starts_with("s1 /s/1 p m high\n")
+            assert o.exit_code == .Some(3) && o.is_error && o.full_output_path is .None
+        }
+        assert Setup { cwd: "/" }.within(c).blind_model == "m"
+    }
+}
+
+test "tools carry their lines for the system prompt" {
+    let specs = offered_specs(["read", "bgrep", "blood"], false)
+    assert specs[0].snippet == "Read file contents" && specs[1].guidelines[0].starts_with("Use Blood CLI tools")
+    assert specs[2].snippet.starts_with("Run bounded Blood pipelines")
+}

@@ -1,0 +1,182 @@
+// The `edit` tool: exact text replacements in one file, checked as a set and written atomically.
+namespace tools
+
+pub const EDIT_DESCRIPTION: str = "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes."
+
+pub const EDIT_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"path\",\"edits\"],\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to edit (relative or absolute)\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"oldText\",\"newText\"],\"properties\":{\"oldText\":{\"type\":\"string\",\"description\":\"Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call.\"},\"newText\":{\"type\":\"string\",\"description\":\"Replacement text for this targeted edit.\"}}},\"description\":\"One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.\"}}}"
+
+priv const BOM: str = "\u{FEFF}"
+
+/// Applies `edits` to the file at `path`, one writer per file at a time.
+pub fn edit_tool(setup: Setup, turns: view std.sync.Mutex<Turns>, args: std.json.Value) -> wire.ToolOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, wire.Abort } fails { Refusal } {
+    let shown = str_arg(args, "path")
+    let pairs = edit_pairs(args)
+    if pairs.len() == 0 {
+        fail Refusal { message: "Edit tool input is invalid. edits must contain at least one replacement." }
+    }
+    let path = resolve_path(shown, setup.cwd, setup.home)
+    let done = in_turn(turns, queue_key(path), { => try edit_file(path, shown, pairs) })
+    match done {
+        .Ok(outcome) => outcome,
+        .Err(refusal) => { fail refusal }
+    }
+}
+
+/// Accepts the shapes models send: `edits` as a JSON string or a single object, and top-level
+/// `oldText`/`newText`.
+pub fn prepare_edit_args(raw: str) -> str {
+    let parsed = try std.json.Value.parse(raw)
+    let value = match parsed {
+        .Ok(value) => value,
+        .Err(bad) => { return raw.clone() }
+    }
+    let .Object { keys, values } = value else { return raw.clone() }
+    let items = edit_items(value)
+    let legacy = legacy_pair(value)
+    if items.is_none() && legacy.is_none() { return raw.clone() }
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        for i in 0u64..keys.len() {
+            let key = keys[i]
+            if key == "edits" { continue }
+            if legacy.is_some() && (key == "oldText" || key == "newText") { continue }
+            w.key(key)
+            put_json(mut w, values[i])
+        }
+        w.field_array("edits") { mut w =>
+            if items is .Some(list) {
+                for item in list { put_text(mut w, item) }
+            }
+            if legacy is .Some(pair) { put_text(mut w, pair) }
+        }
+    }
+    w.finish()
+}
+
+// The `edits` items as JSON texts, when `edits` is in a shape that can be used.
+priv fn edit_items(value: std.json.Value) -> Option<Vec<str>> {
+    let .Some(edits) = value.get_view("edits") else { return .None }
+    match edits {
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0u64..items.len() { out.push(items[i].encode()) }
+            .Some(out)
+        }
+        .Str { value } => {
+            let parsed = try std.json.Value.parse(value)
+            match parsed {
+                .Ok(inner) => {
+                    match inner {
+                        .List { items } => {
+                            let out: Vec<str> = []
+                            for i in 0u64..items.len() { out.push(items[i].encode()) }
+                            .Some(out)
+                        }
+                        _ => if is_pair(inner) { .Some([inner.encode()]) } else { Option.None<Vec<str>> },
+                    }
+                }
+                .Err(bad) => Option.None<Vec<str>>,
+            }
+        }
+        _ => if is_pair(edits) { .Some([edits.encode()]) } else { Option.None<Vec<str>> },
+    }
+}
+
+priv fn legacy_pair(value: std.json.Value) -> Option<str> {
+    if !is_pair(value) { return .None }
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("oldText", str_arg(value, "oldText"))
+        w.field_str("newText", str_arg(value, "newText"))
+    }
+    .Some(w.finish())
+}
+
+priv fn is_pair(value: std.json.Value) -> bool {
+    opt_str_arg(value, "oldText").is_some() && opt_str_arg(value, "newText").is_some()
+}
+
+priv fn put_json(mut w: std.json.Writer, value: std.json.Value) {
+    put_text(mut w, value.encode())
+}
+
+priv fn put_text(mut w: std.json.Writer, json: str) {
+    try { w.raw(json)? } catch { std.json.Bad { .. } => w.null() }
+}
+
+priv fn edit_pairs(args: std.json.Value) -> Vec<EditPair> {
+    let out: Vec<EditPair> = []
+    let .Some(edits) = args.get_view("edits") else { return out }
+    if edits is .List { items } {
+        for i in 0u64..items.len() {
+            out.push(EditPair { old: str_arg(items[i], "oldText"), new: str_arg(items[i], "newText") })
+        }
+    }
+    out
+}
+
+priv fn edit_file(path: str, shown: str, pairs: Vec<EditPair>) -> wire.ToolOutcome
+    needs { std.sys.Fs, std.sys.Random, wire.Abort } fails { Refusal } {
+    check_abort()?
+    check_editable(path, shown)?
+    let raw = read_utf8(path, shown)?
+    check_abort()?
+    // The model does not write an invisible BOM in oldText.
+    let marked = raw.starts_with(BOM)
+    let text = if marked { raw[BOM.len..raw.len].clone() } else { raw.clone() }
+    let content = normalize_to_lf(text)
+    let found = match_edits(content, pairs, shown)?
+    let changed = apply_replacements(content, found, shown)?
+    // Diff first, so nothing can fail between the write and the answer.
+    let details = edit_details(shown, content, changed)
+    check_abort()?
+    let assembled = if text == content { changed.clone() } else { apply_to_original(text, found) }
+    let final = if marked { "$BOM$assembled" } else { assembled.clone() }
+    write_replacing(path, std.bytes.of_str(final).view_of(), .Some(raw.clone()))?
+    let count = pairs.len()
+    detailed_outcome("Successfully replaced $count block(s) in $shown.", details)
+}
+
+// Readable and writable, as the TypeScript checks before reading.
+priv fn check_editable(path: str, shown: str) needs { std.sys.Fs } fails { Refusal } {
+    let stat = try std.sys.Fs.stat(path)
+    let kind = match stat {
+        .Ok(stat) => stat.kind,
+        .Err(error) => { fail edit_refused(shown, error.kind) }
+    }
+    if kind is .Dir { return }
+    let opened = try std.sys.Fs.open(path, .ReadWrite)
+    match opened {
+        .Ok(fd) => std.sys.Fs.close_quiet(move fd),
+        .Err(error) => { fail edit_refused(shown, error.kind) }
+    }
+}
+
+priv fn edit_refused(shown: str, kind: std.sys.IoKind) -> Refusal {
+    let code = error_code(kind)
+    Refusal { message: "Could not edit file: $shown. Error code: $code." }
+}
+
+priv fn read_utf8(path: str, shown: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    let loaded = try std.sys.Fs.read(path)
+    let bytes = match loaded {
+        .Ok(bytes) => bytes,
+        .Err(error) => { fail Refusal { message: fs_message(error.kind, "read", path) } }
+    }
+    try { std.text.from_utf8_slice(bytes.view_of())? } catch {
+        std.Malformed => fail Refusal { message: "Cannot safely edit non-UTF-8 file $shown." },
+    }
+}
+
+priv fn edit_details(shown: str, old: str, new: str) -> str {
+    let display = display_diff(old, new)
+    let patch = unified_patch(shown, old, new)
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("diff", display.text)
+        w.field_str("patch", patch)
+        if display.first_changed is .Some(line) { w.field_u64("firstChangedLine", line) }
+    }
+    w.finish()
+}

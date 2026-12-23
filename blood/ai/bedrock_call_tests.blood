@@ -1,0 +1,161 @@
+// Region, endpoint, credential and header rules of a Bedrock request, as the TypeScript's
+// endpoint-resolution, credentials and custom-header tests have them. Every key is made up.
+namespace ai
+
+priv fn call_model(id: str, host_region: str) -> wire.Model {
+    let model = test_model("bedrock-converse-stream", "amazon-bedrock", id)
+    model.base_url = "https://bedrock-runtime.$host_region.amazonaws.com"
+    model
+}
+
+priv fn call_opus() -> wire.Model {
+    call_model("us.anthropic.claude-opus-4-8", "us-east-1")
+}
+
+priv fn call_ask(model: wire.Model, env: [(str, str)]) -> BedrockAsk {
+    let req = wire.Request { model: model.clone(), system: "", messages: [user("hi")], tools: [] }
+    BedrockAsk { req, model: model.clone(), env: aws_test_env(env) }
+}
+
+// The request, or one whose URL says why there is none.
+priv fn call_made(ask: BedrockAsk) -> BedrockCall needs { std.sys.Fs } {
+    match bedrock_call(ask) {
+        .Ok(made) => made.clone(),
+        .Err(problem) => BedrockCall { call: HttpCall { url: problem.clone() } },
+    }
+}
+
+// The URL, and the region the signer signs for, "-" when a token is sent instead.
+priv fn call_target(ask: BedrockAsk) -> str needs { std.sys.Fs } {
+    match bedrock_call(ask) {
+        .Ok(made) => {
+            let r#region: str = if made.signer is .Some(signer) { signer.scope.r#region.clone() } else { "-" }
+            "${r#region} ${made.call.url}"
+        }
+        .Err(problem) => problem.clone(),
+    }
+}
+
+priv fn call_url(host: str, id: str) -> str {
+    "https://$host/model/$id/converse-stream"
+}
+
+priv const CALL_KEYS: (str, str) = ("AWS_ACCESS_KEY_ID", "AKIDMADEUP")
+priv const CALL_SECRET: (str, str) = ("AWS_SECRET_ACCESS_KEY", "made-up-secret")
+
+test "a configured region wins over a standard endpoint, which names one only without it" {
+    provide { std.sys.MemFs } {
+        let eu = call_model("eu.anthropic.claude-sonnet-4-5-20250929-v1:0", "eu-central-1")
+        let id = "eu.anthropic.claude-sonnet-4-5-20250929-v1%3A0"
+        let there = call_url("bedrock-runtime.eu-central-1.amazonaws.com", id)
+        assert call_target(call_ask(eu, [CALL_KEYS, CALL_SECRET])) == "eu-central-1 $there"
+        let moved = call_url("bedrock-runtime.us-east-2.amazonaws.com", id)
+        assert call_target(call_ask(eu, [CALL_KEYS, CALL_SECRET, ("AWS_REGION", "us-east-2")])) == "us-east-2 $moved"
+        assert call_target(call_ask(eu, [CALL_KEYS, CALL_SECRET, ("AWS_DEFAULT_REGION", "us-east-2")])) == "us-east-2 $moved"
+        let china = call_url("bedrock-runtime.cn-north-1.amazonaws.com.cn", id)
+        assert call_target(call_ask(eu, [CALL_KEYS, CALL_SECRET, ("AWS_REGION", "cn-north-1")])) == "cn-north-1 $china"
+    }
+}
+
+test "a custom endpoint is kept, with the configured region or us-east-1" {
+    provide { std.sys.MemFs } {
+        let model = call_opus()
+        model.base_url = "https://bedrock-vpc.example.com/proxy/"
+        let want = "https://bedrock-vpc.example.com/proxy/model/us.anthropic.claude-opus-4-8/converse-stream"
+        assert call_target(call_ask(model, [CALL_KEYS, CALL_SECRET, ("AWS_REGION", "us-west-2")])) == "us-west-2 $want"
+        assert call_target(call_ask(model, [CALL_KEYS, CALL_SECRET])) == "us-east-1 $want"
+    }
+}
+
+test "the AWS endpoint variables replace the standard host when the model's URL does not apply" {
+    provide { std.sys.MemFs } {
+        let env = [CALL_KEYS, CALL_SECRET, ("AWS_REGION", "us-east-2"), ("AWS_ENDPOINT_URL_BEDROCK_RUNTIME", "http://127.0.0.1:9/")]
+        let want = "http://127.0.0.1:9/model/us.anthropic.claude-opus-4-8/converse-stream"
+        assert call_target(call_ask(call_opus(), env)) == "us-east-2 $want"
+    }
+}
+
+test "an inference profile's ARN names its region and is one path segment" {
+    provide { std.sys.MemFs } {
+        let id = "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:application-inference-profile/abc"
+        let model = call_model(id, "us-east-1")
+        let host = "bedrock-runtime.us-gov-west-1.amazonaws.com"
+        let segment = "arn%3Aaws-us-gov%3Abedrock%3Aus-gov-west-1%3A123456789012%3Aapplication-inference-profile%2Fabc"
+        let env = [CALL_KEYS, CALL_SECRET, ("AWS_REGION", "us-east-1")]
+        assert call_target(call_ask(model, env)) == "us-gov-west-1 ${call_url(host, segment)}"
+        assert call_target(call_ask(model, [CALL_KEYS, CALL_SECRET])) == "us-gov-west-1 ${call_url("bedrock-runtime.us-east-1.amazonaws.com", segment)}"
+    }
+}
+
+test "an ambient profile takes its region and keys from the shared files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u/.aws")?
+        std.sys.Fs.write("/home/u/.aws/config", std.bytes.of_str("[profile work]\nregion = ap-south-1\n"))?
+        let keys = "[work]\naws_access_key_id = AKIDFILE\naws_secret_access_key = file-secret\naws_session_token = file-token\n"
+        std.sys.Fs.write("/home/u/.aws/credentials", std.bytes.of_str(keys))?
+        let eu = call_model("eu.anthropic.claude-sonnet-4-5", "eu-central-1")
+        let there = call_url("bedrock-runtime.ap-south-1.amazonaws.com", "eu.anthropic.claude-sonnet-4-5")
+        let env = [("HOME", "/home/u"), ("AWS_PROFILE", "work")]
+        assert call_target(call_ask(eu, env)) == "ap-south-1 $there"
+        let made = call_made(call_ask(eu, env))
+        assert made.signer is .Some(signer) && signer.keys.access_key_id == "AKIDFILE"
+        assert std.text.join(made.secrets, " ") == "file-secret file-token"
+        // A profile from auth.json chooses the keys but leaves the model's endpoint in charge.
+        let scoped = call_ask(eu, [("HOME", "/home/u")])
+        scoped.stored = aws_test_env([("AWS_PROFILE", "work")])
+        assert call_target(scoped) == "eu-central-1 ${call_url("bedrock-runtime.eu-central-1.amazonaws.com", "eu.anthropic.claude-sonnet-4-5")}"
+        // The files can be named.
+        std.sys.Fs.write("/elsewhere", std.bytes.of_str(keys))?
+        let named = [("AWS_SHARED_CREDENTIALS_FILE", "/elsewhere"), ("AWS_PROFILE", "work"), ("AWS_REGION", "us-east-1")]
+        assert call_target(call_ask(eu, named)).starts_with("us-east-1 ")
+    }
+}
+
+test "a profile without a region says so, and missing keys name what to set" {
+    provide { std.sys.MemFs } {
+        let got = call_target(call_ask(call_opus(), [("AWS_PROFILE", "nowhere")]))
+        assert got == "Region is missing: set AWS_REGION, or `region` in the AWS profile"
+        let keys = call_target(call_ask(call_opus(), []))
+        assert keys.starts_with("No AWS credentials were found") && keys.contains("AWS_BEARER_TOKEN_BEDROCK")
+    }
+}
+
+test "a bearer token is sent instead of a signature" {
+    provide { std.sys.MemFs } {
+        let ask = call_ask(call_opus(), [("AWS_BEARER_TOKEN_BEDROCK", "made-up-token")])
+        let made = call_made(ask)
+        assert made.signer is .None
+        assert header_value(made.call.headers, "authorization") is .Some(sent) && sent == "Bearer made-up-token"
+        assert std.text.join(made.secrets, " ") == "made-up-token"
+        // The provider's own key wins over the variable.
+        let keyed = call_ask(call_opus(), [("AWS_BEARER_TOKEN_BEDROCK", "made-up-token")])
+        keyed.api_key = "made-up-key"
+        let with_key = call_made(keyed)
+        assert header_value(with_key.call.headers, "authorization") is .Some(other) && other == "Bearer made-up-key"
+    }
+}
+
+test "AWS_BEDROCK_SKIP_AUTH signs with dummy keys and sends no token" {
+    provide { std.sys.MemFs } {
+        let ask = call_ask(call_opus(), [("AWS_BEDROCK_SKIP_AUTH", "1"), ("AWS_BEARER_TOKEN_BEDROCK", "made-up-token")])
+        let made = call_made(ask)
+        assert made.signer is .Some(signer) && signer.keys.access_key_id == "dummy-access-key"
+        assert made.secrets.is_empty() && header_value(made.call.headers, "authorization") is .None
+    }
+}
+
+test "custom headers are sent, except the ones signing owns" {
+    provide { std.sys.MemFs } {
+        let ask = call_ask(call_opus(), [CALL_KEYS, CALL_SECRET])
+        for (name, value) in [
+            ("x-custom", "1"), ("Authorization", "no"), ("Host", "no"), ("x-amz-date", "no"),
+            ("x-empty", ""), ("content-type", "text/plain"),
+        ] {
+            ask.headers.push(Header { name: name.clone(), value: value.clone() })
+        }
+        let made = call_made(ask)
+        let lines: Vec<str> = []
+        for h in made.call.headers { lines.push("${h.name}=${h.value}") }
+        assert std.text.join(lines, " ") == "x-custom=1 content-type=text/plain"
+    }
+}

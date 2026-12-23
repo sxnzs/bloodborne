@@ -1,0 +1,73 @@
+// Moving in the tree: where the leaf lands, what is summarised, and what a stopped summary leaves alone.
+namespace agent
+
+priv fn two_branches() -> Core needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    let core = test_core()
+    let _ = core.keep(user_text("first", 1))?
+    let _ = core.keep(.Assistant(reply("one")))?
+    let _ = core.keep(user_text("second", 1))?
+    let read = calling(["read"])
+    read.content = [.Call(wire.ToolCall { id: "c", name: "read", args: "{\"path\":\"/f\"}" })]
+    let _ = core.keep(.Assistant(read))?
+    core
+}
+
+/// Navigates to entry `at` and returns the core and what happened.
+priv fn gone(move stage: Stage, at: u64, summarize: bool) -> (Core, Stage) fails { SessionError } {
+    let shared = std.sync.Shared.new_mutex(stage)
+    defer std.sync.Shared.release_mutex(move shared)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { FakeProvider(shared), FakeHost(shared) } {
+            let core = two_branches()?
+            let id = core.session.entries[at].id.clone()
+            let setup = test_setup()
+            let e = Engine { setup, core, has_model: true, wanted: .Off }
+            navigate(mut e, id, summarize, "tests")?
+            (e.core.clone(), std.sync.Shared.with_mutex(shared) { mut s => s.clone() })
+        }
+    }
+}
+
+test "going to a reply moves the leaf and going to a user message goes before it" {
+    let (reply_at, _) = gone(Stage {}, 1, false)?
+    assert reply_at.session.leaf == .Some(reply_at.session.entries[1].id.clone()) && reply_at.session.entries.len() == 4
+    let (user_at, _) = gone(Stage {}, 2, false)?
+    assert user_at.session.leaf == .Some(user_at.session.entries[1].id.clone())
+    let (root, _) = gone(Stage {}, 0, false)?
+    assert root.session.leaf is .None
+}
+
+test "the branch that is left is summarised where the user goes" {
+    let (core, stage) = gone(Stage { replies: [reply("SUM")] }, 1, true)?
+    let last = core.session.entries[4].clone()
+    assert last.parent == .Some(core.session.entries[1].id.clone())
+    assert last.kind is .BranchSummary { summary, from_id } && from_id == core.session.entries[3].id
+    let c = std.json.Cursor.new(last.line)
+    let text = c.field("summary")?.as_str()?
+    assert text.starts_with("The user explored a different conversation branch") && text.contains("SUM") && text.contains("<read-files>\n/f\n</read-files>")
+    assert strings_of(c.field("details")?, "readFiles")? == ["/f"]
+    let asked = stage.requests[0].messages[0].clone()
+    assert asked is .User { content, .. } && content_text(content, "").contains("[User]: second") && !content_text(content, "").contains("first")
+    assert asked is .User { content: said, .. } && content_text(said, "").ends_with("\n\nAdditional focus: tests")
+}
+
+test "a stopped or failed summary leaves the session where it was" {
+    let bad = reply("")
+    bad.stop = .Error
+    bad.error = .Some("no")
+    for stage in [Stage { aborted: true }, Stage { replies: [bad] }] {
+        let (core, after) = gone(stage.clone(), 1, true)?
+        assert core.session.entries.len() == 4 && core.session.leaf == .Some(core.session.entries[3].id.clone())
+        assert after.log[after.log.len() - 1].starts_with("compact.")
+    }
+}
+
+test "a small budget keeps the newest messages" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let core = long_core(3)?
+        let all = core.session.branch()
+        let some = branch_plan(core.session, all, 600)
+        assert some.history.len() == 2 && some.history[0] is .User { content, .. } && content_text(content, "").starts_with("q2")
+        assert branch_plan(core.session, all, 0).history.len() == 6
+    }
+}

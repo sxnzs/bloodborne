@@ -1,0 +1,34 @@
+// PKCE (RFC 7636) and the random `state` of an authorization request.
+namespace oauth
+
+/// A code verifier and its S256 challenge.
+pub struct Pkce {
+    pub verifier: str
+    pub challenge: str
+}
+
+/// A new verifier from 32 random bytes.
+pub fn new_pkce() -> Pkce needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(32)?
+    let verifier = base64url(bytes.view_of())
+    let challenge = pkce_challenge(verifier)
+    Pkce { verifier, challenge }
+}
+
+/// The S256 challenge of `verifier`.
+pub fn pkce_challenge(verifier: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier).view_of())
+    base64url(digest[0..32])
+}
+
+/// A new `state` value: 32 random bytes in hex.
+pub fn new_state() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(32)?
+    std.enc.hex_str(bytes.view_of())
+}
+
+priv fn base64url(bytes: [u8]) -> str {
+    let out = ""
+    std.enc.push_base64(mut out, bytes, bytes.len(), .UrlNoPad)
+    out
+}

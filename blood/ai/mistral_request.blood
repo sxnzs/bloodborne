@@ -1,0 +1,238 @@
+// The Mistral Chat Completions request: endpoint, headers, 9-character alphanumeric tool call IDs,
+// and snake_case wire payload.
+namespace ai
+
+const MISTRAL_TOOL_CALL_ID_LENGTH: u64 = 9
+
+/// Resolves the Mistral Chat Completions URL from `base_url`.
+pub fn mistral_url(base_url: str) -> str {
+    let base = without_trailing_slash(base_url)
+    if base.ends_with("/v1") { "$base/chat/completions" } else { "$base/v1/chat/completions" }
+}
+
+/// Normalizes a tool call ID to exactly 9 ASCII alphanumeric characters deterministically.
+pub fn mistral_tool_call_id(id: str) -> str {
+    let clean: str = ""
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            clean.push(id[i..i + 1])
+        }
+    }
+    if clean.len() == MISTRAL_TOOL_CALL_ID_LENGTH { return clean }
+    let seed = if clean.is_empty() { id.clone() } else { clean }
+    let hash = short_hash(seed)
+    let out: str = ""
+    for i in 0..hash.len() {
+        let b = hash.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            out.push(hash[i..i + 1])
+            if out.len() == MISTRAL_TOOL_CALL_ID_LENGTH { return out }
+        }
+    }
+    while out.len() < MISTRAL_TOOL_CALL_ID_LENGTH { out.push("0") }
+    out
+}
+
+/// The Mistral request for `req`.
+pub fn mistral_request(req: wire.Request, model: wire.Model, opts: Options) -> HttpCall {
+    let headers: Vec<Header> = [
+        Header { name: "accept", value: "text/event-stream" },
+        Header { name: "content-type", value: "application/json" },
+    ]
+    for h in opts.identity { set_header(mut headers, h.name, h.value) }
+    if !opts.api_key.is_empty() { set_header(mut headers, "authorization", "Bearer ${opts.api_key}") }
+    if opts.retention != .Off && !req.session_id.is_empty() {
+        set_header(mut headers, "x-affinity", req.session_id)
+    }
+    for h in opts.headers { set_header(mut headers, h.name, h.value) }
+    HttpCall {
+        url: mistral_url(model.base_url),
+        headers,
+        body: mistral_body(req, model, opts),
+    }
+}
+
+priv fn mistral_body(req: wire.Request, model: wire.Model, opts: Options) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model.id)
+    w.field_bool("stream", true)
+    w.key("messages")
+    put_mistral_messages(mut w, req, model)
+    if !req.tools.is_empty() {
+        let strict = flag(settings(model.compat), "supportsStrictMode", false)
+        w.key("tools")
+        w.begin_array()
+        for t in req.tools {
+            w.begin_object()
+            w.field_str("type", "function")
+            w.key("function")
+            w.begin_object()
+            w.field_str("name", t.name)
+            w.field_str("description", t.description)
+            w.key("parameters")
+            put_object(mut w, t.schema)
+            w.field_bool("strict", strict)
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if req.temperature is .Some(t) { w.field_f64("temperature", t) }
+    let limit = output_limit(req, model)
+    if limit > 0 { w.field_u64("max_tokens", limit) }
+    put_tool_choice(mut w, req.tool_choice, true)
+    if model.reasoning {
+        let level = request_level(model, req.thinking)
+        if level != .Off {
+            let has_map = mapped(model, level) is .Named { .. }
+            if has_map {
+                w.field_str("reasoning_effort", effort_name(model, level, "high"))
+            } else {
+                w.field_str("prompt_mode", "reasoning")
+            }
+        }
+    }
+    if opts.retention != .Off && !req.session_id.is_empty() {
+        w.field_str("prompt_cache_key", cache_key(req.session_id))
+    }
+    w.end_object()
+    merge_members(w.finish(), opts.sampling)
+}
+
+priv fn put_mistral_messages(mut w: std.json.Writer, req: wire.Request, model: wire.Model) {
+    let system = req.system.clone()
+    fold_system_updates(mut system, req.messages)
+    w.begin_array()
+    if !system.is_empty() {
+        w.begin_object()
+        w.field_str("role", "system")
+        w.field_str("content", system)
+        w.end_object()
+    }
+    for m in transform_messages(req.messages, model, .Completions) {
+        match m {
+            .System { .. } | .Shell(_) | .Summary(_) => {},
+            .User { content, .. } => put_mistral_user(mut w, content, model.images),
+            .Assistant(a) => put_mistral_assistant(mut w, a),
+            .ToolResult(r) => put_mistral_tool_result(mut w, r),
+        }
+    }
+    w.end_array()
+}
+
+priv fn put_mistral_user(mut w: std.json.Writer, content: Vec<wire.Block>, allow_images: bool) {
+    if content.is_empty() { return }
+    let has_image = false
+    for b in content {
+        if allow_images && b is .Image { .. } { has_image = true }
+    }
+    w.begin_object()
+    w.field_str("role", "user")
+    w.key("content")
+    if !has_image {
+        w.str(joined_text(content, "\n"))
+    } else {
+        w.begin_array()
+        for b in content {
+            match b {
+                .Text { text, .. } => {
+                    if !text.is_empty() {
+                        w.begin_object()
+                        w.field_str("type", "text")
+                        w.field_str("text", text)
+                        w.end_object()
+                    }
+                }
+                .Image { data, mime } => {
+                    if allow_images {
+                        w.begin_object()
+                        w.field_str("type", "image_url")
+                        w.field_str("image_url", "data:$mime;base64,$data")
+                        w.end_object()
+                    }
+                }
+                _ => {}
+            }
+        }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn put_mistral_assistant(mut w: std.json.Writer, a: wire.AssistantMessage) {
+    let chunks_empty = true
+    let calls: Vec<wire.ToolCall> = []
+    for b in a.content {
+        match b {
+            .Text { text, .. } => { if !text.is_empty() { chunks_empty = false } }
+            .Thinking { text, .. } => { if !text.is_empty() { chunks_empty = false } }
+            .Call(c) => calls.push(c.clone()),
+            .Image { .. } => {}
+        }
+    }
+    if chunks_empty && calls.is_empty() { return }
+    w.begin_object()
+    w.field_str("role", "assistant")
+    if !chunks_empty {
+        w.key("content")
+        w.begin_array()
+        for b in a.content {
+            match b {
+                .Thinking { text, .. } => {
+                    if !text.is_empty() {
+                        w.begin_object()
+                        w.field_str("type", "thinking")
+                        w.key("thinking")
+                        w.begin_array()
+                        w.begin_object()
+                        w.field_str("type", "text")
+                        w.field_str("text", text)
+                        w.end_object()
+                        w.end_array()
+                        w.end_object()
+                    }
+                }
+                .Text { text, .. } => {
+                    if !text.is_empty() {
+                        w.begin_object()
+                        w.field_str("type", "text")
+                        w.field_str("text", text)
+                        w.end_object()
+                    }
+                }
+                _ => {}
+            }
+        }
+        w.end_array()
+    }
+    if !calls.is_empty() {
+        w.key("tool_calls")
+        w.begin_array()
+        for c in calls {
+            w.begin_object()
+            w.field_str("id", mistral_tool_call_id(c.id))
+            w.field_str("type", "function")
+            w.key("function")
+            w.begin_object()
+            w.field_str("name", c.name)
+            w.field_str("arguments", if is_json_object(c.args) { c.args.clone() } else { "{}" })
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn put_mistral_tool_result(mut w: std.json.Writer, r: wire.ToolResult) {
+    let text = joined_text(r.content, "\n")
+    if std.text.trim(text).is_empty() { text = "(no tool output)" }
+    w.begin_object()
+    w.field_str("role", "tool")
+    w.field_str("tool_call_id", mistral_tool_call_id(r.call_id))
+    w.field_str("name", r.tool)
+    w.field_str("content", text)
+    w.end_object()
+}

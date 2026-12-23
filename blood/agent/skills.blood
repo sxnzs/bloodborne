@@ -1,0 +1,271 @@
+// Skills: finding them, listing them in the prompt, and expanding `/skill:name`.
+namespace agent
+
+/// One skill file.
+pub struct Skill {
+    pub name: str
+    pub description: str
+    pub path: str
+    pub dir: str
+    /// Left out of the prompt. Only the user can call it.
+    pub manual_only: bool = false
+    pub project: bool = false
+}
+
+/// Skills found so far, with warnings about files that have problems.
+pub struct SkillSet {
+    pub skills: Vec<Skill> = []
+    pub warnings: Vec<str> = []
+    /// Found, but switched off in the settings.
+    pub off: Vec<Skill> = []
+    /// What the next skills added belong to, and the entries that switch them.
+    pub project: bool = false
+    pub switches: Switches = Switches {}
+}
+
+const NAME_LIMIT: u64 = 64
+const DESCRIPTION_LIMIT: u64 = 1024
+
+const IGNORE_FILES: [str; 3] = [".gitignore", ".ignore", ".fdignore"]
+
+priv struct IgnoreRule {
+    prefix: str
+    pattern: str
+    negated: bool
+    dir_only: bool
+    anchored: bool
+}
+
+/// Adds the skills under `dir`. A folder with a SKILL.md is one skill. Other folders are searched,
+/// and at the top level a plain markdown file with a description counts too.
+pub fn SkillSet.add_dir(mut set: SkillSet, dir: str, top: bool) needs { std.sys.Fs } {
+    let rules: Vec<IgnoreRule> = []
+    set.add_dir_with(dir, top, dir, rules)
+}
+
+priv fn SkillSet.add_dir_with(mut set: SkillSet, dir: str, top: bool, root: str, rules: Vec<IgnoreRule>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    let active = load_ignore_rules(dir, root, rules)
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        if e.name == "SKILL.md" && is_file(path) && !is_ignored(active, rel_path(root, path), false) {
+            set.add_file(path)
+            return
+        }
+    }
+    for e in entries {
+        if e.name.starts_with(".") || e.name == "node_modules" { continue }
+        let path = std.path.join(dir, e.name)
+        let is_directory = is_dir(path)
+        let rel = rel_path(root, path)
+        if is_ignored(active, rel, is_directory) { continue }
+        if is_directory {
+            set.add_dir_with(path, false, root, active.clone())
+        } else if top && e.name.ends_with(".md") && is_file(path) {
+            set.add_file(path)
+        }
+    }
+}
+
+priv fn rel_path(root: str, full: str) -> str {
+    let base = if root.ends_with("/") { root.clone() } else { "$root/" }
+    if full.starts_with(base) { full[base.len()..].clone() } else { full.clone() }
+}
+
+priv fn load_ignore_rules(dir: str, root: str, inherited: Vec<IgnoreRule>) -> Vec<IgnoreRule> needs { std.sys.Fs } {
+    let out = inherited.clone()
+    let rel = if dir == root { "" } else { rel_path(root, dir) }
+    let prefix = if rel.is_empty() { "" } else { "$rel/" }
+    for file in IGNORE_FILES {
+        let ignore_path = std.path.join(dir, file)
+        if !is_file(ignore_path) { continue }
+        let .Some(bytes) = (try std.sys.Fs.read(ignore_path)).ok() else { continue }
+        let text = std.text.from_utf8_lossy(bytes)
+        for raw_line in text.split("\n") {
+            if parse_ignore_line(raw_line, prefix) is .Some(rule) { out.push(rule) }
+        }
+    }
+    out
+}
+
+priv fn parse_ignore_line(raw: str, prefix: str) -> Option<IgnoreRule> {
+    let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    if trimmed.starts_with("#") && !trimmed.starts_with("\\#") { return .None }
+    let pattern = line
+    let negated = false
+    if pattern.starts_with("!") {
+        negated = true
+        pattern = pattern[1..].clone()
+    } else if pattern.starts_with("\\!") {
+        pattern = pattern[1..].clone()
+    } else if pattern.starts_with("\\#") {
+        pattern = pattern[1..].clone()
+    }
+    let dir_only = false
+    if pattern.ends_with("/") {
+        dir_only = true
+        pattern = pattern[0..pattern.len() - 1].clone()
+    }
+    let anchored = false
+    if pattern.starts_with("/") {
+        anchored = true
+        pattern = pattern[1..].clone()
+    }
+    if pattern.contains("/") { anchored = true }
+    if pattern.is_empty() { return .None }
+    .Some(IgnoreRule { prefix: prefix.clone(), pattern, negated, dir_only, anchored })
+}
+
+priv fn is_ignored(rules: Vec<IgnoreRule>, rel: str, is_directory: bool) -> bool {
+    let ignored = false
+    for rule in rules {
+        if rule.dir_only && !is_directory { continue }
+        if !rel.starts_with(rule.prefix) { continue }
+        let local = rel[rule.prefix.len()..].clone()
+        let matched = if rule.anchored {
+            glob_match(rule.pattern, local)
+        } else {
+            let name = std.path.file_name(local) ?? local.clone()
+            glob_match(rule.pattern, name) || glob_match(rule.pattern, local)
+        }
+        if matched { ignored = !rule.negated }
+    }
+    ignored
+}
+
+priv fn glob_match(pattern: str, text: str) -> bool {
+    glob_at(pattern, 0, text, 0)
+}
+
+priv fn glob_at(pattern: str, pi: u64, text: str, ti: u64) -> bool {
+    if pi == pattern.len() { return ti == text.len() }
+    let pb = pattern.byte(pi)
+    if pb == '*' {
+        if pi + 1 < pattern.len() && pattern.byte(pi + 1) == '*' {
+            // `**/` matches zero or more leading directories.
+            if pi + 2 < pattern.len() && pattern.byte(pi + 2) == '/' {
+                let next_p = pi + 3
+                if glob_at(pattern, next_p, text, ti) { return true }
+                let j = ti
+                while j < text.len() {
+                    if text.byte(j) == '/' && glob_at(pattern, next_p, text, j + 1) { return true }
+                    j += 1
+                }
+                return false
+            }
+            let k = ti
+            while k <= text.len() {
+                if glob_at(pattern, pi + 2, text, k) { return true }
+                k += 1
+            }
+            return false
+        }
+        let k = ti
+        while k <= text.len() {
+            if glob_at(pattern, pi + 1, text, k) { return true }
+            if k < text.len() && text.byte(k) == '/' { break }
+            k += 1
+        }
+        return false
+    }
+    if ti == text.len() { return false }
+    let tb = text.byte(ti)
+    if pb == '?' {
+        if tb == '/' { return false }
+        return glob_at(pattern, pi + 1, text, ti + 1)
+    }
+    if pb == tb { return glob_at(pattern, pi + 1, text, ti + 1) }
+    false
+}
+
+// `stat` follows links, so a linked skill loads like any other and a broken link is skipped.
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(s) = (try std.sys.Fs.stat(path)).ok() else { return false }
+    s.kind is .File
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(s) = (try std.sys.Fs.stat(path)).ok() else { return false }
+    s.kind is .Dir
+}
+
+/// Adds one skill file. The first skill with a name wins.
+pub fn SkillSet.add_file(mut set: SkillSet, path: str) needs { std.sys.Fs } {
+    let declared = path.ends_with("/SKILL.md")
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? [])
+    let .Some(m) = (try read_markdown(text)).ok() else {
+        if declared { set.warnings.push("$path: failed to parse skill file") }
+        return
+    }
+    if m.description.trim().is_empty() {
+        if declared { set.warnings.push("$path: description is required") }
+        return
+    }
+    let dir = std.path.parent(path) ?? "/"
+    let name = m.name.clone() ?? (std.path.file_name(dir) ?? "")
+    for problem in name_problems(name) { set.warnings.push("$path: $problem") }
+    let len = utf16_len(m.description)
+    if len > DESCRIPTION_LIMIT { set.warnings.push("$path: description exceeds $DESCRIPTION_LIMIT characters ($len)") }
+    let skill = Skill { name: name.clone(), description: m.description.clone(), path: path.clone(), dir, manual_only: m.manual_only, project: set.project }
+    let real = std.sys.Fs.resolve(path) ?? path.clone()
+    for s in set.off { if (std.sys.Fs.resolve(s.path) ?? s.path.clone()) == real { return } }
+    for s in set.skills {
+        if (std.sys.Fs.resolve(s.path) ?? s.path.clone()) == real { return }
+        if s.name == name {
+            if !set.switches.allows(path) { break }
+            set.warnings.push("$path: name \"$name\" collision")
+            return
+        }
+    }
+    if !set.switches.allows(path) { return set.off.push(skill) }
+    set.skills.push(skill)
+}
+
+priv fn name_problems(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if name.len() > NAME_LIMIT { out.push("name exceeds $NAME_LIMIT characters (${name.len()})") }
+    let plain = !name.is_empty()
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { plain = false }
+    }
+    if !plain { out.push("name contains invalid characters (must be lowercase a-z, 0-9, hyphens only)") }
+    if name.starts_with("-") || name.ends_with("-") { out.push("name must not start or end with a hyphen") }
+    if name.contains("--") { out.push("name must not contain consecutive hyphens") }
+    out
+}
+
+/// The skill list for the system prompt, or nothing. `reader` is the tool that opens the files.
+pub fn skills_text(skills: Vec<Skill>, reader: str) -> str {
+    let items: str = ""
+    for s in skills {
+        if s.manual_only { continue }
+        items.push("  <skill>\n    <name>${xml(s.name)}</name>\n    <description>${xml(s.description)}</description>\n    <location>${xml(s.path)}</location>\n  </skill>\n")
+    }
+    if items.is_empty() { return "" }
+    let how = if reader == "read" { "Use the read tool" } else { "Use bash" }
+    "The following skills provide specialized instructions for specific tasks.\n$how to load a skill's file when the task matches its description.\nResolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\n<available_skills>\n$items</available_skills>"
+}
+
+priv fn xml(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
+}
+
+/// Replaces `/skill:name rest` with the skill's text. Any other prompt comes back unchanged.
+pub fn expand_skill(text: str, skills: Vec<Skill>) -> str needs { std.sys.Fs } {
+    if !text.starts_with("/skill:") { return text.clone() }
+    let end = text.find(" ") ?? text.len()
+    let name = text[7..end].clone()
+    let rest = text[end..text.len()].trim()
+    for s in skills {
+        if s.name != name { continue }
+        let .Some(bytes) = (try std.sys.Fs.read(s.path)).ok() else { return text.clone() }
+        let .Some(m) = (try read_markdown(std.text.from_utf8_lossy(bytes))).ok() else { return text.clone() }
+        let block = "<skill name=\"${s.name}\" location=\"${s.path}\">\nReferences are relative to ${s.dir}.\n\n${m.body.trim()}\n</skill>"
+        return if rest.is_empty() { block } else { "$block\n\n$rest" }
+    }
+    text.clone()
+}

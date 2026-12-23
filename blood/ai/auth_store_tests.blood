@@ -1,0 +1,164 @@
+// The locked auth.json, its layout, and renewing a sign-in once when two callers find it expired.
+namespace ai
+
+const SHARED_FILE: str = r#"{
+  "anthropic": {
+    "type": "api_key",
+    "key": "made-up-key"
+  },
+  "openai-codex": {
+    "type": "oauth",
+    "access": "old-access",
+    "refresh": "old-refresh",
+    "expires": 1000,
+    "accountId": "acct-0",
+    "added": {
+      "later": [
+        1.50
+      ]
+    }
+  }
+}"#
+
+priv fn saved_text(path: str) -> str needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    read ?? ""
+}
+
+priv fn save_text(path: str, text: str) needs { std.sys.Fs } {
+    let written = try std.sys.write_text(path, text)
+    if written is .Err(_) { return }
+}
+
+// Renews the codex sign-in of the file as a request would; "" or the access token, or why not.
+priv fn renew_codex(path: str, base: str, mode: str) -> str
+    needs { Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let read = read_auth_file(path)
+    let stored = match read {
+        .Ok(value) => value.clone(),
+        .Err(why) => return why.clone(),
+    }
+    let renewed = renewed_credentials(path, local_hosts(base, mode), "openai-codex", stored)
+    match renewed {
+        .Ok(all) => word(child(all, "openai-codex"), "access", ""),
+        .Err(why) => why.clone(),
+    }
+}
+
+priv fn check_renewal(path: str, base: str)
+    needs { Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    save_text(path, SHARED_FILE)
+    assert renew_codex(path, base, "dead")
+        == "OAuth refresh failed for openai-codex: OpenAI Codex token refresh failed (400): token [redacted] is revoked"
+    // A failed renewal leaves the file alone, so it can be tried again.
+    assert saved_text(path) == SHARED_FILE
+
+    let access = renew_codex(path, base, "ok")
+    assert codex_account_id(access) == .Some("acct-1")
+    let after = saved_text(path)
+    assert after.starts_with("{\n  \"anthropic\": {\n    \"type\": \"api_key\",\n    \"key\": \"made-up-key\"\n  },\n")
+    assert after.contains("\"refresh\": \"refresh-1\"") && after.contains("\"accountId\": \"acct-1\"")
+    assert after.contains("\"added\": {\n      \"later\": [\n        1.50\n      ]\n    }")
+    assert mode_of(path) == 384
+    assert (std.sys.Fs.exists("$path.lock") ?? true) == false
+    // A fresh token is used as it is.
+    assert renew_codex(path, base, "dead") == access
+}
+
+priv fn check_race(path: str, base: str)
+    needs { Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } {
+    save_text(path, SHARED_FILE)
+    let first = ""
+    let second = ""
+    scope {
+        let one: std.tasks.Task<str, std.tasks.NoError> = fork { renew_codex(path, base, "race") }
+        let two: std.tasks.Task<str, std.tasks.NoError> = fork { renew_codex(path, base, "race") }
+        first = std.tasks.Task.join_ok(move one)
+        second = std.tasks.Task.join_ok(move two)
+    }
+    assert first == second && codex_account_id(first) == .Some("acct-1")
+    // The server numbers its answers: one refresh request reached it.
+    assert saved_text(path).contains("\"refresh\": \"refresh-1\"")
+}
+
+test "an expired token is renewed under the lock, keeping every other field" {
+    provide { std.sys.Host, std.tasks.PoolTasks, wire.Abort.Never, Transport.Curl } {
+        let (listener, base) = listen_local()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let temp = std.test.TempDir.with_prefix("auth")?
+        defer { try { temp.close()? } catch { std.sys.IoError { .. } => {} } }
+        let path = "${temp.path()}/auth.json"
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_logins(listener, stop) }
+            check_renewal(path, base)
+            check_race(path, base)
+            stop.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+priv fn locked_once(path: str) -> str needs { wire.Abort, std.sys.Fs, std.sys.Clock } {
+    let taken = AuthLock.acquire(path)
+    match move taken {
+        .Ok(lock) => {
+            lock.release()
+            ""
+        }
+        .Err(why) => why.clone(),
+    }
+}
+
+// Ages the lock directory, as one left by a process that died.
+priv fn age_lock(dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let then = std.time.Timestamp { ns: std.sys.Clock.wall().ns - 60_000_000_000 }
+    let dated = try std.sys.Fs.set_times(dir, .Omit, .At { value: then })
+    if dated is .Err(_) { return }
+}
+
+test "a lock is waited for while its holder lives and taken over once stale" {
+    provide { std.sys.Host, std.tasks.PoolTasks, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("auth")?
+        defer { try { temp.close()? } catch { std.sys.IoError { .. } => {} } }
+        let path = "${temp.path()}/agent/auth.json"
+        assert locked_once(path) == ""
+        assert saved_text(path) == "{}" && mode_of(path) == 384 && mode_of("${temp.path()}/agent") == 448
+
+        // Another holder's directory, then released after a while.
+        std.sys.Fs.create_dir("$path.lock")?
+        let waited = 0u64
+        scope {
+            let other: std.tasks.Task<(), std.tasks.NoError> = fork {
+                std.sys.Clock.sleep(std.time.millis(200))
+                let _ = try std.sys.Fs.remove("$path.lock")
+            }
+            let began = std.sys.Clock.now()
+            assert locked_once(path) == ""
+            waited = (std.sys.Clock.now() - began) / 1_000_000
+            std.tasks.Task.join_ok(move other)
+        }
+        assert waited >= 150
+
+        std.sys.Fs.create_dir("$path.lock")?
+        age_lock("$path.lock")
+        assert locked_once(path) == ""
+    }
+}
+
+test "a holder that lost its lock writes nothing" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("auth")?
+        defer { try { temp.close()? } catch { std.sys.IoError { .. } => {} } }
+        let path = "${temp.path()}/auth.json"
+        let taken = AuthLock.acquire(path)
+        assert taken.is_ok()
+        if taken is .Ok(lock) {
+            // Another process decided it was stale and locked anew.
+            std.sys.Fs.remove("$path.lock")?
+            std.sys.Fs.create_dir("$path.lock")?
+            let outcome = lock.write(std.json.object().finish())
+            assert outcome is .Err(why) && why == "The lock on auth.json was taken over; nothing was written"
+        }
+    }
+}

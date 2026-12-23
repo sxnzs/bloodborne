@@ -1,0 +1,12 @@
+// Blood's own sockets and TLS behind `ai.Transport`, for BLOODBORNE_TRANSPORT=native.
+namespace app
+
+/// Sends each request without a curl process.
+pub layer NativeByAddress: ai.Transport
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, wire.Abort } {
+    fn send(call: ai.HttpCall, on: ai.Received -> bool) fails { ai.TransportError } {
+        provide { http.DnsLookup, ai.Transport.Native } {
+            ai.Transport.send(call, on)?
+        }
+    }
+}

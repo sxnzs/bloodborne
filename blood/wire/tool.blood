@@ -1,0 +1,37 @@
+// The contract between the agent core and tool implementations.
+namespace wire
+
+/// What a tool returned before the core stamps it into a `ToolResult`.
+pub struct ToolOutcome {
+    pub content: Vec<Block> = []
+    pub details: str = "null"
+    pub is_error: bool = false
+    /// The exit code of a command that ended.
+    pub exit_code: Option<i64> = .None
+    /// Where the whole output is, when `content` is cut.
+    pub full_output_path: Option<str> = .None
+    /// Asks the agent to stop after this batch. It stops when every call of the batch asks.
+    pub terminate: bool = false
+}
+
+/// What a tool may know about the conversation it runs in.
+pub struct ToolContext {
+    pub session_id: str = ""
+    pub session_path: Option<str> = .None
+    pub provider: str = ""
+    pub model: str = ""
+    pub thinking: Thinking = .Off
+    /// Whether the model accepts images.
+    pub images: bool = false
+}
+
+/// Runs tools for the agent core. Another source of tools is a layer that wraps this one
+/// (`layer X: wire.Toolbox needs { wire.Toolbox }`): it adds its specs and passes on calls it does not know.
+/// `specs` may change during a run; the core declares the difference before the next request.
+pub shareable service Toolbox {
+    /// The tools offered to the model, in prompt order.
+    fn specs() -> Vec<ToolSpec>
+    /// Runs one call. `on` receives the full output so far for live display. Bad arguments, unknown
+    /// tools and failures come back with `is_error` set.
+    fn run(call: ToolCall, context: ToolContext, on: str -> ()) -> ToolOutcome
+}

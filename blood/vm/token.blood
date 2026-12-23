@@ -1,0 +1,123 @@
+// The scanner: source text to tokens with their line and byte column, ending in an empty token.
+namespace vm
+
+/// A program refused before it runs.
+pub struct Rejected {
+    pub message: str
+}
+
+pub struct Token {
+    pub text: str
+    pub line: u64
+    pub column: u64
+    pub start: u64
+}
+
+/// The refusal at the place of `t`.
+pub fn refuse_at(t: Token, message: str) -> Rejected {
+    let line = t.line
+    let column = t.column
+    Rejected { message: "$line:$column: $message" }
+}
+
+const PAIRS: [str; 20] = [
+    "->", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=",
+    "^=", "..", "??", "=>",
+]
+
+const SINGLES: str = "{}[](),.:;+-*/%=<>!&|^?@"
+
+pub fn lex(source: str) -> Vec<Token> fails { Rejected } {
+    let tokens: Vec<Token> = []
+    let size = source.len()
+    let line_start: u64 = 0
+    let line: u64 = 1
+    while line_start < size {
+        let newline = line_start
+        while newline < size && source.byte(newline) != '\n' {
+            newline += 1
+        }
+        let end = newline
+        if newline < size && end > line_start && source.byte(end - 1) == '\r' { end -= 1 }
+        lex_line(source, line_start, end, line, mut tokens)?
+        line += 1
+        line_start = if newline < size { newline + 1 } else { newline }
+    }
+    tokens.push(Token { text: "", line, column: 1, start: size })
+    tokens
+}
+
+priv fn lex_line(source: str, from: u64, end: u64, line: u64, mut tokens: Vec<Token>) fails { Rejected } {
+    let at = from
+    while at < end {
+        let space = space_width(source, at, end)
+        if space > 0 {
+            at += space
+            continue
+        }
+        if source.byte(at) == '/' && at + 1 < end && source.byte(at + 1) == '/' { return }
+        let column = at - from + 1
+        let len = token_length(source, at, end, line, column)?
+        tokens.push(Token { text: source[at..at + len].clone(), line, column, start: at })
+        at += len
+    }
+}
+
+/// The bytes of the Unicode White_Space character at `at`, or 0.
+priv fn space_width(source: str, at: u64, end: u64) -> u64 {
+    let first = source.byte(at)
+    if first == 32 || (first >= 9 && first <= 13) { return 1 }
+    if first < 194 || first > 227 || at + 1 >= end { return 0 }
+    let second = source.byte(at + 1)
+    if first == 194 { return if second == 133 || second == 160 { 2 } else { 0 } }
+    if at + 2 >= end { return 0 }
+    let third = source.byte(at + 2)
+    let found = match first {
+        225 => second == 154 && third == 128,
+        226 => (second == 128 && (third <= 138 || third == 168 || third == 169 || third == 175))
+            || (second == 129 && third == 159),
+        227 => second == 128 && third == 128,
+        _ => false,
+    }
+    if found { 3 } else { 0 }
+}
+
+priv fn token_length(source: str, at: u64, end: u64, line: u64, column: u64) -> u64 fails { Rejected } {
+    let first = source.byte(at)
+    if is_word_byte(first) {
+        let next = at + 1
+        while next < end && is_word_byte(source.byte(next)) {
+            next += 1
+        }
+        return next - at
+    }
+    if first == '"' || first == '\'' {
+        let next = at + 1
+        while next < end {
+            let byte = source.byte(next)
+            if byte == first { return next + 1 - at }
+            next += if byte == '\\' { 2 } else { 1 }
+        }
+        fail Rejected { message: "$line:$column: unterminated string" }
+    }
+    if at + 1 < end && is_pair(first, source.byte(at + 1)) { return 2 }
+    for i in 0u64..SINGLES.len() {
+        if SINGLES.byte(i) == first { return 1 }
+    }
+    fail Rejected { message: "$line:$column: unexpected character" }
+}
+
+pub fn is_digit_byte(byte: u8) -> bool {
+    byte >= '0' && byte <= '9'
+}
+
+pub fn is_word_byte(byte: u8) -> bool {
+    is_digit_byte(byte) || (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || byte == '_'
+}
+
+priv fn is_pair(first: u8, second: u8) -> bool {
+    for pair in PAIRS {
+        if pair.byte(0) == first && pair.byte(1) == second { return true }
+    }
+    false
+}

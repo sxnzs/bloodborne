@@ -1,0 +1,80 @@
+// What the real layers are set up with. With `main`, the only place that names `ai` and `tools`.
+namespace app
+
+/// What the provider layer works from. A missing catalog is reported, since no model can be offered without it.
+pub fn provider_config(a: Args, place: Place, settings: agent.Settings, mut notices: Vec<str>) -> ai.ProviderConfig needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    let env: Map<str, str> = Map.new()
+    for (name, value) in std.sys.Env.vars() { env.insert(name.clone(), value.clone()) }
+    let dir = catalog_dir()
+    let loaded = try ai.load_catalog(ai.CatalogFiles { data_dir: dir.clone(), models_json: std.path.join(place.agent_dir, "models.json") })
+    let catalog = match move loaded {
+        .Ok(c) => c,
+        .Err(e) => {
+            notices.push("The model catalog could not be read. ${e.reason}")
+            ai.Catalog {}
+        }
+    }
+    if !catalog.error.is_empty() { notices.push(catalog.error.clone()) }
+    let config = ai.ProviderConfig {
+        catalog, env, auth_path: std.path.join(place.agent_dir, "auth.json"), version: VERSION,
+        max_retries: settings.provider_retries,
+        max_retry_delay_ms: settings.provider_delay_cap_ms,
+        // Curl reads 0 as "give up at once", so no limit is a wait longer than any run.
+        idle_ms: if settings.idle_ms == 0 { NO_IDLE_LIMIT_MS } else { settings.idle_ms },
+    }
+    if a.api_key is .Some(key) {
+        config.api_key = key.clone()
+        config.api_key_provider = key_provider(a, config.catalog.models())?
+    }
+    config
+}
+
+const NO_IDLE_LIMIT_MS: u64 = 1_000_000_000
+
+// The key belongs to the provider of `--model`. Stored credentials do not help to choose it.
+priv fn key_provider(a: Args, all: Vec<wire.Model>) -> str fails { Refused } {
+    if a.model is .None {
+        let scope = ai.resolve_scope(a.models.clone() ?? [], all)
+        if scope.models.is_empty() { fail Refused { reason: "--api-key requires a model, and --models matches none" } }
+        return scope.models[0].model.provider.clone()
+    }
+    match ai.resolve_cli_model(all, a.provider.clone() ?? "", a.model.clone() ?? "", a.thinking, Set.new(), true) {
+        .Chosen { model, .. } => model.provider.clone(),
+        .Refused { message } => fail Refused { reason: message.clone() },
+    }
+}
+
+// A folder that replaces the model data in the program: the one the environment names, else `data` beside the program.
+priv fn catalog_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("BLOODBORNE_DATA_DIR") is .Some(d) { return .Some(d.clone()) }
+    let program = std.sys.Fs.resolve("/proc/self/exe") ?? "/"
+    let beside = std.path.join(std.path.parent(program) ?? "/", "data")
+    // Another program's `data` folder does not count.
+    if std.sys.Fs.exists(std.path.join(beside, ".manifest.json")) ?? false { .Some(beside) } else { .None }
+}
+
+/// The active tools after the settings and the command line.
+pub fn tool_names(a: Args, settings: agent.Settings) -> tools.ToolSelection fails { Refused } {
+    let flags = tools.ToolFlags {
+        tools: a.tools.clone(), exclude: a.exclude_tools.clone(), no_tools: a.no_tools,
+        no_builtin_tools: a.no_builtin_tools, default_tools: settings.default_tools.clone(),
+    }
+    try { tools.select_tools(flags)? } catch { tools.Refusal { message } => fail Refused { reason: message.clone() } }
+}
+
+/// Where and how the tools work.
+pub fn tool_setup(place: Place, cwd: str, settings: agent.Settings) -> tools.Setup needs { std.sys.Env } {
+    let c = std.json.Cursor.new(settings.raw)
+    let bin_dir = std.sys.Env.var_non_empty("BLOODBORNE_BIN_DIR") ?? std.path.join(place.home, ".local/bin")
+    tools.Setup {
+        cwd: cwd.clone(),
+        home: place.home.clone(),
+        tmp_dir: std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp",
+        bin_dir: bin_dir.clone(),
+        shell: c.str_or("shellPath", "") ?? "",
+        command_prefix: c.str_or("shellCommandPrefix", "") ?? "",
+        shell_env: tools.shell_environment(std.sys.Env.vars(), bin_dir),
+        resize_images: settings.resize_images,
+        compact: std.sys.Env.var("BLOODBORNE_COMPACT") == .Some("1"),
+    }
+}

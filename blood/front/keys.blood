@@ -1,0 +1,153 @@
+// Key chords in the documented syntax (`ctrl+shift+p`) and how a terminal key event matches one.
+namespace front
+
+/// One key with its modifiers. `key` is a lower-case name or a single character.
+pub struct Chord {
+    pub mods: u8
+    pub key: str
+}
+
+priv const KEY_MODS: u8 = terminal.MOD_SHIFT | terminal.MOD_ALT | terminal.MOD_CTRL | terminal.MOD_SUPER
+
+/// Reads `modifier+key`. `.None` when the text names no key.
+pub fn chord_from(text: str) -> Option<Chord> {
+    let rest: str = text.clone()
+    let mods: u8 = 0
+    while plus_at(rest) is .Some(at) {
+        if at == 0 || at + 1 >= rest.len() { break }
+        let name: str = lower(rest[0..at])
+        let bit: u8 = if name == "ctrl" {
+            terminal.MOD_CTRL
+        } else if name == "shift" {
+            terminal.MOD_SHIFT
+        } else if name == "alt" {
+            terminal.MOD_ALT
+        } else if name == "super" {
+            terminal.MOD_SUPER
+        } else {
+            return .None
+        }
+        mods = mods | bit
+        let after: str = rest[at + 1..].clone()
+        rest = after
+    }
+    if rest.is_empty() { return .None }
+    let key = lower(rest)
+    if key == "esc" { key = "escape" }
+    if key == "return" { key = "enter" }
+    if cells(key) > 1 && !is_key_name(key) { return .None }
+    .Some(Chord { mods, key })
+}
+
+priv fn plus_at(text: str) -> Option<u64> {
+    let at: u64 = text.find("+") catch { NotFound => return .None }
+    .Some(at)
+}
+
+priv fn is_key_name(key: str) -> bool {
+    for name in KEY_NAMES {
+        if key == name.1 { return true }
+    }
+    key == "space"
+}
+
+priv const KEY_NAMES: [(u32, str); 26] = [
+    (terminal.KEY_TAB, "tab"), (terminal.KEY_ENTER, "enter"), (terminal.KEY_ESCAPE, "escape"),
+    (terminal.KEY_BACKSPACE, "backspace"), (terminal.KEY_INSERT, "insert"),
+    (terminal.KEY_DELETE, "delete"), (terminal.KEY_LEFT, "left"), (terminal.KEY_RIGHT, "right"),
+    (terminal.KEY_UP, "up"), (terminal.KEY_DOWN, "down"), (terminal.KEY_PAGE_UP, "pageup"),
+    (terminal.KEY_PAGE_DOWN, "pagedown"), (terminal.KEY_HOME, "home"), (terminal.KEY_END, "end"),
+    (terminal.KEY_F1, "f1"), (terminal.KEY_F1 + 1, "f2"), (terminal.KEY_F1 + 2, "f3"),
+    (terminal.KEY_F1 + 3, "f4"), (terminal.KEY_F1 + 4, "f5"), (terminal.KEY_F1 + 5, "f6"),
+    (terminal.KEY_F1 + 6, "f7"), (terminal.KEY_F1 + 7, "f8"), (terminal.KEY_F1 + 8, "f9"),
+    (terminal.KEY_F1 + 9, "f10"), (terminal.KEY_F1 + 10, "f11"), (terminal.KEY_F1 + 11, "f12"),
+]
+
+priv fn lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// Kitty reports keys that type nothing in the private use block.
+priv fn is_functional(code: u32) -> bool {
+    code >= 57344 && code <= 63743
+}
+
+/// The chord a key event stands for. Releases and non-key events give `.None`.
+pub fn chord_of(ev: terminal.Event) -> Option<Chord> {
+    let .Key { code, mods, kind, key, us_key: _ } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    let held = mods & KEY_MODS
+    for name in KEY_NAMES {
+        if code == name.0 { return .Some(Chord { mods: held, key: name.1.clone() }) }
+    }
+    if code == 32 { return .Some(Chord { mods: held, key: "space" }) }
+    if is_functional(code) { return .None }
+    // With ctrl, alt or super the unshifted key names the chord; otherwise the typed character does.
+    let chorded = (held & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0
+    let scalar = if chorded && key != 0 { key } else { code }
+    let text: str = ""
+    text.push(scalar_text(scalar))
+    // A capital says shift was held, also on terminals that do not report it.
+    if scalar >= 'A' && scalar <= 'Z' {
+        return .Some(Chord { mods: held | terminal.MOD_SHIFT, key: lower(text) })
+    }
+    // Shift is part of a typed symbol, not of the chord.
+    let letter = scalar >= 'a' && scalar <= 'z'
+    .Some(Chord { mods: if letter || chorded { held } else { held & (KEY_MODS ^ terminal.MOD_SHIFT) }, key: text })
+}
+
+/// The UTF-8 text of one Unicode scalar; an invalid scalar gives the replacement character.
+pub fn scalar_text(scalar: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(4)
+    let c: u32 = if scalar > 0x10FFFF || (scalar >= 0xD800 && scalar <= 0xDFFF) { 0xFFFD } else { scalar }
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        out.push_byte((0xC0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xE0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The character a key event types into a text field, when it types one.
+pub fn typed_text(ev: terminal.Event) -> Option<str> {
+    let .Key { code, mods, kind, key: _, us_key: _ } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 { return .None }
+    if code < 32 || code == 127 || is_functional(code) { return .None }
+    .Some(scalar_text(code))
+}
+
+/// Whether the event is this chord.
+pub fn Chord.matches(chord: Chord, ev: terminal.Event) -> bool {
+    let .Some(got) = chord_of(ev) else { return false }
+    if got.mods != chord.mods { return false }
+    if got.key == chord.key { return true }
+    // Terminals without the Kitty protocol send ctrl+- as ctrl+_.
+    chord.key == "-" && got.key == "_" && (chord.mods & terminal.MOD_CTRL) != 0
+}
+
+/// The chord as users write it.
+pub fn Chord.text(chord: Chord) -> str {
+    let out: str = ""
+    if (chord.mods & terminal.MOD_CTRL) != 0 { out.push("ctrl+") }
+    if (chord.mods & terminal.MOD_SHIFT) != 0 { out.push("shift+") }
+    if (chord.mods & terminal.MOD_ALT) != 0 { out.push("alt+") }
+    if (chord.mods & terminal.MOD_SUPER) != 0 { out.push("super+") }
+    out.push(chord.key)
+    out
+}

@@ -1,0 +1,64 @@
+// Unit tests for the OpenAI Codex Responses adapter.
+namespace ai
+
+priv fn codex_jwt(account_id: str) -> str {
+    let head = std.enc.base64_str(std.bytes.of_str("{\"alg\":\"none\"}").view_of(), .UrlNoPad)
+    let body = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"$account_id\"}}"
+    let payload = std.enc.base64_str(std.bytes.of_str(body).view_of(), .UrlNoPad)
+    "$head.$payload.sig"
+}
+
+priv fn codex_model(base_url: str) -> wire.Model {
+    wire.Model {
+        id: "gpt-5.3-codex", name: "Codex", api: "openai-codex-responses", provider: "openai-codex",
+        base_url: base_url.clone(), reasoning: true, context_window: 200000, max_tokens: 16384,
+    }
+}
+
+test "codex_url normalizes backend base URLs" {
+    assert codex_url("") == "https://chatgpt.com/backend-api/codex/responses"
+    assert codex_url("https://chatgpt.com/backend-api/") == "https://chatgpt.com/backend-api/codex/responses"
+    assert codex_url("https://chatgpt.com/backend-api/codex") == "https://chatgpt.com/backend-api/codex/responses"
+    assert codex_url("https://chatgpt.com/backend-api/codex/responses/") == "https://chatgpt.com/backend-api/codex/responses"
+}
+
+test "codex_request sets account header, bloodborne originator and Responses body" {
+    let token = codex_jwt("acct_123")
+    let account = codex_account_id(token) ?? ""
+    assert account == "acct_123"
+    assert codex_account_id("not-a-jwt") is .None
+
+    let req = wire.Request {
+        model: codex_model("https://chatgpt.com/backend-api"),
+        system: "Be concise.",
+        messages: [wire.Message.User { content: [.Text { text: "ping" }], at_ms: 1 }],
+        tools: [wire.ToolSpec { name: "bgrep", description: "Search", schema: "{\"type\":\"object\",\"properties\":{}}" }],
+        thinking: .Medium,
+        session_id: "sess-1",
+    }
+    let call = codex_request(req, req.model, Options { api_key: token.clone() }, account)
+    assert call.url == "https://chatgpt.com/backend-api/codex/responses"
+    assert header_value(call.headers, "chatgpt-account-id") == .Some("acct_123")
+    assert header_value(call.headers, "originator") == .Some("bloodborne")
+    assert header_value(call.headers, "openai-beta") == .Some("responses=experimental")
+    assert header_value(call.headers, "accept") == .Some("text/event-stream")
+    assert header_value(call.headers, "session_id") == .Some("sess-1")
+    let body = settings(call.body)
+    assert word(body, "model", "") == "gpt-5.3-codex"
+    assert word(body, "instructions", "") == "Be concise."
+    assert flag(body, "store", true) == false
+    assert flag(body, "stream", false) == true
+    assert word(body, "tool_choice", "") == "auto"
+    assert flag(body, "parallel_tool_calls", false) == true
+    assert word(body, "prompt_cache_key", "") == "sess-1"
+}
+
+test "codex responses decode through the shared Responses stream decoder" {
+    let d = Decoder.of(codex_model("https://chatgpt.com/backend-api"))
+    let _ = d.feed(SseEvent { name: "", data: r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant"}}"# })
+    let _ = d.feed(SseEvent { name: "", data: r#"{"type":"response.output_text.delta","output_index":0,"delta":"pong"}"# })
+    let _ = d.feed(SseEvent { name: "", data: r#"{"type":"response.completed","response":{"id":"r1","status":"completed","usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}}"# })
+    let _ = d.finish()
+    let m = d.message(1)
+    assert m.stop == .Stop && !d.failed() && m.usage.input == 5 && m.usage.output == 2
+}

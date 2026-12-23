@@ -1,0 +1,410 @@
+// Drives the demo program in a pseudo-terminal and checks what a terminal emulator shows: drawing,
+// input, resize, hostile output, and that the terminal is restored however the program ends. The
+// single-shot and RPC modes are driven through pipes.
+//
+//   blood build front_harness.main -o /tmp/front-harness && /tmp/front-harness drive
+//
+// Processes are started one at a time, each has a deadline, and each pseudo-terminal child's whole
+// session is killed when its scenario ends.
+namespace front_harness
+
+priv const STEP_MS: u64 = 20
+priv const WAIT_MS: u64 = 8000
+// How long one child may live, however its steps go.
+priv const CHILD_DEADLINE_NS: u64 = 60_000_000_000
+
+// The emulator fed by the program's output, and the bytes themselves.
+priv struct Watch {
+    term: vt.Terminal
+    raw: str = ""
+    /// Past this monotonic time no step waits any longer.
+    deadline: u64
+    failures: u64 = 0
+    checks: u64 = 0
+}
+
+// Runs every scenario against this program, or the harness program named by the second argument.
+priv fn drive() -> u8 needs { std.sys.FsSys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let own = std.sys.Env.arg0_bytes() ?? std.bytes.Bytes.with_capacity(0)
+    let program: str = std.sys.Env.arg(1) ?? str.from_utf8_lossy(own.view_of()).clone()
+    // The children run in a scratch directory, so a relative path would not be found there.
+    let relative = program.contains("/") && !program.starts_with("/")
+    let here: str = if relative { std.sys.cwd() ?? "" } else { "" }
+    let found: str = if relative { "$here/$program" } else { program.clone() }
+    let failures: u64 = drive_all(found) catch {
+        std.sys.IoError { kind, path } => {
+            let what = io_kind(kind)
+            std.sys.Stdio.eprintln("driver error: $what at $path")
+            return 2
+        }
+    }
+    if failures == 0 { 0 } else { 1 }
+}
+
+priv fn io_kind(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found",
+        .Denied => "denied",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .WouldBlock => "would block",
+        .Other { code } => "system error $code",
+        _ => "input or output failed",
+    }
+}
+
+// The scratch directory is removed however the scenarios end.
+priv fn drive_all(program: str) -> u64 needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.new()?
+    let root = dir.path()
+    let done = try { scenarios(program, root)? }
+    std.r#test.TempDir.close(move dir)?
+    match done {
+        .Ok(failures) => {
+            if failures == 0 { std.sys.Stdio.eprintln("all scenarios passed") }
+            failures
+        }
+        .Err(err) => fail err,
+    }
+}
+
+priv fn scenarios(program: str, root: str) -> u64 needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir("$root/work")?
+    std.sys.Fs.create_dir("$root/work/src")?
+    std.sys.Fs.write("$root/work/src/main.rs", std.bytes.of_str("fn main() {}"))?
+    std.sys.Fs.create_dir("$root/work/.git")?
+    std.sys.Fs.write("$root/work/.git/HEAD", std.bytes.of_str("ref: refs/heads/demo-branch\n"))?
+    std.sys.Fs.create_dir("$root/agent")?
+    std.sys.Fs.create_dir("$root/agent/themes")?
+    std.sys.Fs.write("$root/agent/themes/dusk.json", std.bytes.of_str(theme_file("dusk")))?
+    std.sys.Fs.create_dir("$root/rebound")?
+    std.sys.Fs.write("$root/rebound/keybindings.json", std.bytes.of_str("{\"app.tools.expand\": \"ctrl+y\"}"))?
+    // The only programs the children can find are these links to this one.
+    std.sys.Fs.create_dir("$root/bin")?
+    for name in ["wl-paste", "fake-editor"] {
+        let linked = try std.os.symlink(program, "$root/bin/$name")
+        if linked.is_err() { fail std.sys.IoError { kind: .Denied, path: "$root/bin" } }
+    }
+    let failures: u64 = 0
+    failures += scenario(program, root, "interactive session", "guard", .Session)?
+    failures += scenario(program, root, "the core trapping", "guard", .Trap)?
+    failures += scenario(program, root, "SIGTERM", "tui", .Terminate)?
+    failures += scenario(program, root, "pickers, wheel, copy and double escape", "tui", .Lists)?
+    failures += scenario(program, root, "keybindings.json", "tui", .Rebound)?
+    failures += scenario(program, root, "editor, clipboard and background", "tui", .Desktop)?
+    failures += scenario(program, root, "suspend and continue", "shell", .Suspend)?
+    failures += scenario(program, root, "transcript search", "tui", .Search)?
+    failures += scenario(program, root, "regular mode", "guard", .Regular)?
+    failures += scenario(program, root, "queue, shell and footer", "tui", .Queueing)?
+    failures += scenario(program, root, "Kitty pictures", "tui", .Kitty)?
+    failures += scenario(program, root, "iTerm2 pictures", "tui", .Iterm)?
+    failures += scenario(program, root, "the session list", "tui", .Resume)?
+    failures += pipes(program)?
+    failures
+}
+
+priv struct Piped {
+    out: str
+    err: str
+    code: Option<u8>
+}
+
+// Runs one mode with `input` on its standard input. A child that outlives its deadline is killed
+// with its process group and reported with no exit code.
+priv fn piped(program: str, mode: str, input: str) -> Piped needs { std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    std.sys.arg(mut command, mode)
+    command.env = .Some(child_environment("1"))
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options)?
+    let wrote = try child.write_all(std.bytes.of_str(input))
+    child.close_stdin()
+    let out = std.bytes.Bytes.with_capacity(65536)
+    let until = std.sys.Clock.now() + PIPE_DEADLINE_NS
+    let ended = false
+    while !ended && std.sys.Clock.now() < until {
+        let count: u64 = child.read_stdout_within(mut out, until.saturating_sub(std.sys.Clock.now())) catch { std.sys.IoError { .. } => break }
+        ended = count == 0
+    }
+    let found: Option<std.sys.Exit> = if ended { child.wait_within(PIPE_DEADLINE_NS) ?? .None } else { .None }
+    if found is .None {
+        child.abort()
+        return Piped { out: str.from_utf8_lossy(out.view_of()).clone(), err: "ran out of time", code: .None }
+    }
+    let output = child.close()?
+    let _ = wrote?
+    let code: Option<u8> = if output.status is .Code { code } { .Some(code) } else { .None }
+    Piped { out: str.from_utf8_lossy(out.view_of()).clone(), err: output.stderr.clone(), code }
+}
+
+priv const PIPE_DEADLINE_NS: u64 = 20_000_000_000
+
+priv fn report(mut failures: u64, label: str, ok: bool, detail: str) needs { std.sys.Stdio } {
+    if ok {
+        std.sys.Stdio.eprintln("  ok   $label")
+        return
+    }
+    failures += 1
+    std.sys.Stdio.eprintln("  FAIL $label\n$detail")
+}
+
+// Every line of the output parses as one JSON object.
+priv fn all_json(out: str) -> bool {
+    for line in std.text.split(out.trim_end(), "\n") {
+        let value = std.json.Value.parse(line) catch { std.json.Bad { .. } => .Null }
+        if !value.is_object() { return false }
+    }
+    true
+}
+
+priv fn pipes(program: str) -> u64 needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.eprintln("print, json and rpc over pipes")
+    let failures: u64 = 0
+    let text = piped(program, "print", "")?
+    report(mut failures, "print writes only the final text", text.out == "Finished \x1b[5mblink\x1b[0m end.\n" && text.code == .Some(0), text.out)
+    let json = piped(program, "json", "")?
+    report(mut failures, "json writes a session header and records", json.out.starts_with("{\"type\":\"session\",\"version\":3,") && all_json(json.out) && json.out.contains("\"agent_settled\"") && json.code == .Some(0), json.out)
+    let commands = "{\"id\":\"a\",\"type\":\"get_available_models\"}\n{\"id\":\"b\",\"type\":\"prompt\",\"message\":\"hi\"}\r\nnot json\n{\"id\":\"c\",\"type\":\"bash\",\"command\":\"ls\"}\n"
+    let rpc = piped(program, "rpc", commands)?
+    report(mut failures, "rpc answers with records only", all_json(rpc.out) && rpc.code == .Some(0), "${rpc.out}${rpc.err}")
+    report(mut failures, "rpc lists the models", rpc.out.contains("\"id\":\"a\",\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true"), rpc.out)
+    report(mut failures, "rpc finishes the run it started before it quits", rpc.out.contains("\"disposition\":\"started\"") && rpc.out.contains("\"agent_settled\""), rpc.out)
+    report(mut failures, "rpc answers bad input and the queued shell command", rpc.out.contains("\"command\":\"parse\"") && rpc.out.contains("\"id\":\"c\",\"type\":\"response\",\"command\":\"bash\",\"success\":true"), rpc.out)
+    failures
+}
+
+// Every color a theme file has to name.
+priv const THEME_KEYS: [str; 7] = [
+    "accent border borderAccent borderMuted success error warning muted dim text thinkingText scrollbarTrack",
+    "scrollbarThumb selectedBg searchMatchBg searchMatchText userMessageBg userMessageText customMessageBg",
+    "customMessageText customMessageLabel toolPendingBg toolSuccessBg toolErrorBg toolTitle toolOutput",
+    "mdHeading mdLink mdLinkUrl mdCode mdCodeBlock mdCodeBlockBorder mdQuote mdQuoteBorder mdHr mdListBullet",
+    "toolDiffAdded toolDiffRemoved toolDiffContext syntaxComment syntaxKeyword syntaxFunction syntaxVariable",
+    "syntaxString syntaxNumber syntaxType syntaxOperator syntaxPunctuation thinkingOff thinkingMinimal",
+    "thinkingLow thinkingMedium thinkingHigh thinkingXhigh thinkingMax bashMode",
+]
+
+// A whole theme in one color, under the name the scenario picks.
+priv fn theme_file(name: str) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("name", name)
+        w.field_object("colors") { mut w =>
+            for group in THEME_KEYS {
+                for key in std.text.split(group, " ") { w.field_str(key, "#d0a050") }
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn start(program: str, root: str, mode: str, which: Scenario) -> pty.Pty needs { pty.PtySys } fails { std.sys.IoError } {
+    let agent: str = if which == .Rebound { "rebound" } else { "agent" }
+    let env: Vec<(str, str)> = [
+        (CHILD, "1"), ("DEMO_CWD", "$root/work"), ("DEMO_ROOT", root.clone()),
+        ("DEMO_AGENT_DIR", "$root/$agent"), ("TERM", "xterm-256color"), ("COLORTERM", "truecolor"),
+        ("PATH", "$root/bin"), ("VISUAL", "$root/bin/fake-editor"), ("WAYLAND_DISPLAY", "stand-in"),
+        ("DISPLAY", ""), ("COLORFGBG", ""), ("DEMO_REGULAR", if which == .Regular { "1" } else { "" }),
+        ("PI_IMAGE_PROTOCOL", if which == .Kitty { "kitty" } else if which == .Iterm { "iterm2" } else { "none" }),
+    ]
+    let options = pty.SpawnOptions { cwd: "$root/work", env: .Overlay(env), size: pty.WinSize.new(30, 100) }
+    let args: Vec<str> = [mode.clone()]
+    pty.Pty.spawn(program, args, options)?
+}
+
+@derive(Copy, Eq)
+priv enum Scenario { Session, Trap, Terminate, Lists, Rebound, Desktop, Suspend, Search, Regular, Kitty, Iterm, Queueing, Resume }
+
+// The pseudo-terminal is closed however the steps end.
+priv fn scenario(program: str, root: str, label: str, mode: str, which: Scenario) -> u64 needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Stdio.eprintln(label)
+    let child = start(program, root, mode, which)?
+    let watch = Watch { term: vt.Terminal.new(30, 100), deadline: std.sys.Clock.now() + CHILD_DEADLINE_NS }
+    let done = try {
+        match which {
+            .Session => session(mut child, mut watch)?,
+            .Trap => trap(mut child, mut watch)?,
+            .Terminate => terminate(mut child, mut watch)?,
+            .Lists => lists(mut child, mut watch)?,
+            .Rebound => rebound(mut child, mut watch)?,
+            .Desktop => desktop(mut child, mut watch, root)?,
+            .Suspend => suspend(mut child, mut watch)?,
+            .Search => search(mut child, mut watch)?,
+            .Regular => regular(mut child, mut watch)?,
+            .Kitty => kitty_pictures(mut child, mut watch)?,
+            .Queueing => queueing(mut child, mut watch)?,
+            .Iterm => iterm_pictures(mut child, mut watch)?,
+            .Resume => resume_screen(mut child, mut watch)?,
+        }
+    }
+    if done is .Err(_) { check(mut watch, "the terminal stays writable", false) }
+    let status = child.kill_and_close()
+    if which == .Terminate { check(mut watch, "reports failure", !status.is_success()) }
+    watch.failures
+}
+
+// Reads what is there, waiting a moment, and answers the terminal queries in it.
+priv fn pump(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc } {
+    let data = std.bytes.Bytes.with_capacity(65536)
+    let count: u64 = child.read_within(mut data, std.time.millis(STEP_MS.to_i64())) catch { std.sys.IoError { .. } => 0 }
+    if count == 0 { return }
+    watch.term.feed(data.view_of())
+    watch.raw.push(str.from_utf8_lossy(data.view_of()))
+    let events: Vec<vt.Event> = []
+    watch.term.drain_events(mut events)
+    for event in events {
+        if event is .Reply(bytes) {
+            let _ = try child.write_all(bytes.view_of())
+        }
+    }
+}
+
+priv fn screen(watch: Watch) -> str {
+    let out: str = ""
+    for row in 0..watch.term.rows() {
+        out.push(watch.term.row_text(row).trim_end())
+        out.push("\n")
+    }
+    out
+}
+
+// When a step that may take `ms` has to stop.
+priv fn step_end(watch: Watch, ms: u64) -> u64 needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    if until < watch.deadline { until } else { watch.deadline }
+}
+
+priv fn settle_for(mut child: pty.Pty, mut watch: Watch, ms: u64) needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    let until = step_end(watch, ms)
+    while std.sys.Clock.now() < until {
+        pump(mut child, mut watch)
+        if child.is_eof() { return }
+    }
+}
+
+priv fn check(mut watch: Watch, label: str, ok: bool) needs { std.sys.Stdio } {
+    watch.checks += 1
+    if ok {
+        std.sys.Stdio.eprintln("  ok   $label")
+        return
+    }
+    watch.failures += 1
+    let seen = screen(watch)
+    std.sys.Stdio.eprintln("  FAIL $label\n--- screen ---\n$seen--------------")
+}
+
+// Pumps until the screen shows `needle`, then records whether it did.
+priv fn expect(mut child: pty.Pty, mut watch: Watch, label: str, needle: str) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } {
+    let until = step_end(watch, WAIT_MS)
+    while !screen(watch).contains(needle) && std.sys.Clock.now() < until && !child.is_eof() { pump(mut child, mut watch) }
+    check(mut watch, label, screen(watch).contains(needle))
+}
+
+priv fn expect_raw(mut child: pty.Pty, mut watch: Watch, label: str, needle: str) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } {
+    let until = step_end(watch, WAIT_MS)
+    while !watch.raw.contains(needle) && std.sys.Clock.now() < until && !child.is_eof() { pump(mut child, mut watch) }
+    check(mut watch, label, watch.raw.contains(needle))
+}
+
+priv fn keys(mut child: pty.Pty, mut watch: Watch, text: str) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    child.write_all(std.bytes.of_str(text))?
+    settle_for(mut child, mut watch, 150)
+}
+
+priv fn row_count(watch: Watch, needle: str) -> u64 {
+    let found: u64 = 0
+    for row in 0..watch.term.rows() {
+        if watch.term.row_text(row).contains(needle) { found += 1 }
+    }
+    found
+}
+
+priv fn session(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    expect(mut child, mut watch, "draws the header", "escape to interrupt")
+    expect(mut child, mut watch, "draws the footer", "claude-sonnet-test • medium")
+    check(mut watch, "uses the alternate screen with bracketed paste", watch.term.is_alt_screen() && watch.term.modes().bracketed_paste)
+    check(mut watch, "puts the tty in raw mode", child.line_mode() == .RawNoEcho)
+
+    keys(mut child, mut watch, "hello there")?
+    expect(mut child, mut watch, "echoes what is typed", "hello there")
+    keys(mut child, mut watch, "\r")?
+    expect(mut child, mut watch, "shows the working indicator", "Working...")
+    expect(mut child, mut watch, "streams to the end of the turn", "Finished blink end.")
+    expect(mut child, mut watch, "renders the highlighted code block", "fn main() { let x = 1; } // comment")
+    expect(mut child, mut watch, "keeps the last tool output rows", "line 7 of output red")
+    expect(mut child, mut watch, "draws the edit diff", "let x = 2;")
+    keys(mut child, mut watch, "\x1b[5~")?
+    expect(mut child, mut watch, "page up scrolls to the markdown heading", "Result")
+    expect(mut child, mut watch, "says how much is below", "more rows")
+    keys(mut child, mut watch, "\x1b[6~")?
+    check(mut watch, "keeps hostile escapes out of the output", !watch.raw.contains("\x1b]0;HIJACKED") && !watch.raw.contains("\x1b[5mblink") && watch.term.title() != "HIJACKED")
+
+    keys(mut child, mut watch, "\x0f")?
+    expect(mut child, mut watch, "ctrl+o expands the tool output", "line 0 of output")
+    keys(mut child, mut watch, "\x0f")?
+
+    child.resize(pty.WinSize.new(20, 60))?
+    watch.term.resize(20, 60)
+    settle_for(mut child, mut watch, 600)
+    check(mut watch, "redraws for the new size", row_count(watch, "─".repeat(60)) >= 2)
+    expect(mut child, mut watch, "keeps the footer after a resize", "claude-sonnet-test")
+
+    keys(mut child, mut watch, "first")?
+    keys(mut child, mut watch, "\n")?
+    keys(mut child, mut watch, "second")?
+    check(mut watch, "ctrl+j breaks the line without sending", row_count(watch, "first") == 1 && row_count(watch, "second") == 1 && row_count(watch, "Working") == 0)
+    keys(mut child, mut watch, "\x03")?
+    check(mut watch, "ctrl+c clears the editor", row_count(watch, "second") == 0)
+    // A second ctrl+c within half a second would exit.
+    settle_for(mut child, mut watch, 700)
+
+    keys(mut child, mut watch, "\x1b[200~pasted one\npasted\x1b]0;PASTED\x07 two\x1b[201~")?
+    expect(mut child, mut watch, "takes a bracketed paste as text", "pasted two")
+    check(mut watch, "strips escapes from the paste", watch.term.title() != "PASTED" && !watch.raw.contains("\x1b]0;PASTED"))
+    keys(mut child, mut watch, "\x03")?
+    settle_for(mut child, mut watch, 700)
+
+    keys(mut child, mut watch, "slow\r")?
+    expect(mut child, mut watch, "streams a long reply", "word3")
+    keys(mut child, mut watch, "\x1b")?
+    expect(mut child, mut watch, "escape aborts it", "aborted")
+
+    keys(mut child, mut watch, "\x0c")?
+    expect(mut child, mut watch, "ctrl+l opens the model list", "gpt-test")
+    keys(mut child, mut watch, "gpt\r")?
+    expect(mut child, mut watch, "choosing a model changes the footer", "gpt-test")
+    keys(mut child, mut watch, "/theme\r")?
+    expect(mut child, mut watch, "/theme lists the themes", "✓ current")
+    keys(mut child, mut watch, "dusk\r")?
+    expect(mut child, mut watch, "a chosen theme is applied", "Theme: dusk")
+    check(mut watch, "and draws in its color", watch.raw.contains("38;2;208;160;80"))
+    keys(mut child, mut watch, "look at @main")?
+    expect(mut child, mut watch, "@ completes file names", "src/main.rs")
+    keys(mut child, mut watch, "\t")?
+    expect(mut child, mut watch, "tab inserts the path", "@src/main.rs")
+    keys(mut child, mut watch, "\x03")?
+    settle_for(mut child, mut watch, 700)
+
+    keys(mut child, mut watch, "\x03")?
+    child.write_all(std.bytes.of_str("\x03"))?
+    expect_raw(mut child, mut watch, "two ctrl+c leave the alternate screen", "guard: child ended with code 0")
+    check(mut watch, "shows the cursor and ends paste mode", !watch.term.is_alt_screen() && watch.term.modes().cursor_visible && !watch.term.modes().bracketed_paste)
+    check(mut watch, "restores the line discipline", child.line_mode() == .CanonicalEcho)
+}
+
+// The core traps while the terminal is raw; the guard shows what is left behind.
+priv fn trap(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    expect(mut child, mut watch, "draws", "escape to interrupt")
+    keys(mut child, mut watch, "panic\r")?
+    expect_raw(mut child, mut watch, "the program fails", "guard: child ended with")
+    check(mut watch, "it did not exit cleanly", !watch.raw.contains("child ended with code 0"))
+    check(mut watch, "leaves the alternate screen", !watch.term.is_alt_screen() && watch.term.modes().cursor_visible)
+    check(mut watch, "restores the line discipline", child.line_mode() == .CanonicalEcho)
+}
+
+priv fn terminate(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    expect(mut child, mut watch, "draws", "escape to interrupt")
+    child.signal(.Terminate)?
+    settle_for(mut child, mut watch, 3000)
+    check(mut watch, "leaves the alternate screen when terminated", !watch.term.is_alt_screen() && watch.term.modes().cursor_visible)
+}

@@ -1,0 +1,83 @@
+// Server-sent events, fed bytes that may split anywhere.
+namespace ai
+
+/// One event: its `event:` name ("" when unnamed) and its `data:` lines joined by newlines.
+pub struct SseEvent {
+    pub name: str,
+    pub data: str,
+}
+
+/// Parser state carried between pieces of one stream.
+pub struct Sse {
+    line: std.bytes.Bytes = std.bytes.Bytes.new(),
+    name: str = "",
+    data: str = "",
+    has_data: bool = false,
+    // The last byte was CR, so a following LF belongs to the same line break.
+    after_cr: bool = false,
+}
+
+/// Takes the next piece of the stream and returns the events it completed.
+pub fn Sse.push(mut s: Sse, bytes: [u8]) -> Vec<SseEvent> {
+    let out: Vec<SseEvent> = []
+    let from = 0u64
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if s.after_cr {
+            s.after_cr = false
+            if b == '\n' {
+                from = i + 1
+                continue
+            }
+        }
+        if b == '\n' || b == '\r' {
+            s.line.push_bytes(bytes[from..i])
+            end_line(mut s, mut out)
+            s.after_cr = b == '\r'
+            from = i + 1
+        }
+    }
+    s.line.push_bytes(bytes[from..bytes.len])
+    out
+}
+
+/// Ends the stream: an unterminated line and an unfinished event still count.
+pub fn Sse.end(mut s: Sse) -> Vec<SseEvent> {
+    let out: Vec<SseEvent> = []
+    if s.line.len() > 0 { end_line(mut s, mut out) }
+    flush_event(mut s, mut out)
+    s.after_cr = false
+    out
+}
+
+priv fn end_line(mut s: Sse, mut out: Vec<SseEvent>) {
+    let line = std.text.from_utf8_lossy(s.line.view_of())
+    s.line.clear()
+    if line.is_empty() {
+        flush_event(mut s, mut out)
+        return
+    }
+    if line.starts_with(":") { return }
+    let found: Option<u64> = try line.find(":")
+    let colon = found ?? line.len()
+    let field = line[0..colon]
+    let start = if colon < line.len() { colon + 1 } else { colon }
+    let value = line[start..]
+    if value.starts_with(" ") { value = value[1..] }
+    if field == "event" {
+        s.name = value.clone()
+    } else if field == "data" {
+        if s.has_data { s.data.push("\n") }
+        s.data.push(value)
+        s.has_data = true
+    }
+}
+
+priv fn flush_event(mut s: Sse, mut out: Vec<SseEvent>) {
+    if !s.name.is_empty() || s.has_data {
+        out.push(SseEvent { name: s.name.clone(), data: s.data.clone() })
+    }
+    s.name = ""
+    s.data = ""
+    s.has_data = false
+}

@@ -1,0 +1,78 @@
+// Poll intervals, slow_down, deadlines and cancel, on a clock that only sleeping moves.
+namespace oauth
+
+// Polls with the scripted answers and reports the second at which each poll was made.
+priv fn run(timing: DeviceCodeTiming, script: Vec<DevicePoll>, cancel_at_ms: u64)
+    -> (str, Vec<u64>) needs { std.sys.Clock, wire.Abort } {
+    let times: Vec<u64> = []
+    let started = std.sys.Clock.now()
+    let next: u64 = 0
+    let result = try poll_device_code(timing, || (std.sys.Clock.now() - started) / 1_000_000 >= cancel_at_ms, || {
+        times.push((std.sys.Clock.now() - started) / 1_000_000_000)
+        let at = next
+        next += 1
+        if at < script.len() { script[at].clone() } else { .Pending }
+    })
+    let outcome = match result {
+        .Ok(value) => "ok $value",
+        .Err(refusal) => refusal.message.clone(),
+    }
+    (outcome, times)
+}
+
+priv fn timing(interval: f64, expires: f64, wait_first: bool) -> DeviceCodeTiming {
+    DeviceCodeTiming {
+        interval_seconds: .Some(interval), expires_in_seconds: .Some(expires), wait_before_first_poll: wait_first,
+    }
+}
+
+test "polls at once, then every interval" {
+    provide { std.sys.Clock.Test, wire.Abort.Never } {
+        let (outcome, times) = run(timing(2.0, 30.0, false), [.Pending, .Complete { value: "token" }], 1_000_000)
+        assert outcome == "ok token"
+        assert times == [0, 2]
+    }
+}
+
+test "can wait before the first poll" {
+    provide { std.sys.Clock.Test, wire.Abort.Never } {
+        let (outcome, times) = run(timing(2.0, 30.0, true), [.Complete { value: "token" }], 1_000_000)
+        assert outcome == "ok token"
+        assert times == [2]
+    }
+}
+
+test "slow_down adds five seconds or takes the server's interval" {
+    provide { std.sys.Clock.Test, wire.Abort.Never } {
+        let (_, plain) = run(timing(2.0, 900.0, false), [.SlowDown {}, .Complete { value: "t" }], 1_000_000)
+        assert plain == [0, 7]
+        let told: DevicePoll = .SlowDown { interval_seconds: .Some(30.0) }
+        let (_, told_times) = run(timing(2.0, 900.0, false), [told, .Complete { value: "t" }], 1_000_000)
+        assert told_times == [0, 30]
+    }
+}
+
+test "an expired code, a refusal and a cancel end the wait" {
+    provide { std.sys.Clock.Test, wire.Abort.Never } {
+        let (expired, times) = run(timing(5.0, 12.0, false), [], 1_000_000)
+        assert expired == "Device flow timed out"
+        assert times == [0, 5, 10]
+        let (slow, _) = run(timing(5.0, 8.0, false), [.SlowDown {}], 1_000_000)
+        assert slow.starts_with("Device flow timed out after one or more slow_down responses.")
+        let (denied, _) = run(timing(5.0, 60.0, false), [.Failed { message: "access_denied" }], 1_000_000)
+        assert denied == "access_denied"
+        let (cancelled, polled) = run(timing(5.0, 60.0, false), [], 1_000)
+        assert cancelled == "Login cancelled"
+        assert polled == [0]
+    }
+}
+
+test "a missing interval means five seconds and a tiny one a second" {
+    provide { std.sys.Clock.Test, wire.Abort.Never } {
+        let script: Vec<DevicePoll> = [.Pending, .Complete { value: "t" }]
+        let (_, defaulted) = run(DeviceCodeTiming {}, script, 1_000_000)
+        assert defaulted == [0, 5]
+        let (_, floored) = run(timing(0.001, 60.0, false), script, 1_000_000)
+        assert floored == [0, 1]
+    }
+}

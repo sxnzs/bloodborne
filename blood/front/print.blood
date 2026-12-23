@@ -1,0 +1,174 @@
+// Single-shot modes: send the prompts, print the final text or the JSONL records, give an exit code.
+namespace front
+
+/// One prompt from the command line.
+pub struct Prompt {
+    pub text: str
+    pub images: Vec<wire.Block> = []
+}
+
+/// What a single-shot run writes to stdout.
+@derive(Copy, Eq)
+pub enum PrintFormat { Text, Json }
+
+/// Options of a single-shot run.
+pub struct PrintOptions {
+    pub format: PrintFormat = .Text
+    pub prompts: Vec<Prompt> = []
+    /// The session header line for JSON mode. Without one it is built from the last status.
+    pub header: Option<str> = .None
+}
+
+/// What text mode prints after the last prompt.
+pub struct Report {
+    pub out: str = ""
+    pub err: str = ""
+    pub code: u8 = 0
+}
+
+/// The report for the last message of the conversation.
+pub fn final_report(last: Option<wire.Message>) -> Report {
+    let report = Report {}
+    let .Some(message) = last else { return report }
+    let .Assistant(reply) = message else { return report }
+    if reply.stop == .Error || reply.stop == .Aborted {
+        let reason = reply.stop.name()
+        report.err = reply.error.clone() ?? "Request $reason"
+        report.code = 1
+        return report
+    }
+    for block in reply.content {
+        if block is .Text { text, .. } {
+            report.out.push(text)
+            report.out.push("\n")
+        }
+    }
+    if reply.stop == .Length {
+        report.err = "Response was truncated: the model reached its output token limit."
+        report.code = 1
+    }
+    report
+}
+
+priv struct Run {
+    records: RecordStream = RecordStream.new()
+    last: Option<wire.Message> = .None
+    status: Option<wire.Status> = .None
+    header_sent: bool = false
+    closed: bool = false
+    /// Set once stdout stops taking output.
+    broken: bool = false
+    failed: bool = false
+}
+
+/// Runs the prompts one after another and returns the exit code. Each prompt is complete when the
+/// core reports `Settled`. The core is asked to quit afterwards.
+pub fn run_print(
+    commands: std.sync.Channel<wire.Command>,
+    events: std.sync.Channel<wire.Event>,
+    move options: PrintOptions,
+) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let run = Run {}
+    for prompt in options.prompts {
+        if run.closed || run.broken { break }
+        let sent = commands.send(.Prompt { text: prompt.text.clone(), images: prompt.images.clone() })
+        if sent.is_err() {
+            run.closed = true
+            break
+        }
+        pump(mut run, events, options)
+    }
+    let report = final_report(run.last.clone())
+    let _ = commands.send(.Quit)
+    drain(mut run, events, options)
+    if options.format == .Json {
+        send_header(mut run, options)
+        return if run.broken || run.failed { 1 } else { 0 }
+    }
+    let text = if std.sys.Stdio.is_tty(1) { safe(report.out) } else { report.out.clone() }
+    write_stdout(mut run, text)
+    if !report.err.is_empty() { std.sys.Stdio.eprintln(safe(report.err)) }
+    if run.failed || run.broken { 1 } else { report.code }
+}
+
+// Takes events until the current prompt settles.
+priv fn pump(mut run: Run, events: std.sync.Channel<wire.Event>, options: PrintOptions) needs { std.sys.Stdio, std.sys.Clock } {
+    loop {
+        let event: wire.Event = events.recv() catch { std.sync.ChannelClosed => .Closed }
+        let settled = event is .Settled { .. }
+        if event is .Closed {
+            run.closed = true
+            run.failed = true
+            std.sys.Stdio.eprintln("The agent stopped before it finished")
+            return
+        }
+        take(mut run, event, options)
+        if settled { return }
+    }
+}
+
+// Lets the core finish writing after `Quit`, so that it can exit.
+priv fn drain(mut run: Run, events: std.sync.Channel<wire.Event>, options: PrintOptions) needs { std.sys.Stdio, std.sys.Clock } {
+    while !run.closed {
+        let event: wire.Event = events.recv() catch { std.sync.ChannelClosed => .Closed }
+        if event is .Closed {
+            run.closed = true
+        } else {
+            take(mut run, event, options)
+        }
+    }
+}
+
+priv fn take(mut run: Run, move event: wire.Event, options: PrintOptions) needs { std.sys.Stdio, std.sys.Clock } {
+    if event is .MessageEnd(message) { run.last = .Some(message.clone()) }
+    if event is .Reset { messages } && !messages.is_empty() {
+        run.last = messages.get_cloned(messages.len() - 1)
+    }
+    if event is .Status(status) { run.status = .Some(status.clone()) }
+    if event is .Notice { text, is_error } && is_error { std.sys.Stdio.eprintln(safe(text)) }
+    if options.format == .Json {
+        let lines = run.records.encode(event, std.sys.Clock.now() / 1_000_000)
+        if !lines.is_empty() { send_header(mut run, options) }
+        for text in lines { write_record(mut run, text) }
+    }
+}
+
+priv fn send_header(mut run: Run, options: PrintOptions) needs { std.sys.Stdio, std.sys.Clock } {
+    if run.header_sent { return }
+    run.header_sent = true
+    if options.header is .Some(header) {
+        write_record(mut run, header)
+        return
+    }
+    let id: str = ""
+    let cwd: str = ""
+    if run.status is .Some(status) {
+        id = status.session_id.clone()
+        cwd = status.cwd.clone()
+    }
+    write_record(mut run, session_header(id, milliseconds(std.time.format_rfc3339(std.sys.Clock.wall())), cwd))
+}
+
+priv fn write_record(mut run: Run, record: str) needs { std.sys.Stdio } {
+    let framed = record.clone()
+    framed.push("\n")
+    write_stdout(mut run, framed)
+}
+
+priv fn write_stdout(mut run: Run, text: str) needs { std.sys.Stdio } {
+    if run.broken || text.is_empty() { return }
+    let data = std.bytes.of_str(text)
+    let open = std.sys.Stdio.write_out_or_broken_pipe(data) catch { std.sys.IoError { .. } => false }
+    if !open { run.broken = true }
+}
+
+/// An RFC 3339 UTC time with exactly three fraction digits, the form sessions are stamped with.
+pub fn milliseconds(stamp: str) -> str {
+    let body: str = if stamp.ends_with("Z") { stamp[..stamp.len() - 1].clone() } else { stamp.clone() }
+    let dot = std.text.find(body, ".") catch { std.NotFound { .. } => body.len() }
+    let fraction: str = if dot < body.len() { body[dot + 1..].clone() } else { "" }
+    fraction.push("000")
+    let head = body[..dot].clone()
+    let digits = fraction[..3].clone()
+    "$head.${digits}Z"
+}

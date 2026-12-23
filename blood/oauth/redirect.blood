@@ -1,0 +1,94 @@
+// Waiting for one authorization response: from the callback server, or from a pasted redirect URL.
+namespace oauth
+
+/// How long a sign-in waits for the browser unless the caller says otherwise.
+pub const SIGN_IN_TIMEOUT_MS: u64 = 300_000
+
+const PATIENCE_MS: u64 = 1_000
+
+/// Waits until the callback arrives, a redirect URL is pasted or `timeout_ms` passes, then closes the
+/// server: it gives one answer. `state` and the path of `redirect_url` must match the response.
+/// `pasted` returns `.None` while nothing has been typed and must not block; an empty line cancels.
+pub fn CallbackServer.await_response(
+    move server: CallbackServer, paths: Vec<str>, state: str, redirect_url: str, timeout_ms: u64,
+    pasted: () -> Option<str>,
+) -> AuthorizationResponse needs { std.sys.Net, std.sys.Clock, wire.Abort } fails { SignInRefused } {
+    defer server.close()
+    server.wait_for(paths, .Some(state.clone()), redirect_url, timeout_ms, pasted)?
+}
+
+/// As `await_response`, for a server that returns no `state`: the path of `redirect_url` must be random,
+/// and only it tells this sign-in's response apart. `state` of the answer is empty.
+pub fn CallbackServer.await_path_response(
+    move server: CallbackServer, redirect_url: str, timeout_ms: u64, pasted: () -> Option<str>,
+) -> AuthorizationResponse needs { std.sys.Net, std.sys.Clock, wire.Abort } fails { SignInRefused } {
+    defer server.close()
+    server.wait_for([path_of(redirect_url)], .None, redirect_url, timeout_ms, pasted)?
+}
+
+priv fn CallbackServer.wait_for(
+    server: CallbackServer, paths: Vec<str>, state: Option<str>, redirect_url: str, timeout_ms: u64,
+    pasted: () -> Option<str>,
+) -> AuthorizationResponse needs { std.sys.Net, std.sys.Clock, wire.Abort } fails { SignInRefused } {
+    let expected = path_of(redirect_url)
+    let started = std.sys.Clock.now()
+    loop {
+        if wire.Abort.requested() { fail SignInRefused { message: "Sign-in cancelled" } }
+        if server.serve_pending(paths, state, expected, PATIENCE_MS) is .Some(outcome) {
+            match outcome {
+                .Ok(response) => return response.clone(),
+                .Err(message) => fail SignInRefused { message: message.clone() },
+            }
+        }
+        if pasted() is .Some(line) {
+            if std.text.trim(line).is_empty() { fail SignInRefused { message: "Sign-in cancelled" } }
+            return read_redirect(line, state, redirect_url)?
+        }
+        if (std.sys.Clock.now() - started) / 1_000_000 >= timeout_ms {
+            fail SignInRefused { message: "OAuth callback timed out" }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail SignInRefused { message: "Sign-in cancelled" }
+}
+
+priv fn path_of(url: str) -> str {
+    let parsed = try std.url.parse(url)
+    match move parsed {
+        .Ok(found) => found.path.clone(),
+        .Err(_) => "",
+    }
+}
+
+/// The authorization response in a redirect URL copied from the browser address bar.
+pub fn response_from_redirect_url(input: str, state: str, redirect_url: str) -> AuthorizationResponse
+    fails { SignInRefused } {
+    read_redirect(input, .Some(state.clone()), redirect_url)?
+}
+
+priv fn read_redirect(input: str, state: Option<str>, redirect_url: str) -> AuthorizationResponse
+    fails { SignInRefused } {
+    let given = try std.url.parse(std.text.trim(input))
+    let .Ok(url) = move given else {
+        fail SignInRefused { message: "Expected the full redirect URL from the browser address bar" }
+    }
+    let expected = try std.url.parse(redirect_url)
+    let .Ok(redirect) = move expected else { fail SignInRefused { message: "Invalid redirect URI $redirect_url" } }
+    // A server-specific redirect URI tells authorization servers apart, so it must match exactly.
+    if url.origin() != redirect.origin() || url.path != redirect.path {
+        fail SignInRefused { message: "The redirect URL does not match this sign-in's redirect URI" }
+    }
+    let query = url.query.clone() ?? ""
+    if query_value(query, "error") is .Some(error) {
+        fail SignInRefused { message: query_value(query, "error_description") ?? error.clone() }
+    }
+    if state is .Some(wanted) {
+        if query_value(query, "state") != .Some(wanted.clone()) {
+            fail SignInRefused { message: "The redirect URL belongs to a different sign-in" }
+        }
+    }
+    let .Some(code) = query_value(query, "code") else {
+        fail SignInRefused { message: "The redirect URL does not contain an authorization code" }
+    }
+    AuthorizationResponse { code, state: state.clone() ?? "", iss: query_value(query, "iss"), query }
+}

@@ -1,0 +1,63 @@
+// Helpers the tool tests share. Every test that touches files works in its own temp directory.
+namespace tools
+
+/// An abort service that always asks to stop.
+pub layer Stopped: wire.Abort {
+    fn requested() -> bool { true }
+}
+
+/// The setup of a session working in `dir`.
+pub fn setup_in(dir: str) -> Setup {
+    Setup { cwd: dir.clone(), home: dir.clone(), tmp_dir: dir.clone() }
+}
+
+/// The text of the first block of an outcome.
+pub fn said(outcome: wire.ToolOutcome) -> str {
+    if outcome.content.len() == 0 { return "" }
+    match outcome.content[0u64] {
+        .Text { text, .. } => text.clone(),
+        _ => "",
+    }
+}
+
+/// The message of a refusal, or "accepted: " and the text of the outcome.
+pub fn settled(result: Result<wire.ToolOutcome, Refusal>) -> str {
+    match result {
+        .Ok(outcome) => {
+            let text = said(outcome)
+            "accepted: $text"
+        }
+        .Err(refusal) => refusal.message.clone(),
+    }
+}
+
+/// A file's text, "<missing>" when it cannot be read.
+pub fn contents(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "<missing>",
+        std.Malformed => "<binary>",
+    }
+}
+
+/// Writes `text` to `path`.
+pub fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// The `details` object of an outcome.
+pub fn details_of(outcome: wire.ToolOutcome) -> std.json.Value {
+    try { std.json.Value.parse(outcome.details)? } catch { std.json.Bad { .. } => .Null }
+}
+
+/// Sets a mode the umask would not leave, which only chmod can do.
+pub fn chmod(mode: str, path: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/chmod")
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, path)
+    let _ = std.sys.run_bytes(cmd, 4096)?
+}
+
+/// An abort service that asks to stop from the given clock reading on.
+pub layer StopAt(at: u64): wire.Abort needs { std.sys.Clock } {
+    fn requested() -> bool { std.sys.Clock.now() >= at }
+}

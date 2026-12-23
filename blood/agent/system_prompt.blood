@@ -1,0 +1,137 @@
+// The system prompt as named sections, and the change to record when they differ from the session's.
+namespace agent
+
+/// What the prompt is built from.
+pub struct PromptInputs {
+    pub cwd: str
+    pub tools: Vec<wire.ToolSpec> = []
+    pub model: Option<wire.Model> = .None
+    /// Replaces the standard opening, tool list, rules and docs.
+    pub custom: Option<str> = .None
+    pub append: str = ""
+    pub files: Vec<ContextFile> = []
+    pub skills: Vec<Skill> = []
+    /// The folder with the harness docs. Without it the docs section is left out.
+    pub docs: Option<str> = .None
+}
+
+const OPENING: str = "You are a coding assistant running inside bloodborne, a coding agent harness. Help users inspect files, run commands, and modify code."
+
+/// The sections in order. Every one but the first is wrapped in a tag of its name.
+pub fn prompt_sections(p: PromptInputs) -> Vec<Named> {
+    let out: Vec<Named> = []
+    if p.custom is .Some(text) {
+        out.push(Named { name: "preamble", text: text.clone() })
+    } else {
+        out.push(Named { name: "preamble", text: OPENING })
+        add(mut out, "tools", tools_text(p.tools))
+        add(mut out, "rules", rules_text(p.tools))
+        if p.docs is .Some(dir) { add(mut out, "docs", docs_text(dir)) }
+    }
+    add(mut out, "addendum", p.append)
+    add(mut out, "project_context", files_text(p.files))
+    let reader = if offers(p.tools, "read") { "read" } else if offers(p.tools, "bash") { "bash" } else { "" }
+    if !reader.is_empty() { add(mut out, "skills", skills_text(p.skills, reader)) }
+    if p.model is .Some(m) {
+        let details = if m.name == m.id { "provider: ${m.provider}" } else { "id: ${m.id}, provider: ${m.provider}" }
+        add(mut out, "model", "You are powered by the model ${m.name} ($details).")
+    }
+    add(mut out, "cwd", p.cwd)
+    out
+}
+
+priv fn add(mut out: Vec<Named>, name: str, text: str) {
+    if !text.is_empty() { out.push(Named { name: name.clone(), text: "<$name>\n$text\n</$name>" }) }
+}
+
+priv fn offers(tools: Vec<wire.ToolSpec>, name: str) -> bool {
+    for t in tools { if t.name == name { return true } }
+    false
+}
+
+priv fn tools_text(tools: Vec<wire.ToolSpec>) -> str {
+    let lines: Vec<str> = []
+    for t in tools { if !t.snippet.is_empty() { lines.push("- ${t.name}: ${t.snippet}") } }
+    let list = if lines.is_empty() { "(none)" } else { std.text.join(lines, "\n") }
+    "$list\n\nAdditional tools may be available."
+}
+
+priv fn rules_text(tools: Vec<wire.ToolSpec>) -> str {
+    let rules: Vec<str> = []
+    let has_search = offers(tools, "bgrep") || offers(tools, "bfd")
+    if offers(tools, "bash") && !has_search { rules.push("Use bash for file operations like ls, rg, find") }
+    for t in tools {
+        for r in t.guidelines { if !rules.contains(r) { rules.push(r.clone()) } }
+    }
+    rules.push("Be concise in your responses")
+    rules.push("Show file paths clearly when working with files")
+    let lines: Vec<str> = []
+    for r in rules { lines.push("- $r") }
+    std.text.join(lines, "\n")
+}
+
+priv fn docs_text(root: str) -> str {
+    "Bloodborne documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n- Main documentation: $root/README.md\n- Additional docs: $root/docs\n- Examples: $root/examples (extensions, custom tools, SDK)\n- When reading bloodborne docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory\n- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)\n- Before implementing harness changes, read the relevant docs and examples in full, following related cross-references."
+}
+
+priv fn files_text(files: Vec<ContextFile>) -> str {
+    if files.is_empty() { return "" }
+    let parts: Vec<str> = ["Project-specific instructions and guidelines:"]
+    for f in files { parts.push("<project_instructions path=\"${f.path}\">\n${f.text}\n</project_instructions>") }
+    std.text.join(parts, "\n\n")
+}
+
+/// The system message to append so the session's prompt and tools become these, or nothing if they already are.
+pub fn prompt_change(now: PromptState, sections: Vec<Named>, tools: Vec<Named>, at_ms: u64) -> Option<str> {
+    let changed = !same_named(now.sections, sections)
+    let tools_changed = !same_named(now.tools, tools)
+    if !changed && !tools_changed { return .None }
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("role", "system")
+        w.field_str("content", "")
+        if changed {
+            w.field_object("sections") { mut w =>
+                for s in sections { if text_named(now.sections, s.name) != .Some(s.text.clone()) { w.field_str(s.name, s.text) } }
+                for s in now.sections { if text_named(sections, s.name) is .None { w.field_null(s.name) } }
+            }
+        }
+        if tools_changed {
+            // A changed declaration is a removal and an addition.
+            w.field_array("toolsAdded") { mut w =>
+                for t in tools { if text_named(now.tools, t.name) != .Some(t.text.clone()) { w.raw(t.text) ?? w.null() } }
+            }
+            w.field_array("toolsRemoved") { mut w =>
+                for t in now.tools {
+                    if text_named(tools, t.name) == .Some(t.text.clone()) { continue }
+                    w.object() { mut w => w.field_str("name", t.name) }
+                }
+            }
+        }
+        w.field_u64("timestamp", at_ms)
+    }
+    .Some(w.finish())
+}
+
+priv fn text_named(list: Vec<Named>, name: str) -> Option<str> {
+    for n in list { if n.name == name { return .Some(n.text.clone()) } }
+    .None
+}
+
+priv fn same_named(a: Vec<Named>, b: Vec<Named>) -> bool {
+    if a.len() != b.len() { return false }
+    for n in a { if text_named(b, n.name) != .Some(n.text.clone()) { return false } }
+    true
+}
+
+/// A tool as the session records it.
+pub fn declaration_of(t: wire.ToolSpec) -> Named {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("name", t.name)
+        w.field_str("description", t.description)
+        w.key("parameters")
+        w.raw(t.schema) ?? w.null()
+    }
+    Named { name: t.name.clone(), text: w.finish() }
+}

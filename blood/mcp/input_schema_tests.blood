@@ -1,0 +1,23 @@
+// The cases of packages/mcp/test/input-schema.test.ts.
+namespace mcp
+
+test "a missing type and missing properties are added, other keywords are kept" {
+    assert normalize_input_schema("{}") == "{\"type\":\"object\",\"properties\":{}}"
+    assert normalize_input_schema("{\"type\":\"object\"}") == "{\"type\":\"object\",\"properties\":{}}"
+    let full = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"],\"additionalProperties\":false}"
+    assert normalize_input_schema(full) == full
+    assert normalize_input_schema("{\"properties\":{\"a\":{}},\"$$defs\":{\"x\":{}}}") ==
+        "{\"properties\":{\"a\":{}},\"$$defs\":{\"x\":{}},\"type\":\"object\"}"
+}
+
+test "property names providers take are accepted at any depth, and data is not a name" {
+    assert is_declarable_schema("{\"type\":\"object\",\"properties\":{\"a.b-c_1\":{\"type\":\"string\"}}}")
+    assert is_declarable_schema("{\"properties\":{\"op\":{\"enum\":[\"$$gt\"],\"default\":{\"$$gt\":1}}}}")
+}
+
+test "other property names are rejected, also nested and in definitions" {
+    assert !is_declarable_schema("{\"properties\":{\"$$vectorSearch\":{}}}")
+    assert !is_declarable_schema("{\"properties\":{\"filter\":{\"properties\":{\"StartTime<\":{}}}}}")
+    assert !is_declarable_schema("{\"properties\":{},\"$$defs\":{\"x\":{\"properties\":{\"a b\":{}}}}}")
+    assert !is_declarable_schema("{\"properties\":{\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\":{}}}")
+}

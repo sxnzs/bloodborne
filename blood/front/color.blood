@@ -1,0 +1,232 @@
+// Theme color values: hex, 256-color index, OKLCH and OKHSL, converted to terminal colors.
+// The OKHSL and Oklab math is a port of Björn Ottosson's reference implementation
+// (https://bottosson.github.io/posts/colorpicker/), Copyright (c) 2021 Björn Ottosson, MIT license.
+namespace front
+
+/// Reads one color string. `""` is the terminal's default color; `.None` is not a color.
+pub fn color_from(text: str) -> Option<terminal.Color> {
+    let value: str = text.trim()
+    if value.is_empty() { return .Some(.Default) }
+    if value.starts_with("#") { return hex_color(value[1..]) }
+    if value.starts_with("oklch(") && value.ends_with(")") { return oklch_color(value[6..value.len() - 1]) }
+    if value.starts_with("okhsl(") && value.ends_with(")") { return okhsl_color(value[6..value.len() - 1]) }
+    .None
+}
+
+priv fn hex_digit(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u64() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u64() + 10) }
+    .None
+}
+
+priv fn hex_color(digits: str) -> Option<terminal.Color> {
+    if digits.len() != 3 && digits.len() != 6 { return .None }
+    let step: u64 = digits.len() / 3
+    let channels: [u8; 3] = [0, 0, 0]
+    for i in 0..3 {
+        let high = hex_digit(digits.byte(i * step))?
+        let low = hex_digit(digits.byte(i * step + step - 1))?
+        channels[i] = (high * 16 + low).to_u8()
+    }
+    .Some(.Rgb { r: channels[0], g: channels[1], b: channels[2] })
+}
+
+// Up to three numbers, each with whether it was written as a percentage.
+priv fn numbers(body: str) -> Option<Vec<(f64, bool)>> {
+    let out: Vec<(f64, bool)> = []
+    for part in std.text.split_whitespace(body) {
+        let percent = part.ends_with("%")
+        let bare: str = part.replace("%", "").replace("deg", "")
+        let n = (try std.num.parse_f64(bare)).ok()?
+        out.push((n, percent))
+    }
+    if out.len() != 3 { return .None }
+    .Some(out)
+}
+
+priv fn unit(n: (f64, bool)) -> f64 {
+    if n.1 { n.0 / 100.0 } else { n.0 }
+}
+
+priv fn oklch_color(body: str) -> Option<terminal.Color> {
+    let n = numbers(body)?
+    let light = unit(n[0])
+    let chroma = n[1].0
+    if light < 0.0 || light > 1.0 || chroma < 0.0 { return .None }
+    let angle = n[2].0 * std.f64.PI / 180.0
+    let cos = std.f64.cos(angle)
+    let sin = std.f64.sin(angle)
+    let direct = linear_of(light, chroma * cos, chroma * sin)
+    if in_gamut(direct) { return .Some(rgb_of(direct)) }
+    // Lower the chroma until the color fits; the gray at this lightness always does.
+    let fitted = linear_of(light, 0.0, 0.0)
+    let low: f64 = 0.0
+    let high: f64 = chroma
+    for _step in 0..20 {
+        let middle = (low + high) / 2.0
+        let candidate = linear_of(light, middle * cos, middle * sin)
+        if in_gamut(candidate) {
+            low = middle
+            fitted = candidate
+        } else {
+            high = middle
+        }
+    }
+    .Some(rgb_of(fitted))
+}
+
+priv fn okhsl_color(body: str) -> Option<terminal.Color> {
+    let n = numbers(body)?
+    let saturation = unit(n[1])
+    let lightness = unit(n[2])
+    if saturation < 0.0 || saturation > 1.0 || lightness < 0.0 || lightness > 1.0 { return .None }
+    .Some(okhsl_rgb(n[0].0, saturation, lightness))
+}
+
+@derive(Copy)
+priv struct Vec3 { x: f64, y: f64, z: f64 }
+
+priv fn dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+priv const LMS_R: Vec3 = Vec3 { x: 4.0767416360759583, y: -3.3077115392580629, z: 0.2309699031821043 }
+priv const LMS_G: Vec3 = Vec3 { x: -1.2684379732850315, y: 2.6097573492876882, z: -0.341319376002657 }
+priv const LMS_B: Vec3 = Vec3 { x: -0.0041960761386756, y: -0.7034186179359362, z: 1.7076146940746117 }
+
+// Rate of change of each cube-root LMS component along the chroma direction (a, b).
+priv fn lms_slopes(a: f64, b: f64) -> Vec3 {
+    Vec3 {
+        x: 0.3963377773761749 * a + 0.2158037573099136 * b,
+        y: -0.1055613458156586 * a - 0.0638541728258133 * b,
+        z: -0.0894841775298119 * a - 1.2914855480194092 * b,
+    }
+}
+
+priv fn cube(v: f64) -> f64 { v * v * v }
+
+// Oklab to linear sRGB; channels may leave 0..1.
+priv fn linear_of(light: f64, a: f64, b: f64) -> Vec3 {
+    let s = lms_slopes(a, b)
+    let lms = Vec3 { x: cube(light + s.x), y: cube(light + s.y), z: cube(light + s.z) }
+    Vec3 { x: dot(LMS_R, lms), y: dot(LMS_G, lms), z: dot(LMS_B, lms) }
+}
+
+priv fn in_gamut(c: Vec3) -> bool {
+    let low: f64 = -0.0000001
+    let high: f64 = 1.0000001
+    c.x >= low && c.x <= high && c.y >= low && c.y <= high && c.z >= low && c.z <= high
+}
+
+priv fn channel(value: f64) -> u8 {
+    let encoded = if value > 0.0031308 { 1.055 * std.f64.pow(value, 1.0 / 2.4) - 0.055 } else { 12.92 * value }
+    let clipped = if encoded < 0.0 { 0.0 } else if encoded > 1.0 { 1.0 } else { encoded }
+    std.f64.round(clipped * 255.0).to_u8()
+}
+
+priv fn rgb_of(c: Vec3) -> terminal.Color {
+    .Rgb { r: channel(c.x), g: channel(c.y), b: channel(c.z) }
+}
+
+// Largest saturation inside sRGB for hue (a, b): a polynomial fit plus one Halley step.
+priv fn max_saturation(a: f64, b: f64) -> f64 {
+    let (k0, k1, k2, k3, k4, weights) = if -1.8817031 * a - 0.80936501 * b > 1.0 {
+        (1.19086277f64, 1.76576728f64, 0.59662641f64, 0.75515197f64, 0.56771245f64, LMS_R)
+    } else if 1.8144408 * a - 1.19445267 * b > 1.0 {
+        (0.73956515f64, -0.45954404f64, 0.08285427f64, 0.12541073f64, -0.14503204f64, LMS_G)
+    } else {
+        (1.35733652f64, -0.00915799f64, -1.1513021f64, -0.50559606f64, 0.00692167f64, LMS_B)
+    }
+    let s = k0 + k1 * a + k2 * b + k3 * a * a + k4 * a * b
+    let k = lms_slopes(a, b)
+    let base = Vec3 { x: 1.0 + s * k.x, y: 1.0 + s * k.y, z: 1.0 + s * k.z }
+    let f = dot(weights, Vec3 { x: cube(base.x), y: cube(base.y), z: cube(base.z) })
+    let f1 = dot(weights, Vec3 {
+        x: 3.0 * k.x * base.x * base.x,
+        y: 3.0 * k.y * base.y * base.y,
+        z: 3.0 * k.z * base.z * base.z,
+    })
+    let f2 = dot(weights, Vec3 {
+        x: 6.0 * k.x * k.x * base.x,
+        y: 6.0 * k.y * k.y * base.y,
+        z: 6.0 * k.z * k.z * base.z,
+    })
+    s - (f * f1) / (f1 * f1 - 0.5 * f * f2)
+}
+
+// Chroma where the constant-lightness line leaves the sRGB gamut, given the hue's cusp.
+priv fn max_chroma(a: f64, b: f64, light: f64, cusp_l: f64, cusp_c: f64) -> f64 {
+    if light <= cusp_l { return (cusp_c * light) / cusp_l }
+    let t = (cusp_c * (light - 1.0)) / (cusp_l - 1.0)
+    let k = lms_slopes(a, b)
+    let lms = Vec3 { x: light + t * k.x, y: light + t * k.y, z: light + t * k.z }
+    let cubes = Vec3 { x: cube(lms.x), y: cube(lms.y), z: cube(lms.z) }
+    let first = Vec3 {
+        x: 3.0 * k.x * lms.x * lms.x,
+        y: 3.0 * k.y * lms.y * lms.y,
+        z: 3.0 * k.z * lms.z * lms.z,
+    }
+    let second = Vec3 {
+        x: 6.0 * k.x * k.x * lms.x,
+        y: 6.0 * k.y * k.y * lms.y,
+        z: 6.0 * k.z * k.z * lms.z,
+    }
+    let best: f64 = halley_step(LMS_R, cubes, first, second)
+    best = min_f(best, halley_step(LMS_G, cubes, first, second))
+    best = min_f(best, halley_step(LMS_B, cubes, first, second))
+    t + best
+}
+
+priv fn halley_step(row: Vec3, cubes: Vec3, first: Vec3, second: Vec3) -> f64 {
+    let f = dot(row, cubes) - 1.0
+    let f1 = dot(row, first)
+    let f2 = dot(row, second)
+    let u = f1 / (f1 * f1 - 0.5 * f * f2)
+    if u >= 0.0 { -f * u } else { 1.0e300 }
+}
+
+priv fn min_f(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+priv const K1: f64 = 0.206
+priv const K2: f64 = 0.03
+
+// OKHSL's three chroma reference points at lightness `light` and hue (a, b).
+priv fn chroma_stops(light: f64, a: f64, b: f64) -> (f64, f64, f64) {
+    let saturation = max_saturation(a, b)
+    let peak = linear_of(1.0, saturation * a, saturation * b)
+    let cusp_l = std.f64.cbrt(1.0 / max_f(peak.x, max_f(peak.y, peak.z)))
+    let cusp_c = cusp_l * saturation
+    let c_max = max_chroma(a, b, light, cusp_l, cusp_c)
+    let k = c_max / min_f(light * (cusp_c / cusp_l), (1.0 - light) * (cusp_c / (1.0 - cusp_l)))
+    let mid_s = 0.11516993 + 1.0 / (7.4477897 + 4.1590124 * b + a * (-2.19557347 + 1.75198401 * b
+        + a * (-2.13704948 - 10.02301043 * b + a * (-4.24894561 + 5.38770819 * b + 4.69891013 * a))))
+    let mid_t = 0.11239642 + 1.0 / (1.6132032 - 0.68124379 * b + a * (0.40370612 + 0.90148123 * b
+        + a * (-0.27087943 + 0.6122399 * b + a * (0.00299215 - 0.45399568 * b - 0.14661872 * a))))
+    let low4 = 1.0 / std.f64.pow(light * mid_s, 4.0) + 1.0 / std.f64.pow((1.0 - light) * mid_t, 4.0)
+    let c_mid = 0.9 * k * std.f64.sqrt(std.f64.sqrt(1.0 / low4))
+    let low2 = 1.0 / std.f64.pow(light * 0.4, 2.0) + 1.0 / std.f64.pow((1.0 - light) * 0.8, 2.0)
+    (std.f64.sqrt(1.0 / low2), c_mid, c_max)
+}
+
+priv fn max_f(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+/// OKHSL to sRGB: hue in degrees, saturation and lightness 0 to 1.
+pub fn okhsl_rgb(hue: f64, saturation: f64, lightness: f64) -> terminal.Color {
+    let k3 = (1.0 + K1) / (1.0 + K2)
+    let light = (lightness * lightness + K1 * lightness) / (k3 * (lightness + K2))
+    if light <= 0.0 || light >= 1.0 || saturation <= 0.0 { return rgb_of(linear_of(light, 0.0, 0.0)) }
+    let angle = 2.0 * std.f64.PI * hue / 360.0
+    let a = std.f64.cos(angle)
+    let b = std.f64.sin(angle)
+    let (c0, c_mid, c_max) = chroma_stops(light, a, b)
+    // Chroma rises from 0 through c_mid at s = 0.8 to c_max at s = 1.
+    let chroma = if saturation < 0.8 {
+        let t = 1.25 * saturation
+        let k1 = 0.8 * c0
+        (t * k1) / (1.0 - (1.0 - k1 / c_mid) * t)
+    } else {
+        let t = 5.0 * (saturation - 0.8)
+        let k1 = (0.2 * c_mid * c_mid * 1.25 * 1.25) / c0
+        c_mid + (t * k1) / (1.0 - (1.0 - k1 / (c_max - c_mid)) * t)
+    }
+    rgb_of(linear_of(light, chroma * a, chroma * b))
+}

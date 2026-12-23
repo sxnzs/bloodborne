@@ -1,0 +1,561 @@
+// The Anthropic Messages API request: headers, betas and body.
+namespace ai
+
+const ANTHROPIC_VERSION: str = "2023-06-01"
+const ERROR_IMAGE_LATER: str = "(image attached after the tool results)"
+
+// How thinking is asked for.
+priv enum ThinkingPlan {
+    None,
+    Disabled,
+    /// Effort set by a marker message, so that changing it keeps the cached prompt.
+    Managed { effort: str },
+    Adaptive { effort: str },
+    Budget { tokens: u64 },
+}
+
+priv struct Plan {
+    compat: std.json.Value,
+    max_tokens: u64,
+    thinking: ThinkingPlan,
+    cache: Option<str>,
+}
+
+// One message of the request, its blocks already JSON.
+priv struct Turn {
+    role: str,
+    blocks: Vec<str>,
+}
+
+/// The Messages API request for `req`.
+pub fn anthropic_request(req: wire.Request, model: wire.Model, opts: Options) -> HttpCall {
+    let plan = anthropic_plan(req, model, opts)
+    HttpCall {
+        url: "${without_trailing_slash(model.base_url)}/v1/messages?beta=true",
+        headers: anthropic_headers(req, model, opts, plan),
+        body: anthropic_body(req, model, plan),
+    }
+}
+
+/// `url` without a final slash.
+pub fn without_trailing_slash(url: str) -> str {
+    if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
+}
+
+priv fn anthropic_plan(req: wire.Request, model: wire.Model, opts: Options) -> Plan {
+    let compat = settings(model.compat)
+    let level = request_level(model, req.thinking)
+    let enabled = level != .Off
+    let limit = output_limit(req, model)
+    let max_tokens = limit
+    let adaptive = flag(compat, "forceAdaptiveThinking", false)
+    let disabled = model.reasoning && !enabled && !(mapped(model, .Off) is .Refused)
+    let thinking: ThinkingPlan = if disabled {
+        .Disabled
+    } else if flag(compat, "supportsMidConvoEffort", false) {
+        .Managed { effort: if enabled && adaptive { anthropic_effort(model, level) } else { "high" } }
+    } else if !model.reasoning || !enabled {
+        .None
+    } else if adaptive {
+        .Adaptive { effort: anthropic_effort(model, level) }
+    } else {
+        // The budget comes out of the output limit, so the limit grows to keep room for the answer.
+        let budget = thinking_budget(level)
+        let asked = std.num.min(limit + budget, model.max_tokens)
+        if asked <= budget { budget = std.num.min(budget, if asked > 1024 { asked - 1024 } else { 0 }) }
+        max_tokens = output_limit(wire.Request {
+            model: req.model.clone(),
+            system: req.system.clone(),
+            messages: req.messages.clone(),
+            tools: req.tools.clone(),
+            max_tokens: .Some(asked),
+        }, model)
+        let tokens = std.num.min(budget, if max_tokens > 1024 { max_tokens - 1024 } else { 0 })
+        .Budget { tokens: if tokens == 0 { 1024 } else { tokens } }
+    }
+    Plan {
+        cache: cache_control(opts.retention, compat),
+        compat,
+        max_tokens,
+        thinking,
+    }
+}
+
+priv fn anthropic_effort(model: wire.Model, level: wire.Thinking) -> str {
+    let fallback = match level {
+        .Minimal | .Low => "low",
+        .Medium => "medium",
+        _ => "high",
+    }
+    effort_name(model, level, fallback)
+}
+
+priv fn cache_control(retention: wire.CacheRetention, compat: std.json.Value) -> Option<str> {
+    match retention {
+        .Off => .None,
+        .Short => .Some("{\"type\":\"ephemeral\"}"),
+        .Long => {
+            if flag(compat, "supportsLongCacheRetention", true) {
+                .Some("{\"type\":\"ephemeral\",\"ttl\":\"1h\"}")
+            } else {
+                .Some("{\"type\":\"ephemeral\"}")
+            }
+        }
+    }
+}
+
+priv fn anthropic_headers(req: wire.Request, model: wire.Model, opts: Options, plan: Plan) -> Vec<Header> {
+    let out: Vec<Header> = [
+        Header { name: "content-type", value: "application/json" },
+        Header { name: "accept", value: "application/json" },
+        Header { name: "anthropic-version", value: ANTHROPIC_VERSION },
+    ]
+    for h in opts.identity { set_header(mut out, h.name, h.value) }
+    if !opts.api_key.is_empty() { set_header(mut out, "x-api-key", opts.api_key) }
+    put_affinity(mut out, req, model, plan.compat)
+    let betas = anthropic_betas(req, model, plan)
+    if !betas.is_empty() { set_header(mut out, "anthropic-beta", std.text.join(betas, ",")) }
+    for h in opts.headers { set_header(mut out, h.name, h.value) }
+    out
+}
+
+priv fn put_affinity(mut out: Vec<Header>, req: wire.Request, model: wire.Model, compat: std.json.Value) {
+    if req.session_id.is_empty() { return }
+    let openrouter = model.provider == "openrouter" || model.base_url.contains("openrouter.ai")
+    if !flag(compat, "sendSessionAffinityHeaders", openrouter) { return }
+    let format = word(compat, "sessionAffinityFormat", if openrouter { "openrouter" } else { "" })
+    let name = if format == "openrouter" { "x-session-id" } else { "x-session-affinity" }
+    set_header(mut out, name, req.session_id)
+}
+
+priv fn anthropic_betas(req: wire.Request, model: wire.Model, plan: Plan) -> Vec<str> {
+    let out: Vec<str> = []
+    if !req.tools.is_empty() && !flag(plan.compat, "supportsEagerToolInputStreaming", true) {
+        out.push("fine-grained-tool-streaming-2025-05-14")
+    }
+    let thinks = plan.thinking is .Budget { .. } || plan.thinking is .Managed { .. }
+    if model.reasoning && thinks && !flag(plan.compat, "forceAdaptiveThinking", false) {
+        out.push("interleaved-thinking-2025-05-14")
+    }
+    if !fallback_models(plan.compat).is_empty() { out.push("server-side-fallback-2026-07-01") }
+    if flag(plan.compat, "supportsMidConvoEffort", false) {
+        out.push("mid-conversation-output-config-2026-07-01")
+        out.push("thinking-binding-controls-2026-08-01")
+    }
+    out
+}
+
+priv fn fallback_models(compat: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = compat.get_view("allowedFallbackModels") else { return out }
+    for i in 0..list.len() {
+        let .Some(entry) = list.at_view(i) else { continue }
+        let id = word(entry.clone(), "model", "")
+        if !id.is_empty() { out.push(id) }
+    }
+    out
+}
+
+priv fn anthropic_body(req: wire.Request, model: wire.Model, plan: Plan) -> str {
+    let inline_system = flag(plan.compat, "supportsMidConvoSystemMessages", false)
+    let system = req.system.clone()
+    if !inline_system { fold_system_updates(mut system, req.messages) }
+    let turns = anthropic_turns(transform_messages(req.messages, model, .Anthropic), plan, inline_system)
+    mark_last_turn(mut turns, plan.cache)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model.id)
+    w.key("messages")
+    put_turns(mut w, turns, plan.thinking)
+    w.field_u64("max_tokens", plan.max_tokens)
+    w.field_bool("stream", true)
+    let thinks = !(plan.thinking is .None || plan.thinking is .Disabled)
+    if req.temperature is .Some(t) && !thinks && flag(plan.compat, "supportsTemperature", true) { w.field_f64("temperature", t) }
+    put_system(mut w, system, plan)
+    put_tools(mut w, req.tools, plan)
+    if !req.tools.is_empty() { put_forced_tool(mut w, req.tool_choice) }
+    put_thinking(mut w, plan.thinking)
+    let fallbacks = fallback_models(plan.compat)
+    if !fallbacks.is_empty() {
+        w.key("fallbacks")
+        w.begin_array()
+        for id in fallbacks {
+            w.begin_object()
+            w.field_str("model", id)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+// `Auto` is what Anthropic does unasked.
+priv fn put_forced_tool(mut w: std.json.Writer, choice: wire.ToolChoice) {
+    let json = match choice {
+        .Auto => return,
+        .Any => "{\"type\":\"any\"}",
+        .Never => "{\"type\":\"none\"}",
+        .Only { name } => "{\"type\":\"tool\",\"name\":${quoted(name)}}",
+    }
+    w.key("tool_choice")
+    put_raw_json(mut w, json)
+}
+
+/// The effort a request asks for by message, on models that take it that way. Replies record it.
+pub fn managed_effort(req: wire.Request, model: wire.Model, opts: Options) -> Option<str> {
+    if model.api != "anthropic-messages" { return .None }
+    if anthropic_plan(req, model, opts).thinking is .Managed { effort } { .Some(effort.clone()) } else { .None }
+}
+
+/// Appends the text of later system messages to the prompt, for APIs that take one prompt.
+pub fn fold_system_updates(mut system: str, messages: Vec<wire.Message>) {
+    for m in messages {
+        if m is .System { text, .. } && !text.is_empty() {
+            if !system.is_empty() { system.push("\n\n") }
+            system.push(text)
+        }
+    }
+}
+
+priv fn anthropic_turns(messages: Vec<wire.Message>, plan: Plan, inline_system: bool) -> Vec<Turn> {
+    let out: Vec<Turn> = []
+    // Later system messages wait for the next reply, so none lands between a call and its result.
+    let held: Vec<Turn> = []
+    let i = 0u64
+    while i < messages.len() {
+        match messages[i] {
+            .System { text, .. } => {
+                if inline_system && !text.is_empty() {
+                    held.push(Turn { role: "system", blocks: [text_json(text)] })
+                }
+            }
+            .User { content, .. } => {
+                let blocks = input_blocks(content)
+                if !blocks.is_empty() { out.push(Turn { role: "user", blocks }) }
+            }
+            .Assistant(a) => {
+                let blocks = reply_blocks(a.content, plan)
+                if !blocks.is_empty() {
+                    release(mut held, mut out)
+                    out.push(Turn { role: "assistant", blocks })
+                }
+            }
+            .Shell(_) | .Summary(_) => {}
+            .ToolResult(_) => {
+                i = put_results(messages, i, mut out)
+                continue
+            }
+        }
+        i += 1
+    }
+    release(mut held, mut out)
+    out
+}
+
+priv fn release(mut held: Vec<Turn>, mut out: Vec<Turn>) {
+    for t in held { out.push(t.clone()) }
+    held.clear()
+}
+
+// All results of one turn go in one user message. Error results may hold text only, so their
+// images follow every result.
+priv fn put_results(messages: Vec<wire.Message>, from: u64, mut out: Vec<Turn>) -> u64 {
+    let blocks: Vec<str> = []
+    let later: Vec<str> = []
+    let i = from
+    while i < messages.len() {
+        let .ToolResult(r) = messages[i].clone() else { break }
+        let content = r.content.clone()
+        if r.is_error && has_image(content) {
+            later.push(text_json("Images from the error result of tool call ${r.call_id} (${r.tool}):"))
+            for b in content {
+                if b is .Image { data, mime } { later.push(image_json(data, mime)) }
+            }
+            content = without_images(content, ERROR_IMAGE_LATER)
+        }
+        blocks.push(tool_result_json(r.call_id, content, r.is_error))
+        i += 1
+    }
+    for b in later { blocks.push(b.clone()) }
+    out.push(Turn { role: "user", blocks })
+    i
+}
+
+priv fn has_image(blocks: Vec<wire.Block>) -> bool {
+    for b in blocks {
+        if b is .Image { .. } { return true }
+    }
+    false
+}
+
+priv fn input_blocks(content: Vec<wire.Block>) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in content {
+        match b {
+            .Text { text, .. } => if !std.text.trim(text).is_empty() { out.push(text_json(text)) },
+            .Image { data, mime } => out.push(image_json(data, mime)),
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn reply_blocks(content: Vec<wire.Block>, plan: Plan) -> Vec<str> {
+    let allow_unsigned = flag(plan.compat, "allowEmptySignature", false)
+    let out: Vec<str> = []
+    for b in content {
+        match b {
+            .Text { text, .. } => if !std.text.trim(text).is_empty() { out.push(text_json(text)) },
+            .Thinking { text, signature, redacted } => {
+                let signed = signature ?? ""
+                if redacted {
+                    out.push(redacted_json(signed))
+                } else if !std.text.trim(signed).is_empty() {
+                    out.push(thinking_json(text, signed))
+                } else if !std.text.trim(text).is_empty() {
+                    // An unsigned block is what a cut stream leaves; Anthropic only takes it as text.
+                    out.push(if allow_unsigned { thinking_json(text, "") } else { text_json(text) })
+                }
+            }
+            .Call(c) => out.push(tool_use_json(c)),
+            .Image { .. } => {}
+        }
+    }
+    out
+}
+
+priv fn text_json(text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+    w.finish()
+}
+
+priv fn image_json(data: str, mime: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "image")
+    w.key("source")
+    w.begin_object()
+    w.field_str("type", "base64")
+    w.field_str("media_type", mime)
+    w.field_str("data", data)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn thinking_json(text: str, signature: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "thinking")
+    w.field_str("thinking", text)
+    w.field_str("signature", signature)
+    w.end_object()
+    w.finish()
+}
+
+priv fn redacted_json(data: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "redacted_thinking")
+    w.field_str("data", data)
+    w.end_object()
+    w.finish()
+}
+
+priv fn tool_use_json(c: wire.ToolCall) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "tool_use")
+    w.field_str("id", c.id)
+    w.field_str("name", c.name)
+    w.key("input")
+    put_object(mut w, c.args)
+    w.end_object()
+    w.finish()
+}
+
+priv fn tool_result_json(call_id: str, content: Vec<wire.Block>, is_error: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "tool_result")
+    w.field_str("tool_use_id", call_id)
+    if has_image(content) {
+        w.key("content")
+        w.begin_array()
+        if !has_text(content) { put_raw_json(mut w, text_json("(see attached image)")) }
+        for b in content {
+            match b {
+                .Text { text, .. } => put_raw_json(mut w, text_json(text)),
+                .Image { data, mime } => put_raw_json(mut w, image_json(data, mime)),
+                _ => {}
+            }
+        }
+        w.end_array()
+    } else {
+        w.field_str("content", joined_text(content, "\n"))
+    }
+    w.field_bool("is_error", is_error)
+    w.end_object()
+    w.finish()
+}
+
+priv fn has_text(blocks: Vec<wire.Block>) -> bool {
+    for b in blocks {
+        if b is .Text { .. } { return true }
+    }
+    false
+}
+
+/// The text blocks of `blocks`, joined with `sep`.
+pub fn joined_text(blocks: Vec<wire.Block>, sep: str) -> str {
+    let parts: Vec<str> = []
+    for b in blocks {
+        if b is .Text { text, .. } { parts.push(text.clone()) }
+    }
+    std.text.join(parts, sep)
+}
+
+/// Writes `json`, which was built by a writer, as the next value.
+pub fn put_raw_json(mut w: std.json.Writer, json: str) {
+    try { w.raw(json)? } catch { std.json.Bad { .. } => w.null() }
+}
+
+/// Adds `"name":json` to a JSON object's text.
+pub fn with_member(object: str, name: str, json: str) -> str {
+    let head = object[0..object.len() - 1]
+    let sep = if head.ends_with("{") { "" } else { "," }
+    "$head$sep\"$name\":$json}"
+}
+
+// The cache breakpoint sits on the last block of the last message the user sent.
+priv fn mark_last_turn(mut turns: Vec<Turn>, cache: Option<str>) {
+    let .Some(mark) = cache else { return }
+    if turns.is_empty() { return }
+    let t = turns.len() - 1
+    if turns[t].role == "assistant" { return }
+    let b = turns[t].blocks.len() - 1
+    turns[t].blocks[b] = with_member(turns[t].blocks[b], "cache_control", mark)
+}
+
+priv fn put_turns(mut w: std.json.Writer, turns: Vec<Turn>, thinking: ThinkingPlan) {
+    w.begin_array()
+    for t in turns {
+        w.begin_object()
+        w.field_str("role", t.role)
+        w.key("content")
+        w.begin_array()
+        for b in t.blocks { put_raw_json(mut w, b) }
+        w.end_array()
+        w.end_object()
+    }
+    if thinking is .Managed { effort } {
+        w.begin_object()
+        w.field_str("role", "system")
+        w.key("content")
+        w.begin_array()
+        w.end_array()
+        w.key("output_config")
+        put_effort(mut w, effort)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn put_effort(mut w: std.json.Writer, effort: str) {
+    w.begin_object()
+    w.field_str("effort", effort)
+    w.end_object()
+}
+
+priv fn put_system(mut w: std.json.Writer, system: str, plan: Plan) {
+    if system.is_empty() { return }
+    w.key("system")
+    w.begin_array()
+    put_prompt_block(mut w, system, plan.cache)
+    w.end_array()
+}
+
+priv fn put_prompt_block(mut w: std.json.Writer, text: str, cache: Option<str>) {
+    let block = text_json(text)
+    if cache is .Some(mark) {
+        put_raw_json(mut w, with_member(block, "cache_control", mark))
+    } else {
+        put_raw_json(mut w, block)
+    }
+}
+
+priv fn put_tools(mut w: std.json.Writer, tools: Vec<wire.ToolSpec>, plan: Plan) {
+    if tools.is_empty() { return }
+    let eager = flag(plan.compat, "supportsEagerToolInputStreaming", true)
+    let cached = flag(plan.compat, "supportsCacheControlOnTools", true)
+    w.key("tools")
+    w.begin_array()
+    for i in 0..tools.len() {
+        let tool = tools[i].clone()
+        w.begin_object()
+        w.field_str("name", tool.name)
+        w.field_str("description", tool.description)
+        if eager { w.field_bool("eager_input_streaming", true) }
+        w.key("input_schema")
+        put_input_schema(mut w, tool.schema)
+        if cached && i + 1 == tools.len() && plan.cache is .Some(mark) {
+            w.key("cache_control")
+            put_raw_json(mut w, mark)
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+// Anthropic refuses other keywords at the root of a tool schema.
+priv fn put_input_schema(mut w: std.json.Writer, schema: str) {
+    let parsed = settings(schema)
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    if parsed.get_view("properties") is .Some(p) { put_value(mut w, p.clone()) } else { put_raw_json(mut w, "{}") }
+    w.key("required")
+    if parsed.get_view("required") is .Some(r) { put_value(mut w, r.clone()) } else { put_raw_json(mut w, "[]") }
+    for name in ["additionalProperties", "$$schema", "$$defs", "definitions"] {
+        if parsed.get_view(name) is .Some(v) {
+            w.key(name)
+            put_value(mut w, v.clone())
+        }
+    }
+    w.end_object()
+}
+
+priv fn put_thinking(mut w: std.json.Writer, plan: ThinkingPlan) {
+    match plan {
+        .None => {}
+        .Disabled => {
+            w.key("thinking")
+            put_raw_json(mut w, "{\"type\":\"disabled\"}")
+        }
+        .Managed { .. } => {
+            w.key("thinking")
+            put_raw_json(mut w, "{\"type\":\"adaptive\",\"display\":\"summarized\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}}")
+            w.key("output_config")
+            put_effort(mut w, "low")
+        }
+        .Adaptive { effort } => {
+            w.key("thinking")
+            put_raw_json(mut w, "{\"type\":\"adaptive\",\"display\":\"summarized\"}")
+            w.key("output_config")
+            put_effort(mut w, effort)
+        }
+        .Budget { tokens } => {
+            w.key("thinking")
+            w.begin_object()
+            w.field_str("type", "enabled")
+            w.field_u64("budget_tokens", tokens)
+            w.field_str("display", "summarized")
+            w.end_object()
+        }
+    }
+}

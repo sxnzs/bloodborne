@@ -1,0 +1,195 @@
+// The program: reads the command line, starts the engine and runs one of the front ends beside it.
+namespace app
+
+const VERSION: str = "0.1.0"
+const NO_MODELS: str = "No models available. Set a provider's API key in the environment, or add it to auth.json or models.json in the agent directory."
+const STDIN_LIMIT: u64 = 64_000_000
+
+pub fn main() -> u8 needs {
+    std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random,
+} {
+    let words = std.os.args()
+    let a = parse_args(words)
+    if a.help {
+        say(HELP)
+        return 0
+    }
+    if a.version {
+        say("$VERSION\n")
+        return 0
+    }
+    if !a.errors.is_empty() {
+        for e in a.errors { std.sys.Stdio.eprintln("Error: $e") }
+        return 1
+    }
+    let place = here(a)
+    if a.export is .Some(input) {
+        let out: str = a.messages.get_cloned(0) ?? ""
+        return export_file(input, out, place)
+    }
+    // The picker draws on the terminal, so it gets the same services the interactive mode does.
+    provide { std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let chosen = try choose_session(mut a, place)
+        match chosen {
+            .Ok(go) => { if !go { return 0 } }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("Error: ${e.reason}")
+                return 1
+            }
+        }
+    }
+    let begun = try begin_run(a, place)
+    let run = match move begun {
+        .Ok(ready) => ready,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Error: ${e.reason}")
+            return 1
+        }
+    }
+    let desk = std.sync.Shared.new_mutex(agent.Desk {})
+    defer std.sync.Shared.release_mutex(move desk)
+    let commands: std.sync.Channel<wire.Command> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move commands)
+    let events: std.sync.Channel<wire.Event> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move events)
+    let setup = tool_setup(place, run.prepared.session.header.cwd, run.prepared.settings)
+    let configured = try provider_config(a, place, run.prepared.settings, mut run.prepared.notices)
+    let config = match move configured {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Error: ${e.reason}")
+            return 1
+        }
+    }
+    let all = config.catalog.models()
+    // Curl carries HTTPS unless the environment opts in to Blood's own TLS.
+    let native = ai.wants_native_transport(config.env)
+    provide { std.tasks.PoolTasks, agent.DeskAbort(desk), agent.DeskHost(desk, events) } {
+        if native {
+            provide {
+                NativeByAddress, ai.Provider.Live(config), ai.Accounts.Live(config), tools.Toolbox.Live(setup, run.active),
+                agent.Pause.Live, agent.Trash.Live, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+            } { talk_or_say(a, place, run, all, desk, commands, events) }
+        } else {
+            provide {
+                ai.Transport.Curl, ai.Provider.Live(config), ai.Accounts.Live(config), tools.Toolbox.Live(setup, run.active),
+                agent.Pause.Live, agent.Trash.Live, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+            } { talk_or_say(a, place, run, all, desk, commands, events) }
+        }
+    }
+}
+
+// Everything about the session that needs an answer from the user. False when there is nothing to open.
+priv fn choose_session(mut a: Args, place: Place) -> bool
+    needs { std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys } fails { Refused } {
+    if a.resume && !a.no_session && !a.list_models && a.fork is .None && a.session is .None {
+        if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+            fail Refused { reason: "--resume needs a terminal. Use --session <path|id> or --continue." }
+        }
+        let notices: Vec<str> = []
+        let (settings, _) = load_settings(sources_of(a, place), place.cwd, mut notices)?
+        let dir = session_folder(a, place, settings) ?? agent.session_dir(place.agent_dir, place.cwd)
+        let .Some(path) = pick_session(place, dir, settings.theme) else {
+            say("No session selected\n")
+            return false
+        }
+        a.session = .Some(path.clone())
+    }
+    settle_session(mut a, place)?
+}
+
+/// What is settled before the engine and its layers exist.
+priv struct Begun {
+    prepared: Prepared
+    openings: Vec<Opening>
+    active: Vec<str>
+    /// Answer the prompts and exit, instead of talking to a person.
+    single: bool
+}
+
+priv fn begin_run(a: Args, place: Place) -> Begun needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    // Text on stdin or a redirected stdout means nobody is there to talk to.
+    let single = a.mode != .Rpc && (a.print || a.mode == .Json || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1))
+    let first: Vec<Opening> = []
+    // In RPC mode stdin carries commands, so it is not read as a prompt.
+    if !a.list_models && a.mode != .Rpc {
+        first = openings(a, piped_text()?, place)?
+        if single && first.is_empty() { fail Refused { reason: "No prompt given. Pass one as an argument or on stdin." } }
+    }
+    let prepared = prepare(a, place)?
+    let chosen = tool_names(a, prepared.settings)?
+    for w in chosen.warnings { prepared.notices.push(w.clone()) }
+    Begun { prepared, openings: first, active: chosen.active.clone(), single }
+}
+
+priv fn talk_or_say(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, desk: std.sync.Shared<std.sync.Mutex<agent.Desk>>, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>) -> u8
+    needs {
+        agent.Host, agent.Pause, agent.Trash, wire.Abort, wire.Provider, wire.Accounts, wire.Toolbox, std.tasks.Tasks,
+        std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+    let code = try talk(a, place, run, all, desk, commands, events)
+    match code {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Error: ${e.reason}")
+            1
+        }
+    }
+}
+
+priv fn talk(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, desk: std.sync.Shared<std.sync.Mutex<agent.Desk>>, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>) -> u8
+    needs {
+        agent.Host, agent.Pause, agent.Trash, wire.Abort, wire.Provider, wire.Accounts, wire.Toolbox, std.tasks.Tasks,
+        std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } fails { Refused } {
+    if a.list_models {
+        let lines = model_lines(wire.Provider.models(), a.model_search)
+        if lines.is_empty() { say("$NO_MODELS\n") } else { say("${std.text.join(lines, "\n")}\n") }
+        return 0
+    }
+    let single = run.single
+    let prompts: Vec<front.Prompt> = []
+    for o in run.openings { prompts.push(front.Prompt { text: o.text.clone(), images: o.images.clone() }) }
+    let ready = start(a, place, run.prepared.clone(), all)?
+    if single && ready.setup.model is .None { fail Refused { reason: NO_MODELS } }
+    let header = ready.session.header_text()
+    let setup = ready.setup.clone()
+    let session = ready.session.clone()
+    let code: u8 = 0
+    scope {
+        let engine = fork { agent.serve(commands, desk, setup.clone(), session.clone()) }
+        code = if single {
+            let format: front.PrintFormat = if a.mode == .Json { .Json } else { .Text }
+            front.run_print(commands, events, front.PrintOptions { format, prompts, header: .Some(header) })
+        } else if a.mode == .Rpc {
+            front.run_rpc(commands, events)
+        } else {
+            front.run_interactive(commands, events, screen_options(a, place, ready, prompts))
+        }
+        std.tasks.Task.join_ok(move engine)
+    }
+    code
+}
+
+// The folders this run works with. The option wins over the environment.
+priv fn here(a: Args) -> Place needs { std.sys.Env, std.sys.FsSys } {
+    let cwd = std.sys.cwd() ?? "/"
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let chosen = a.agent_dir.clone()
+    if chosen is .None { chosen = std.sys.Env.var_non_empty("PI_CODING_AGENT_DIR") }
+    let agent_dir = if chosen is .Some(d) { absolute(d, cwd, home) } else { std.path.join(home, ".pi/agent") }
+    Place { cwd, home, agent_dir, session_dir: std.sys.Env.var_non_empty("PI_CODING_AGENT_SESSION_DIR") }
+}
+
+priv fn piped_text() -> str needs { std.sys.Stdio } fails { Refused } {
+    if std.sys.Stdio.is_tty(0) { return "" }
+    let read = try std.sys.Stdio.read_all_bytes(STDIN_LIMIT)
+    match read {
+        .Ok(b) => std.text.from_utf8_lossy(b.view_of()).trim().clone(),
+        .Err(_) => fail Refused { reason: "Could not read stdin, or it is larger than 64 MB" },
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(text) }

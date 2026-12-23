@@ -1,0 +1,52 @@
+// The colors of a theme as an HTML export takes them: "#rrggbb" for every role.
+namespace front
+
+/// The export colors of `theme`. A color left to the terminal is guessed from the theme being dark or light.
+pub fn export_theme(theme: Theme) -> wire.ExportTheme {
+    let colors: Vec<wire.ThemeColor> = []
+    for t in THEME_ROLES {
+        let name: str = role(t).1
+        let guess: str = if name.ends_with("Bg") {
+            if theme.dark { "#000000" } else { "#ffffff" }
+        } else {
+            if theme.dark { "#e5e5e7" } else { "#000000" }
+        }
+        let value: str = hex_of(theme.color(t)) ?? guess
+        colors.push(wire.ThemeColor { name, value })
+    }
+    wire.ExportTheme { colors, page_bg: hex_of(theme.export[0]), card_bg: hex_of(theme.export[1]), info_bg: hex_of(theme.export[2]) }
+}
+
+priv fn hex_of(color: terminal.Color) -> Option<str> {
+    match color {
+        .Default => .None,
+        .Rgb { r, g, b } => .Some(hex_triple(r.to_u64(), g.to_u64(), b.to_u64())),
+        .Ansi { idx } | .Palette { idx } => .Some(palette_hex(idx.to_u64())),
+    }
+}
+
+// The xterm palette: sixteen named colors, a cube of six levels and a ramp of grays.
+priv fn palette_hex(index: u64) -> str {
+    if index < 16 { return BASIC_HEX[index].clone() }
+    if index < 232 {
+        let cube = index - 16
+        return hex_triple(cube_level(cube / 36), cube_level((cube % 36) / 6), cube_level(cube % 6))
+    }
+    let gray = 8 + (index - 232) * 10
+    hex_triple(gray, gray, gray)
+}
+
+priv fn cube_level(n: u64) -> u64 { if n == 0 { 0 } else { 55 + n * 40 } }
+
+priv fn hex_triple(r: u64, g: u64, b: u64) -> str {
+    let out: str = "#"
+    std.text.push_hex_u64(mut out, r, 2)
+    std.text.push_hex_u64(mut out, g, 2)
+    std.text.push_hex_u64(mut out, b, 2)
+    out
+}
+
+priv const BASIC_HEX: [str; 16] = [
+    "#000000", "#800000", "#008000", "#808000", "#000080", "#800080", "#008080", "#c0c0c0",
+    "#808080", "#ff0000", "#00ff00", "#ffff00", "#0000ff", "#ff00ff", "#00ffff", "#ffffff",
+]

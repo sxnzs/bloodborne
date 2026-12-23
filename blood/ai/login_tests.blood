@@ -1,0 +1,364 @@
+// Sign-ins and token renewal against a local server that plays the providers.
+namespace ai
+
+priv fn local_hosts(base: str, mode: str) -> OAuthHosts {
+    let at = "$base/$mode"
+    OAuthHosts {
+        openai: at.clone(), openrouter: at.clone(), xai: at.clone(), kimi: at.clone(), meta: at.clone(),
+        meta_api: at.clone(), callback_port: 0,
+    }
+}
+
+priv fn login_config(dir: str, base: str, mode: str) -> ProviderConfig {
+    ProviderConfig { catalog: Catalog {}, env: Map.new(), auth_path: "$dir/auth.json", oauth: .Some(local_hosts(base, mode)) }
+}
+
+// Signs in through `wire.Accounts` with the fake user; "" when it worked.
+priv fn signed_in(config: ProviderConfig, provider: str, method: str) -> str
+    needs { User, Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    provide { ai.Accounts.Live(config) } {
+        wire.Accounts.login(provider, method, |step| User.saw(step), || User.reply()) ?? ""
+    }
+}
+
+priv fn stored_of(config: ProviderConfig, provider: str) -> std.json.Value needs { std.sys.Fs } {
+    let read = read_auth_file(config.auth_path)
+    match read {
+        .Ok(all) => child(all, provider),
+        .Err(_) => std.json.Value.Null,
+    }
+}
+
+priv fn mode_of(path: str) -> u16 needs { std.sys.Fs } {
+    let found = try std.sys.Fs.stat(path)
+    match found {
+        .Ok(at) => at.mode & 511,
+        .Err(_) => 0,
+    }
+}
+
+priv fn check_device_logins(dir: str, base: str)
+    needs { User, Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.test.Asserts } {
+    let ok = login_config(dir, base, "ok")
+    assert signed_in(login_config(dir, base, "pending"), "xai", "") == ""
+    assert User.codes() == ["XY-12"] && User.links() == ["https://x.example/device"]
+    let xai = stored_of(ok, "xai")
+    assert word(xai, "type", "") == "oauth" && word(xai, "access", "") == "dev-access-2"
+    assert mode_of("$dir/auth.json") == 384
+
+    User.forget()
+    assert signed_in(login_config(dir, base, "slow"), "kimi-coding", "device_code") == ""
+    assert User.links() == ["https://k.example/d?c=KI-MI"]
+    assert word(stored_of(ok, "kimi-coding"), "refresh", "") == "dev-refresh-2"
+
+    assert signed_in(ok, "meta", "") == ""
+    let meta = stored_of(ok, "meta")
+    assert word(meta, "access", "") == "meta-key-1" && word(meta, "refresh", "") == "dev-access-1"
+
+    assert signed_in(login_config(dir, base, "pending"), "openai-codex", "device_code") == ""
+    assert word(stored_of(ok, "openai-codex"), "accountId", "") == "acct-1"
+    // The other sign-ins stayed.
+    assert word(stored_of(ok, "xai"), "access", "") == "dev-access-2"
+}
+
+priv fn check_refusals(dir: str, base: str)
+    needs { User, Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.test.Asserts } {
+    let ok = login_config(dir, base, "ok")
+    assert signed_in(login_config(dir, base, "deny"), "xai", "") == "xAI device authorization was denied"
+    assert signed_in(login_config(dir, base, "expired"), "xai", "") == "xAI device code expired"
+    assert signed_in(login_config(dir, base, "deny"), "kimi-coding", "") == "Kimi Code login was denied."
+    assert signed_in(login_config(dir, base, "expired"), "meta", "")
+        == "Meta device authorization expired. Please restart login."
+    assert signed_in(login_config(dir, base, "deny"), "openai-codex", "device_code")
+        .starts_with("OpenAI Codex device auth failed with status 400")
+    User.type_in(.Cancelled)
+    assert signed_in(ok, "xai", "") == "Login cancelled"
+    assert signed_in(ok, "github-copilot", "") == "There is no sign-in for github-copilot"
+    assert signed_in(ok, "anthropic", "") == "There is no sign-in for anthropic"
+    assert stored_of(ok, "xai").is_null()
+}
+
+test "device codes sign in through pending and slow_down and share one private file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, wire.Abort.Never, Transport.Curl, QuietUser } {
+        let (listener, base) = listen_local()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let temp = std.test.TempDir.with_prefix("login")?
+        defer { try { temp.close()? } catch { std.sys.IoError { .. } => {} } }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_logins(listener, stop) }
+            check_device_logins(temp.path(), base)
+            stop.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "denial, expiry, cancel and unsupported providers store nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, wire.Abort.Never, Transport.Curl, QuietUser } {
+        let (listener, base) = listen_local()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let temp = std.test.TempDir.with_prefix("login")?
+        defer { try { temp.close()? } catch { std.sys.IoError { .. } => {} } }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_logins(listener, stop) }
+            check_refusals(temp.path(), base)
+            stop.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+// A browser that opens the link and follows the redirect to the loopback server, without reading the page.
+priv fn visit(address: str) needs { std.sys.Net } {
+    let parsed = try std.url.parse(address)
+    let .Ok(url) = move parsed else { return }
+    let .Some(port) = url.port else { return }
+    let target = "${url.path}?${url.query.clone() ?? ""}"
+    let opened = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+    let .Ok(conn) = move opened else { return }
+    let request = "GET $target HTTP/1.1\r\nhost: localhost\r\n\r\n"
+    let sent = try std.sys.Net.send(conn, std.bytes.of_str(request).view_of())
+    let answer = std.bytes.Bytes.new()
+    // Wait for the page, so the request is not lost with the connection.
+    if sent.is_ok() {
+        let _ = try std.sys.Net.recv_upto(conn, mut answer, 4096)
+    }
+    std.sys.Net.close(move conn) ?? ()
+}
+
+// Waits for a sign-in to show its link, then hands the user's side to `act`.
+priv fn when_linked(act: () -> ()) needs { User, std.sys.Clock } {
+    for _ in 0..2000 {
+        if !User.links().is_empty() { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    act()
+}
+
+priv fn pasting(config: ProviderConfig, provider: str, code: str, extra: str) -> str
+    needs {
+        User, Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net,
+        std.tasks.Tasks,
+    } {
+    User.forget()
+    let outcome = ""
+    scope {
+        let browser: std.tasks.Task<(), std.tasks.NoError> = fork {
+            when_linked(|| User.type_in(.Input { value: redirect_for(code, extra) }))
+        }
+        outcome = signed_in(config, provider, "browser")
+        std.tasks.Task.join_ok(move browser)
+    }
+    outcome
+}
+
+priv fn check_browser_logins(dir: str, base: str)
+    needs {
+        User, Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net,
+        std.tasks.Tasks, std.test.Asserts,
+    } {
+    let ok = login_config(dir, base, "ok")
+    assert pasting(ok, "openai-codex", "good-code", "") == ""
+    assert word(stored_of(ok, "openai-codex"), "accountId", "") == "acct-1"
+    let link = User.links()[0].clone()
+    assert link.starts_with("$base/ok/oauth/authorize?response_type=code&client_id=app_EMoamEEZ73f0CkXaXp7hrann")
+    assert link.contains("originator=bloodborne") && link.contains("code_challenge_method=S256")
+
+    // The server refuses the code; the message says why without repeating it.
+    assert pasting(ok, "openai-codex", "wrong-code", "")
+        == "OpenAI Codex token exchange failed (400): bad code"
+
+    assert pasting(ok, "openai", "good-code", "&client_id=issued-7") == ""
+    let gpt = stored_of(ok, "openai")
+    assert word(gpt, "clientId", "") == "issued-7" && word(gpt, "access", "") == "gpt-access-1"
+    assert child(gpt, "scopes").len() == 3
+    let authorize = User.links()[0].clone()
+    assert authorize.contains("client_id=dynamic_agent_client") && authorize.contains("agent_name_hint=bloodborne")
+    assert authorize.contains("ext_agent_host_id=urn%3Auuid%3A")
+    assert pasting(ok, "openai", "good-code", "")
+        == "OpenAI OAuth registration callback did not contain an issued client ID"
+
+    assert pasting(ok, "openrouter", "good-code", "") == ""
+    let router = stored_of(ok, "openrouter")
+    assert word(router, "access", "") == "sk-or-made-up" && child(router, "expires").as_i64() == .Some(9007199254740991)
+
+    User.forget()
+    User.type_in(.Input { value: "http://localhost:1/auth/callback?code=c&state=other" })
+    assert signed_in(ok, "openai-codex", "browser")
+        == "The redirect URL does not match this sign-in's redirect URI"
+    User.forget()
+    User.type_in(.Cancelled)
+    assert signed_in(ok, "openai-codex", "browser") == "Sign-in cancelled"
+}
+
+priv fn check_loopback(dir: str, base: str)
+    needs {
+        User, Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net,
+        std.tasks.Tasks, std.test.Asserts,
+    } {
+    User.forget()
+    let ok = login_config(dir, base, "ok")
+    let outcome = ""
+    scope {
+        let browser: std.tasks.Task<(), std.tasks.NoError> = fork {
+            when_linked(|| visit(redirect_for("good-code", "")))
+        }
+        outcome = signed_in(ok, "openai-codex", "browser")
+        std.tasks.Task.join_ok(move browser)
+    }
+    assert outcome == ""
+    assert word(stored_of(ok, "openai-codex"), "type", "") == "oauth"
+}
+
+priv fn check_busy_port(dir: str, base: str, port: u16)
+    needs {
+        User, Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net,
+        std.tasks.Tasks, std.test.Asserts,
+    } {
+    let config = login_config(dir, base, "ok")
+    let hosts = local_hosts(base, "ok")
+    hosts.callback_port = port
+    config.oauth = .Some(hosts)
+    assert pasting(config, "openai-codex", "good-code", "") == ""
+    assert User.links()[0].contains("redirect_uri=http%3A%2F%2Flocalhost%3A$port%2Fauth%2Fcallback")
+}
+
+test "browser sign-ins accept a pasted redirect URL and refuse another sign-in's" {
+    provide { std.sys.Host, std.tasks.PoolTasks, wire.Abort.Never, Transport.Curl, QuietUser } {
+        let (listener, base) = listen_local()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let temp = std.test.TempDir.with_prefix("login")?
+        defer { try { temp.close()? } catch { std.sys.IoError { .. } => {} } }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_logins(listener, stop) }
+            check_browser_logins(temp.path(), base)
+            check_loopback(temp.path(), base)
+            stop.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "a busy callback port leaves the pasted redirect URL" {
+    provide { std.sys.Host, std.tasks.PoolTasks, wire.Abort.Never, Transport.Curl, QuietUser } {
+        let (listener, base) = listen_local()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let (taken, taken_base) = listen_local()?
+        defer { std.sys.Net.close(move taken) ?? () }
+        let port = std.sys.Net.local_port(taken)?
+        let temp = std.test.TempDir.with_prefix("login")?
+        defer { try { temp.close()? } catch { std.sys.IoError { .. } => {} } }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_logins(listener, stop) }
+            check_busy_port(temp.path(), base, port)
+            stop.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+// The address a browser would end on for the last link shown: its redirect URI with a code and its state.
+priv fn redirect_for(code: str, extra: str) -> str needs { User } {
+    let links = User.links()
+    if links.is_empty() { return "" }
+    let parsed = try std.url.parse(links[links.len() - 1])
+    let .Ok(url) = move parsed else { return "" }
+    let query = url.query.clone() ?? ""
+    let redirect: str = oauth.query_value(query, "redirect_uri") ?? oauth.query_value(query, "callback_url") ?? ""
+    let state = oauth.query_value(query, "state") ?? ""
+    "$redirect?code=$code&state=$state$extra"
+}
+
+priv fn kimi_config(path: str, base: str) -> ProviderConfig {
+    let model = test_model("anthropic-messages", "kimi-coding", "kimi-test")
+    model.base_url = "$base/model"
+    let catalog = Catalog {}
+    catalog.entries.push(Entry { model: model.clone() })
+    ProviderConfig { catalog, env: Map.new(), auth_path: path.clone(), oauth: .Some(local_hosts(base, "ok")) }
+}
+
+priv fn check_request_renews(path: str, base: str)
+    needs {
+        Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.test.Asserts,
+    } {
+    let config = kimi_config(path, base)
+    let stored = r#"{"kimi-coding":{"type":"oauth","access":"stale","refresh":"dev-refresh-old","expires":1000}}"#
+    let written = try std.sys.write_text(path, stored)
+    assert written is .Ok(_)
+    provide { ai.Provider.Live(config) } {
+        let models = wire.Provider.models()
+        assert models.len() == 1
+        let message = wire.Provider.stream(wire.Request { model: models[0].clone(), system: "s", messages: [user("hi")] }) { _ => }
+        assert message.stop == .Stop
+    }
+    let kept: Option<str> = try std.sys.Fs.read_text(path)
+    assert (kept ?? "").contains("\"refresh\": \"dev-refresh-1\"")
+}
+
+test "a request renews an expired sign-in and sends the new token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, wire.Abort.Never, Transport.Curl } {
+        let (listener, base) = listen_local()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let temp = std.test.TempDir.with_prefix("auth")?
+        defer { try { temp.close()? } catch { std.sys.IoError { .. } => {} } }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_logins(listener, stop) }
+            check_request_renews("${temp.path()}/auth.json", base)
+            stop.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+priv fn account_row(config: ProviderConfig, provider: str) -> str
+    needs { Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    provide { ai.Accounts.Live(config) } {
+        let found = ""
+        for info in wire.Accounts.providers() {
+            if info.id == provider { found = "${std.text.join(info.methods, ",")}|${info.status}" }
+        }
+        found
+    }
+}
+
+priv fn signed_out(config: ProviderConfig, provider: str) -> str
+    needs { Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    provide { ai.Accounts.Live(config) } { wire.Accounts.logout(provider) ?? "" }
+}
+
+test "providers list their methods and status, take an API key and sign out" {
+    provide { std.sys.Host, wire.Abort.Never, Transport.Curl, QuietUser } {
+        let temp = std.test.TempDir.with_prefix("auth")?
+        defer { try { temp.close()? } catch { std.sys.IoError { .. } => {} } }
+        let catalog = Catalog {}
+        catalog.entries.push(Entry { model: test_model("openai-responses", "xai", "grok-test") })
+        catalog.entries.push(Entry { model: test_model("anthropic-messages", "anthropic", "claude-test") })
+        let env: Map<str, str> = Map.new()
+        env.insert("ANTHROPIC_API_KEY", "made-up-key")
+        let config = ProviderConfig { catalog, env, auth_path: "${temp.path()}/auth.json" }
+
+        assert account_row(config, "openai-codex") == "browser,device_code|"
+        assert account_row(config, "openai") == "browser|"
+        assert account_row(config, "xai") == "device_code,api_key|"
+        assert account_row(config, "anthropic") == "api_key|from the environment"
+        assert account_row(config, "github-copilot") == ""
+
+        User.type_in(.Input { value: "  xai-made-up  " })
+        assert signed_in(config, "xai", "api_key") == ""
+        assert word(stored_of(config, "xai"), "key", "") == "xai-made-up"
+        assert account_row(config, "xai") == "device_code,api_key|API key saved"
+
+        User.type_in(.Input { value: "sk-ant-oat01-made-up" })
+        assert signed_in(config, "anthropic", "api_key") == SUBSCRIPTION_REFUSED
+        assert stored_of(config, "anthropic").is_null()
+
+        assert signed_out(config, "xai") == ""
+        assert stored_of(config, "xai").is_null()
+        assert signed_out(config, "xai") == "No stored credential for xai"
+    }
+}

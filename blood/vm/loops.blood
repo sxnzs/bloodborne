@@ -1,0 +1,109 @@
+// `loop`, `while`, `for` over a range and `for` over the parts of a split.
+namespace vm
+
+/// Compile a loop whose keyword `t` is current. Answers whether it can be left by falling through.
+pub fn loop_statement(mut cc: Compiler, t: Token, depth: u64) -> bool fails { Rejected } {
+    cc.c.at += 1
+    let header = loop_header(mut cc, t, depth)?
+    let start = header.start
+    cc.loops.push(header)
+    if block(mut cc, .None, depth + 1)?.is_some() {
+        cc.emit(t.line, .Discard)
+        cc.emit(t.line, .Jump(start))
+    }
+    let inner = cc.loops.len() - 1
+    let exits = cc.loops[inner].exits.clone()
+    cc.loops.truncate(inner)
+    if t.text == "for" { cc.close_scope() }
+    for at in exits {
+        cc.patch(at)
+    }
+    !exits.is_empty()
+}
+
+/// Everything before the body: where `continue` goes and the jump that leaves the loop.
+priv fn loop_header(mut cc: Compiler, t: Token, depth: u64) -> Loop fails { Rejected } {
+    let start = cc.code.len()
+    if t.text == "loop" { return Loop { start, exits: [] } }
+    if t.text == "while" {
+        typed(mut cc, .Bool, depth)?
+    } else {
+        let name = cc.c.ident()?
+        let annotation: Option<Ty> = if cc.c.eat(":") { .Some(cc.c.value_type()?) } else { .None }
+        cc.c.want("in")?
+        let iterable = expression(mut cc, 0, .Some(.U64), depth + 1)?
+        if iterable == .Split {
+            if annotation is .Some(wanted) { expect_type(t, .Str, wanted)? }
+            return split_loop(mut cc, t, move name)?
+        }
+        expect_type(t, .U64, iterable)?
+        if annotation is .Some(wanted) { expect_type(t, .U64, wanted)? }
+        start = range_loop(mut cc, t, move name, depth)?
+    }
+    let exit = cc.emit_jump(t.line, .JumpFalse(0))
+    Loop { start, exits: [exit] }
+}
+
+/// `for name in from..to`, with `from` already on the stack. Answers where `continue` goes and leaves
+/// the loop condition on the stack.
+priv fn range_loop(mut cc: Compiler, t: Token, move name: str, depth: u64) -> u64 fails { Rejected } {
+    cc.c.want("..")?
+    typed(mut cc, .U64, depth)?
+    // Both bounds see the enclosing scope.
+    cc.open_scope()
+    let index = cc.declare(move name, .U64, false)?
+    let limit = cc.slot()?
+    cc.emit(t.line, .Store(limit))
+    cc.emit(t.line, .Store(index))
+    // The first iteration skips the increment; `continue` lands on it.
+    let first = cc.emit_jump(t.line, .Jump(0))
+    let start = cc.code.len()
+    cc.emit(t.line, .Load(index))
+    cc.emit(t.line, .Num(1))
+    cc.emit(t.line, .Binary(.Add, .U64))
+    cc.emit(t.line, .Store(index))
+    cc.patch(first)
+    cc.emit(t.line, .Load(index))
+    cc.emit(t.line, .Load(limit))
+    cc.emit(t.line, .Binary(.Lt, .U64))
+    start
+}
+
+/// `for name in text.split(separator)`, with the split value on the stack.
+priv fn split_loop(mut cc: Compiler, t: Token, move name: str) -> Loop fails { Rejected } {
+    cc.open_scope()
+    let part = cc.declare(move name, .Str, false)?
+    let text = cc.slot()?
+    let separator = cc.slot()?
+    let from = cc.slot()?
+    let end = cc.slot()?
+    cc.emit(t.line, .Intrinsic(.UnpackSplit))
+    cc.emit(t.line, .Store(separator))
+    cc.emit(t.line, .Store(text))
+    cc.emit(t.line, .Num(0))
+    cc.emit(t.line, .Store(from))
+    // `from == len` yields the final empty field. It advances before the body so that a `continue`
+    // cannot repeat the field.
+    let start = cc.code.len()
+    cc.emit(t.line, .Load(from))
+    cc.emit(t.line, .Load(text))
+    cc.emit(t.line, .Intrinsic(.Len))
+    cc.emit(t.line, .Binary(.Le, .U64))
+    let exit = cc.emit_jump(t.line, .JumpFalse(0))
+    cc.emit(t.line, .Load(text))
+    cc.emit(t.line, .Load(separator))
+    cc.emit(t.line, .Load(from))
+    cc.emit(t.line, .Call(library_function(cc, "find_from")))
+    cc.emit(t.line, .Store(end))
+    cc.emit(t.line, .Load(text))
+    cc.emit(t.line, .Load(from))
+    cc.emit(t.line, .Load(end))
+    cc.emit(t.line, .Intrinsic(.Slice))
+    cc.emit(t.line, .Store(part))
+    cc.emit(t.line, .Load(end))
+    cc.emit(t.line, .Load(separator))
+    cc.emit(t.line, .Intrinsic(.Len))
+    cc.emit(t.line, .Binary(.Add, .U64))
+    cc.emit(t.line, .Store(from))
+    Loop { start, exits: [exit] }
+}

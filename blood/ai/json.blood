@@ -1,0 +1,149 @@
+// JSON that models and providers get slightly wrong, and reading fields of free-form settings.
+namespace ai
+
+/// Escapes raw control characters inside strings and doubles backslashes that start no escape.
+pub fn repair_json(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let in_string = false
+    let i = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if !in_string {
+            out.push_byte(c)
+            if c == '"' { in_string = true }
+        } else if c == '"' {
+            out.push_byte(c)
+            in_string = false
+        } else if c == '\\' {
+            i += repair_escape(text, i, mut out)
+        } else if c < 32 {
+            put_control(mut out, c)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+// Copies the escape at `at` if it is a real one, and answers how many extra bytes it took.
+priv fn repair_escape(text: str, at: u64, mut out: std.bytes.Bytes) -> u64 {
+    if at + 1 >= text.len() {
+        out.push_str("\\\\")
+        return 0
+    }
+    let next = text.byte(at + 1)
+    if next == 'u' {
+        if at + 5 < text.len() && is_hex4(text, at + 2) {
+            for k in at..at + 6 { out.push_byte(text.byte(k)) }
+            return 5
+        }
+    } else if next == '"' || next == '\\' || next == '/' || next == 'b' || next == 'f' || next == 'n'
+        || next == 'r' || next == 't' {
+        out.push_byte('\\')
+        out.push_byte(next)
+        return 1
+    }
+    out.push_str("\\\\")
+    0
+}
+
+priv fn is_hex4(text: str, at: u64) -> bool {
+    for k in at..at + 4 {
+        let b = text.byte(k)
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !hex { return false }
+    }
+    true
+}
+
+priv fn put_control(mut out: std.bytes.Bytes, c: u8) {
+    if c == '\n' {
+        out.push_str("\\n")
+    } else if c == '\r' {
+        out.push_str("\\r")
+    } else if c == '\t' {
+        out.push_str("\\t")
+    } else {
+        out.push_str("\\u00")
+        out.push_byte(if c >= 16 { '1' } else { '0' })
+        let low = c % 16
+        out.push_byte(if low < 10 { '0' + low } else { 'a' + (low - 10) })
+    }
+}
+
+/// Parses `text`, repairing it first if it needs that.
+pub fn parse_lenient(text: str) -> std.json.Value fails { std.json.Bad } {
+    let first = try std.json.Value.parse(text)
+    match first {
+        .Ok(v) => return v.clone(),
+        .Err(_) => {}
+    }
+    std.json.Value.parse(repair_json(text))?
+}
+
+/// Whether `text` is one JSON object.
+pub fn is_json_object(text: str) -> bool {
+    let parsed = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(v) => v.is_object(),
+        .Err(_) => false,
+    }
+}
+
+/// The arguments text of a finished tool call: "{}" for none, repaired when that makes it an
+/// object, and otherwise left as the model sent it so the tool can report it.
+pub fn tool_arguments(raw: str) -> str {
+    let text = std.text.trim(raw)
+    if text.is_empty() { return "{}" }
+    if is_json_object(text) { return text }
+    let repaired = repair_json(text)
+    if is_json_object(repaired) { return repaired }
+    text
+}
+
+/// Writes `json` as the next value if it is an object, else `{}`.
+pub fn put_object(mut w: std.json.Writer, json: str) {
+    let good = if is_json_object(json) { json.clone() } else { "{}" }
+    try { w.raw(good)? } catch { std.json.Bad { .. } => w.null() }
+}
+
+/// Writes `value` as the next value.
+pub fn put_value(mut w: std.json.Writer, value: std.json.Value) {
+    let text = value.encode()
+    try { w.raw(text)? } catch { std.json.Bad { .. } => w.null() }
+}
+
+/// A settings object (`compat`, `thinkingLevelMap`), empty when the text is not one.
+pub fn settings(json: str) -> std.json.Value {
+    let parsed = try std.json.Value.parse(json)
+    match parsed {
+        .Ok(v) => v.clone(),
+        .Err(_) => std.json.Value.Null,
+    }
+}
+
+/// The boolean member `key`, or `fallback`.
+pub fn flag(v: std.json.Value, key: str, fallback: bool) -> bool {
+    let .Some(found) = v.get_view(key) else { return fallback }
+    found.as_bool() ?? fallback
+}
+
+/// The string member `key`, or `fallback`.
+pub fn word(v: std.json.Value, key: str, fallback: str) -> str {
+    let .Some(found) = v.get_view(key) else { return fallback.clone() }
+    let .Some(s) = found.as_str() else { return fallback.clone() }
+    s
+}
+
+/// The number member `key`, or `fallback`.
+pub fn number(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    let .Some(found) = v.get_view(key) else { return fallback }
+    found.as_f64() ?? fallback
+}
+
+/// An owned copy of the member `key`, null when it is missing.
+pub fn child(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(found) { return found.to_owned() }
+    std.json.Value.Null
+}

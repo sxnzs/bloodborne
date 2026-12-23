@@ -1,0 +1,97 @@
+// Sign in with ChatGPT for api.openai.com: every sign-in registers a client under OpenAI's public
+// registration id, under our own name, and the callback returns the issued id.
+namespace ai
+
+const CHATGPT_REGISTRATION: str = "dynamic_agent_client"
+const CHATGPT_RESOURCE: str = "https://api.openai.com/v1"
+const CHATGPT_DIRECT_SCOPE: str = "chatgpt.tokens.use.direct"
+const CHATGPT_SCOPE: str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+const CHATGPT_EXPIRY_MARGIN_MS: i64 = 180_000
+
+priv fn chatgpt_request(hosts: OAuthHosts, fields: Vec<(str, str)>, secrets: Vec<str>)
+    -> std.Result<std.json.Value, str> needs { Transport } {
+    let reply = oauth_form("${hosts.openai}/api/accounts/oauth/token", fields)?
+    if !reply_ok(reply) {
+        return .Err("OpenAI OAuth token request failed (${reply.status})${said(reply.json, secrets)}")
+    }
+    if !reply.json.is_object() { return .Err("OpenAI OAuth token response must be an object") }
+    .Ok(reply.json.clone())
+}
+
+priv fn chatgpt_token(json: std.json.Value, client: str) -> std.Result<OAuthToken, str> needs { std.sys.Clock } {
+    for field in ["access_token", "refresh_token", "scope"] {
+        if std.text.trim(word(json, field, "")).is_empty() {
+            return .Err("OpenAI OAuth token response has invalid $field")
+        }
+    }
+    let .Some(lifetime) = seconds_in(json, "expires_in") else {
+        return .Err("OpenAI OAuth token response has invalid expires_in")
+    }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    let granted = false
+    for scope in word(json, "scope", "").split(" ") {
+        if scope.is_empty() { continue }
+        if scope == CHATGPT_DIRECT_SCOPE { granted = true }
+        w.str(scope)
+    }
+    w.end_array()
+    if !granted { return .Err("OpenAI OAuth grant did not include $CHATGPT_DIRECT_SCOPE") }
+    let parsed = try std.json.Value.parse(w.finish())
+    let scopes: std.json.Value = match parsed {
+        .Ok(list) => list.clone(),
+        .Err(_) => std.json.Value.Null,
+    }
+    let extra: Vec<(str, std.json.Value)> = [
+        ("clientId", std.json.Value.Str { value: client.clone() }),
+        ("scopes", scopes),
+    ]
+    .Ok(OAuthToken {
+        access: word(json, "access_token", ""),
+        refresh: word(json, "refresh_token", ""),
+        expires: expiry_after(lifetime) - CHATGPT_EXPIRY_MARGIN_MS,
+        extra,
+    })
+}
+
+priv fn chatgpt_refresh(hosts: OAuthHosts, entry: std.json.Value) -> std.Result<OAuthToken, str>
+    needs { Transport, std.sys.Clock } {
+    let client = std.text.trim(word(entry, "clientId", ""))
+    if client.is_empty() {
+        return .Err("Stored OpenAI OAuth credential does not contain an issued client ID; reconnect ChatGPT")
+    }
+    let refresh = word(entry, "refresh", "")
+    let json = chatgpt_request(hosts, [
+        ("grant_type", "refresh_token"), ("client_id", client.clone()), ("refresh_token", refresh.clone()),
+        ("resource", CHATGPT_RESOURCE),
+    ], [refresh.clone()])?
+    chatgpt_token(json, client)
+}
+
+priv fn chatgpt_login(hosts: OAuthHosts, device_id: str, show: wire.LoginStep -> (), reply: () -> wire.LoginReply)
+    -> std.Result<OAuthToken, str>
+    needs { Transport, wire.Abort, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let (pkce, state) = new_attempt()?
+    let nonce = new_attempt()?.1
+    let (redirect, response) = browser_sign_in(
+        hosts.callback_port, "/auth/callback", state, |port| "http://127.0.0.1:$port/auth/callback",
+        |redirect| with_params("${hosts.openai}/api/accounts/authorize", [
+            ("client_id", CHATGPT_REGISTRATION), ("agent_name_hint", OAUTH_AGENT),
+            ("ext_agent_host_id", "urn:uuid:$device_id"), ("response_type", "code"), ("redirect_uri", redirect.clone()),
+            ("resource", CHATGPT_RESOURCE), ("scope", CHATGPT_SCOPE), ("state", state.clone()),
+            ("code_challenge", pkce.challenge.clone()), ("code_challenge_method", "S256"), ("nonce", nonce.clone()),
+        ]),
+        show, reply, |line, _uri| line.clone(),
+    )?
+    let client = std.text.trim(oauth.query_value(response.query, "client_id") ?? "")
+    if client.is_empty() { return .Err("OpenAI OAuth registration callback did not contain an issued client ID") }
+    show(wire.LoginStep { message: "Exchanging authorization code for tokens..." })
+    let json = chatgpt_request(hosts, [
+        ("grant_type", "authorization_code"), ("client_id", client.clone()), ("code", response.code.clone()),
+        ("code_verifier", pkce.verifier.clone()), ("redirect_uri", redirect), ("resource", CHATGPT_RESOURCE),
+    ], [response.code.clone(), pkce.verifier.clone()])?
+    if std.text.trim(word(json, "id_token", "")).is_empty() {
+        return .Err("OpenAI OAuth token response did not contain an ID token")
+    }
+    chatgpt_token(json, client)
+}

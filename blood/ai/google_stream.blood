@@ -1,0 +1,145 @@
+// The Gemini response stream.
+namespace ai
+
+/// Applies one chunk.
+pub fn google_event(mut d: Decoder, ev: SseEvent, mut out: Vec<wire.Delta>) {
+    if ev.data.is_empty() { return }
+    let parsed = try parse_lenient(ev.data)
+    match parsed {
+        .Ok(chunk) => apply_candidates(mut d, chunk.clone(), mut out),
+        .Err(_) => d.reply.fail_with("Could not parse a stream chunk: ${ev.data}"),
+    }
+}
+
+/// Closes the open block and checks that the reply finished.
+pub fn google_end(mut d: Decoder, mut out: Vec<wire.Delta>) {
+    close_current(mut d, mut out)
+    if d.reply.stop is .Some(_) { return }
+    if !d.blocked.is_empty() {
+        d.reply.fail_with(d.blocked)
+        return
+    }
+    let chunks = if d.chunks == 1 { "chunk" } else { "chunks" }
+    d.reply.fail_with("${google_name(d.model)} stream ended without a finish reason after receiving ${d.chunks} $chunks")
+}
+
+priv fn apply_candidates(mut d: Decoder, chunk: std.json.Value, mut out: Vec<wire.Delta>) {
+    d.chunks += 1
+    let error = child(chunk, "error")
+    if error.is_object() {
+        d.reply.fail_with(chunk.encode())
+        return
+    }
+    let feedback = child(chunk, "promptFeedback")
+    if d.blocked.is_empty() && !word(feedback, "blockReason", "").is_empty() { d.blocked = blocked_message(google_name(d.model), feedback) }
+    let id = word(chunk, "responseId", "")
+    if d.reply.response_id is .None && !id.is_empty() { d.reply.response_id = .Some(id) }
+    let candidates = child(chunk, "candidates")
+    let candidate: std.json.Value = if candidates.at_view(0) is .Some(first) { first.to_owned() } else { .Null }
+    let parts = child(child(candidate, "content"), "parts")
+    for i in 0..parts.len() {
+        if parts.at_view(i) is .Some(part) { apply_part(mut d, part.to_owned(), mut out) }
+    }
+    let reason = word(candidate, "finishReason", "")
+    if !reason.is_empty() { google_stop(mut d, reason) }
+    let usage = child(chunk, "usageMetadata")
+    if usage.is_object() { d.reply.counts = google_counts(usage) }
+}
+
+priv fn close_current(mut d: Decoder, mut out: Vec<wire.Delta>) {
+    if d.text_block is .Some(at) { out.push(.BlockEnd { index: at }) }
+    d.text_block = .None
+}
+
+priv fn apply_part(mut d: Decoder, part: std.json.Value, mut out: Vec<wire.Delta>) {
+    let signature = word(part, "thoughtSignature", "")
+    if part.get_view("text") is .Some(_) {
+        // `thought` marks a thought summary; a signature alone does not.
+        let kind: DraftKind = if flag(part, "thought", false) { .Thinking } else { .Text }
+        let same = d.text_block is .Some(at) && d.reply.drafts[at].kind == kind
+        if !same {
+            close_current(mut d, mut out)
+            d.text_block = .Some(d.reply.open(Draft { kind }))
+        }
+        let .Some(at) = d.text_block else { return }
+        if kind == .Thinking {
+            d.reply.add_thinking(at, word(part, "text", ""), mut out)
+        } else {
+            d.reply.add_text(at, word(part, "text", ""), mut out)
+        }
+        // The last signature of a block is the one to replay.
+        if !signature.is_empty() { d.reply.drafts[at].signature = signature.clone() }
+    }
+    let call = child(part, "functionCall")
+    if call.is_object() {
+        close_current(mut d, mut out)
+        apply_function_call(mut d, call, signature, mut out)
+    }
+}
+
+priv fn apply_function_call(mut d: Decoder, call: std.json.Value, signature: str, mut out: Vec<wire.Delta>) {
+    let name = word(call, "name", "")
+    let id = word(call, "id", "")
+    let taken = false
+    for draft in d.reply.drafts {
+        if draft.kind == .Call && draft.id == id { taken = true }
+    }
+    if id.is_empty() || taken { id = "${name}_${d.stamp}_${d.reply.drafts.len() + 1}" }
+    let at = d.reply.open_call(id, name, mut out)
+    if !signature.is_empty() { d.reply.drafts[at].thought_signature = .Some(signature.clone()) }
+    let args = child(call, "args")
+    d.reply.add_args(at, if args.is_object() { args.encode() } else { "{}" }, mut out)
+    out.push(.BlockEnd { index: at })
+}
+
+priv fn google_stop(mut d: Decoder, reason: str) {
+    d.reply.raw_stop = .Some(reason.clone())
+    if reason == "STOP" {
+        d.reply.stop = .Some(if d.reply.has_call() { .ToolUse } else { .Stop })
+    } else if reason == "MAX_TOKENS" || reason == "CONTINUATION" {
+        d.reply.stop = .Some(.Length)
+    } else {
+        d.reply.fail_with("Provider stopped with: $reason")
+    }
+}
+
+priv fn google_counts(usage: std.json.Value) -> Counts {
+    let prompt = child(usage, "promptTokenCount").as_u64() ?? 0
+    let cached = child(usage, "cachedContentTokenCount").as_u64() ?? 0
+    let answer = child(usage, "candidatesTokenCount").as_u64() ?? 0
+    let reasoning = child(usage, "thoughtsTokenCount").as_u64()
+    let thoughts = reasoning ?? 0
+    Counts {
+        input: if prompt > cached { prompt - cached } else { 0 },
+        output: answer + thoughts,
+        cache_read: cached,
+        reasoning,
+        total: child(usage, "totalTokenCount").as_u64() ?? 0,
+    }
+}
+
+// How error messages name the service.
+priv fn google_name(model: wire.Model) -> str {
+    if model.api == "google-vertex" { "Google Vertex" } else { "Google" }
+}
+
+priv fn blocked_message(name: str, feedback: std.json.Value) -> str {
+    let details: Vec<str> = ["$name prompt blocked: ${word(feedback, "blockReason", "unknown reason")}"]
+    let said = word(feedback, "blockReasonMessage", "")
+    if !said.is_empty() { details.push(said) }
+    let ratings = child(feedback, "safetyRatings")
+    let named: Vec<str> = []
+    for i in 0..ratings.len() {
+        let .Some(rating) = ratings.at_view(i) else { continue }
+        let one = rating.to_owned()
+        let category = word(one, "category", "")
+        if category.is_empty() { continue }
+        let probability = word(one, "probability", "")
+        named.push(if probability.is_empty() { category } else { "$category ($probability)" })
+    }
+    if !named.is_empty() {
+        let label = if named.len() == 1 { "Safety rating" } else { "Safety ratings" }
+        details.push("$label: ${std.text.join(named, ", ")}")
+    }
+    std.text.join(details, ". ")
+}

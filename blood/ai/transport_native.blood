@@ -1,0 +1,367 @@
+// Transport over Blood's own TCP and TLS, without a curl process. Opt-in: the TLS stack is unaudited.
+//
+// The HTTP exchange is written here because `pkg/http`'s client always sends `User-Agent: blood`.
+// Its request formatting, chunked decoding and TLS layer are still the ones used.
+namespace ai
+
+const NATIVE_CHUNK: u64 = 16_384
+const NATIVE_HEAD_LIMIT: u64 = 65_536
+const CONNECT_MS: u64 = 30_000
+
+/// Sends over sockets and, for `https`, Blood's TLS. Redirects are not followed. A private address
+/// is dialled only for a plain `http` URL or one that names it.
+pub layer Transport.Native: Transport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, wire.Abort } {
+    fn send(call: HttpCall, on: Received -> bool) fails { TransportError } {
+        native_send(call, on)?
+    }
+}
+
+// The open connection.
+priv enum Link {
+    Secure { stream: http.TlsStream },
+    Plain { fd: std.os.Fd },
+}
+
+// What one read found.
+priv enum Pulled {
+    Data,
+    Quiet,
+    Closed,
+    Broken,
+}
+
+// How long the other side has been silent, and the longest it may be; 0 is no limit.
+priv struct Patience {
+    limit_ms: u64,
+    since: u64,
+}
+
+priv fn native_send(call: HttpCall, on: Received -> bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, wire.Abort }
+    fails { TransportError } {
+    if wire.Abort.requested() { fail .Aborted }
+    check_headers(call.headers)?
+    let url = try { http.parse_url(call.url)? } catch {
+        http.BadUrl { .. } => fail .Network { detail: "Invalid URL" }
+    }
+    let request = native_request(call, url)?
+    if url.scheme is .Https {
+        provide { http.tls.Live } { connect_and_exchange(url, request, call.idle_ms, on)? }
+    } else {
+        // A plain exchange is given no TLS to use.
+        provide { http.TlsNone } { connect_and_exchange(url, request, call.idle_ms, on)? }
+    }
+}
+
+priv fn connect_and_exchange(url: http.Url, request: std.bytes.Bytes, idle_ms: u64, on: Received -> bool)
+    needs { std.sys.Net, std.sys.Clock, http.HostLookup, http.Tls, wire.Abort } fails { TransportError } {
+    let link = native_connect(url)?
+    // The connection is closed on every way out, so failures are passed on as a value.
+    let outcome = exchange_over(link, request, idle_ms, on)
+    close_link(move link)
+    if outcome is .Some(problem) { fail problem.clone() }
+}
+
+// The request head and body. The library writes its own `User-Agent` line, which is removed.
+priv fn native_request(call: HttpCall, url: http.Url) -> std.bytes.Bytes fails { TransportError } {
+    let lines = ""
+    for h in call.headers { lines.push("${h.name}: ${h.value}\r\n") }
+    let method = if call.method == "GET" { http.Method.Get } else { http.Method.Post }
+    let head = try { http.format_request_head(method, url, "*/*", lines, call.body.len(), false)? } catch {
+        http.BadUrl { .. } => fail .Network { detail: "Invalid URL or header" }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(std.text.replace(head, "\r\nUser-Agent: blood\r\n", "\r\n"))
+    if call.method != "GET" { out.push_str(call.body) }
+    out
+}
+
+priv fn unbracketed(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+}
+
+/// Whether `address` is on this machine or a private network.
+pub fn is_private_address(address: str) -> bool {
+    if address == "::1" { return true }
+    if address.contains(":") {
+        let low = lower(address)
+        return low.starts_with("fc") || low.starts_with("fd")
+    }
+    let parts = std.text.split(address, ".")
+    if parts.len() != 4 { return false }
+    let numbers: Vec<u64> = []
+    for part in parts {
+        let parsed: Option<u64> = try std.text.parse_u64(part)
+        let .Some(n) = parsed else { return false }
+        numbers.push(n)
+    }
+    let (a, b) = (numbers[0], numbers[1])
+    a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b < 32)
+}
+
+// Whether the URL itself points somewhere private.
+priv fn names_private(host: str) -> bool {
+    host == "localhost" || host.ends_with(".localhost") || is_private_address(host)
+}
+
+priv fn native_connect(url: http.Url) -> Link
+    needs { std.sys.Net, std.sys.Clock, http.HostLookup, http.Tls, wire.Abort } fails { TransportError } {
+    let secure = url.scheme is .Https
+    let host = unbracketed(url.host)
+    let port: u16 = if url.port != 0 { url.port } else if secure { 443 } else { 80 }
+    let addresses = try { http.HostLookup.resolve(host)? } catch {
+        _ => fail .Network { detail: "Could not resolve host: $host" }
+    }
+    let fd = dial(host, addresses, port, secure && !names_private(lower(host)))?
+    if !secure { return .Plain { fd } }
+    handshake(move fd, host)?
+}
+
+// The first address that answers. `public_only` keeps a public name from being pointed inward.
+priv fn dial(host: str, addresses: Vec<str>, port: u16, public_only: bool) -> std.os.Fd
+    needs { std.sys.Net } fails { TransportError } {
+    for address in addresses {
+        if public_only && is_private_address(address) { continue }
+        let parsed = try std.sys.IpAddr.parse(address)
+        let .Ok(ip) = parsed else { continue }
+        let timeout = std.os.Timespec { sec: (CONNECT_MS / 1000).to_i64(), nsec: 0 }
+        try {
+            return std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), .Some(timeout))?
+        } catch {
+            std.sys.IoError { .. } => {}
+        }
+    }
+    fail .Network { detail: "Failed to connect to $host port $port" }
+}
+
+priv fn handshake(move fd: std.os.Fd, host: str) -> Link
+    needs { std.sys.Net, std.sys.Clock, http.Tls, wire.Abort } fails { TransportError } {
+    let raw = std.os.into_raw(move fd)
+    let config = http.TlsConnectConfig { server_name: host.clone(), alpn_h2: false, timeout_ms: CONNECT_MS }
+    let stream = try { http.Tls.connect_start(raw.to_u64(), config)? } catch {
+        _ => {
+            // The descriptor stays ours when the handshake cannot start.
+            std.sys.Net.close(std.os.from_raw(raw)) ?? ()
+            fail .Network { detail: "TLS failed for $host" }
+        }
+    }
+    let failure: Option<TransportError> = .None
+    let done = false
+    while !done && failure is .None {
+        if wire.Abort.requested() { failure = .Some(.Aborted) } else {
+            try {
+                done = http.Tls.handshake_within(stream, .Some(POLL_NS))? is .Some(_)
+            } catch {
+                e => failure = .Some(.Network { detail: "TLS failed for $host: ${e.describe()}" })
+            }
+        }
+    }
+    if failure is .Some(problem) {
+        http.Tls.close(move stream)
+        fail problem.clone()
+    }
+    .Secure { stream }
+}
+
+priv fn close_link(move link: Link) needs { std.sys.Net, http.Tls } {
+    match move link {
+        .Secure { stream } => http.Tls.close(move stream),
+        .Plain { fd } => std.sys.Net.close(move fd) ?? (),
+    }
+}
+
+// Sends the request and hands over the response. None when it ended as it should.
+priv fn exchange_over(link: Link, request: std.bytes.Bytes, idle_ms: u64, on: Received -> bool)
+    -> Option<TransportError> needs { std.sys.Net, std.sys.Clock, http.Tls, wire.Abort } {
+    try {
+        write_request(link, request)?
+        let patience = Patience { limit_ms: idle_ms, since: std.sys.Clock.now() }
+        read_response(link, mut patience, on)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+priv fn write_request(link: Link, request: std.bytes.Bytes)
+    needs { std.sys.Net, http.Tls, wire.Abort } fails { TransportError } {
+    match link {
+        .Plain { fd } => {
+            try {
+                std.sys.Net.send(fd, request.view_of())?
+                // Reads must come back to check for abort.
+                std.sys.Net.set_nonblocking(fd, true)?
+            } catch {
+                std.sys.IoError { .. } => fail .Network { detail: "Lost the connection while sending" }
+            }
+        }
+        .Secure { stream } => write_secure(stream, request)?,
+    }
+}
+
+priv fn write_secure(stream: http.TlsStream, request: std.bytes.Bytes)
+    needs { http.Tls, wire.Abort } fails { TransportError } {
+    let sent = 0u64
+    let drained = false
+    while !drained {
+        if wire.Abort.requested() { fail .Aborted }
+        try {
+            // An empty write flushes what is still queued once everything has been accepted.
+            let took = http.Tls.write_some_within(stream, request.view_range(sent, request.len()), .Some(POLL_NS))?
+            if took is .Some(n) {
+                drained = sent == request.len()
+                sent += n
+            }
+        } catch {
+            e => fail .Network { detail: e.describe() }
+        }
+    }
+}
+
+priv fn pull(link: Link, mut into: std.bytes.Bytes) -> Pulled
+    needs { std.sys.Net, std.sys.Clock, http.Tls } {
+    match link {
+        .Secure { stream } => {
+            try {
+                let read = http.Tls.read_within(stream, NATIVE_CHUNK, .Some(POLL_NS))?
+                let .Some(bytes) = read else { return .Quiet }
+                if bytes.is_empty() { return .Closed }
+                into.push_bytes(bytes.view_of())
+                .Data
+            } catch {
+                _ => .Broken
+            }
+        }
+        .Plain { fd } => {
+            try {
+                if std.sys.Net.recv_upto(fd, mut into, NATIVE_CHUNK)? == 0 { return .Closed }
+                .Data
+            } catch {
+                e => {
+                    if !(e.kind is .WouldBlock) { return .Broken }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    .Quiet
+                }
+            }
+        }
+    }
+}
+
+// Waits for more of the response; false once the server has closed.
+priv fn more(link: Link, mut into: std.bytes.Bytes, mut patience: Patience) -> bool
+    needs { std.sys.Net, std.sys.Clock, http.Tls, wire.Abort } fails { TransportError } {
+    loop {
+        if wire.Abort.requested() { fail .Aborted }
+        match pull(link, mut into) {
+            .Data => {
+                patience.since = std.sys.Clock.now()
+                return true
+            }
+            .Closed => return false,
+            .Broken => fail .Network { detail: "Lost the connection" },
+            .Quiet => {
+                let silent_ms = (std.sys.Clock.now() - patience.since) / 1_000_000
+                if patience.limit_ms > 0 && silent_ms >= patience.limit_ms {
+                    fail .Network { detail: "No data for ${patience.limit_ms / 1000} seconds" }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn read_response(link: Link, mut patience: Patience, on: Received -> bool)
+    needs { std.sys.Net, std.sys.Clock, http.Tls, wire.Abort } fails { TransportError } {
+    let pending = std.bytes.Bytes.new()
+    let head = read_head_of(link, mut pending, mut patience)?
+    let status = head.status
+    let headers = header_lines(head.headers)
+    if !on(.Head { status, headers }) { return }
+    match head.framing {
+        .Empty => {}
+        .Sized { len } => read_sized(link, mut pending, mut patience, len, on)?,
+        .Chunked => read_chunked(link, mut pending, mut patience, on)?,
+        .UntilClose => read_to_close(link, mut pending, mut patience, on)?,
+    }
+}
+
+// The final response head, leaving the bytes after it in `pending`. Interim ones are skipped.
+priv fn read_head_of(link: Link, mut pending: std.bytes.Bytes, mut patience: Patience) -> http.ReplyHead
+    needs { std.sys.Net, std.sys.Clock, http.Tls, wire.Abort } fails { TransportError } {
+    loop {
+        while head_end(pending.view_of()) is .None {
+            if pending.len() > NATIVE_HEAD_LIMIT { fail .Network { detail: "Response headers are too large" } }
+            if !more(link, mut pending, mut patience)? {
+                fail .Network { detail: "The server closed the connection without a response" }
+            }
+        }
+        let parsed = try { http.parse_reply_head(pending.view_of(), false)? } catch {
+            http.BadReply { .. } => fail .Network { detail: "Invalid response from the server" }
+        }
+        pending.consume(parsed.body_start)
+        if parsed.status >= 200 { return parsed }
+    }
+    fail .Network { detail: "Invalid response from the server" }
+}
+
+priv fn cut_short() -> TransportError {
+    .Network { detail: "The connection closed before the response ended" }
+}
+
+priv fn read_sized(
+    link: Link,
+    mut pending: std.bytes.Bytes,
+    mut patience: Patience,
+    len: u64,
+    on: Received -> bool,
+) needs { std.sys.Net, std.sys.Clock, http.Tls, wire.Abort } fails { TransportError } {
+    let left = len
+    while left > 0 {
+        if pending.len() == 0 && !more(link, mut pending, mut patience)? { fail cut_short() }
+        let take = std.num.min(left, pending.len())
+        let bytes = pending.view_of()[0..take].to_vec()
+        pending.consume(take)
+        left -= take
+        if !on(.Chunk { bytes }) { return }
+    }
+}
+
+priv fn read_chunked(
+    link: Link,
+    mut pending: std.bytes.Bytes,
+    mut patience: Patience,
+    on: Received -> bool,
+) needs { std.sys.Net, std.sys.Clock, http.Tls, wire.Abort } fails { TransportError } {
+    let decoder = http.ChunkedDecoder.new()
+    let body = std.bytes.Bytes.new()
+    loop {
+        let used = try { decoder.feed(pending.view_of(), mut body)? } catch {
+            http.BadReply { .. } => fail .Network { detail: "Invalid chunked response" }
+        }
+        pending.consume(used)
+        if body.len() > 0 {
+            let bytes = body.view_of().to_vec()
+            body.clear()
+            if !on(.Chunk { bytes }) { return }
+        }
+        if decoder.is_done() { return }
+        if !more(link, mut pending, mut patience)? { fail cut_short() }
+    }
+}
+
+priv fn read_to_close(
+    link: Link,
+    mut pending: std.bytes.Bytes,
+    mut patience: Patience,
+    on: Received -> bool,
+) needs { std.sys.Net, std.sys.Clock, http.Tls, wire.Abort } fails { TransportError } {
+    loop {
+        if pending.len() > 0 {
+            let bytes = pending.view_of().to_vec()
+            pending.clear()
+            if !on(.Chunk { bytes }) { return }
+        }
+        if !more(link, mut pending, mut patience)? { return }
+    }
+}

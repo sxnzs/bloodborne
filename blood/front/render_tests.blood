@@ -1,0 +1,188 @@
+// Markdown, wrapping, tool blocks and diffs, and that hostile text cannot reach the terminal.
+namespace front
+
+priv fn plain(rows: Vec<Line>) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in rows { out.push(row.plain()) }
+    out
+}
+
+priv fn joined(rows: Vec<Line>) -> str { std.text.join(plain(rows), "\n") }
+
+priv fn hazard(rows: Vec<Line>) -> bool {
+    for row in rows {
+        for span in row.spans {
+            if terminal.has_term_hazard(span.text) || span.text.contains("\n") || span.text.contains("\t") { return true }
+        }
+    }
+    false
+}
+
+priv fn layout_of(width: u64) -> Layout { Layout { width } }
+
+priv fn done_tool(name: str, args: str, output: str, details: str) -> ToolView {
+    ToolView { call_id: "c", name: name.clone(), args: args.clone(), output: output.clone(), details: details.clone(), state: .Done }
+}
+
+priv fn style(expanded: bool) -> CardStyle {
+    CardStyle { width: 60, expanded, expand_keys: "ctrl+o", home: "/home/u", cwd: "/home/u/p" }
+}
+
+test "wrapping keeps styles and hangs continuation rows" {
+    let source = Line { cont: [Span { text: "  " }] }
+    source.add("- ", .MdListBullet)
+    source.add("alpha beta gamma", .Text)
+    let rows = wrap(source, 10)
+    assert plain(rows) == ["- alpha", "  beta", "  gamma"]
+    assert rows[1].spans[1].color == .Text
+}
+
+test "markdown draws headings, lists, quotes, code and tables" {
+    let source = "# Title\n\nSome **bold** and `code` [link](http://x).\n\n- one\n- two\n  1. deep\n\n> said\n\n```rust\nfn a() {}\n```\n\n| a | bb |\n|---|---|\n| 1 | 2 |\n"
+    let text = joined(markdown(source, .Text))
+    assert text.contains("Title\n\nSome bold and code link (http://x).")
+    assert text.contains("- one\n- two\n  1. deep\n\n│ said\n\n```rust")
+    assert text.contains("```rust\n  fn a() {}\n```")
+    assert text.contains("a │ bb\n──┼───\n1 │ 2 ")
+}
+
+test "inline styles become attributes" {
+    let rows = markdown("*it* **b** ~~s~~", .Text)
+    let attrs: Vec<u64> = []
+    for span in rows[0].spans {
+        if span.text != " " { attrs.push(span.attr) }
+    }
+    assert attrs == [ITALIC, BOLD, STRIKE]
+}
+
+test "code highlighting uses the syntax colors" {
+    let rows = highlight("let x = \"s\" // c", "rust", .MdCodeBlock)
+    let colors: Vec<str> = []
+    for span in rows[0].spans {
+        if span.color == .SyntaxKeyword { colors.push("keyword:${span.text}") }
+        if span.color == .SyntaxString { colors.push("string") }
+        if span.color == .SyntaxComment { colors.push("comment") }
+    }
+    assert colors.contains("keyword:let") && colors.contains("string") && colors.contains("comment")
+    assert language_of_path("a/B.RS") == "rust" && language_of_path("x") == ""
+}
+
+test "shell output keeps its last rows until expanded" {
+    let tool = done_tool("bash", "{\"command\":\"ls\",\"timeout\":5}", "1\n2\n3\n4\n5\n6\n7", "null")
+    let short = joined(tool_card(tool, style(false)))
+    assert short.contains("$ ls (timeout 5s)")
+    assert short.contains("(2 earlier lines, ctrl+o to expand)") && !short.contains("\n 2\n") && short.contains("\n 7")
+    let long = joined(tool_card(tool, style(true)))
+    assert long.contains("\n 1\n") && !long.contains("to expand")
+}
+
+test "read shows only its header until expanded" {
+    let tool = done_tool("read", "{\"path\":\"/home/u/p/a.rs\",\"offset\":3,\"limit\":2}", "fn a() {}", "null")
+    let short = joined(tool_card(tool, style(false)))
+    assert short.contains("read ~/p/a.rs:3-4") && !short.contains("fn a")
+    assert joined(tool_card(tool, style(true))).contains("fn a() {}")
+}
+
+test "the Blood CLI tools show their arguments, twelve lines and how they ended" {
+    let args = "{\"args\":[\"-n\",\"a b\",\"src\"],\"stdin\":\"${"x".repeat(2048)}\"}"
+    let tool = done_tool("bgrep", args, "m\n".repeat(30), "{\"exitCode\":2,\"truncated\":true}")
+    let text = joined(tool_card(tool, style(false)))
+    assert text.contains("bgrep -n \"a b\" src [stdin 2.0KB]")
+    assert text.contains("(18 more lines, ctrl+o to expand)") && text.contains("[exit 2, truncated]")
+}
+
+test "blood_scout names its symbol and place, and blood shows its program" {
+    let scout = done_tool("blood_scout", "{\"symbol\":\"Editor\",\"path\":\"/home/u/p\"}", "editor.blood:1", "null")
+    assert joined(tool_card(scout, style(false))).contains("blood_scout Editor in ~/p")
+    let vm = done_tool("blood", "{\"source\":\"fn main() {}\",\"allow\":[\"read\",\"bash\"]}", "done", "null")
+    let text = joined(tool_card(vm, style(false)))
+    assert text.contains("blood read, bash") && text.contains("fn main() {}") && text.contains("done")
+}
+
+test "arguments still streaming do not break the header" {
+    let text = joined(tool_card(done_tool("bash", "{\"command\":\"ec", "", "null"), style(false)))
+    assert text.contains("$ ...")
+}
+
+test "diffs colour lines and invert the changed word" {
+    let rows = diff_lines(" 1 keep\n-2 let a = one;\n+2 let a = two;\n 3 more")
+    assert rows[0].spans[0].color == .ToolDiffContext
+    assert rows[1].spans[0].color == .ToolDiffRemoved
+    assert rows[2].spans[0].color == .ToolDiffAdded
+    let inverted: Vec<str> = []
+    for row in rows {
+        for span in row.spans {
+            if span.attr == REVERSE { inverted.push(span.text.clone()) }
+        }
+    }
+    assert inverted == ["one", "two"]
+    assert rows[3].spans[0].color == .ToolDiffContext
+}
+
+test "no escape sequence or control survives into a row" {
+    let evil = "a\x1b]0;title\x07b\x1b[2J\u{9b}c\rd\te\u{202e}f"
+    let view = View.new("/w")
+    view.apply(.MessageStart(.User { content: [.Text { text: evil.clone() }], at_ms: 0 }))
+    view.apply(.MessageEnd(.Assistant(wire.AssistantMessage {
+        content: [.Text { text: evil.clone() }, .Thinking { text: evil.clone() }, .Text { text: "```\n$evil\n```" }],
+        api: "a", provider: "p", model: "m", stop: .Error, error: .Some(evil.clone()),
+    })))
+    view.apply(.ToolEnd(wire.ToolResult { call_id: "c", tool: evil.clone(), content: [.Text { text: evil.clone() }] }))
+    view.apply(.ToolStart(wire.ToolCall { id: "d", name: "read", args: "{\"path\":\"\\u001b[31m\\u0007x\"}" }))
+    view.apply(.Notice { text: evil.clone(), is_error: true })
+    view.apply(.CompactionEnd { summary: .Some(evil.clone()), error: .None })
+    let layout = Layout { width: 40, expanded: true }
+    for i in 0..view.items.len() {
+        let rows = entry_rows(view.items[i].entry, layout)
+        assert !hazard(rows)
+    }
+}
+
+test "the transcript rebuilds only what changed and windows its rows" {
+    let view = View.new("/w")
+    view.note("one", false)
+    view.note("two", false)
+    let transcript = Transcript {}
+    transcript.update(view, layout_of(20))
+    assert transcript.height() == 4
+    assert plain(transcript.window(1, 2)) == [" one", ""]
+    view.apply(.ToolStart(wire.ToolCall { id: "c", name: "bash", args: "{}" }))
+    transcript.update(view, layout_of(20))
+    let before = transcript.height()
+    view.apply(.ToolUpdate { call_id: "c", tool: "bash", output: "hello" })
+    transcript.update(view, layout_of(20))
+    assert transcript.height() == before + 2
+    assert joined(transcript.window(0, 100)).contains("hello")
+}
+
+test "a typed command says how it ended" {
+    let tool = ToolView {
+        call_id: "shell-1", name: "bash", args: "{\"command\":\"make\"}", output: "boom", state: .Failed,
+        shell: .Some(ShellEnd { exit_code: .Some(2), truncated: true, full_output_path: .Some("/tmp/out.log") }),
+    }
+    let shown = joined(tool_card(tool, style(false)))
+    assert shown.contains("(exit 2)") && shown.contains("Output truncated. Full output: /tmp/out.log")
+}
+
+test "a branch name is read from HEAD" {
+    assert branch_of("ref: refs/heads/feature/x\n") == "feature/x"
+    assert branch_of("9f8e7d6c5b4a\n") == "detached"
+}
+
+test "the footer shows branch, cache share, plan and the provider among several" {
+    let view = View.new("/home/u/p")
+    let cost = wire.Cost { total: 0.5 }
+    view.apply(.Status(wire.Status {
+        cwd: "/home/u/p", model: .Some(wire.Model { id: "m", name: "m", api: "a", provider: "one", base_url: "", context_window: 200000 }),
+        usage: wire.Usage { input: 10, cache_read: 30, cost }, context_tokens: 1000, subscription: true,
+    }))
+    view.apply(.Models([
+        wire.Model { id: "m", name: "m", api: "a", provider: "one", base_url: "" },
+        wire.Model { id: "n", name: "n", api: "a", provider: "two", base_url: "" },
+    ]))
+    view.cache_hit = .Some(750)
+    let shown = joined(footer_rows(view, .Some("main"), "/home/u", 90))
+    assert shown.contains("~/p (main)")
+    assert shown.contains("R30 CH75.0% $$0.500 (sub) 0.5%/200k (auto)")
+    assert shown.contains("(one) m")
+}

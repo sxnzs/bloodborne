@@ -1,0 +1,39 @@
+// What `tool_search` loads and what it answers.
+namespace mcp
+
+priv fn deferred_tool(name: str, description: str, schema: str) -> DeferredTool {
+    DeferredTool { spec: wire.ToolSpec { name: name.clone(), description: description.clone(), schema: schema.clone() } }
+}
+
+priv fn catalog() -> Vec<DeferredTool> {
+    [
+        deferred_tool("mcp__gh__list_issues", "Lists issues.\nSecond line.", "{\"type\":\"object\",\"properties\":{}}"),
+        deferred_tool("mcp__gh__bad", "Lists issues too.", "{\"properties\":{\"a b\":{}}}"),
+        deferred_tool("mcp__db__query", "Runs SQL.", "{\"type\":\"object\",\"properties\":{}}"),
+    ]
+}
+
+priv fn answer_text(outcome: wire.ToolOutcome) -> str {
+    match outcome.content[0] {
+        .Text { text, .. } => text.clone(),
+        _ => "",
+    }
+}
+
+test "matches are loaded once, and a tool that cannot be declared is not offered" {
+    let loaded: Vec<str> = []
+    let first = run_tool_search(catalog(), mut loaded, "{\"query\":\"issues\"}")
+    assert answer_text(first) == "Loaded 1 tool. They are available from your next call:\n- mcp__gh__list_issues: Lists issues."
+    assert first.details == "{\"loaded\":[\"mcp__gh__list_issues\"]}" && !first.is_error
+    assert loaded.len() == 1 && loaded[0] == "mcp__gh__list_issues"
+    let second = run_tool_search(catalog(), mut loaded, "{\"query\":\"issues\"}")
+    assert answer_text(second) == "No matching tools found."
+}
+
+test "an empty query and a bad limit are refused" {
+    let loaded: Vec<str> = []
+    assert answer_text(run_tool_search(catalog(), mut loaded, "{\"query\":\"  \"}")) == "query must not be empty"
+    let refused = run_tool_search(catalog(), mut loaded, "{\"query\":\"sql\",\"limit\":1.5}")
+    assert refused.is_error && answer_text(refused) == "limit must be a positive integer"
+    assert loaded.is_empty()
+}

@@ -1,0 +1,36 @@
+// How model paths resolve, and the macOS spelling fallbacks.
+namespace tools
+
+test "tilde, at-prefix and odd spaces" {
+    assert resolve_path("~", "/w", "/h/u") == "/h/u"
+    assert resolve_path("~/Documents/file.txt", "/w", "/h/u") == "/h/u/Documents/file.txt"
+    assert resolve_path("~draft.md", "/w", "/h/u") == "/w/~draft.md"
+    assert resolve_path("@~draft.md", "/w", "/h/u") == "/w/~draft.md"
+    assert resolve_path("file\u{A0}name.txt", "/w", "/h/u") == "/w/file name.txt"
+}
+
+test "relative and absolute paths are normalized" {
+    assert resolve_path("relative/file.txt", "/some/cwd", "/h") == "/some/cwd/relative/file.txt"
+    assert resolve_path("/tmp/a/b.txt", "/some/cwd", "/h") == "/tmp/a/b.txt"
+    assert resolve_path("./a/../b/", "/w", "/h") == "/w/b"
+    assert resolve_path(".", "/w", "/h") == "/w"
+    assert resolve_path("", "/w", "/h") == "/w"
+    assert resolve_path("..", "/", "/h") == "/"
+}
+
+test "file URLs name their path" {
+    assert resolve_path("file:///tmp/a%20b.txt", "/w", "/h") == "/tmp/a b.txt"
+}
+
+test "a read path falls back to the spellings macOS uses" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write("/d/cafe\u{301}.txt", std.bytes.of_str("x"))?
+        std.sys.Fs.write("/d/Capture d\u{2019}e\u{301}cran.txt", std.bytes.of_str("x"))?
+        std.sys.Fs.write("/d/Screenshot at 10.00.00\u{202F}am.png", std.bytes.of_str("x"))?
+        assert resolve_read_path("caf\u{E9}.txt", "/d", "/h") == "/d/cafe\u{301}.txt"
+        assert resolve_read_path("Capture d'\u{E9}cran.txt", "/d", "/h") == "/d/Capture d\u{2019}e\u{301}cran.txt"
+        assert resolve_read_path("Screenshot at 10.00.00 am.png", "/d", "/h") == "/d/Screenshot at 10.00.00\u{202F}am.png"
+        assert resolve_read_path("missing.txt", "/d", "/h") == "/d/missing.txt"
+    }
+}

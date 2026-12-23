@@ -1,0 +1,13 @@
+// The text of `--list-models`.
+namespace app
+
+/// One line for each model whose id or name contains `search`, sorted.
+pub fn model_lines(models: Vec<wire.Model>, search: str) -> Vec<str> {
+    let low = search.lower()
+    let out: Vec<str> = []
+    for m in models {
+        if m.id.lower().contains(low) || m.name.lower().contains(low) || m.provider.lower().contains(low) { out.push("${m.provider}/${m.id}  ${m.name}") }
+    }
+    out.sort()
+    out
+}

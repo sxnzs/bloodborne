@@ -1,0 +1,38 @@
+// A response body cut into the events a `Decoder` takes: server-sent events, or Bedrock's binary
+// event stream.
+namespace ai
+
+const FRAMES_CUT_SHORT: str = "Truncated event message received."
+
+/// The framing state of one response.
+pub struct Frames {
+    /// The body is `application/vnd.amazon.eventstream`.
+    binary: bool = false,
+    sse: Sse = Sse {},
+    aws: AwsEventStream = AwsEventStream {},
+}
+
+/// The framing of `api`'s responses.
+pub fn Frames.of(api: str) -> Frames {
+    Frames { binary: api == "bedrock-converse-stream" }
+}
+
+/// Takes the next piece of the body and returns the events it completed.
+pub fn Frames.push(mut f: Frames, bytes: [u8]) -> Vec<SseEvent> {
+    if !f.binary { return f.sse.push(bytes) }
+    f.aws.push(bytes)
+    let out: Vec<SseEvent> = []
+    try {
+        while f.aws.next()? is .Some(frame) { out.push(bedrock_sse(frame)) }
+    } catch {
+        AwsFrameError { detail } => { out.push(SseEvent { name: "error", data: detail }) }
+    }
+    out
+}
+
+/// Ends the body. A binary stream that stops inside a message is an error.
+pub fn Frames.end(mut f: Frames) -> Vec<SseEvent> {
+    if !f.binary { return f.sse.end() }
+    if !f.aws.cut_short() { return [] }
+    [SseEvent { name: "error", data: FRAMES_CUT_SHORT }]
+}

@@ -1,0 +1,41 @@
+// The branch checked out where the session works, read from the repository's HEAD file.
+namespace front
+
+/// The branch name, `detached` for a commit, or nothing outside a repository.
+pub fn git_branch(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = cwd.clone()
+    while !dir.is_empty() {
+        if head_of(dir) is .Some(head) { return .Some(branch_of(head)) }
+        let cut = std.text.rfind(dir, "/") catch { std.NotFound { .. } => 0 }
+        dir = dir[..cut].clone()
+    }
+    .None
+}
+
+// The contents of HEAD for a checkout at `dir`. In a worktree `.git` is a file naming the real
+// directory.
+priv fn head_of(dir: str) -> Option<str> needs { std.sys.Fs } {
+    if small_file("$dir/.git/HEAD") is .Some(head) { return .Some(head) }
+    let .Some(link) = small_file("$dir/.git") else { return .None }
+    let pointer = link.trim()
+    if !pointer.starts_with("gitdir: ") { return .None }
+    let target = pointer["gitdir: ".len()..].clone()
+    let gitdir: str = if target.starts_with("/") { target } else { "$dir/$target" }
+    small_file("$gitdir/HEAD")
+}
+
+priv fn small_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    // A pipe or an oversized file under that name is not read.
+    let found: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, 4096)
+    let .Some(bytes) = found else { return .None }
+    .Some(str.from_utf8_lossy(bytes.view_of()))
+}
+
+/// The branch a HEAD file names.
+pub fn branch_of(head: str) -> str {
+    let text = head.trim()
+    if !text.starts_with("ref: refs/heads/") { return "detached" }
+    let name = text["ref: refs/heads/".len()..].clone()
+    // A reftable checkout points here and keeps the real name elsewhere.
+    if name == ".invalid" { "detached" } else { name }
+}

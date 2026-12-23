@@ -1,0 +1,53 @@
+// The request options and response facts of the wire contract, in each API's own words.
+namespace ai
+
+priv fn plain_model(api: str) -> wire.Model {
+    wire.Model { id: "m", name: "M", api: api.clone(), provider: "p", base_url: "https://x.example", max_tokens: 100, context_window: 100000 }
+}
+
+priv fn body_for(api: str, choice: wire.ToolChoice) -> str {
+    let model = plain_model(api)
+    let req = wire.Request {
+        model: model.clone(), system: "", messages: [.User { content: [.Text { text: "hi" }], at_ms: 0 }],
+        tools: [wire.ToolSpec { name: "t", description: "", schema: "{\"type\":\"object\",\"properties\":{}}" }],
+        temperature: .Some(0.5), tool_choice: choice.clone(),
+    }
+    build_call(req, model, Options { api_key: "made-up" }).body
+}
+
+test "temperature and a forced tool reach every API" {
+    let forced: Vec<(str, str)> = [
+        ("anthropic-messages", r#""tool_choice":{"type":"tool","name":"t"}"#),
+        ("openai-completions", r#""tool_choice":{"type":"function","function":{"name":"t"}}"#),
+        ("openai-responses", r#""tool_choice":{"type":"function","name":"t"}"#),
+        ("google-generative-ai", r#""functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["t"]}"#),
+    ]
+    for (api, words) in forced {
+        let body = body_for(api, .Only { name: "t" })
+        assert body.contains(words) && body.contains("\"temperature\":0.5")
+        let usual = body_for(api, .Auto)
+        assert !usual.contains("tool_choice") && !usual.contains("functionCallingConfig")
+    }
+}
+
+priv fn read_all(api: str, events: Vec<(str, str)>) -> wire.AssistantMessage {
+    let d = Decoder.of(plain_model(api))
+    for (name, data) in events { let _ = d.feed(SseEvent { name: name.clone(), data: data.clone() }) }
+    let _ = d.finish()
+    d.message(1)
+}
+
+test "the answering model, the provider's stop word and reasoning tokens are kept" {
+    let chat = read_all("openai-completions", [
+        ("", r#"{"id":"r","model":"other","choices":[{"delta":{"content":"x"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":5,"completion_tokens_details":{"reasoning_tokens":4}}}"#),
+        ("", "[DONE]"),
+    ])
+    assert chat.response_model == .Some("other") && chat.raw_stop == .Some("stop") && chat.usage.reasoning == .Some(4)
+    let claude = read_all("anthropic-messages", [
+        ("message_start", r#"{"type":"message_start","message":{"id":"r","model":"m","usage":{"input_tokens":1,"cache_creation_input_tokens":9,"cache_creation":{"ephemeral_1h_input_tokens":7}}}}"#),
+        ("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5,"output_tokens_details":{"thinking_tokens":2}}}"#),
+        ("message_stop", r#"{"type":"message_stop"}"#),
+    ])
+    assert claude.response_model is .None && claude.raw_stop == .Some("end_turn")
+    assert claude.usage.reasoning == .Some(2) && claude.usage.cache_write_1h == .Some(7)
+}

@@ -1,0 +1,70 @@
+// The flag restrictions of the five Blood CLI tools.
+namespace tools
+
+pub const BLOOD_CLI_NAMES: [str; 5] = ["bgrep", "bfd", "bdu", "bjq", "bawk"]
+
+/// Whether `name` is one of the five Blood CLI tools.
+pub fn is_blood_cli(name: str) -> bool {
+    for known in BLOOD_CLI_NAMES {
+        if name == known { return true }
+    }
+    false
+}
+
+/// The argument vector for `name`: the model's `args` after refusing forbidden options before `--`,
+/// with the mandatory safety flag in front.
+pub fn command_args(name: str, args: Vec<str>) -> Vec<str> fails { Refusal } {
+    for arg in args {
+        // The kernel cuts an argument at a NUL, which would hide what follows from these checks.
+        if arg.contains("\u{0}") { fail Refusal { message: "Arguments must not contain NUL bytes" } }
+    }
+    let options = true
+    for arg in args {
+        if arg == "--" { options = false }
+        if options { check_option(name, arg)? }
+    }
+    let out: Vec<str> = []
+    if name == "bdu" { out.push("--no-tui") }
+    if name == "bawk" { out.push("-safe") }
+    if name == "bgrep" { out.push("--no-config") }
+    for arg in args { out.push(arg.clone()) }
+    out
+}
+
+priv fn check_option(name: str, arg: str) fails { Refusal } {
+    if is_long(arg, "--self-update") { fail Refusal { message: "Self-update is disabled" } }
+    if name == "bfd" {
+        if is_long(arg, "--exec") || is_long(arg, "--exec-batch") || is_long(arg, "--list-details")
+            || has_short(arg, "xXl", "etdECSjc") {
+            fail Refusal { message: "bfd command execution is disabled" }
+        }
+    }
+    if name == "bdu" {
+        if is_long(arg, "--export-json") || has_short(arg, "o", "djEft") {
+            fail Refusal { message: "bdu file export is disabled" }
+        }
+    }
+}
+
+priv fn is_long(arg: str, option: str) -> bool {
+    arg == option || arg.starts_with("$option=")
+}
+
+// Whether a cluster like `-Hx` holds a forbidden flag. A flag that takes a value ends the scan:
+// the rest of the token is its value.
+priv fn has_short(arg: str, forbidden: str, value_taking: str) -> bool {
+    if arg.len < 2 || !arg.starts_with("-") || arg.starts_with("--") { return false }
+    for i in 1u64..arg.len {
+        let flag = arg.byte(i)
+        if contains_byte(forbidden, flag) { return true }
+        if contains_byte(value_taking, flag) { return false }
+    }
+    false
+}
+
+priv fn contains_byte(set: str, byte: u8) -> bool {
+    for i in 0u64..set.len {
+        if set.byte(i) == byte { return true }
+    }
+    false
+}

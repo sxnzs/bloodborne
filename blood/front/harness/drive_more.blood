@@ -1,0 +1,247 @@
+// The driver's scenarios for lists, rebound keys, the programs outside the screen and job control.
+namespace front_harness
+
+priv const SHIFT_TAB: str = "\x1b[Z"
+priv const WHEEL_UP: str = "\x1b[<64;10;5M"
+priv const WHEEL_DOWN: str = "\x1b[<65;10;5M"
+priv const LIGHT_BACKGROUND: str = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\"
+
+priv fn run_turn(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    expect(mut child, mut watch, "draws", "escape to interrupt")
+    keys(mut child, mut watch, "hello\r")?
+    expect(mut child, mut watch, "finishes a turn", "Finished blink end.")
+}
+
+priv fn leave(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    child.write_all(std.bytes.of_str("\x04"))?
+    settle_for(mut child, mut watch, 1500)
+    check(mut watch, "ctrl+d on an empty editor leaves", !watch.term.is_alt_screen() && child.is_eof())
+}
+
+priv fn lists(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    run_turn(mut child, mut watch)?
+    keys(mut child, mut watch, SHIFT_TAB)?
+    expect(mut child, mut watch, "shift+tab cycles the thinking level", "claude-sonnet-test • high")
+    keys(mut child, mut watch, "/thinking\r")?
+    expect(mut child, mut watch, "/thinking lists the levels", "minimal")
+    keys(mut child, mut watch, "low\r")?
+    expect(mut child, mut watch, "a chosen level reaches the footer", "claude-sonnet-test • low")
+    keys(mut child, mut watch, "/resume\r")?
+    expect(mut child, mut watch, "/resume lists the sessions", "parser work")
+    expect(mut child, mut watch, "shows a session by its first prompt", "fix the tests")
+    keys(mut child, mut watch, "\x1b")?
+    settle_for(mut child, mut watch, 200)
+    check(mut watch, "escape closes the list", row_count(watch, "parser work") == 0)
+    keys(mut child, mut watch, "/resume\r")?
+    expect(mut child, mut watch, "lists them again", "parser work")
+    keys(mut child, mut watch, "\r")?
+    expect(mut child, mut watch, "resumes the chosen one", "resumed /s/one.jsonl")
+
+    settle_for(mut child, mut watch, 200)
+    keys(mut child, mut watch, "hello again\r")?
+    expect(mut child, mut watch, "runs another turn", "Finished blink end.")
+    keys(mut child, mut watch, WHEEL_UP)?
+    keys(mut child, mut watch, WHEEL_UP)?
+    expect(mut child, mut watch, "the wheel scrolls up", "↓ 6 more rows")
+    keys(mut child, mut watch, WHEEL_DOWN)?
+    keys(mut child, mut watch, WHEEL_DOWN)?
+    check(mut watch, "and back down", row_count(watch, "more rows") == 0)
+    keys(mut child, mut watch, "\x18")?
+    expect_raw(mut child, mut watch, "ctrl+x copies the reply through OSC 52", "\x1b]52;c;RmluaXNoZWQg")
+    expect(mut child, mut watch, "and says so", "Copied last agent message")
+
+    keys(mut child, mut watch, "\x1b")?
+    settle_for(mut child, mut watch, 700)
+    keys(mut child, mut watch, "\x1b")?
+    check(mut watch, "two slow escapes do nothing", row_count(watch, "/tree") == 0)
+    keys(mut child, mut watch, "\x1b")?
+    expect(mut child, mut watch, "a double escape asks for the tree", "/tree is not available")
+    leave(mut child, mut watch)?
+}
+
+priv fn rebound(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    run_turn(mut child, mut watch)?
+    keys(mut child, mut watch, "\x0f")?
+    check(mut watch, "the rebound action leaves ctrl+o", row_count(watch, "line 0 of output") == 0)
+    keys(mut child, mut watch, "\x19")?
+    expect(mut child, mut watch, "and answers to ctrl+y", "line 0 of output")
+    leave(mut child, mut watch)?
+}
+
+// The distinct 24-bit foreground colors written so far.
+priv fn colors(raw: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let parts = std.text.split(raw, "38;2;")
+    for i in 1..parts.len() {
+        let end = std.text.find(parts[i], "m") catch { std.NotFound { .. } => continue }
+        let color = parts[i][..end].clone()
+        if !found.contains(color) { found.push(color) }
+    }
+    found
+}
+
+priv fn desktop(mut child: pty.Pty, mut watch: Watch, root: str) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    expect(mut child, mut watch, "draws", "escape to interrupt")
+    keys(mut child, mut watch, "draft")?
+    keys(mut child, mut watch, "\x07")?
+    expect(mut child, mut watch, "ctrl+g starts the editor", "editor waiting")
+    check(mut watch, "on the restored terminal", !watch.term.is_alt_screen() && child.line_mode() == .CanonicalEcho)
+    keys(mut child, mut watch, "and more\r")?
+    expect(mut child, mut watch, "takes the edited text back", "edited draft and more")
+    check(mut watch, "and draws again in raw mode", watch.term.is_alt_screen() && child.line_mode() == .RawNoEcho)
+    keys(mut child, mut watch, "!")?
+    expect(mut child, mut watch, "keeps taking keys", "edited draft and more!")
+    keys(mut child, mut watch, "\x03")?
+    settle_for(mut child, mut watch, 700)
+
+    std.sys.Fs.write("$root/clipboard-kind", std.bytes.of_str("text"))?
+    keys(mut child, mut watch, "\x16")?
+    expect(mut child, mut watch, "ctrl+v pastes clipboard text", "clipboard words")
+    keys(mut child, mut watch, "\x03")?
+    settle_for(mut child, mut watch, 700)
+    std.sys.Fs.write("$root/clipboard-kind", std.bytes.of_str("image"))?
+    keys(mut child, mut watch, "\x16")?
+    expect(mut child, mut watch, "ctrl+v saves a clipboard image and names it", "/pi-clipboard.png")
+    keys(mut child, mut watch, "\x03")?
+    settle_for(mut child, mut watch, 700)
+
+    let dark = colors(watch.raw)
+    keys(mut child, mut watch, LIGHT_BACKGROUND)?
+    settle_for(mut child, mut watch, 500)
+    let new: u64 = 0
+    for color in colors(watch.raw) {
+        if !dark.contains(color) { new += 1 }
+    }
+    check(mut watch, "a light background reply redraws in the light theme's colors", new >= 3)
+    leave(mut child, mut watch)?
+}
+
+priv fn suspend(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    expect(mut child, mut watch, "draws", "escape to interrupt")
+    keys(mut child, mut watch, "kept")?
+    keys(mut child, mut watch, "\x1a")?
+    expect(mut child, mut watch, "ctrl+z stops the job", "SHELL: job stopped")
+    check(mut watch, "with the terminal restored", !watch.term.is_alt_screen() && watch.term.modes().cursor_visible && child.line_mode() == .CanonicalEcho)
+    expect_raw(mut child, mut watch, "the shell continues it", "SHELL: continued")
+    expect(mut child, mut watch, "it draws again", "kept")
+    check(mut watch, "in raw mode on the alternate screen", watch.term.is_alt_screen() && child.line_mode() == .RawNoEcho)
+    keys(mut child, mut watch, " on")?
+    expect(mut child, mut watch, "and takes keys", "kept on")
+    keys(mut child, mut watch, "\x03")?
+    child.write_all(std.bytes.of_str("\x03"))?
+    expect_raw(mut child, mut watch, "then quits cleanly", "SHELL: job ended with code 0")
+}
+
+// Ctrl+Shift+F as a terminal with the Kitty keyboard protocol sends it.
+priv const CTRL_SHIFT_F: str = "\x1b[102;6u"
+
+priv fn search(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    run_turn(mut child, mut watch)?
+    keys(mut child, mut watch, CTRL_SHIFT_F)?
+    expect(mut child, mut watch, "ctrl+shift+f opens the search box", "Find in transcript")
+    keys(mut child, mut watch, "escape to")?
+    expect(mut child, mut watch, "scrolls to a match above and counts it", "1/1")
+    expect(mut child, mut watch, "shows the matching row", "escape to interrupt")
+    check(mut watch, "marks it in the search colors", watch.raw.contains(";1;7") || watch.raw.contains(";7m") || watch.raw.contains("\x1b[7m"))
+    keys(mut child, mut watch, "\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f")?
+    keys(mut child, mut watch, "output")?
+    expect(mut child, mut watch, "finds several", "1/5")
+    keys(mut child, mut watch, "\r")?
+    expect(mut child, mut watch, "enter moves to the next", "2/5")
+    keys(mut child, mut watch, "\x1b[13;2u")?
+    expect(mut child, mut watch, "shift+enter to the previous", "1/5")
+    keys(mut child, mut watch, "zzz")?
+    expect(mut child, mut watch, "says when nothing matches", "No matches")
+    keys(mut child, mut watch, "\x1b")?
+    settle_for(mut child, mut watch, 300)
+    check(mut watch, "escape closes it and leaves the editor empty", row_count(watch, "No matches") == 0 && row_count(watch, "outputzzz") == 0)
+    leave(mut child, mut watch)?
+}
+
+// The session stays on the main screen, where the terminal scrolls it.
+priv fn regular(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    expect(mut child, mut watch, "draws", "escape to interrupt")
+    check(mut watch, "stays on the main screen without mouse reports", !watch.term.is_alt_screen() && !watch.raw.contains("\x1b[?1003h") && child.line_mode() == .RawNoEcho)
+    keys(mut child, mut watch, "hello\r")?
+    expect(mut child, mut watch, "finishes a turn", "Finished blink end.")
+    // The frame may still be arriving when its first rows match.
+    settle_for(mut child, mut watch, 300)
+    check(mut watch, "keeps one footer on screen", row_count(watch, "claude-sonnet-test") == 1)
+    check(mut watch, "and one editor", row_count(watch, "─".repeat(100)) == 2)
+    keys(mut child, mut watch, "typed here")?
+    expect(mut child, mut watch, "rewrites the editor row in place", "typed here")
+    child.resize(pty.WinSize.new(30, 70))?
+    watch.term.resize(30, 70)
+    settle_for(mut child, mut watch, 600)
+    check(mut watch, "redraws for the new width", row_count(watch, "─".repeat(70)) == 2 && row_count(watch, "typed here") == 1)
+    keys(mut child, mut watch, "\x03")?
+    settle_for(mut child, mut watch, 700)
+    keys(mut child, mut watch, "\x07")?
+    expect(mut child, mut watch, "the editor runs from here too", "editor waiting")
+    keys(mut child, mut watch, "back\r")?
+    expect(mut child, mut watch, "and the session is drawn again once", "edited  back")
+    check(mut watch, "with one footer", row_count(watch, "claude-sonnet-test") == 1)
+    keys(mut child, mut watch, "\x03")?
+    settle_for(mut child, mut watch, 700)
+    child.write_all(std.bytes.of_str("\x04"))?
+    expect_raw(mut child, mut watch, "quits cleanly", "guard: child ended with code 0")
+    check(mut watch, "leaves the text behind and restores the terminal", watch.term.modes().cursor_visible && child.line_mode() == .CanonicalEcho)
+    check(mut watch, "with the shell below it", row_count(watch, "Finished blink end.") >= 1)
+}
+
+priv fn kitty_pictures(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    expect(mut child, mut watch, "draws", "escape to interrupt")
+    keys(mut child, mut watch, "picture\r")?
+    expect(mut child, mut watch, "finishes a turn with a picture", "Finished blink end.")
+    settle_for(mut child, mut watch, 400)
+    check(mut watch, "stores the picture once", occurrences(watch.raw, "\x1b_Ga=t,f=100,q=2,i=7100000;") == 1)
+    check(mut watch, "places it in the rows kept for it", watch.raw.contains("\x1b_Ga=p,q=2,C=1,i=7100000,c=60,r=8,y=0,h=10\x1b\\"))
+    // Wheel up until the top of the picture leaves the screen.
+    child.resize(pty.WinSize.new(14, 100))?
+    watch.term.resize(14, 100)
+    settle_for(mut child, mut watch, 600)
+    check(mut watch, "cuts a picture that is partly off screen", watch.raw.contains(",c=60,r=1,y=8,h=2\x1b\\") || watch.raw.contains(",r=4,y=5,h=5\x1b\\") || cut_placement(watch.raw))
+    child.write_all(std.bytes.of_str("\x04"))?
+    expect_raw(mut child, mut watch, "removes the pictures on the way out", "\x1b_Ga=d,d=A,q=2\x1b\\")
+}
+
+// A placement of fewer than the picture's eight rows.
+priv fn cut_placement(raw: str) -> bool {
+    for r in 1..8 {
+        if raw.contains(",c=60,r=$r,y=") { return true }
+    }
+    false
+}
+
+priv fn occurrences(text: str, needle: str) -> u64 {
+    std.text.split(text, needle).len() - 1
+}
+
+priv fn iterm_pictures(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    expect(mut child, mut watch, "draws", "escape to interrupt")
+    keys(mut child, mut watch, "picture\r")?
+    expect(mut child, mut watch, "finishes a turn with a picture", "Finished blink end.")
+    settle_for(mut child, mut watch, 400)
+    check(mut watch, "sends the file inline", watch.raw.contains("\x1b]1337;File=inline=1;size=24;width=60;height=auto:iVBORw0KGgoAAAANSUhEUgAAACgAAAAK\x07"))
+    leave(mut child, mut watch)?
+}
+
+priv fn queueing(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    expect(mut child, mut watch, "shows the branch in the footer", "(demo-branch)")
+    keys(mut child, mut watch, "!make fail\r")?
+    expect(mut child, mut watch, "a failed command says its exit code", "(exit 3)")
+    keys(mut child, mut watch, "slow\r")?
+    expect(mut child, mut watch, "works", "Working...")
+    keys(mut child, mut watch, "steer me")?
+    keys(mut child, mut watch, "\r")?
+    expect(mut child, mut watch, "lists the queued message", "Steering: steer me")
+    expect(mut child, mut watch, "and how to take it back", "to edit all queued messages")
+    keys(mut child, mut watch, "\x1b[1;3A")?
+    expect(mut child, mut watch, "alt+up brings it back to the editor", "Restored 1 queued message to editor")
+    check(mut watch, "and empties the list", row_count(watch, "Steering:") == 0 && row_count(watch, "steer me") >= 1)
+    keys(mut child, mut watch, "\x1b")?
+    expect(mut child, mut watch, "escape stops the run", "Operation aborted")
+    keys(mut child, mut watch, "\x03")?
+    settle_for(mut child, mut watch, 700)
+    leave(mut child, mut watch)?
+}

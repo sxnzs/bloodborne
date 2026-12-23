@@ -1,0 +1,82 @@
+// The credential file: separate accounts, the older key, privacy and locking.
+namespace mcp
+
+const URL: str = "https://mcp.example.com/mcp"
+
+priv fn loaded(store: AuthStore, name: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let read = try store.load(name, URL)
+    match read {
+        .Ok(found) => found.clone() ?? "none",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "servers that share a URL keep separate state, and only the owner can read the file" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("mcp-auth")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let store = AuthStore { dir: "${temp.path()}/agent" }
+        assert loaded(store, "one") == "none"
+        store.save("one", URL, "{\"tokens\":{\"access_token\":\"a1\"}}")?
+        store.save("two", URL, "{\"tokens\":{\"access_token\":\"a2\"}}")?
+        assert loaded(store, "one") == "{\"tokens\":{\"access_token\":\"a1\"}}"
+        assert loaded(store, "two") == "{\"tokens\":{\"access_token\":\"a2\"}}"
+        let mode = std.sys.Fs.stat("${store.dir}/mcp-auth.json")?.mode
+        assert mode.to_u64() & 0o777 == 0o600
+        assert store.remove("one", URL)?
+        assert !store.remove("one", URL)?
+        assert loaded(store, "two") != "none"
+    }
+}
+
+test "state keyed by the URL alone is taken over by the first server" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("mcp-auth")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let store = AuthStore { dir: temp.path().clone() }
+        std.sys.write_text("${store.dir}/mcp-auth.json", "{\"$URL\":{\"tokens\":1}}")?
+        assert loaded(store, "first") == "{\"tokens\":1}"
+        assert loaded(store, "second") == "none"
+        assert loaded(store, "first") == "{\"tokens\":1}"
+        let text = std.sys.Fs.read_text("${store.dir}/mcp-auth.json")?
+        assert text.contains("mcp__first|$URL")
+    }
+}
+
+test "a damaged file is reported and left alone" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("mcp-auth")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let store = AuthStore { dir: temp.path().clone() }
+        let file = "${store.dir}/mcp-auth.json"
+        std.sys.write_text(file, "{ broken")?
+        assert loaded(store, "one") == "$file is not valid JSON"
+        let saved = try store.save("one", URL, "{}")
+        assert saved.is_err()
+        assert std.sys.Fs.read_text(file)? == "{ broken"
+    }
+}
+
+test "a held refresh lock keeps others out until it is released" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("mcp-auth")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let store = AuthStore { dir: temp.path().clone() }
+        let held = store.lock_refresh("one", URL)?
+        let digest = std.crypto.sha256(std.bytes.of_str("mcp__one|$URL").view_of())
+        let path = "${store.dir}/mcp-auth-refresh-${std.enc.hex_str(digest[0..8])}"
+        assert is_held(path)
+        held.release()
+        let again = take_lock(path, 100)?
+        again.release()
+    }
+}
+
+priv fn is_held(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let lock = try { take_lock(path, 100)? } catch {
+        StoreError { .. } => return false
+        LockBusy { .. } => return true
+    }
+    lock.release()
+    false
+}

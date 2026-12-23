@@ -1,0 +1,108 @@
+// The assistant message as it is being streamed: blocks grow in place and report deltas.
+namespace ai
+
+/// What kind of content block a draft will become.
+@derive(Copy, Eq)
+pub enum DraftKind {
+    Text,
+    Thinking,
+    Call,
+}
+
+/// A content block still receiving data.
+pub struct Draft {
+    pub kind: DraftKind,
+    /// Text or thinking.
+    pub text: str = "",
+    pub signature: str = "",
+    pub redacted: bool = false,
+    pub id: str = "",
+    pub name: str = "",
+    /// The argument JSON of a call, as received so far.
+    pub args: str = "",
+    /// Arguments sent whole with the start of a call, used when none follow.
+    pub initial_args: str = "",
+    pub thought_signature: Option<str> = .None,
+}
+
+/// Everything known about the response so far.
+pub struct Reply {
+    pub drafts: Vec<Draft> = [],
+    pub response_id: Option<str> = .None,
+    /// The model that answered, when it is not the one asked for.
+    pub response_model: Option<str> = .None,
+    /// The provider's own word for why it stopped.
+    pub raw_stop: Option<str> = .None,
+    pub counts: Counts = Counts {},
+    pub stop: Option<wire.StopReason> = .None,
+    pub error: Option<str> = .None,
+}
+
+/// Adds a block and answers its index.
+pub fn Reply.open(mut r: Reply, move draft: Draft) -> u64 {
+    r.drafts.push(draft)
+    r.drafts.len() - 1
+}
+
+/// Appends visible text to block `at`.
+pub fn Reply.add_text(mut r: Reply, at: u64, text: str, mut out: Vec<wire.Delta>) {
+    if text.is_empty() { return }
+    r.drafts[at].text.push(text)
+    out.push(.Text { index: at, text: text.clone() })
+}
+
+/// Appends reasoning to block `at`.
+pub fn Reply.add_thinking(mut r: Reply, at: u64, text: str, mut out: Vec<wire.Delta>) {
+    if text.is_empty() { return }
+    r.drafts[at].text.push(text)
+    out.push(.Thinking { index: at, text: text.clone() })
+}
+
+/// Starts a tool call block and announces it.
+pub fn Reply.open_call(mut r: Reply, id: str, name: str, mut out: Vec<wire.Delta>) -> u64 {
+    let at = r.open(Draft { kind: .Call, id: id.clone(), name: name.clone() })
+    out.push(.CallStart { index: at, id: id.clone(), name: name.clone() })
+    at
+}
+
+/// Appends argument JSON to the call in block `at`.
+pub fn Reply.add_args(mut r: Reply, at: u64, json: str, mut out: Vec<wire.Delta>) {
+    if json.is_empty() { return }
+    r.drafts[at].args.push(json)
+    out.push(.CallArgs { index: at, json: json.clone() })
+}
+
+/// Ends the response as failed.
+pub fn Reply.fail_with(mut r: Reply, message: str) {
+    r.stop = .Some(.Error)
+    r.error = .Some(message.clone())
+}
+
+/// Whether the response holds a tool call.
+pub fn Reply.has_call(r: Reply) -> bool {
+    for d in r.drafts {
+        if d.kind == .Call { return true }
+    }
+    false
+}
+
+/// The finished content blocks.
+pub fn Reply.blocks(r: Reply) -> Vec<wire.Block> {
+    let out: Vec<wire.Block> = []
+    for d in r.drafts { out.push(block_of(d)) }
+    out
+}
+
+priv fn block_of(d: Draft) -> wire.Block {
+    let signature: Option<str> = if d.signature.is_empty() { .None } else { .Some(d.signature.clone()) }
+    match d.kind {
+        .Text => .Text { text: d.text.clone(), signature },
+        .Thinking => .Thinking { text: d.text.clone(), signature, redacted: d.redacted },
+        .Call => .Call(wire.ToolCall {
+            id: d.id.clone(),
+            name: d.name.clone(),
+            args: tool_arguments(if d.args.is_empty() { d.initial_args } else { d.args }),
+            thought_signature: d.thought_signature.clone(),
+        }),
+    }
+}

@@ -1,0 +1,78 @@
+// The agent loop: event order, queues, truncated calls and aborts. Cases from packages/agent/test/agent-loop.test.ts.
+namespace agent
+
+priv fn line(s: Stage) -> str { std.text.join(s.log, ",") }
+
+priv fn last_texts(s: Stage) -> str {
+    let out: Vec<str> = []
+    if s.requests.is_empty() { return "" }
+    for m in s.requests[s.requests.len() - 1].messages {
+        match m {
+            .User { content, .. } => out.push("u:${content_text(content, "")}"),
+            .Assistant(_) => out.push("a"),
+            .ToolResult(r) => out.push("r:${content_text(r.content, "")}"),
+            .System { .. } | .Shell(_) | .Summary(_) => out.push("s"),
+        }
+    }
+    std.text.join(out, "|")
+}
+
+test "one prompt, one reply" {
+    let s = play(Stage {}, false)?
+    assert line(s) == "agent,turn,user,user.,reply,delta,reply.,turn.0,agent."
+}
+
+test "a reply without a start event still opens a message" {
+    let s = play(Stage { silent: true }, false)?
+    assert line(s) == "agent,turn,user,user.,reply,reply.,turn.0,agent."
+}
+
+test "tool results go back to the model in source order" {
+    let s = play(Stage { replies: [calling(["a", "b"])] }, false)?
+    assert s.requests.len() == 2
+    assert last_texts(s) == "u:hi|a|r:out a|r:out b"
+    let log = line(s)
+    assert log.starts_with("agent,turn,user,user.,reply,delta,reply.,run a,run b,")
+    assert log.ends_with("result,result.,result,result.,turn.2,turn,reply,delta,reply.,turn.0,agent.")
+}
+
+test "sequential tools finish one before the next starts" {
+    let s = play(Stage { replies: [calling(["a", "b"])] }, true)?
+    assert line(s).contains("run a,update a,ran a,result,result.,run b,update b,ran b,result,result.,turn.2")
+}
+
+test "calls of a truncated response are refused and the turn goes on" {
+    let cut = calling(["a", "b"])
+    cut.stop = .Length
+    let s = play(Stage { replies: [cut] }, false)?
+    assert s.ran.is_empty() && s.requests.len() == 2
+    assert last_texts(s).contains("Tool call \"a\" was not executed: the response hit the output token limit")
+}
+
+test "steering waits for every tool of the batch" {
+    let s = play(Stage { replies: [calling(["a", "b"])], steer_during: "a" }, false)?
+    assert s.ran.len() == 2
+    assert last_texts(s) == "u:hi|a|r:out a|r:out b|u:steered"
+}
+
+test "a follow-up is sent only when the agent would stop" {
+    let s = play(Stage { replies: [calling(["a"])], follow_up: [Queued { text: "later" }] }, false)?
+    assert s.requests.len() == 3
+    assert last_texts(s) == "u:hi|a|r:out a|a|u:later"
+}
+
+test "every call is answered when the user aborts mid-batch" {
+    let s = play(Stage { replies: [calling(["a", "b", "c"])], abort_after: "a" }, true)?
+    assert s.ran == ["a"]
+    assert last_texts(s) == "u:hi|a|r:out a|r:Operation aborted|r:Operation aborted"
+}
+
+test "an error or abort ends the run and leaves the queues alone" {
+    for stop in [wire.StopReason.Error, wire.StopReason.Aborted] {
+        let bad = calling(["a"])
+        bad.stop = stop
+        let s = play(Stage { replies: [bad], follow_up: [Queued { text: "later" }] }, false)?
+        assert s.requests.len() == 1 && s.ran.is_empty() && s.follow_up.len() == 1
+        assert line(s).ends_with("reply.,turn.0,agent.")
+    }
+}

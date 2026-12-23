@@ -1,0 +1,230 @@
+// The contract between the agent core and front ends: commands go in, events come out.
+namespace wire
+
+/// One theme color by the name theme files use, as "#rrggbb".
+pub struct ThemeColor {
+    pub name: str
+    pub value: str
+}
+
+/// The colors of an HTML export. A background left out is derived from `userMessageBg`.
+pub struct ExportTheme {
+    pub colors: Vec<ThemeColor> = []
+    pub page_bg: Option<str> = .None
+    pub card_bg: Option<str> = .None
+    pub info_bg: Option<str> = .None
+}
+
+/// One request from a front end to the core. The core answers a command it cannot serve with `Event.Notice`.
+pub enum Command {
+    Prompt { text: str, images: Vec<Block> }
+    /// Reaches the model before its next request. A prompt when nothing runs.
+    Steer { text: str, images: Vec<Block> = [] }
+    /// Reaches the model once it would otherwise stop. A prompt when nothing runs.
+    FollowUp { text: str, images: Vec<Block> = [] }
+    /// Takes back every queued message. Answered by `Event.Dequeued`.
+    ClearQueue
+    /// Whether to send all waiting messages at once instead of one at a time.
+    SetQueueMode { follow_up: bool, all: bool }
+    /// Stops whatever runs.
+    Abort
+    /// Gives up waiting to retry. Does nothing at any other time.
+    AbortRetry
+    /// Stops the shell command the user started. Does nothing at any other time.
+    AbortShell
+    Compact { instructions: str }
+    SetAutoCompaction(bool)
+    SetAutoRetry(bool)
+    SetModel { provider: str, id: str }
+    SetThinking(Thinking)
+    /// The models to cycle through, as "provider/id"; empty for all. `persist` saves them as the default.
+    SetScopedModels { ids: Vec<str>, persist: bool }
+    /// Answered by `Event.Models`.
+    ListModels
+    /// Runs a shell command the user typed. Its output joins the context unless `hidden`.
+    Shell { line: str, hidden: bool }
+    NewSession
+    Resume { path: str }
+    /// Forking at a user message leaves it out and hands its text back in `Event.Draft`.
+    Fork { entry_id: str }
+    /// Copies the current branch into a new session.
+    Clone
+    /// Answered by `Event.Tree`.
+    ListEntries
+    /// Goes to another entry of the session, with a summary of the branch that is left if `summarize`.
+    Navigate { entry_id: str, summarize: bool, instructions: str }
+    /// An empty label removes it.
+    SetLabel { entry_id: str, label: str }
+    /// Names the current session.
+    SetName { name: str }
+    /// Answered by `Event.Sessions`.
+    ListSessions { all_dirs: bool }
+    RenameSession { path: str, name: str }
+    DeleteSession { path: str }
+    ImportSession { path: str }
+    /// `format` is "html" or "jsonl", and an empty `path` picks the name. `theme` colors the HTML page.
+    /// Answered by `Event.Exported`.
+    Export { path: str, format: str, theme: ExportTheme }
+    /// Answered by `Event.Exported`.
+    Share
+    /// Answered by `Event.Settings`.
+    GetSettings
+    /// `key` has dots for nested settings, as in "compaction.enabled". `value` is JSON, and null removes the setting.
+    /// Answered by `Event.Settings`, after a notice if the value was refused.
+    SetSetting { key: str, value: str, project: bool }
+    /// Answered by `Event.Providers`.
+    ListProviders
+    /// Starts a login. It goes on with `Event.LoginPrompt` and ends with `Event.LoginDone`.
+    Login { provider: str, method: str }
+    /// Answers an `Event.LoginPrompt`.
+    LoginInput { request_id: str, value: str }
+    LoginCancel
+    Logout { provider: str }
+    /// Answered by `Event.Resources`.
+    ListResources
+    SetResource { kind: str, path: str, enabled: bool, project: bool }
+    /// Answers `Event.TrustRequest`.
+    Trust { trusted: bool, remember: bool }
+    /// Reads settings and resources again.
+    Reload
+    Quit
+}
+
+/// The state a front end shows outside the transcript.
+pub struct Status {
+    pub cwd: str
+    pub git_branch: Option<str> = .None
+    pub model: Option<Model> = .None
+    pub thinking: Thinking = .Off
+    /// The models to cycle through, as "provider/id"; empty for all.
+    pub scoped: Vec<str> = []
+    /// Whether the model is paid for by a subscription, so costs are not real.
+    pub subscription: bool = false
+    pub session_id: str = ""
+    pub session_path: Option<str> = .None
+    pub session_name: Option<str> = .None
+    pub usage: Usage = Usage {}
+    pub context_tokens: u64 = 0
+    pub auto_compaction: bool = true
+    pub queued: u64 = 0
+    pub steering_all: bool = false
+    pub follow_up_all: bool = false
+    pub busy: bool = false
+}
+
+/// One stored session, for a picker.
+pub struct SessionInfo {
+    pub path: str
+    pub id: str
+    pub cwd: str
+    pub name: Option<str> = .None
+    pub first_prompt: str = ""
+    pub messages: u64 = 0
+    pub modified_ms: u64 = 0
+    /// The path of the session this one was forked from.
+    pub parent: Option<str> = .None
+    /// The text of every user and assistant message, for searching.
+    pub text: str = ""
+}
+
+/// One entry of the session tree. `kind` is its type in the session file, or the role of a message.
+pub struct EntryInfo {
+    pub id: str
+    pub parent: Option<str> = .None
+    pub kind: str
+    pub text: str = ""
+    pub label: Option<str> = .None
+    pub at_ms: u64 = 0
+    /// For a tool result, the JSON arguments of its call.
+    pub args: str = ""
+    /// For a reply that was aborted or failed, "aborted" or "error".
+    pub stop: str = ""
+    /// What went wrong with a failed reply.
+    pub error: str = ""
+}
+
+/// A slash command the core expands. `source` is "prompt" or "skill".
+pub struct SlashCommand {
+    pub name: str
+    pub description: str = ""
+    pub source: str = "prompt"
+    pub path: Option<str> = .None
+}
+
+/// A provider to log in to. `methods` are the values `Command.Login` takes.
+pub struct ProviderInfo {
+    pub id: str
+    pub name: str
+    pub methods: Vec<str>
+    pub status: str = ""
+}
+
+/// An extension, skill, prompt template or theme that was found.
+pub struct ResourceInfo {
+    pub kind: str
+    pub name: str
+    pub path: str
+    pub source: str
+    pub enabled: bool
+    pub project: bool = false
+}
+
+/// One event from the core. A front end can rebuild its whole view from these.
+pub enum Event {
+    AgentStart
+    /// One low-level run ended. More work can follow until `Settled`.
+    AgentEnd { will_retry: bool }
+    Settled { aborted: bool }
+    TurnStart
+    TurnEnd { message: AssistantMessage, results: Vec<ToolResult> }
+    MessageStart(Message)
+    MessageDelta(Delta)
+    MessageEnd(Message)
+    ToolStart(ToolCall)
+    ToolUpdate { call_id: str, tool: str, output: str }
+    ToolEnd(ToolResult)
+    /// What a `Command.Shell` came to. It follows the `ToolEnd` that shows the same output.
+    ShellResult(ShellRun)
+    RetryStart { attempt: u64, max: u64, delay_ms: u64, error: str }
+    RetryEnd { ok: bool }
+    /// `reason` is "manual", "threshold", "overflow", or "branch" for the summary of a branch the user leaves.
+    CompactionStart { reason: str }
+    /// `aborted` when the user stopped it. `will_retry` when the failed request is sent again.
+    CompactionEnd { summary: Option<str>, error: Option<str>, aborted: bool = false, will_retry: bool = false }
+    /// The waiting messages, after every change.
+    Queue { steering: Vec<str>, follow_up: Vec<str> }
+    /// The messages `ClearQueue` took back, oldest first.
+    Dequeued { steering: Vec<str>, follow_up: Vec<str> }
+    Sessions(Vec<SessionInfo>)
+    /// Every entry of the session. `leaf` is the one the conversation goes on from.
+    Tree { entries: Vec<EntryInfo>, leaf: Option<str> }
+    Models(Vec<Model>)
+    SlashCommands(Vec<SlashCommand>)
+    /// Replaces the front end's transcript, after a resume, fork or new session.
+    Reset { messages: Vec<Message> }
+    /// The message a fork or navigation left out, for the editor.
+    Draft { text: str }
+    /// Where an export went: a path or a link.
+    Exported { location: str }
+    /// The merged settings, as a JSON object.
+    Settings { json: str }
+    Providers(Vec<ProviderInfo>)
+    /// One step of a login. Shows `message`, a link to open and a code to enter there. With `wants_input`
+    /// it waits for `Command.LoginInput`, one of `options` if there are any. `secret` input is not echoed.
+    LoginPrompt {
+        request_id: str,
+        message: str,
+        url: Option<str> = .None,
+        code: Option<str> = .None,
+        wants_input: bool = false,
+        secret: bool = false,
+        options: Vec<str> = [],
+    }
+    LoginDone { provider: str, error: Option<str> }
+    Resources(Vec<ResourceInfo>)
+    /// Asks whether to load the settings and resources of `cwd`. Answered by `Command.Trust`.
+    TrustRequest { cwd: str }
+    Status(Status)
+    Notice { text: str, is_error: bool }
+    Closed
+}

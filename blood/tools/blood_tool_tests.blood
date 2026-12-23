@@ -1,0 +1,184 @@
+// The `blood` tool: programs over real files and tools, and what it refuses.
+namespace tools
+
+priv const EVERY_TOOL: [str; 7] = ["read", "bgrep", "bfd", "bdu", "bjq", "bawk", "blood"]
+
+priv fn everything() -> Vec<str> {
+    let names: Vec<str> = []
+    for name in EVERY_TOOL { names.push(name.clone()) }
+    names
+}
+
+priv fn request(source: str, allow: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("source", source)
+        w.key("allow")
+        w.array() { mut w =>
+            for name in allow { w.str(name) }
+        }
+    }
+    w.finish()
+}
+
+priv fn program(body: str) -> str {
+    "fn main() needs { Tools, Output } {\n$body\n}"
+}
+
+priv fn run_program(setup: Setup, raw: str, callable: Vec<str>, seconds: u64) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } {
+    let tried = try {
+        let args = decode_args("blood", BLOOD_SCHEMA, raw)?
+        blood_within(setup, args, callable, seconds)?
+    }
+    match tried {
+        .Ok(outcome) => said(outcome),
+        .Err(refusal) => refusal.message.clone(),
+    }
+}
+
+priv fn ran(setup: Setup, body: str, allow: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } {
+    run_program(setup, request(program(body), allow), everything(), 60)
+}
+
+test "a program reads files and prints only what it keeps" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-blood")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put("$dir/a.txt", "one\ntwo\nthree\n")?
+        let setup = setup_in(dir)
+        assert ran(setup, r#"print(read_file("a.txt"))"#, ["read"]) == "one\ntwo\nthree\n"
+        // A limited read gives the lines alone, without the note about the rest.
+        assert ran(setup, r#"print(read_lines("a.txt", "2", "1"))"#, ["read"]) == "two"
+        assert ran(setup, r#"println(line_count(read_file("a.txt")))"#, ["read"]) == "3\n"
+        assert ran(setup, r#"print(read_lines("a.txt", "0", "1"))"#, ["read"]) == "Invalid Blood read offset: 0"
+        assert ran(setup, r#"print(read_lines("a.txt", "1", "x"))"#, ["read"]) == "Invalid Blood read limit: x"
+        assert ran(setup, r#"print(read_file(""))"#, ["read"]) == "Invalid Blood read request"
+        assert ran(setup, r#"print(pi.read())"#, ["read"]) == "Invalid Blood read request"
+        assert ran(setup, r#"print(read_file("none"))"#, ["read"]).contains("ENOENT")
+    }
+}
+
+test "a cut read and an image are refused" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-blood-cut")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put("$dir/long", std.text.repeat("x\n", 3000))?
+        let pixels: Vec<u8> = []
+        for _ in 0u64..16 { pixels.push(128) }
+        std.sys.Fs.write("$dir/dot.png", image.png_encode(image.Image { w: 2u32, h: 2u32, pixels })?)?
+        let setup = setup_in(dir)
+        assert ran(setup, r#"print(read_file("long"))"#, ["read"])
+            == "Truncated Blood read: request a smaller range with read_lines"
+        assert ran(setup, r#"print(read_file("dot.png"))"#, ["read"]) == "read returned non-text content"
+    }
+}
+
+test "allow and the active tools both limit what runs" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-blood-deny")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put("$dir/a.txt", "kept\n")?
+        let setup = setup_in(dir)
+        setup.bin_dir = "/nonexistent/blood-bin"
+        let both = "print(read_file(\"a.txt\"))\nprint(files(\"a\", \".\"))"
+        assert ran(setup, both, ["read"]) == "Blood capability denied: bfd"
+        let inactive = run_program(setup, request(program(both), ["read", "bfd"]), ["read", "blood"], 60)
+        assert inactive == "Blood tool not callable: bfd"
+        let without_read = run_program(setup, request(program(both), ["read", "bfd"]), ["bfd"], 60)
+        assert without_read == "Blood tool not callable: read"
+        assert ran(setup, both, ["read", "bfd"]).starts_with("Blood binary not found:")
+        assert ran(setup, "pi.bash(\"touch ran\")", ["read"]).contains("unknown Pi Blood tool")
+        assert contents("$dir/ran") == "<missing>"
+        let widened = run_program(setup, request(program(both), ["read", "bash"]), everything(), 60)
+        assert widened.contains("Validation failed for tool \"blood\"")
+    }
+}
+
+test "the installed tools answer a program's calls" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let .Some(bin) = installed_tools() else { return }
+        let temp = std.test.TempDir.with_prefix("tools-blood-real")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put("$dir/users.ts", "export function lookupUser() {}\nlookupUser()\n")?
+        put("$dir/package.json", "{\"name\":\"blood-fixture\"}\n")?
+        let setup = setup_in(dir)
+        setup.bin_dir = bin.clone()
+        assert ran(setup, r#"println(count_literal("lookupUser", "."))"#, ["bgrep"]) == "2\n"
+        assert ran(setup, r#"print(json_file("package.json", ".name"))"#, ["bjq"]) == "blood-fixture\n"
+        assert ran(setup, r#"print(fields(files("ts", "."), "END {print NR}"))"#, ["bfd", "bawk"]) == "1\n"
+        assert ran(setup, r#"print(search("no-such-text-anywhere", "."))"#, ["bgrep"]) == ""
+        assert ran(setup, r#"print(pi.bfd("--exec", "touch", "ran"))"#, ["bfd"]) == "bfd command execution is disabled"
+        assert ran(setup, r#"print(fields("x", "BEGIN{system(\"touch ran\")}"))"#, ["bawk"]).starts_with("bawk: ")
+        assert contents("$dir/ran") == "<missing>"
+    }
+}
+
+test "compile errors, traps, size, time and abort are reported" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let setup = setup_in("/tmp")
+        assert ran(setup, "println(nothing)", []) == "2:9: unknown variable `nothing`"
+        assert ran(setup, "println(1 / 0)", []) == "blood trap: division_by_zero in main at line 2"
+        assert ran(setup, "loop {}", []) == "blood trap: step_budget_exceeded in main at line 2"
+        let padding = std.text.repeat("λ", 40000)
+        assert run_program(setup, request("fn main() {} // $padding", []), everything(), 60)
+            == "Blood source exceeds 64 KiB"
+        let over = run_program(setup, request("fn main() {}", []), everything(), 0)
+        assert over == "The operation was aborted due to timeout"
+    }
+    provide { std.sys.Host, Stopped } {
+        let stopped = run_program(setup_in("/tmp"), request("fn main() {}", []), everything(), 60)
+        assert stopped == "Operation aborted"
+    }
+}
+
+test "the time limit cuts off a tool call that is still running" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-blood-slow")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put("$dir/bdu", "#!/bin/sh\nexec /bin/sleep 30\n")?
+        chmod("755", "$dir/bdu")?
+        let setup = setup_in(dir)
+        setup.bin_dir = dir.clone()
+        let began = std.sys.Clock.now()
+        let slow = run_program(setup, request(program("print(disk(\".\"))"), ["bdu"]), everything(), 1)
+        assert slow == "The operation was aborted due to timeout"
+        assert std.sys.Clock.now() - began < 10000000000
+    }
+}
+
+test "the toolbox offers blood with the helpers of its tools and can hide the covered ones" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let specs = offered_specs(["read", "bfd", "blood"], false)
+        assert specs.len() == 3
+        let description = specs[2].description.clone()
+        assert description.starts_with(BLOOD_DESCRIPTION)
+        assert description.contains("bfd: files(pattern,path)") && description.contains("read_file(path)")
+        assert !description.contains("bgrep:")
+        let compact = offered_specs(["read", "bfd", "blood"], true)
+        assert compact.len() == 2 && compact[0].name == "read" && compact[1].name == "blood"
+        let without = offered_specs(["read", "bfd"], true)
+        assert without.len() == 2
+        let temp = std.test.TempDir.with_prefix("tools-blood-box")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put("$dir/a.txt", "alpha\n")?
+        provide { Toolbox.Live(setup_in(dir), ["read", "blood"]) } {
+            let call = wire.ToolCall {
+                id: "1",
+                name: "blood",
+                args: request(program("print(read_file(\"a.txt\"))"), ["read"]),
+                thought_signature: .None,
+            }
+            let outcome = wire.Toolbox.run(call, wire.ToolContext {}) { _ => {} }
+            assert said(outcome) == "alpha\n" && !outcome.is_error
+            assert outcome.details == r#"{"allow":["read"]}"#
+        }
+    }
+}

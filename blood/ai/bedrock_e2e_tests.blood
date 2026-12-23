@@ -1,0 +1,255 @@
+// Amazon Bedrock end to end over both transports, against a local server that checks every
+// signature the way AWS does, from what arrived, and answers with event-stream messages.
+namespace ai
+
+priv const E2E_KEY_ID: str = "AKIDMADEUP"
+priv const E2E_SECRET: str = "made-up-secret"
+priv const E2E_SESSION: str = "made-up-session-token"
+
+// Serves one connection at a time until `stop` is set.
+priv fn bedrock_serve(listener: std.os.Fd, base: str, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    while !stop.load(.SeqCst) && std.sys.Clock.now() - began < 30_000_000_000 {
+        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(conn) = accepted else {
+            std.sys.Clock.sleep(std.time.millis(2))
+            continue
+        }
+        bedrock_serve_one(conn, base, stop)
+        std.sys.Net.close(move conn) ?? ()
+    }
+}
+
+// A request as it arrived.
+priv struct BedrockArrived {
+    path: str = "",
+    headers: Vec<Header> = [],
+    body: str = "",
+}
+
+priv fn bedrock_serve_one(conn: std.os.Fd, base: str, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Clock } {
+    try { std.sys.Net.set_nonblocking(conn, false)? } catch { std.sys.IoError { .. } => return }
+    let got = bedrock_read(conn)
+    let sent: str = header_value(got.headers, "authorization") ?? ""
+    let bearer = sent.starts_with("Bearer ")
+    if got.path.starts_with("/deny/") {
+        let body = "{\"message\":\"bad token ${sent}\"}"
+        answer(conn, 403, [Header { name: "x-amzn-errortype", value: "AccessDeniedException" }], body)
+    } else if !bearer && !bedrock_signature_holds(got, base) {
+        let refused: Vec<Header> = [Header { name: "x-amzn-errortype", value: "InvalidSignatureException" }]
+        answer(conn, 403, refused, r#"{"message":"signature does not match"}"#)
+    } else if got.path.starts_with("/throw/") {
+        let thrown = bedrock_thrown("throttlingException", r#"{"message":"slow down"}"#)
+        bedrock_stream_out(conn, [bedrock_started(), bedrock_part(0, r#"{"text":"Hel"}"#), thrown])
+    } else if got.path.starts_with("/hang/") {
+        bedrock_hang(conn, stop)
+    } else {
+        bedrock_stream_out(conn, bedrock_answer())
+    }
+}
+
+priv fn bedrock_read(conn: std.os.Fd) -> BedrockArrived needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    let asked = BedrockArrived {}
+    let head_end = 0u64
+    let wanted = 0u64
+    loop {
+        let n = try { std.sys.Net.recv_upto(conn, mut got, 65_536)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { return asked }
+        if head_end == 0 {
+            let start = std.text.from_utf8_lossy(got.view_of())
+            let found: Option<u64> = try start.find("\r\n\r\n")
+            let .Some(at) = found else { continue }
+            head_end = at + 4
+            let head = start[0..at].clone()
+            let lines = std.text.split(head, "\r\n")
+            let first = std.text.split(lines[0], " ")
+            if first.len() > 1 { asked.path = first[1].clone() }
+            for line in lines {
+                let colon: Option<u64> = try line.find(": ")
+                let .Some(cut) = colon else { continue }
+                asked.headers.push(Header { name: lower(line[0..cut]), value: line[cut + 2..].clone() })
+            }
+            wanted = bedrock_length(header_value(asked.headers, "content-length") ?? "0")
+        }
+        if got.len() >= head_end + wanted {
+            asked.body = std.text.from_utf8_lossy(got.view_range(head_end, got.len()))
+            return asked
+        }
+    }
+    asked
+}
+
+priv fn bedrock_length(digits: str) -> u64 {
+    let out = 0u64
+    for i in 0..digits.len() { out = out * 10 + (digits.byte(i) - '0').to_u64() }
+    out
+}
+
+// Signs the path, host, body and signed headers that arrived with the secret the server knows,
+// trying each second of the last two minutes, and compares.
+priv fn bedrock_signature_holds(got: BedrockArrived, base: str) -> bool needs { std.sys.Clock } {
+    let sent: str = header_value(got.headers, "authorization") ?? ""
+    if header_value(got.headers, "host") != .Some(base[7..].clone()) { return false }
+    let token: str = header_value(got.headers, "x-amz-security-token") ?? ""
+    let keys = AwsKeys { access_key_id: E2E_KEY_ID, secret_access_key: E2E_SECRET, session_token: token }
+    let scope = AwsScope { r#region: "us-east-1", service: "bedrock" }
+    let kind: str = header_value(got.headers, "content-type") ?? ""
+    let call = HttpCall { url: "$base${got.path}", headers: [Header { name: "content-type", value: kind }], body: got.body.clone() }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    loop (ago: i64 = 0) {
+        if ago > 120 { break false }
+        let signed = try aws_signed_headers(call, keys, scope, now - ago)
+        if signed is .Ok(headers) && header_value(headers, "authorization") == .Some(sent.clone()) { break true }
+        continue(ago + 1)
+    }
+}
+
+priv fn bedrock_answer() -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [bedrock_started()]
+    for text in ["Hel", "lo ", "from ", "Bed", "rock é✓"] {
+        out.push(bedrock_part(0, "{\"text\":\"$text\"}"))
+    }
+    out.push(bedrock_message("contentBlockStop", r#"{"contentBlockIndex":0}"#))
+    out.push(bedrock_message("contentBlockStart", r#"{"contentBlockIndex":1,"start":{"toolUse":{"toolUseId":"tooluse_1","name":"read"}}}"#))
+    out.push(bedrock_part(1, r#"{"toolUse":{"input":"{\"path\":"}}"#))
+    out.push(bedrock_part(1, r#"{"toolUse":{"input":"\"a.txt\"}"}}"#))
+    out.push(bedrock_message("contentBlockStop", r#"{"contentBlockIndex":1}"#))
+    out.push(bedrock_stopped("tool_use"))
+    out.push(bedrock_message("metadata", r#"{"usage":{"inputTokens":12,"outputTokens":5,"totalTokens":17}}"#))
+    out
+}
+
+priv fn bedrock_begin(mut tx: std.bytes.Bytes) -> http.ChunkWriter {
+    begin(mut tx, 200, [Header { name: "content-type", value: "application/vnd.amazon.eventstream" }])
+}
+
+// Each message is sent in two pieces, split inside it, with a pause between messages.
+priv fn bedrock_stream_out(conn: std.os.Fd, frames: Vec<Vec<u8>>) needs { std.sys.Net, std.sys.Clock } {
+    let tx = std.bytes.Bytes.new()
+    let chunks = bedrock_begin(mut tx)
+    for frame in frames {
+        std.sys.Clock.sleep(std.time.millis(60))
+        http.write_chunk(mut tx, chunks, frame.view_of()[0..5])
+        if !flush(conn, mut tx) { break }
+        http.write_chunk(mut tx, chunks, frame.view_of()[5..frame.len()])
+        if !flush(conn, mut tx) { break }
+    }
+    let _ = http.finish_chunks(mut tx, move chunks, "")
+    let _ = flush(conn, mut tx)
+}
+
+// The start of an answer, then nothing until the client leaves or the test ends.
+priv fn bedrock_hang(conn: std.os.Fd, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    let tx = std.bytes.Bytes.new()
+    let chunks = bedrock_begin(mut tx)
+    for frame in [bedrock_started(), bedrock_part(0, r#"{"text":"Hel"}"#)] {
+        http.write_chunk(mut tx, chunks, frame.view_of())
+    }
+    let _ = flush(conn, mut tx)
+    try { std.sys.Net.set_nonblocking(conn, true)? } catch { std.sys.IoError { .. } => {} }
+    let unread = std.bytes.Bytes.new()
+    let gone = false
+    while !gone && !stop.load(.SeqCst) {
+        gone = try { std.sys.Net.recv_upto(conn, mut unread, 1024)? == 0 } catch {
+            e => e.kind != .WouldBlock
+        }
+        if !gone { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    let _ = http.finish_chunks(mut tx, move chunks, "")
+}
+
+priv fn bedrock_settings(base: str, env: [(str, str)]) -> ProviderConfig {
+    let model = test_model("bedrock-converse-stream", "amazon-bedrock", "us.anthropic.claude-opus-4-8-v1:0")
+    model.base_url = base.clone()
+    let catalog = Catalog {}
+    catalog.entries.push(Entry { model })
+    ProviderConfig { catalog, env: aws_test_env(env) }
+}
+
+priv fn bedrock_signing_env(secret: str, token: str) -> [(str, str); 3] {
+    [("AWS_ACCESS_KEY_ID", E2E_KEY_ID), ("AWS_SECRET_ACCESS_KEY", secret.clone()), ("AWS_SESSION_TOKEN", token.clone())]
+}
+
+// One reply: the message and how long it took. With `pull` the switch is raised at the first text.
+priv fn bedrock_asked(config: ProviderConfig, pull: bool) -> (wire.AssistantMessage, u64, u64)
+    needs { Transport, wire.Abort, Switch, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    provide { ai.Provider.Live(config) } {
+        let first = 0u64
+        let last = 0u64
+        let began = std.sys.Clock.now()
+        let model = config.catalog.entries[0].model.clone()
+        let req = wire.Request { model, system: "s", messages: [user("hi")], tools: [read_tool()] }
+        let message = wire.Provider.stream(req) { delta =>
+            if delta is .Text { .. } {
+                last = std.sys.Clock.now()
+                if first == 0 { first = last }
+                if pull { Switch.pull() }
+            }
+        }
+        (message, std.sys.Clock.now() - began, last - first)
+    }
+}
+
+priv fn bedrock_checks(base: str)
+    needs { Transport, wire.Abort, Switch, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.test.Asserts } {
+    let signing = bedrock_signing_env(E2E_SECRET, E2E_SESSION)
+    let (done, _, spread) = bedrock_asked(bedrock_settings("$base/ok", signing), false)
+    assert (done.error ?? "") == "" && done.stop == .ToolUse
+    assert done.content.len() == 2
+    assert done.content[0] is .Text { text, .. } && text == "Hello from Bedrock é✓"
+    assert done.content[1] is .Call(call) && call.id == "tooluse_1" && call.name == "read" && call.args == r#"{"path":"a.txt"}"#
+    assert done.usage.input == 12 && done.usage.output == 5 && done.usage.total == 17
+    // Five pieces 60 ms apart: a buffered response would deliver them together.
+    assert spread > 150_000_000
+
+    let (thrown, _, _) = bedrock_asked(bedrock_settings("$base/throw", signing), false)
+    assert thrown.stop == .Error && (thrown.error ?? "") == "Throttling error: slow down"
+    assert thrown.content.len() == 1
+
+    let (forged, _, _) = bedrock_asked(bedrock_settings("$base/ok", bedrock_signing_env("another-secret", E2E_SESSION)), false)
+    assert (forged.error ?? "") == "InvalidSignatureException: signature does not match"
+
+    let (denied, _, _) = bedrock_asked(bedrock_settings("$base/deny", [("AWS_BEARER_TOKEN_BEDROCK", "made-up-bearer")]), false)
+    assert (denied.error ?? "") == "AccessDeniedException: bad token Bearer [redacted]"
+
+    let (keyed, _, _) = bedrock_asked(bedrock_settings("$base/ok", [("AWS_BEARER_TOKEN_BEDROCK", "made-up-bearer")]), false)
+    assert (keyed.error ?? "") == "" && keyed.stop == .ToolUse
+
+    let (stopped, took, _) = bedrock_asked(bedrock_settings("$base/hang", signing), true)
+    assert stopped.stop == .Aborted && (stopped.error ?? "") == "Request was aborted"
+    assert stopped.content[0] is .Text { text, .. } && text == "Hel"
+    assert took < 2_000_000_000
+}
+
+test "over curl a signed Bedrock reply streams, fails and aborts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, AbortSwitch, Transport.Curl } {
+        let (listener, base) = listen_local()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { bedrock_serve(listener, base, stop) }
+            bedrock_checks(base)
+            stop.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "over the native transport a signed Bedrock reply streams, fails and aborts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, AbortSwitch, Transport.Native } {
+        let (listener, base) = listen_local()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { bedrock_serve(listener, base, stop) }
+            bedrock_checks(base)
+            stop.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}

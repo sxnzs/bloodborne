@@ -1,0 +1,97 @@
+// Startup on an in-memory disk with a made-up provider: trust, sessions, models, prompts and one whole run.
+namespace app
+
+priv layer TestProvider: wire.Provider {
+    fn stream(req: wire.Request, on: wire.Delta -> ()) -> wire.AssistantMessage {
+        on(.Start)
+        wire.AssistantMessage { content: [.Text { text: "hello from ${req.model.id}" }], stop: .Stop, model: req.model.id.clone(), provider: req.model.provider.clone(), api: "x" }
+    }
+    fn models() -> Vec<wire.Model> { [model_of("p", "one", "One"), model_of("p", "two", "Two")] }
+}
+
+priv layer NoTools: wire.Toolbox {
+    fn specs() -> Vec<wire.ToolSpec> { [] }
+    fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome { wire.ToolOutcome { is_error: true } }
+}
+
+priv fn test_place() -> Place { Place { cwd: "/w", home: "/h", agent_dir: "/a" } }
+
+priv fn begin(a: Args) -> Ready needs { wire.Provider, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    let p = prepare(a, test_place())?
+    let all = wire.Provider.models()
+    all.push(model_of("locked", "three", "Three"))
+    start(a, test_place(), p, all)?
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    let bytes: Vec<u8> = []
+    for i in 0..text.len() { bytes.push(text.byte(i)) }
+    std.sys.Fs.write(path, bytes)?
+}
+
+test "project settings and resources wait for trust" {
+    provide { std.sys.Stdio.Null, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, TestProvider } {
+        put("/a/settings.json", "{\"defaultProvider\":\"p\",\"defaultModel\":\"two\"}")?
+        put("/w/.pi/settings.json", "{\"defaultModel\":\"one\"}")?
+        put("/w/.pi/SYSTEM.md", "project rules")?
+        put("/w/.pi/extensions/b.ts", "x")?
+        put("/a/extensions/a/index.ts", "x")?
+        let shy = begin(parse_args([]))?
+        assert shy.setup.model is .Some(m) && m.id == "two"
+        assert shy.setup.prompt.custom is .None
+        let said = std.text.join(shy.setup.notices, "\n")
+        assert said.contains("--approve") && said.contains("were not loaded: a") && !said.contains("b.ts")
+
+        let bold = begin(parse_args(["-a"]))?
+        assert bold.setup.model is .Some(m) && m.id == "one"
+        assert bold.setup.prompt.custom == .Some("project rules")
+        assert std.text.join(bold.setup.notices, "\n").contains("were not loaded: a, b.ts")
+    }
+}
+
+test "a missing session is an error and a model may carry a level" {
+    provide { std.sys.Stdio.Null, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, TestProvider } {
+        std.sys.Fs.make_dir_all("/w")?
+        assert (try begin(parse_args(["--session", "abc"]))).is_err()
+        let r = begin(parse_args(["--model", "one:high", "--no-session"]))?
+        assert r.setup.thinking is .High && r.session.path is .None
+    }
+}
+
+test "piped text, files and the first message are one prompt" {
+    provide { std.sys.MemFs } {
+        put("/w/a.txt", "AAA")?
+        put("/w/empty", "")?
+        let list = openings(parse_args(["@a.txt", "@empty", "one", "two"]), "in\n", test_place())?
+        assert list.len() == 2 && list[1].text == "two"
+        assert list[0].text == "in\n<file name=\"/w/a.txt\">\nAAA\n</file>\none"
+        assert (try openings(parse_args(["@gone"]), "", test_place())).is_err()
+    }
+    assert image_type([0xFF, 0xD8, 0xFF, 0xE0]) == "image/jpeg" && image_type([1, 2]) == ""
+}
+
+test "tools come from the settings and the command line" {
+    let changed = agent.settings_from("{\"defaultTools\":[\"read\"]}", "{\"defaultTools\":[\"+edit\"]}")
+    assert tool_names(parse_args(["-xt", "blood_scout"]), changed)?.active == ["read", "edit"]
+    let usual = tool_names(parse_args([]), agent.settings_from("{}", "{}"))?.active.clone()
+    assert usual.contains("bgrep") && usual.contains("blood_scout") && !usual.contains("blood")
+    assert (try tool_names(parse_args(["-t", "+a,b"]), changed)).is_err()
+}
+
+test "bash never gets an outer agent's session variables" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PI_SESSION_ID", "outer"), ("PI_MODEL", "m"), ("KEEP", "1"), ("PATH", "/usr/bin")])?) } {
+        let env = tool_setup(test_place(), "/w", agent.settings_from("{}", "{}")).shell_env
+        assert env.contains("KEEP=1") && env.contains("PATH=/h/.local/bin:/usr/bin")
+        for pair in env { assert !pair.starts_with("PI_") }
+    }
+}
+
+test "a model without a key is found and named, and an unknown one is not" {
+    provide { std.sys.Stdio.Null, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, TestProvider } {
+        std.sys.Fs.make_dir_all("/w")?
+        let r = begin(parse_args(["--model", "locked/three", "--no-session"]))?
+        assert r.setup.model is .Some(m) && m.provider == "locked" && m.id == "three"
+        assert r.setup.notices.is_empty()
+    }
+}

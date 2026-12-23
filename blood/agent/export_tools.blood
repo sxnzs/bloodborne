@@ -1,0 +1,66 @@
+// Tool results with terminal escape codes, converted for the export page, which would show the codes as text.
+namespace agent
+
+// The viewer lays these out itself.
+priv const VIEWER_TOOLS: [str; 5] = ["bash", "read", "write", "edit", "ls"]
+
+/// The `renderedTools` object of the page: for each result that holds escape codes, of a tool the viewer
+/// has no layout for, the call and the result as markup. Without such a result there is none.
+pub fn rendered_tools(s: Session) -> Option<str> {
+    let calls: Map<str, str> = Map.new()
+    for e in s.entries {
+        let .Chat(message) = e.kind else { continue }
+        let .Assistant(a) = message else { continue }
+        for block in a.content {
+            if block is .Call(call) { calls.insert(call.id.clone(), call.args.clone()) }
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let found = false
+    for e in s.entries {
+        let .Chat(message) = e.kind else { continue }
+        let .ToolResult(r) = message else { continue }
+        if viewer_lays_out(r.tool) { continue }
+        let output = result_text(r.content)
+        if !output.contains("\u{001b}") { continue }
+        found = true
+        let call: Vec<str> = [r.tool.clone()]
+        if (try calls.get(r.call_id)).ok() is .Some(args) { for line in args.split("\n") { call.push(line.clone()) } }
+        w.key(r.call_id)
+        w.object() { mut w =>
+            w.field_str("callHtml", ansi_lines_to_html(call))
+            w.field_str("resultHtmlExpanded", ansi_lines_to_html(without_blank_edges(output.split("\n"))))
+        }
+    }
+    w.end_object()
+    if !found { return .None }
+    .Some(w.finish())
+}
+
+priv fn viewer_lays_out(tool: str) -> bool {
+    for name in VIEWER_TOOLS { if tool == name { return true } }
+    false
+}
+
+priv fn result_text(content: Vec<wire.Block>) -> str {
+    let out: str = ""
+    for block in content {
+        if block is .Text { text, .. } {
+            if !out.is_empty() { out.push("\n") }
+            out.push(text)
+        }
+    }
+    out
+}
+
+// Lines that show nothing, at either end, are padding a renderer added.
+priv fn without_blank_edges(lines: Vec<str>) -> Vec<str> {
+    let start: u64 = 0
+    let end = lines.len()
+    while start < end && strip_ansi_escapes(lines[start]).trim().is_empty() { start += 1 }
+    while end > start && strip_ansi_escapes(lines[end - 1]).trim().is_empty() { end -= 1 }
+    let out: Vec<str> = []
+    for i in start..end { out.push(lines[i].clone()) }
+    out
+}

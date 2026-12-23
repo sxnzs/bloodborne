@@ -1,0 +1,420 @@
+// ANSI escape sequences to HTML for the session export: inline styles, safe links and HTML escaping.
+namespace agent
+
+priv const ANSI_COLORS: [str; 16] = [
+    "#000000",
+    "#800000",
+    "#008000",
+    "#808000",
+    "#000080",
+    "#800080",
+    "#008080",
+    "#c0c0c0",
+    "#808080",
+    "#ff0000",
+    "#00ff00",
+    "#ffff00",
+    "#0000ff",
+    "#ff00ff",
+    "#00ffff",
+    "#ffffff",
+]
+
+@derive(Copy)
+priv enum EscapeKind { Sgr, Csi, Osc, Apc }
+
+@derive(Copy)
+priv struct Escape {
+    start: u64
+    end: u64
+    payload_start: u64
+    payload_end: u64
+    kind: EscapeKind
+}
+
+priv struct Style {
+    fg: Option<str> = .None
+    bg: Option<str> = .None
+    bold: bool = false
+    dim: bool = false
+    italic: bool = false
+    underline: bool = false
+}
+
+/// Removes the escape sequences the converter recognizes, and every stray ESC character.
+pub fn strip_ansi_escapes(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while find_escape(text, at) is .Some(esc) {
+        push_without_esc(mut out, text, at, esc.start)
+        at = esc.end
+    }
+    push_without_esc(mut out, text, at, text.len())
+    out.to_str() ?? ""
+}
+
+/// Converts ANSI escapes into HTML with inline styles and OSC 8 links.
+pub fn ansi_to_html(text: str) -> str {
+    let style = Style {}
+    let out = std.bytes.Bytes.new()
+    let last: u64 = 0
+    let in_span = false
+    let in_link = false
+    while find_escape(text, last) is .Some(esc) {
+        push_html_range(mut out, text, last, esc.start, true)
+        match esc.kind {
+            .Sgr => {
+                let params = sgr_params(text, esc.payload_start, esc.payload_end)
+                in_span = close_span(mut out, in_span)
+                apply_sgr(params, mut style)
+                in_span = open_span(mut out, style, in_span)
+            }
+            .Osc => {
+                if osc8_target(text, esc.payload_start, esc.payload_end) is .Some(url) {
+                    in_span = close_span(mut out, in_span)
+                    if in_link {
+                        out.push_str("</a>")
+                        in_link = false
+                    }
+                    if !url.is_empty() && safe_link(url) {
+                        out.push_str("<a href=\"")
+                        push_html_range(mut out, url, 0, url.len(), false)
+                        out.push_str("\">")
+                        in_link = true
+                    }
+                    in_span = open_span(mut out, style, in_span)
+                }
+            }
+            .Csi | .Apc => {}
+        }
+        last = esc.end
+    }
+    push_html_range(mut out, text, last, text.len(), true)
+    in_span = close_span(mut out, in_span)
+    if in_link { out.push_str("</a>") }
+    out.to_str() ?? ""
+}
+
+/// Converts ANSI-escaped lines into divs, with a non-breaking space for an empty line.
+pub fn ansi_lines_to_html(lines: Vec<str>) -> str {
+    let out: str = ""
+    for line in lines {
+        let html = ansi_to_html(line)
+        out.push("<div class=\"ansi-line\">")
+        if html.is_empty() { out.push("&nbsp;") } else { out.push(html) }
+        out.push("</div>")
+    }
+    out
+}
+
+priv fn find_escape(text: str, from: u64) -> Option<Escape> {
+    let i = from
+    let n = text.len()
+    while i < n {
+        if text.byte(i) == 27 {
+            if try_escape(text, i) is .Some(e) { return .Some(e) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn try_escape(text: str, at: u64) -> Option<Escape> {
+    let n = text.len()
+    if at + 1 >= n { return .None }
+    let next = text.byte(at + 1)
+    if next == '[' {
+        return try_csi(text, at)
+    }
+    if next == ']' { return control_escape(text, at, .Osc) }
+    if next == '_' { return control_escape(text, at, .Apc) }
+    .None
+}
+
+priv fn try_csi(text: str, at: u64) -> Option<Escape> {
+    let n = text.len()
+    let j = at + 2
+    while j < n {
+        let b = text.byte(j)
+        if (b >= '0' && b <= '9') || b == ';' { j += 1 } else { break }
+    }
+    if j < n && text.byte(j) == 'm' {
+        return .Some(Escape {
+            start: at,
+            end: j + 1,
+            payload_start: at + 2,
+            payload_end: j,
+            kind: .Sgr,
+        })
+    }
+    let k = at + 2
+    while k < n {
+        let b = text.byte(k)
+        if b >= '0' && b <= '?' { k += 1 } else { break }
+    }
+    while k < n {
+        let b = text.byte(k)
+        if b >= ' ' && b <= '/' { k += 1 } else { break }
+    }
+    if k < n {
+        let b = text.byte(k)
+        if b >= '@' && b <= '~' {
+            return .Some(Escape {
+                start: at,
+                end: k + 1,
+                payload_start: at + 2,
+                payload_end: k + 1,
+                kind: .Csi,
+            })
+        }
+    }
+    .None
+}
+
+priv fn control_escape(text: str, at: u64, kind: EscapeKind) -> Option<Escape> {
+    let n = text.len()
+    let j = at + 2
+    while j < n && text.byte(j) != 7 && text.byte(j) != 27 { j += 1 }
+    if j < n {
+        let b = text.byte(j)
+        if b == 7 {
+            return .Some(Escape { start: at, end: j + 1, payload_start: at + 2, payload_end: j, kind })
+        }
+        if b == 27 && j + 1 < n && text.byte(j + 1) == '\\' {
+            return .Some(Escape { start: at, end: j + 2, payload_start: at + 2, payload_end: j, kind })
+        }
+    }
+    .None
+}
+
+priv fn sgr_params(text: str, start: u64, end: u64) -> Vec<u64> {
+    let params: Vec<u64> = []
+    if start == end {
+        params.push(0)
+        return params
+    }
+    let value: u64 = 0
+    for i in start..end {
+        let b = text.byte(i)
+        if b == ';' {
+            params.push(value)
+            value = 0
+        } else {
+            let d: u64 = (b - '0').to_u64()
+            if value > (std.u64.MAX - d) / 10 {
+                value = std.u64.MAX
+            } else {
+                value = value * 10 + d
+            }
+        }
+    }
+    params.push(value)
+    params
+}
+
+priv fn apply_sgr(params: Vec<u64>, mut style: Style) {
+    let i: u64 = 0
+    while i < params.len() {
+        let code = params[i]
+        if code == 0 {
+            style.fg = .None
+            style.bg = .None
+            style.bold = false
+            style.dim = false
+            style.italic = false
+            style.underline = false
+        } else if code == 1 {
+            style.bold = true
+        } else if code == 2 {
+            style.dim = true
+        } else if code == 3 {
+            style.italic = true
+        } else if code == 4 {
+            style.underline = true
+        } else if code == 22 {
+            style.bold = false
+            style.dim = false
+        } else if code == 23 {
+            style.italic = false
+        } else if code == 24 {
+            style.underline = false
+        } else if code >= 30 && code <= 37 {
+            style.fg = .Some(ANSI_COLORS[code - 30].clone())
+        } else if code == 38 {
+            if i + 1 < params.len() && params[i + 1] == 5 && params.len() > i + 2 {
+                style.fg = .Some(color256_to_hex(params[i + 2]))
+                i += 2
+            } else if i + 1 < params.len() && params[i + 1] == 2 && params.len() > i + 4 {
+                let r = params[i + 2]
+                let g = params[i + 3]
+                let b = params[i + 4]
+                style.fg = .Some("rgb($r,$g,$b)")
+                i += 4
+            }
+        } else if code == 39 {
+            style.fg = .None
+        } else if code >= 40 && code <= 47 {
+            style.bg = .Some(ANSI_COLORS[code - 40].clone())
+        } else if code == 48 {
+            if i + 1 < params.len() && params[i + 1] == 5 && params.len() > i + 2 {
+                style.bg = .Some(color256_to_hex(params[i + 2]))
+                i += 2
+            } else if i + 1 < params.len() && params[i + 1] == 2 && params.len() > i + 4 {
+                let r = params[i + 2]
+                let g = params[i + 3]
+                let b = params[i + 4]
+                style.bg = .Some("rgb($r,$g,$b)")
+                i += 4
+            }
+        } else if code == 49 {
+            style.bg = .None
+        } else if code >= 90 && code <= 97 {
+            style.fg = .Some(ANSI_COLORS[code - 90 + 8].clone())
+        } else if code >= 100 && code <= 107 {
+            style.bg = .Some(ANSI_COLORS[code - 100 + 8].clone())
+        }
+        i += 1
+    }
+}
+
+priv fn color256_to_hex(index: u64) -> str {
+    if index < 16 { return ANSI_COLORS[index].clone() }
+    if index < 232 {
+        let cube = index - 16
+        let out: str = "#"
+        push_cube_component(mut out, cube / 36)
+        push_cube_component(mut out, (cube % 36) / 6)
+        push_cube_component(mut out, cube % 6)
+        return out
+    }
+    let steps = index - 232
+    let gray: u64 = if steps > (std.u64.MAX - 8) / 10 {
+        std.u64.MAX
+    } else {
+        8 + steps * 10
+    }
+    let hex: str = ""
+    std.text.push_hex_u64(mut hex, gray, 2)
+    "#$hex$hex$hex"
+}
+
+priv fn push_cube_component(mut out: str, n: u64) {
+    let component: u64 = if n == 0 { 0 } else { 55 + n * 40 }
+    std.text.push_hex_u64(mut out, component, 2)
+}
+
+priv fn style_to_css(style: Style) -> str {
+    let parts: Vec<str> = []
+    if style.fg is .Some(fg) { parts.push("color:$fg") }
+    if style.bg is .Some(bg) { parts.push("background-color:$bg") }
+    if style.bold { parts.push("font-weight:bold") }
+    if style.dim { parts.push("opacity:0.6") }
+    if style.italic { parts.push("font-style:italic") }
+    if style.underline { parts.push("text-decoration:underline") }
+    std.text.join(parts, ";")
+}
+
+priv fn has_style(style: Style) -> bool {
+    style.fg is .Some(_) || style.bg is .Some(_) || style.bold || style.dim || style.italic || style.underline
+}
+
+priv fn close_span(mut out: std.bytes.Bytes, in_span: bool) -> bool {
+    if in_span { out.push_str("</span>") }
+    false
+}
+
+priv fn open_span(mut out: std.bytes.Bytes, style: Style, in_span: bool) -> bool {
+    if has_style(style) {
+        out.push_str("<span style=\"")
+        out.push_str(style_to_css(style))
+        out.push_str("\">")
+        true
+    } else {
+        in_span
+    }
+}
+
+priv fn osc8_target(text: str, start: u64, end: u64) -> Option<str> {
+    if end < start + 2 { return .None }
+    if text.byte(start) != '8' || text.byte(start + 1) != ';' { return .None }
+    let semi = std.text.find_byte_in(text, start + 2, end, ';')
+    if semi == end { return .None }
+    let raw = text[semi + 1..end]
+    .Some(strip_controls(js_trim(raw)))
+}
+
+priv fn js_trim(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let d = std.text.decode_char(s, start)
+        if !is_js_space(d.c.to_u64()) { break }
+        start += d.len
+    }
+    let end: u64 = start
+    let at = start
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        at += d.len
+        if !is_js_space(d.c.to_u64()) { end = at }
+    }
+    s[start..end].clone()
+}
+
+priv fn is_js_space(c: u64) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 5760
+        || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239
+        || c == 8287 || c == 12288 || c == 65279
+}
+
+priv fn strip_controls(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b > 0x1f && b != 0x7f { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn safe_link(url: str) -> bool {
+    starts_with_ci(url, "http:") || starts_with_ci(url, "https:") || starts_with_ci(url, "mailto:")
+}
+
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if std.text.ascii_lower(s.byte(i)) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn push_without_esc(mut out: std.bytes.Bytes, s: str, from: u64, to: u64) {
+    let run = from
+    for i in from..to {
+        if s.byte(i) == 27 {
+            if run < i { out.push_str_range(s, run, i - run) }
+            run = i + 1
+        }
+    }
+    if run < to { out.push_str_range(s, run, to - run) }
+}
+
+priv fn push_html_range(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, drop_esc: bool) {
+    let run = from
+    for i in from..to {
+        let b = s.byte(i)
+        let skip = drop_esc && b == 27
+        let special = b == '&' || b == '<' || b == '>' || b == '"' || b == '\''
+        if skip || special {
+            if run < i { out.push_str_range(s, run, i - run) }
+            if !skip {
+                if b == '&' { out.push_str("&amp;") }
+                else if b == '<' { out.push_str("&lt;") }
+                else if b == '>' { out.push_str("&gt;") }
+                else if b == '"' { out.push_str("&quot;") }
+                else if b == '\'' { out.push_str("&#039;") }
+            }
+            run = i + 1
+        }
+    }
+    if run < to { out.push_str_range(s, run, to - run) }
+}

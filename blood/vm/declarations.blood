@@ -1,0 +1,131 @@
+// The first pass: every constant and function signature, with function bodies skipped by braces.
+namespace vm
+
+pub struct Param {
+    pub name: str
+    pub ty: Ty
+    pub mutable: bool
+}
+
+pub struct Signature {
+    pub name: str
+    pub public: bool
+    pub params: Vec<Param>
+    pub result: Ty
+    pub output: bool
+    pub tools: bool
+    /// The token index of the body's `{`.
+    pub body: u64
+}
+
+@derive(Copy)
+pub struct Constant {
+    pub ty: Ty
+    pub bits: u64
+}
+
+pub struct Symbols {
+    pub functions: Vec<Signature> = []
+    pub ids: Map<str, u64> = Map.new()
+    pub text_ids: Map<str, u64> = Map.new()
+    pub constants: Map<str, Constant> = Map.new()
+}
+
+/// Read declarations from the cursor to the next end token. `pi` allows the `Tools` effect.
+pub fn declarations(mut c: Cursor, pi: bool) -> Symbols fails { Rejected } {
+    let symbols = Symbols {}
+    if c.eat("namespace") {
+        c.ident()?
+        c.eat(";")
+    }
+    while !c.peek_is("") {
+        let public = !c.eat("priv") && c.eat("pub")
+        let constant = c.eat("const")
+        if !constant { c.want("fn")? }
+        let t = c.peek()
+        let name = c.ident()?
+        if name == "print" || name == "println" || name == "input" || name == "assert" || name == "std"
+            || symbols.ids.contains_str(name) || symbols.constants.contains_str(name) {
+            fail refuse_at(t, "reserved or duplicate name `$name`")
+        }
+        if constant {
+            symbols.constants.insert(name, declared_constant(mut c, t)?)
+            continue
+        }
+        let signature = function_signature(mut c, t, name.clone(), public, pi)?
+        symbols.ids.insert(name, symbols.functions.len())
+        symbols.functions.push(signature)
+    }
+    symbols
+}
+
+/// `: ty = [-]int;` after a constant's name `t`.
+priv fn declared_constant(mut c: Cursor, t: Token) -> Constant fails { Rejected } {
+    c.want(":")?
+    let ty = c.value_type()?
+    c.want("=")?
+    let negative = c.eat("-")
+    let literal = c.take()?
+    let (actual, bits) = integer_value(literal, negative, .Some(ty))?
+    if actual != ty { fail refuse_at(t, "integer constant type mismatch") }
+    c.eat(";")
+    Constant { ty, bits }
+}
+
+/// Parameters, result, effects and body of the function named by `t`.
+priv fn function_signature(
+    mut c: Cursor, t: Token, move name: str, public: bool, pi: bool,
+) -> Signature fails { Rejected } {
+    c.want("(")?
+    let params: Vec<Param> = []
+    while !c.eat(")") {
+        let mutable = c.eat("mut")
+        let argument = c.ident()?
+        if params.len() >= 64 { fail refuse_at(t, "too many parameters") }
+        for earlier in params {
+            if earlier.name == argument { fail refuse_at(t, "duplicate parameter") }
+        }
+        c.want(":")?
+        let ty = c.value_type()?
+        params.push(Param { name: argument, ty, mutable })
+        if !c.eat(",") {
+            c.want(")")?
+            break
+        }
+    }
+    let result: Ty = if c.eat("->") { c.value_type()? } else { .Unit }
+    let (output, tools) = effects(mut c, pi)?
+    let body = c.at
+    c.want("{")?
+    let depth: u64 = 1
+    while depth > 0 {
+        let token = c.take()?
+        if token.text == "{" { depth += 1 }
+        if token.text == "}" { depth -= 1 }
+    }
+    Signature { name, public, params, result, output, tools, body }
+}
+
+/// An optional `needs { .. }` clause, as whether it names `Output` and `Tools`.
+priv fn effects(mut c: Cursor, pi: bool) -> (bool, bool) fails { Rejected } {
+    let output = false
+    let tools = false
+    if !c.eat("needs") { return (output, tools) }
+    c.want("{")?
+    while !c.eat("}") {
+        let effect = c.take()?
+        if effect.text == "Output" && !output {
+            output = true
+        } else if effect.text == "Tools" && pi && !tools {
+            tools = true
+        } else {
+            let message = if pi { "expected Output or Tools, once each" } else { "only `Output` is supported, once" }
+            fail refuse_at(effect, message)
+        }
+        if !c.eat(",") {
+            c.want("}")?
+            break
+        }
+    }
+    (output, tools)
+}

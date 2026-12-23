@@ -1,0 +1,114 @@
+// The two diffs of an edit's `details`: numbered lines for display, and a unified patch.
+namespace tools
+
+const DIFF_CONTEXT: u64 = 4
+
+/// The display diff and the first changed line of the new file.
+pub struct DisplayDiff {
+    pub text: str
+    pub first_changed: Option<u64>
+}
+
+/// `-12 old`, `+12 new` and ` 12 context` lines, with long unchanged runs shown as `...`.
+pub fn display_diff(old: str, new: str) -> DisplayDiff {
+    let old_bytes = std.bytes.of_str(old)
+    let new_bytes = std.bytes.of_str(new)
+    let edits = diff.diff_lines(old_bytes.view_of(), new_bytes.view_of())
+    let old_lines = old.split("\n")
+    let new_lines = new.split("\n")
+    let most = if old_lines.len() > new_lines.len() { old_lines.len() } else { new_lines.len() }
+    let width = "$most".len
+    let out: Vec<str> = []
+    let first_changed: Option<u64> = .None
+    let after_change = false
+    for i in 0u64..edits.len() {
+        let e = edits[i]
+        if e.op is .Equal {
+            let before_change = i + 1 < edits.len()
+            put_context(mut out, old_lines, e.a_start, e.a_len, width, after_change, before_change)
+            after_change = false
+        } else {
+            if first_changed.is_none() { first_changed = .Some(e.b_start + 1) }
+            if e.op is .Delete {
+                for k in e.a_start..e.a_start + e.a_len {
+                    out.push(numbered_line("-", k + 1, width, old_lines[k]))
+                }
+            } else {
+                for k in e.b_start..e.b_start + e.b_len {
+                    out.push(numbered_line("+", k + 1, width, new_lines[k]))
+                }
+            }
+            after_change = true
+        }
+    }
+    DisplayDiff { text: std.text.join(out, "\n"), first_changed }
+}
+
+/// A unified patch with `---` and `+++` headers, as jsdiff writes it.
+pub fn unified_patch(path: str, old: str, new: str) -> str {
+    let old_bytes = std.bytes.of_str(old)
+    let new_bytes = std.bytes.of_str(new)
+    let edits = diff.diff_lines(old_bytes.view_of(), new_bytes.view_of())
+    let old_lines = lines_with_endings(old)
+    let new_lines = lines_with_endings(new)
+    let out = "--- $path\n+++ $path\n"
+    for hunk in diff.group_hunks(edits.view_of(), DIFF_CONTEXT) {
+        let a = hunk.a_start
+        let ac = hunk.a_count
+        let b = hunk.b_start
+        let bc = hunk.b_count
+        out.push("@@ -$a,$ac +$b,$bc @@\n")
+        for e in hunk.edits {
+            if e.op is .Insert {
+                for k in e.b_start..e.b_start + e.b_len { put_patch_line(mut out, "+", new_lines[k]) }
+            } else {
+                let mark = if e.op is .Delete { "-" } else { " " }
+                for k in e.a_start..e.a_start + e.a_len { put_patch_line(mut out, mark, old_lines[k]) }
+            }
+        }
+    }
+    out
+}
+
+priv fn numbered_line(mark: str, number: u64, width: u64, line: str) -> str {
+    let digits = "$number"
+    let pad = std.text.repeat(" ", width - digits.len)
+    "$mark$pad$digits $line"
+}
+
+// Up to DIFF_CONTEXT unchanged lines next to each change; the rest is one `...` line.
+priv fn put_context(
+    mut out: Vec<str>, lines: Vec<str>, start: u64, count: u64, width: u64, after_change: bool,
+    before_change: bool,
+) {
+    let lead = if after_change { DIFF_CONTEXT } else { 0u64 }
+    let tail = if before_change { DIFF_CONTEXT } else { 0u64 }
+    if !after_change && !before_change { return }
+    if count <= lead + tail {
+        for k in start..start + count { out.push(numbered_line(" ", k + 1, width, lines[k])) }
+        return
+    }
+    for k in start..start + lead { out.push(numbered_line(" ", k + 1, width, lines[k])) }
+    let pad = std.text.repeat(" ", width)
+    out.push(" $pad ...")
+    for k in start + count - tail..start + count { out.push(numbered_line(" ", k + 1, width, lines[k])) }
+}
+
+priv fn lines_with_endings(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0u64..text.len {
+        if text.byte(i) == '\n' {
+            out.push(text[from..i + 1].clone())
+            from = i + 1
+        }
+    }
+    if from < text.len { out.push(text[from..text.len].clone()) }
+    out
+}
+
+priv fn put_patch_line(mut out: str, mark: str, line: str) {
+    out.push(mark)
+    out.push(line)
+    if !line.ends_with("\n") { out.push("\n\\ No newline at end of file\n") }
+}

@@ -1,0 +1,5 @@
+// The bounded Blood VM: a small typed subset compiled to bytecode and run in process.
+Package {
+    name: "vm"
+    version: "0.1.0"
+}

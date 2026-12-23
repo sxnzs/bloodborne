@@ -1,0 +1,62 @@
+// Unit tests for the Mistral Chat Completions adapter.
+namespace ai
+
+priv fn mistral_model() -> wire.Model {
+    wire.Model {
+        id: "mistral-large-latest", name: "Mistral Large", api: "mistral-conversations", provider: "mistral",
+        base_url: "https://api.mistral.ai", reasoning: true, context_window: 128000, max_tokens: 4096,
+    }
+}
+
+test "mistral_url and 9-character tool call IDs are normalized deterministically" {
+    assert mistral_url("https://api.mistral.ai") == "https://api.mistral.ai/v1/chat/completions"
+    assert mistral_url("https://api.mistral.ai/v1/") == "https://api.mistral.ai/v1/chat/completions"
+    assert mistral_tool_call_id("abc123XYZ") == "abc123XYZ"
+    let first = mistral_tool_call_id("call_very_long_id-99")
+    let second = mistral_tool_call_id("call_very_long_id-99")
+    assert first.len() == 9 && first == second
+}
+
+test "mistral_request encodes headers, reasoning mode, messages and normalized tool IDs" {
+    let req = wire.Request {
+        model: mistral_model(),
+        system: "Be brief.",
+        messages: [
+            .User { content: [.Text { text: "check" }], at_ms: 1 },
+            .Assistant(wire.AssistantMessage {
+                content: [.Call(wire.ToolCall { id: "call_long_identifier_1", name: "bgrep", args: "{\"q\":\"x\"}" })],
+                api: "mistral-conversations", provider: "mistral", model: "mistral-large-latest", stop: .ToolUse, at_ms: 2,
+            }),
+            .ToolResult(wire.ToolResult {
+                call_id: "call_long_identifier_1", tool: "bgrep", content: [.Text { text: "ok" }], at_ms: 3,
+            }),
+        ],
+        tools: [wire.ToolSpec { name: "bgrep", description: "Search", schema: "{\"type\":\"object\",\"properties\":{}}" }],
+        thinking: .Medium,
+        session_id: "s-42",
+    }
+    let call = mistral_request(req, req.model, Options { api_key: "sk-m" })
+    assert call.url == "https://api.mistral.ai/v1/chat/completions"
+    assert header_value(call.headers, "authorization") == .Some("Bearer sk-m")
+    assert header_value(call.headers, "x-affinity") == .Some("s-42")
+    let body = settings(call.body)
+    assert word(body, "model", "") == "mistral-large-latest"
+    assert word(body, "prompt_mode", "") == "reasoning"
+    assert word(body, "prompt_cache_key", "") == "s-42"
+    let expected_id = mistral_tool_call_id("call_long_identifier_1")
+    assert call.body.contains("\"tool_call_id\":\"$expected_id\"")
+}
+
+test "mistral_stream decodes text, structured thinking chunks, tool calls and usage" {
+    let d = Decoder.of(mistral_model())
+    let _ = d.feed(SseEvent { name: "", data: r#"{"id":"m1","choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"hmm"}]}]}}]}"# })
+    let _ = d.feed(SseEvent { name: "", data: r#"{"id":"m1","choices":[{"delta":{"content":[{"type":"text","text":"hi "}]}}]}"# })
+    let _ = d.feed(SseEvent { name: "", data: r#"{"id":"m1","choices":[{"delta":{"content":"there"}}]}"# })
+    let _ = d.feed(SseEvent { name: "", data: r#"{"id":"m1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"abcdef123","function":{"name":"bgrep","arguments":"{\"q\":\"a\"}"}}]}}]}"# })
+    let _ = d.feed(SseEvent { name: "", data: r#"{"id":"m1","choices":[{"finish_reason":"tool_calls","delta":{}}],"usage":{"prompt_tokens":10,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":2}}}"# })
+    let _ = d.feed(SseEvent { name: "", data: "[DONE]" })
+    let _ = d.finish()
+    let m = d.message(5)
+    assert !d.failed() && m.stop == .ToolUse && m.response_id == .Some("m1")
+    assert m.usage.input == 8 && m.usage.cache_read == 2 && m.usage.output == 4
+}

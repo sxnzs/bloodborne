@@ -1,0 +1,423 @@
+// The body of a Bedrock ConverseStream request. The model id is part of the URL, not of the body.
+namespace ai
+
+const BEDROCK_EMPTY_TEXT: str = "<empty>"
+const BEDROCK_BINDING_BETA: str = "thinking-binding-controls-2026-08-01"
+const BEDROCK_INTERLEAVED_BETA: str = "interleaved-thinking-2025-05-14"
+
+/// What the body depends on besides the request and the model.
+@derive(Copy)
+pub struct BedrockFlags {
+    pub retention: wire.CacheRetention = .Short,
+    /// GovCloud refuses `thinking.display` and `block_binding`.
+    pub gov_cloud: bool = false,
+    /// AWS_BEDROCK_FORCE_CACHE is set.
+    pub force_cache: bool = false,
+}
+
+// The output limit and, for a model that reasons, the fields that ask for it.
+priv struct BedrockPlan {
+    max_tokens: u64,
+    fields: Option<str>,
+}
+
+// One message of the request, its content blocks already JSON.
+priv struct BedrockTurn {
+    role: str,
+    blocks: Vec<str>,
+}
+
+/// The JSON body for `req`, or why the transcript cannot be sent.
+pub fn bedrock_body(req: wire.Request, model: wire.Model, flags: BedrockFlags) -> std.Result<str, str> {
+    if bedrock_unknown_image(req.messages) is .Some(mime) { return .Err("Unknown image type: $mime") }
+    let plan = bedrock_plan(req, model, flags)
+    let cached = flags.retention != .Off && bedrock_caches(model, flags.force_cache)
+    let cache: Option<str> = if cached { .Some(bedrock_cache_point(flags.retention)) } else { .None }
+    let system = req.system.clone()
+    fold_system_updates(mut system, req.messages)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("messages")
+    put_bedrock_turns(mut w, bedrock_turns(req.messages, model, cache))
+    if !system.is_empty() { put_bedrock_system(mut w, system, cache) }
+    w.key("inferenceConfig")
+    w.begin_object()
+    w.field_u64("maxTokens", plan.max_tokens)
+    if req.temperature is .Some(t) { w.field_f64("temperature", t) }
+    w.end_object()
+    if !req.tools.is_empty() && !(req.tool_choice is .Never) { put_bedrock_tools(mut w, req.tools, req.tool_choice) }
+    if plan.fields is .Some(fields) {
+        w.key("additionalModelRequestFields")
+        put_raw_json(mut w, fields)
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+// Claude thinks within a budget or adaptively; GPT and the rest take an effort word.
+priv fn bedrock_plan(req: wire.Request, model: wire.Model, flags: BedrockFlags) -> BedrockPlan {
+    // Bedrock takes the level as asked, unclamped, and sends nothing a thinking map does not list.
+    let level = req.thinking
+    let limit = output_limit(req, model)
+    if !bedrock_is_claude(model) {
+        let fields: Option<str> = if model.reasoning { bedrock_effort_fields(model, level) } else { .None }
+        return BedrockPlan { max_tokens: limit, fields }
+    }
+    if level == .Off { return BedrockPlan { max_tokens: limit, fields: .None } }
+    if bedrock_thinks_adaptively(model) {
+        let fields: Option<str> = if model.reasoning { .Some(bedrock_adaptive_fields(model, level, flags)) } else { .None }
+        return BedrockPlan { max_tokens: limit, fields }
+    }
+    // The budget comes out of the output limit, so the limit grows to keep room for the answer.
+    let budget = thinking_budget(level)
+    let asked = std.num.min(limit + budget, model.max_tokens)
+    if asked <= budget { budget = std.num.min(budget, above_answer(asked)) }
+    let max_tokens = output_limit(bedrock_asking(req, asked), model)
+    budget = std.num.min(budget, above_answer(max_tokens))
+    let fields: Option<str> = if model.reasoning { .Some(bedrock_budget_fields(budget, flags)) } else { .None }
+    BedrockPlan { max_tokens, fields }
+}
+
+// What is left of `tokens` once 1024 are kept for the answer.
+priv fn above_answer(tokens: u64) -> u64 {
+    if tokens > 1024 { tokens - 1024 } else { 0 }
+}
+
+priv fn bedrock_asking(req: wire.Request, max_tokens: u64) -> wire.Request {
+    wire.Request {
+        model: req.model.clone(),
+        system: req.system.clone(),
+        messages: req.messages.clone(),
+        tools: req.tools.clone(),
+        max_tokens: .Some(max_tokens),
+    }
+}
+
+priv fn bedrock_adaptive_fields(model: wire.Model, level: wire.Thinking, flags: BedrockFlags) -> str {
+    let binding = !flags.gov_cloud && bedrock_binds_blocks(model)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("thinking")
+    w.begin_object()
+    w.field_str("type", "adaptive")
+    if !flags.gov_cloud { w.field_str("display", "summarized") }
+    // Signed thinking is bound to the prompt and tools it was made with; drop it when they change.
+    if binding {
+        w.key("block_binding")
+        w.begin_object()
+        w.field_str("prefix_mismatch_behavior", "drop_block")
+        w.end_object()
+    }
+    w.end_object()
+    w.key("output_config")
+    w.begin_object()
+    w.field_str("effort", bedrock_claude_effort(model, level))
+    w.end_object()
+    if binding { put_bedrock_beta(mut w, BEDROCK_BINDING_BETA) }
+    w.end_object()
+    w.finish()
+}
+
+priv fn bedrock_budget_fields(budget: u64, flags: BedrockFlags) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("thinking")
+    w.begin_object()
+    w.field_str("type", "enabled")
+    w.field_u64("budget_tokens", budget)
+    if !flags.gov_cloud { w.field_str("display", "summarized") }
+    w.end_object()
+    put_bedrock_beta(mut w, BEDROCK_INTERLEAVED_BETA)
+    w.end_object()
+    w.finish()
+}
+
+priv fn put_bedrock_beta(mut w: std.json.Writer, beta: str) {
+    w.key("anthropic_beta")
+    w.begin_array()
+    w.str(beta)
+    w.end_array()
+}
+
+priv fn bedrock_claude_effort(model: wire.Model, level: wire.Thinking) -> str {
+    if level == .XHigh && bedrock_binds_blocks(model) { return "xhigh" }
+    let fallback = match level {
+        .Minimal | .Low => "low",
+        .Medium => "medium",
+        _ => "high",
+    }
+    effort_name(model, level, fallback)
+}
+
+// GPT takes `reasoning.effort` and gpt-oss a flat `reasoning_effort`. Other models (Kimi, GLM) get
+// only what their thinking map lists, also for off, without which some reason at their most.
+priv fn bedrock_effort_fields(model: wire.Model, level: wire.Thinking) -> Option<str> {
+    let gpt = lower(model.id).contains("gpt-") || lower(model.name).contains("gpt-")
+    if !gpt {
+        let .Named { value } = mapped(model, level) else { return .None }
+        return .Some("{\"reasoning_effort\":${quoted(value)}}")
+    }
+    if level == .Off { return .None }
+    let word = match level {
+        .Off | .Minimal | .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+        .XHigh => "xhigh",
+        .Max => "max",
+    }
+    if lower(model.id).contains("gpt-oss") || lower(model.name).contains("gpt-oss") {
+        let flat: str = if level == .XHigh || level == .Max { "high" } else { word }
+        return .Some("{\"reasoning_effort\":${quoted(flat)}}")
+    }
+    .Some("{\"reasoning\":{\"effort\":${quoted(effort_name(model, level, word))}}}")
+}
+
+priv fn bedrock_turns(messages: Vec<wire.Message>, model: wire.Model, cache: Option<str>) -> Vec<BedrockTurn> {
+    let out: Vec<BedrockTurn> = []
+    let seen = transform_messages(messages, model, .Anthropic)
+    let i = 0u64
+    while i < seen.len() {
+        match seen[i] {
+            .User { content, .. } => out.push(BedrockTurn { role: "user", blocks: bedrock_user_blocks(content) }),
+            .Assistant(a) => {
+                let blocks = bedrock_reply_blocks(a.content, model)
+                // Bedrock refuses a message without content.
+                if !blocks.is_empty() { out.push(BedrockTurn { role: "assistant", blocks }) }
+            }
+            .ToolResult(_) => {
+                i = put_bedrock_results(seen, i, bedrock_is_claude(model), mut out)
+                continue
+            }
+            // Folded into the system prompt, or not for a model.
+            .System { .. } | .Shell(_) | .Summary(_) => {}
+        }
+        i += 1
+    }
+    if cache is .Some(point) && !out.is_empty() {
+        let last = out.len() - 1
+        if out[last].role == "user" { out[last].blocks.push(point.clone()) }
+    }
+    out
+}
+
+priv fn bedrock_user_blocks(content: Vec<wire.Block>) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in content {
+        match b {
+            .Text { text, .. } => if !std.text.trim(text).is_empty() { out.push(bedrock_text(text)) },
+            .Image { data, mime } => out.push(bedrock_image(data, mime)),
+            _ => {}
+        }
+    }
+    if out.is_empty() { out.push(bedrock_text(BEDROCK_EMPTY_TEXT)) }
+    out
+}
+
+priv fn bedrock_reply_blocks(content: Vec<wire.Block>, model: wire.Model) -> Vec<str> {
+    let replay = flag(settings(model.compat), "supportsReasoningReplay", true)
+    let out: Vec<str> = []
+    for b in content {
+        match b {
+            .Text { text, .. } => if !std.text.trim(text).is_empty() { out.push(bedrock_text(text)) },
+            .Call(c) => out.push(bedrock_tool_use(c)),
+            .Thinking { text, signature, redacted } => {
+                if !replay { continue }
+                let signed: str = (signature ?? "").clone()
+                if redacted {
+                    // A payload that is not base64 is dropped rather than failing the request.
+                    if is_base64(signed) { out.push(bedrock_reasoning("redactedContent", quoted(signed))) }
+                } else if !std.text.trim(text).is_empty() {
+                    out.push(bedrock_thinking(text, signed, bedrock_is_claude(model)))
+                }
+            }
+            .Image { .. } => {}
+        }
+    }
+    out
+}
+
+priv fn is_base64(text: str) -> bool {
+    if text.is_empty() { return false }
+    let decoded = try std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)
+    decoded.is_ok()
+}
+
+// Only Claude takes a signature, and it takes no reasoning without one: an unsigned block, which
+// a cut stream leaves, goes back as plain text.
+priv fn bedrock_thinking(text: str, signature: str, claude: bool) -> str {
+    if claude && std.text.trim(signature).is_empty() { return bedrock_text(text) }
+    let signed: str = if claude { ",\"signature\":${quoted(signature)}" } else { "" }
+    bedrock_reasoning("reasoningText", "{\"text\":${quoted(text)}$signed}")
+}
+
+priv fn bedrock_reasoning(member: str, value: str) -> str {
+    "{\"reasoningContent\":{\"$member\":$value}}"
+}
+
+priv fn bedrock_tool_use(c: wire.ToolCall) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("toolUse")
+    w.begin_object()
+    w.field_str("toolUseId", c.id)
+    w.field_str("name", c.name)
+    w.key("input")
+    put_value(mut w, without_empty_keys(settings(if is_json_object(c.args) { c.args } else { "{}" })))
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+// Bedrock refuses empty object keys in a tool's input, at any depth.
+priv fn without_empty_keys(value: std.json.Value) -> std.json.Value {
+    if value.is_array() {
+        let items: buf<std.json.Value> = std.buf.new()
+        for i in 0..value.len() {
+            if value.at_view(i) is .Some(item) { std.buf.push(mut items, without_empty_keys(item.to_owned())) }
+        }
+        return .List { items }
+    }
+    if !value.is_object() { return value.clone() }
+    let out = std.json.object()
+    for (name, item) in members(value) {
+        if !name.is_empty() { out.push(name, without_empty_keys(item)) }
+    }
+    out.finish()
+}
+
+// All results of one turn go in one user message. Claude takes only text in an error result, so
+// for it the images follow every result.
+priv fn put_bedrock_results(messages: Vec<wire.Message>, from: u64, claude: bool, mut out: Vec<BedrockTurn>) -> u64 {
+    let blocks: Vec<str> = []
+    let later: Vec<str> = []
+    let i = from
+    while i < messages.len() {
+        let .ToolResult(r) = messages[i].clone() else { break }
+        let content = r.content.clone()
+        if claude && r.is_error && bedrock_has_image(content) {
+            later.push(bedrock_text("Images from the error result of tool call ${r.call_id} (${r.tool}):"))
+            for b in content {
+                if b is .Image { data, mime } { later.push(bedrock_image(data, mime)) }
+            }
+            content = without_images(content, "(image attached after the tool results)")
+        }
+        blocks.push(bedrock_tool_result(r.call_id, content, r.is_error))
+        i += 1
+    }
+    blocks.append_move(later)
+    out.push(BedrockTurn { role: "user", blocks })
+    i
+}
+
+priv fn bedrock_has_image(blocks: Vec<wire.Block>) -> bool {
+    for b in blocks {
+        if b is .Image { .. } { return true }
+    }
+    false
+}
+
+priv fn bedrock_tool_result(call_id: str, content: Vec<wire.Block>, is_error: bool) -> str {
+    let parts: Vec<str> = []
+    for b in content {
+        match b {
+            .Text { text, .. } => if !std.text.trim(text).is_empty() { parts.push(bedrock_text(text)) },
+            .Image { data, mime } => parts.push(bedrock_image(data, mime)),
+            _ => {}
+        }
+    }
+    if parts.is_empty() { parts.push(bedrock_text(BEDROCK_EMPTY_TEXT)) }
+    let status: str = if is_error { "error" } else { "success" }
+    "{\"toolResult\":{\"toolUseId\":${quoted(call_id)},\"content\":[${std.text.join(parts, ",")}],\"status\":\"$status\"}}"
+}
+
+priv fn bedrock_text(text: str) -> str {
+    "{\"text\":${quoted(text)}}"
+}
+
+priv fn bedrock_image(data: str, mime: str) -> str {
+    let format: str = bedrock_image_format(mime) ?? ""
+    "{\"image\":{\"source\":{\"bytes\":${quoted(data)}},\"format\":\"$format\"}}"
+}
+
+priv fn bedrock_image_format(mime: str) -> Option<str> {
+    if mime == "image/jpeg" || mime == "image/jpg" { return .Some("jpeg") }
+    if mime == "image/png" { return .Some("png") }
+    if mime == "image/gif" { return .Some("gif") }
+    if mime == "image/webp" { return .Some("webp") }
+    .None
+}
+
+// The type of the first image Bedrock has no name for.
+priv fn bedrock_unknown_image(messages: Vec<wire.Message>) -> Option<str> {
+    for m in messages {
+        let content: Vec<wire.Block> = match m {
+            .User { content, .. } => content.clone(),
+            .ToolResult(r) => r.content.clone(),
+            _ => [],
+        }
+        for b in content {
+            if b is .Image { mime, .. } && bedrock_image_format(mime) is .None { return .Some(mime.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn bedrock_cache_point(retention: wire.CacheRetention) -> str {
+    let ttl: str = if retention == .Long { ",\"ttl\":\"1h\"" } else { "" }
+    "{\"cachePoint\":{\"type\":\"default\"$ttl}}"
+}
+
+priv fn put_bedrock_system(mut w: std.json.Writer, system: str, cache: Option<str>) {
+    w.key("system")
+    w.begin_array()
+    put_raw_json(mut w, bedrock_text(system))
+    if cache is .Some(point) { put_raw_json(mut w, point) }
+    w.end_array()
+}
+
+priv fn put_bedrock_turns(mut w: std.json.Writer, turns: Vec<BedrockTurn>) {
+    w.begin_array()
+    for t in turns {
+        w.begin_object()
+        w.field_str("role", t.role)
+        w.key("content")
+        w.begin_array()
+        for b in t.blocks { put_raw_json(mut w, b) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+}
+
+// `Auto` is what Bedrock does unasked.
+priv fn put_bedrock_tools(mut w: std.json.Writer, tools: Vec<wire.ToolSpec>, choice: wire.ToolChoice) {
+    w.key("toolConfig")
+    w.begin_object()
+    w.key("tools")
+    w.begin_array()
+    for t in tools {
+        w.begin_object()
+        w.key("toolSpec")
+        w.begin_object()
+        w.field_str("name", t.name)
+        w.field_str("description", t.description)
+        w.key("inputSchema")
+        w.begin_object()
+        w.key("json")
+        put_object(mut w, t.schema)
+        w.end_object()
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    let forced: str = match choice {
+        .Any => "{\"any\":{}}",
+        .Only { name } => "{\"tool\":{\"name\":${quoted(name)}}}",
+        .Auto | .Never => "",
+    }
+    if !forced.is_empty() {
+        w.key("toolChoice")
+        put_raw_json(mut w, forced)
+    }
+    w.end_object()
+}

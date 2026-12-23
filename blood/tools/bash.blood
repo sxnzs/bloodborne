@@ -1,0 +1,255 @@
+// The `bash` tool: run a command in its own process group, stream its output, and kill the whole
+// group on timeout or abort.
+namespace tools
+
+pub const BASH_DESCRIPTION: str = "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds."
+
+pub const BASH_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"command\"],\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute\"},\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds (optional, no default timeout)\"}}}"
+
+priv const MAX_TIMEOUT_SECONDS: f64 = 2147483.647
+priv const UPDATE_EVERY_NS: u64 = 100000000
+/// After the shell exits, how long silent background processes holding its output are waited for.
+priv const EXIT_GRACE_NS: u64 = 100000000
+priv const POLL_NS: u64 = 20000000
+
+// Why the run stopped, and how the shell ended if it did.
+priv struct Ending {
+    pub aborted: bool = false
+    pub timed_out: bool = false
+    pub code: Option<u64> = .None
+    pub exited_at: u64 = 0
+}
+
+/// Runs `command`. `on` gets the output to show, at most every 100 ms.
+pub fn bash_tool(setup: Setup, args: std.json.Value, on: str -> ()) -> wire.ToolOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } fails { Refusal } {
+    let timeout = num_arg(args, "timeout")
+    check_timeout(timeout)?
+    let command = str_arg(args, "command")
+    let prefix = setup.command_prefix
+    let full = if prefix == "" { command.clone() } else { "$prefix\n$command" }
+    let shell = resolve_shell(setup)?
+    check_cwd(setup.cwd)?
+    on("")
+    let capture = new_capture(setup.tmp_dir, "pi-bash")
+    let started = std.sys.Clock.now()
+    let limit = match timeout {
+        .Some(seconds) => Option.Some(started + (seconds * 1000000000.0).to_u64()),
+        .None => Option.None<u64>,
+    }
+    let spawned = try start_shell(shell, full, setup)
+    let ending = match move spawned {
+        .Ok(child) => run_to_end(move child, mut capture, limit, on),
+        .Err(error) => { fail Refusal { message: fs_message(error.kind, "spawn", shell) } }
+    }
+    end_output(mut capture)
+    let cut = capture.shown()
+    if cut.truncated() { save_full_output(mut capture) }
+    on(cut.content)
+    report(capture, cut, ending, started, timeout)?
+}
+
+priv fn check_timeout(timeout: Option<f64>) fails { Refusal } {
+    let .Some(seconds) = timeout else { return }
+    if !(seconds > 0.0) || !seconds.is_finite() {
+        fail Refusal { message: "Invalid timeout: must be a finite number of seconds" }
+    }
+    if seconds > MAX_TIMEOUT_SECONDS {
+        fail Refusal { message: "Invalid timeout: maximum is 2147483.647 seconds" }
+    }
+}
+
+priv fn check_cwd(cwd: str) needs { std.sys.Fs } fails { Refusal } {
+    let is_dir = try { std.sys.Fs.stat(cwd)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+    if !is_dir {
+        fail Refusal { message: "Working directory does not exist: $cwd\nCannot execute bash commands." }
+    }
+}
+
+priv fn start_shell(shell: str, script: str, setup: Setup) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(shell)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.in_dir(mut cmd, setup.cwd)
+    if setup.shell_env.len() > 0 { cmd.env = .Some(setup.shell_env.clone()) }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Capture
+    options.stderr = .MergeStdout
+    options.own_group = true
+    options.reset_sigpipe = true
+    std.sys.spawn_io(cmd, options)?
+}
+
+// Watches the child and then releases it: a killed run takes its whole group with it, a finished
+// one leaves background processes running.
+priv fn run_to_end(
+    move child: std.sys.IoChild, mut capture: Capture, deadline: Option<u64>, on: str -> (),
+) -> Ending needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } {
+    let ending = watch(mut child, mut capture, deadline, on)
+    if ending.aborted || ending.timed_out {
+        std.sys.IoChild.abort(move child)
+    } else {
+        release(move child)
+    }
+    ending
+}
+
+priv fn release(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let detached = std.sys.IoChild.detach(move child)
+    match move detached {
+        .Ok(pid) => {}
+        .Err(std.sys.IoDetachError { child: left, error }) => { std.sys.IoChild.abort(move left) }
+    }
+}
+
+priv fn watch(
+    mut child: std.sys.IoChild, mut capture: Capture, deadline: Option<u64>, on: str -> (),
+) -> Ending needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } {
+    let ending = Ending {}
+    let buffer = std.bytes.Bytes.new()
+    let last_output: u64 = 0
+    let last_update: u64 = 0
+    let dirty = false
+    let open = true
+    loop {
+        let now = std.sys.Clock.now()
+        if wire.Abort.requested() {
+            ending.aborted = true
+            break
+        }
+        if deadline is .Some(at) && now >= at {
+            ending.timed_out = true
+            break
+        }
+        if open {
+            buffer.clear()
+            let read = try child.read_stdout_within(mut buffer, POLL_NS)
+            match read {
+                .Ok(count) => {
+                    if count == 0 {
+                        open = false
+                    } else {
+                        take_output(mut capture, buffer.view_of())
+                        last_output = std.sys.Clock.now()
+                        dirty = true
+                    }
+                }
+                .Err(error) => { if !(error.kind is .TimedOut) { open = false } }
+            }
+        } else {
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        let after = std.sys.Clock.now()
+        if dirty && after - last_update >= UPDATE_EVERY_NS {
+            show_update(mut capture, on)
+            dirty = false
+            last_update = after
+        }
+        if ending.code.is_none() {
+            let status = try child.try_wait()
+            match status {
+                .Ok(state) => {
+                    if state is .Some(exit) {
+                        ending.code = .Some(exit_code(exit))
+                        ending.exited_at = after
+                    }
+                }
+                .Err(error) => {
+                    ending.code = .Some(1)
+                    ending.exited_at = after
+                }
+            }
+        }
+        if ending.code.is_some() {
+            let quiet_since = if last_output > ending.exited_at { last_output } else { ending.exited_at }
+            if !open || after - quiet_since >= EXIT_GRACE_NS { break }
+        }
+    }
+    ending
+}
+
+priv fn exit_code(exit: std.sys.Exit) -> u64 {
+    match exit {
+        .Code(code) => code.to_u64(),
+        .Signal(signal) => 128 + signal.to_u64(),
+        .Unknown => 1,
+    }
+}
+
+priv fn show_update(mut capture: Capture, on: str -> ()) needs { std.sys.Fs, std.sys.Random } {
+    let cut = capture.shown()
+    if cut.truncated() { save_full_output(mut capture) }
+    on(cut.content)
+}
+
+priv fn report(capture: Capture, cut: Truncation, ending: Ending, started: u64, timeout: Option<f64>)
+    -> wire.ToolOutcome fails { Refusal } {
+    let empty = if ending.aborted || ending.timed_out { "" } else { "(no output)" }
+    let text = if cut.content == "" { empty.clone() } else { cut.content.clone() }
+    let details = "null"
+    if cut.truncated() {
+        text.push(cut_note(capture, cut))
+        details = bash_details(capture, cut)
+    }
+    if ending.aborted { fail Refusal { message: with_status(text, "Command aborted") } }
+    if ending.timed_out {
+        let seconds = show_number(timeout ?? 0.0)
+        let status = "Command timed out after $seconds seconds"
+        if ending.code is .Some(code) {
+            let after = tenths(ending.exited_at - started)
+            status.push(". The shell exited with code $code after $after seconds, but background processes it started kept writing output until the timeout.")
+        }
+        fail Refusal { message: with_status(text, status) }
+    }
+    let code = ending.code ?? 1
+    let ran = wire.ToolOutcome {
+        details, exit_code: .Some(code.to_i64()), full_output_path: if cut.truncated() && !capture.file.is_empty() { .Some(capture.file.clone()) } else { .None },
+    }
+    if code == 0 { return wire.ToolOutcome { content: [.Text { text }], ..ran } }
+    let message = with_status(text, "Command exited with code $code")
+    wire.ToolOutcome { content: [.Text { text: message }], is_error: true, ..ran }
+}
+
+priv fn with_status(text: str, status: str) -> str {
+    if text == "" { return status.clone() }
+    "$text\n\n$status"
+}
+
+priv fn tenths(nanos: u64) -> str {
+    let value = (nanos + 50000000) / 100000000
+    let whole = value / 10
+    let tenth = value % 10
+    if tenth == 0 { "$whole" } else { "$whole.$tenth" }
+}
+
+priv fn cut_note(capture: Capture, cut: Truncation) -> str {
+    let full = match capture.file_error {
+        .Some(error) => "Could not save the full output: $error",
+        .None => "Full output: ${capture.file}",
+    }
+    let first = cut.total_lines - cut.output_lines + 1
+    let last = cut.total_lines
+    if cut.partial_line {
+        let kept = format_size(cut.output_bytes)
+        let line = format_size(capture.line_bytes)
+        return "\n\n[Showing last $kept of line $first (line is $line). $full]"
+    }
+    let limit = format_size(MAX_BYTES)
+    let why = if cut.by == "lines" { "" } else { " ($limit limit)" }
+    "\n\n[Showing lines $first-$last of ${cut.total_lines}$why. $full]"
+}
+
+priv fn bash_details(capture: Capture, cut: Truncation) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.key("truncation")
+        cut.put_json(mut w)
+        match capture.file_error {
+            .Some(error) => w.field_str("fullOutputError", error),
+            .None => w.field_str("fullOutputPath", capture.file),
+        }
+    }
+    w.finish()
+}

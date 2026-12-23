@@ -1,0 +1,161 @@
+// Completion under the editor: slash commands at the start of the prompt and `@` file names.
+namespace front
+
+priv struct Builtin {
+    name: str
+    description: str
+}
+
+priv const BUILTINS: [(str, str); 11] = [
+    ("model", "Select model"),
+    ("thinking", "Set thinking level"),
+    ("theme", "Change the color theme"),
+    ("resume", "Resume another session"),
+    ("new", "Start a new session"),
+    ("compact", "Manually compact the session context"),
+    ("name", "Set session display name"),
+    ("session", "Show session info and stats"),
+    ("copy", "Copy last agent message to clipboard"),
+    ("hotkeys", "Show all keyboard shortcuts"),
+    ("quit", "Quit"),
+]
+
+/// What is being completed.
+@derive(Copy, Eq)
+pub enum CompletionKind { Command, File, Theme }
+
+/// The menu for the word that starts at byte `start` and ends at the cursor.
+pub struct Completion {
+    pub kind: CompletionKind
+    pub start: u64
+    pub picker: Picker
+}
+
+priv const THEME_PREFIX: str = "/theme "
+
+/// The word to complete at the cursor, as its kind, start and typed query.
+pub fn completion_at(editor: Editor) -> Option<(CompletionKind, u64, str)> {
+    let before = editor.text[..editor.cursor].clone()
+    if before.starts_with("/") && !before.contains(" ") && !before.contains("\n") {
+        return .Some((.Command, 0, before[1..].clone()))
+    }
+    // The argument of `/theme` completes once something of it is typed.
+    if before.starts_with(THEME_PREFIX) && !before.contains("\n") {
+        let typed = before[THEME_PREFIX.len()..].clone()
+        if typed.is_empty() { return .None }
+        return .Some((.Theme, THEME_PREFIX.len(), typed))
+    }
+    let start = editor.line_start_at()
+    let line_text = before[start..].clone()
+    let at = std.text.rfind(line_text, "@") catch { std.NotFound { .. } => return .None }
+    if at > 0 && !line_text[..at].ends_with(" ") { return .None }
+    let query = line_text[at + 1..].clone()
+    // A quoted name may hold spaces.
+    let quoted = query.starts_with("\"")
+    if !quoted && query.contains(" ") { return .None }
+    if quoted && query[1..].contains("\"") { return .None }
+    let typed: str = if quoted { query[1..].clone() } else { query }
+    .Some((.File, start + at, typed))
+}
+
+/// The slash menu: built-in commands, then the core's templates and skills.
+pub fn command_picker(commands: Vec<wire.SlashCommand>, query: str) -> Picker {
+    let items: Vec<PickItem> = []
+    for entry in BUILTINS {
+        items.push(PickItem { label: entry.0.clone(), detail: entry.1.clone(), value: entry.0.clone() })
+    }
+    for command in commands {
+        items.push(PickItem { label: command.name.clone(), detail: command.description.clone(), value: command.name.clone() })
+    }
+    let picker = Picker.new("", items)
+    // Names only: a description must not offer an unrelated command.
+    if !query.is_empty() {
+        let names = picker.items.clone()
+        let matcher = fuzzy.Matcher.new(.Smart)
+        let shown: Vec<u64> = []
+        for i in 0..names.len() {
+            if names[i].label.starts_with(query) { shown.push(i) }
+        }
+        for i in 0..names.len() {
+            if !names[i].label.starts_with(query) && matcher.match_indices(query, names[i].label) is .Some(_) { shown.push(i) }
+        }
+        picker.shown = shown
+    }
+    picker
+}
+
+/// Theme names matching what follows `/theme`, ignoring case: prefixes first.
+pub fn theme_picker(themes: Vec<str>, query: str) -> Picker {
+    let needle = std.text.lower(query)
+    let items: Vec<PickItem> = []
+    for name in themes {
+        if std.text.lower(name).starts_with(needle) { items.push(PickItem { label: name.clone(), value: name.clone() }) }
+    }
+    for name in themes {
+        let folded = std.text.lower(name)
+        if !folded.starts_with(needle) && folded.contains(needle) { items.push(PickItem { label: name.clone(), value: name.clone() }) }
+    }
+    let picker = Picker { items }
+    for i in 0..picker.items.len() { picker.shown.push(i) }
+    picker
+}
+
+/// Files matching what follows `@`: names that contain it first, then fuzzy matches.
+pub fn file_picker(files: Vec<str>, query: str) -> Picker {
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let needle = std.text.lower(query)
+    let ranked: Vec<(i64, str)> = []
+    for path in files {
+        if query.is_empty() {
+            ranked.push((0, path.clone()))
+            if ranked.len() >= FILE_MATCHES { break }
+            continue
+        }
+        let found = matcher.match_indices(query, path)
+        let .Some(hit) = found else { continue }
+        let trimmed = if path.ends_with("/") { path[..path.len() - 1].clone() } else { path.clone() }
+        let parts = std.text.split(trimmed, "/")
+        let name = std.text.lower(parts[parts.len() - 1])
+        let bonus: i64 = if name == needle { 3000 } else if name.starts_with(needle) { 2000 } else if name.contains(needle) { 1000 } else { 0 }
+        ranked.push((hit.score + bonus, path.clone()))
+    }
+    ranked.sort_by { a, b => b.0.cmp(a.0) }
+    let items: Vec<PickItem> = []
+    for entry in ranked {
+        if items.len() >= FILE_MATCHES { break }
+        let path = entry.1.clone()
+        let trimmed = if path.ends_with("/") { path[..path.len() - 1].clone() } else { path.clone() }
+        let parts = std.text.split(trimmed, "/")
+        let name: str = parts[parts.len() - 1].clone()
+        if path.ends_with("/") { name.push("/") }
+        items.push(PickItem { label: name, detail: path.clone(), value: path.clone() })
+    }
+    let picker = Picker { items }
+    for i in 0..picker.items.len() { picker.shown.push(i) }
+    picker
+}
+
+priv const FILE_MATCHES: u64 = 20
+
+/// Puts the chosen value in place of the typed word.
+pub fn apply_completion(mut editor: Editor, completion: Completion) {
+    let .Some(item) = completion.picker.current() else { return }
+    let value = item.value.clone()
+    let piece: str = match completion.kind {
+        .Command => "/$value ",
+        .Theme => value.clone(),
+        // A directory stays open so that its contents can be completed next.
+        .File => {
+            let name: str = if value.contains(" ") { "@\"$value\"" } else { "@$value" }
+            if !value.ends_with("/") { name.push(" ") }
+            name
+        }
+    }
+    let after = editor.text[editor.cursor..].clone()
+    let next: str = editor.text[..completion.start].clone()
+    next.push(piece)
+    let cursor = next.len()
+    next.push(after)
+    editor.set_text(next)
+    editor.move_to(cursor)
+}

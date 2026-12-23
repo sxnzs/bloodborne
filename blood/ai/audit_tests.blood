@@ -1,0 +1,239 @@
+// Every provider's requests against what the TypeScript build sends for the same conversation.
+// The expected values are in audit_*_tests.blood. Left out of the comparison: user agents and
+// product titles, which name this program instead (identity.blood); the browser-access header;
+// and what `audit_without_unported` describes.
+namespace ai
+
+const AUDIT_OWN_HEADERS: [str; 5] = [
+    "user-agent", "x-opencode-client", "x-openrouter-title", "x-openrouter-categories",
+    "x-billing-invoke-origin",
+]
+
+const AUDIT_KEY_VARIABLES: [str; 30] = [
+    "AI_GATEWAY_API_KEY", "ANT_LING_API_KEY", "ANTHROPIC_API_KEY", "AZURE_OPENAI_API_KEY",
+    "BASETEN_API_KEY", "CEREBRAS_API_KEY", "CLOUDFLARE_API_KEY", "DEEPSEEK_API_KEY",
+    "FIREWORKS_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY", "HF_TOKEN", "KIMI_API_KEY",
+    "META_API_KEY", "MINIMAX_API_KEY", "MINIMAX_CN_API_KEY", "MOONSHOT_API_KEY", "NVIDIA_API_KEY",
+    "OPENAI_API_KEY", "OPENCODE_API_KEY", "OPENROUTER_API_KEY", "QWEN_TOKEN_PLAN_API_KEY",
+    "QWEN_TOKEN_PLAN_CN_API_KEY", "TOGETHER_API_KEY", "XAI_API_KEY", "XIAOMI_API_KEY",
+    "XIAOMI_TOKEN_PLAN_AMS_API_KEY", "XIAOMI_TOKEN_PLAN_CN_API_KEY",
+    "XIAOMI_TOKEN_PLAN_SGP_API_KEY", "ZAI_API_KEY",
+]
+
+priv fn audit_env() -> Map<str, str> {
+    let env: Map<str, str> = Map.new()
+    for name in AUDIT_KEY_VARIABLES { env.insert(name.clone(), "made-up-key") }
+    env.insert("ZAI_CODING_CN_API_KEY", "made-up-key")
+    env.insert("CLOUDFLARE_ACCOUNT_ID", "acct")
+    env.insert("CLOUDFLARE_GATEWAY_ID", "gate")
+    env.insert("AZURE_OPENAI_RESOURCE_NAME", "res")
+    env.insert("VLLM_KEY", "made-up-key")
+    env.insert("AWS_BEARER_TOKEN_BEDROCK", "made-up-key")
+    env
+}
+
+priv fn audit_signature(api: str) -> str {
+    if api == "openai-completions" { return "reasoning_content" }
+    if api.ends_with("responses") {
+        return r#"{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"plan"}]}"#
+    }
+    "c2ln"
+}
+
+// The conversation the fixtures were recorded with.
+priv fn audit_request(model: wire.Model, thinking: str) -> wire.Request {
+    let call_id: str = if model.api.ends_with("responses") { "call_1|fc_1" } else { "call_1" }
+    let content: Vec<wire.Block> = [
+        .Thinking { text: "plan", signature: .Some(audit_signature(model.api)), redacted: false },
+        .Text { text: "reading", signature: .None },
+        .Call(wire.ToolCall { id: call_id.clone(), name: "read", args: "{\"path\":\"a.txt\"}", thought_signature: .None }),
+    ]
+    let reply = reply_from(model, content)
+    reply.stop = .ToolUse
+    wire.Request {
+        model: model.clone(),
+        system: "You are helpful.",
+        messages: [user("hi"), .Assistant(reply), result(call_id, "data"), user("again")],
+        tools: [wire.ToolSpec {
+            name: "read",
+            description: "Read a file",
+            schema: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#,
+            read_only: true,
+        }],
+        thinking: wire.thinking_from(thinking) ?? .Off,
+        session_id: "audit-session",
+    }
+}
+
+// Writes the case's catalog entry, or its models.json, and loads it.
+priv fn audit_catalog(case: std.json.Value, number: u64) -> Catalog
+    needs { std.sys.Fs } fails { BadData, std.sys.IoError } {
+    let dir = "/audit/$number"
+    let provider = word(case, "provider", "")
+    let local = case.get_view("config") is .Some(_)
+    std.sys.Fs.make_dir_all("$dir/data")?
+    if local {
+        let text = "{\"providers\":{\"$provider\":${child(case, "config").encode()}}}"
+        std.sys.Fs.write("$dir/models.json", std.bytes.of_str(text))?
+    } else {
+        let api = word(case, "api", "")
+        let key = word(case, "key", "")
+        let text = "{\"$api\":{\"$key\":${child(case, "model").encode()}}}"
+        std.sys.Fs.write("$dir/data/$provider.json", std.bytes.of_str(text))?
+    }
+    load_catalog(CatalogFiles { data_dir: .Some("$dir/data"), models_json: "$dir/models.json" })?
+}
+
+// The headers as compared: names in lower case, this program's own left out, one per line.
+priv fn audit_headers(headers: Vec<(str, str)>) -> str {
+    let lines: Vec<str> = []
+    for (name, value) in headers {
+        let lowered = lower(name)
+        let own = false
+        for skipped in AUDIT_OWN_HEADERS {
+            if lowered == skipped { own = true }
+        }
+        if !own { lines.push("$lowered: $value") }
+    }
+    lines.sort()
+    std.text.join(lines, "\n")
+}
+
+// JSON with object keys in order, so that only values are compared.
+priv fn audit_canonical(value: std.json.Value) -> str {
+    if value.is_object() {
+        let lines: Vec<str> = []
+        for (name, item) in members(value) { lines.push("\"$name\":${audit_canonical(item)}") }
+        lines.sort()
+        return "{${std.text.join(lines, ",")}}"
+    }
+    if value.is_array() {
+        let parts: Vec<str> = []
+        for i in 0..value.len() {
+            try { parts.push(audit_canonical(value.at(i)?)) } catch { _ => parts.push("?") }
+        }
+        return "[${std.text.join(parts, ",")}]"
+    }
+    value.encode()
+}
+
+// What the TypeScript build sends for features this build leaves out: server message threads,
+// and the placeholder that keeps the cache when a tool is added mid-conversation.
+priv fn audit_without_unported(name: str, value: std.json.Value) -> Option<str> {
+    if name == "thread" { return .None }
+    if name != "tools" { return .Some(audit_canonical(value)) }
+    let kept: Vec<str> = []
+    for i in 0..value.len() {
+        try {
+            let tool = value.at(i)?
+            if word(tool, "name", "") != "__pi_deferred_placeholder__" { kept.push(audit_canonical(tool)) }
+        } catch { _ => kept.push("?") }
+    }
+    .Some("[${std.text.join(kept, ",")}]")
+}
+
+priv fn audit_difference(part: str, got: str, want: str) -> str {
+    "  $part\n    ours: $got\n    ts:   $want\n"
+}
+
+// What differs for one case, or "".
+priv fn audit_case(text: str, number: u64) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { BadData, std.json.Bad, std.sys.IoError } {
+    let case = std.json.Value.parse(text)?
+    let catalog = audit_catalog(case, number)?
+    let provider = word(case, "provider", "")
+    let id = word(child(case, "model"), "id", "")
+    let thinking = word(case, "thinking", "")
+    let label = "$provider/$id ${word(case, "api", "")} thinking=$thinking\n"
+    let .Some(at) = catalog.find(provider, id) else { return "$label  not in the catalog: ${catalog.error}\n" }
+    // A case may name the credential variables it was recorded with.
+    let env = audit_env()
+    for (name, value) in members(child(case, "env")) { env.insert(name.clone(), value.as_str() ?? "") }
+    let config = ProviderConfig { catalog, env }
+    let model = config.catalog.entries[at].model.clone()
+    let cache = CommandCache {}
+    defer CommandCache.close(move cache)
+    let prepared = prepare(config, cache, audit_request(model, thinking))
+    let ready = match prepared {
+        .Ok(found) => found.clone(),
+        .Err(problem) => return "$label  refused: $problem\n",
+    }
+    let out = ""
+    let url = word(case, "url", "")
+    if ready.call.url != url { out.push(audit_difference("url", ready.call.url, url)) }
+    let ours: Vec<(str, str)> = []
+    for h in ready.call.headers { ours.push((h.name.clone(), h.value.clone())) }
+    let theirs: Vec<(str, str)> = []
+    for (name, value) in members(child(case, "headers")) { theirs.push((name.clone(), value.as_str() ?? "")) }
+    let got = audit_headers(ours)
+    let want = std.text.replace(
+        std.text.replace(audit_headers(theirs), ",inline-tools-2026-09-15", ""),
+        ",message-threads-2026-08-12", "",
+    )
+    if got != want { out.push(audit_difference("headers", std.text.replace(got, "\n", " | "), std.text.replace(want, "\n", " | "))) }
+    let body = std.json.Value.parse(ready.call.body)?
+    for (name, value) in members(child(case, "body")) {
+        let mine = audit_canonical(child(body, name))
+        let .Some(theirs_text) = audit_without_unported(name, value) else { continue }
+        if body.get_view(name) is .None { out.push(audit_difference("body.$name", "(absent)", theirs_text)) }
+        else if mine != theirs_text { out.push(audit_difference("body.$name", mine, theirs_text)) }
+    }
+    for (name, value) in members(body) {
+        if child(case, "body").get_view(name) is .None { out.push(audit_difference("body.$name", value.encode(), "(absent)")) }
+    }
+    if out.is_empty() { out } else { "$label$out" }
+}
+
+priv fn audit_all(cases: [str], base: u64) -> str needs { std.sys.Fs, std.sys.Process } {
+    let out = ""
+    for i in 0..cases.len {
+        try { out.push(audit_case(cases[i].clone(), base + i)?) } catch {
+            std.json.Bad { .. } => out.push("case $i: bad JSON\n"),
+            std.sys.IoError { .. } => out.push("case $i: file error\n"),
+            BadData { reason } => out.push("case $i: $reason\n"),
+        }
+    }
+    out
+}
+
+test "openai-completions requests match the TypeScript build" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let differs = audit_all(AUDIT_COMPLETIONS, 0)
+        assert differs == ""
+    }
+}
+
+test "anthropic-messages requests match the TypeScript build" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let differs = audit_all(AUDIT_ANTHROPIC, 1000)
+        assert differs == ""
+    }
+}
+
+test "openai-responses requests match the TypeScript build" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let differs = audit_all(AUDIT_RESPONSES, 2000)
+        assert differs == ""
+    }
+}
+
+test "google-generative-ai requests match the TypeScript build" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let differs = audit_all(AUDIT_GOOGLE, 3000)
+        assert differs == ""
+    }
+}
+
+test "google-vertex requests match the TypeScript build" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let differs = audit_all(AUDIT_VERTEX, 4000)
+        assert differs == ""
+    }
+}
+
+test "azure requests match the TypeScript build" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let differs = audit_all(AUDIT_AZURE, 5000)
+        assert differs == ""
+    }
+}

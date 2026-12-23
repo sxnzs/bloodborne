@@ -1,0 +1,35 @@
+// The event parser against every way a stream can be cut.
+namespace ai
+
+priv fn parse_in_pieces(text: str, size: u64) -> str {
+    let parser = Sse {}
+    let bytes = std.bytes.of_str(text)
+    let seen = ""
+    let at = 0u64
+    while at < bytes.len() {
+        let end = std.num.min(at + size, bytes.len())
+        for e in parser.push(bytes.view_of()[at..end]) { seen.push("[${e.name}|${e.data}]") }
+        at = end
+    }
+    for e in parser.end() { seen.push("[${e.name}|${e.data}]") }
+    seen
+}
+
+test "events are the same however the stream is split and whatever ends a line" {
+    let want = "[a|{\"x\":1}][|two\nlines][b|é and ✓]"
+    for sep in ["\n", "\r\n", "\r"] {
+        let text = "event: a${sep}data: {\"x\":1}${sep}${sep}data: two${sep}data:lines${sep}${sep}: ping${sep}${sep}event:b${sep}data: é and ✓${sep}${sep}"
+        for size in 1u64..40 {
+            assert parse_in_pieces(text, size) == want
+        }
+    }
+}
+
+test "an event name alone does not carry into the next event" {
+    assert parse_in_pieces("event:\ndata: 1\n\ndata: 2\n\n", 3) == "[|1][|2]"
+}
+
+test "comment-only events are dropped and the end flushes a cut event" {
+    assert parse_in_pieces(": keepalive\n\n\n", 1) == ""
+    assert parse_in_pieces("event: stop\ndata: {}", 4) == "[stop|{}]"
+}

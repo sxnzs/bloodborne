@@ -1,0 +1,68 @@
+// The last compile check: every path through a function agrees on the stack height.
+namespace vm
+
+/// Refuse code whose branches disagree, such as a `break` out of a half-built expression.
+pub fn verify_stack(program: Program, function: Function) fails { Rejected } {
+    let seen: Vec<Option<u64>> = []
+    for _ in 0u64..function.code.len() {
+        seen.push(.None)
+    }
+    let work: Vec<(u64, u64)> = [(0, 0)]
+    while !work.is_empty() {
+        let (pc, height) = work[work.len() - 1]
+        work.truncate(work.len() - 1)
+        if pc >= function.code.len() {
+            let name = function.name.clone()
+            fail Rejected { message: "invalid jump in $name" }
+        }
+        let line = function.code[pc].line
+        if seen[pc] is .Some(previous) {
+            if previous != height {
+                fail Rejected { message: "$line:1: cannot jump out of a partial expression" }
+            }
+            continue
+        }
+        seen[pc] = .Some(height)
+        let op = function.code[pc].op
+        if op is .Ret {
+            if height != 1 { fail Rejected { message: "$line:1: unbalanced expression at return" } }
+            continue
+        }
+        if op is .Jump(target) {
+            work.push((target, height))
+            continue
+        }
+        let (pops, pushes) = stack_effect(program, op)
+        if height < pops { fail Rejected { message: "$line:1: incomplete expression" } }
+        let next = height - pops + pushes
+        if op is .JumpFalse(target) { work.push((target, next)) }
+        work.push((pc + 1, next))
+    }
+}
+
+priv fn stack_effect(program: Program, op: Op) -> (u64, u64) {
+    match op {
+        .Num(_n) => (0, 1),
+        .Str(_s) => (0, 1),
+        .Load(_slot) => (0, 1),
+        .Store(_slot) => (1, 0),
+        .Discard => (1, 0),
+        .JumpFalse(_to) => (1, 0),
+        .Call(id) => (program.functions[id].params, 1),
+        .Tool { argc, .. } => (argc, 1),
+        .Binary(_bin, _ty) => (2, 1),
+        .Intrinsic(builtin) => builtin_effect(builtin),
+        .Jump(_to) => (0, 0),
+        .Ret => (1, 0),
+    }
+}
+
+priv fn builtin_effect(builtin: Builtin) -> (u64, u64) {
+    match builtin {
+        .Input => (0, 1),
+        .Index | .Load32 | .Split => (2, 1),
+        .UnpackSplit => (1, 2),
+        .Slice => (3, 1),
+        _ => (1, 1),
+    }
+}

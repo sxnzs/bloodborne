@@ -1,0 +1,99 @@
+// Model descriptions and the request/stream contract between the agent core and providers.
+namespace wire
+
+/// How much a model should reason before answering.
+@derive(Copy, Eq)
+pub enum Thinking { Off, Minimal, Low, Medium, High, XHigh, Max }
+
+/// US dollars per million tokens.
+@derive(Copy)
+pub struct Price {
+    pub input: f64 = 0.0
+    pub output: f64 = 0.0
+    pub cache_read: f64 = 0.0
+    pub cache_write: f64 = 0.0
+}
+
+/// One model from the catalog. `compat` is the catalog's raw JSON object for its API adapter.
+pub struct Model {
+    pub id: str
+    pub name: str
+    pub api: str
+    pub provider: str
+    pub base_url: str
+    pub reasoning: bool = false
+    pub images: bool = false
+    pub context_window: u64 = 0
+    pub max_tokens: u64 = 0
+    pub price: Price = Price {}
+    pub thinking_map: str = "{}"
+    pub compat: str = "{}"
+}
+
+/// How the calls of one response may run when this tool is among them.
+@derive(Copy, Eq)
+pub enum ToolMode { Parallel, Sequential }
+
+/// One tool as declared to the model. `schema` is a raw JSON Schema object.
+pub struct ToolSpec {
+    pub name: str
+    pub description: str
+    pub schema: str
+    pub read_only: bool = false
+    pub mode: ToolMode = .Parallel
+    /// One line for the tool list in the system prompt; "" leaves the tool out of it.
+    pub snippet: str = ""
+    /// Rules the system prompt adds while this tool is offered.
+    pub guidelines: Vec<str> = []
+}
+
+/// Which tools a response may or must call.
+pub enum ToolChoice { Auto, Any, Never, Only { name: str } }
+
+/// How long a provider keeps the prompt cache.
+@derive(Copy, Eq)
+pub enum CacheRetention { Short, Long, Off }
+
+/// One model request.
+pub struct Request {
+    pub model: Model
+    pub system: str
+    pub messages: Vec<Message>
+    pub tools: Vec<ToolSpec> = []
+    pub thinking: Thinking = .Off
+    pub max_tokens: Option<u64> = .None
+    pub session_id: str = ""
+    pub temperature: Option<f64> = .None
+    pub tool_choice: ToolChoice = .Auto
+    /// `None` leaves it to the provider layer. `Off` also writes no cache.
+    pub cache: Option<CacheRetention> = .None
+}
+
+/// One increment of a streaming response. `index` is the position in `AssistantMessage.content`.
+pub enum Delta {
+    Start
+    Text { index: u64, text: str }
+    Thinking { index: u64, text: str }
+    CallStart { index: u64, id: str, name: str }
+    CallArgs { index: u64, json: str }
+    BlockEnd { index: u64 }
+}
+
+/// Tells long work that the user asked to stop. Poll it between reads.
+pub shareable service Abort {
+    fn requested() -> bool
+}
+
+/// Never aborts.
+pub layer Abort.Never: Abort {
+    fn requested() -> bool { false }
+}
+
+/// Streams model responses.
+pub shareable service Provider {
+    /// Calls `on` for each increment and returns the final message. Failures come back as
+    /// `StopReason.Error` or `.Aborted` with `error` set, never as a trap.
+    fn stream(req: Request, on: Delta -> ()) -> AssistantMessage
+    /// Every model the user has credentials for.
+    fn models() -> Vec<Model>
+}

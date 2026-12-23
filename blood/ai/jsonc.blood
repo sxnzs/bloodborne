@@ -1,0 +1,88 @@
+// JSON with `//` comments and trailing commas, and the object edits models.json needs.
+namespace ai
+
+/// Removes a byte order mark, `//` line comments and trailing commas outside strings.
+pub fn strip_jsonc(text: str) -> str {
+    let body = if text.starts_with("\u{FEFF}") { text[3..].clone() } else { text.clone() }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    let in_string = false
+    // Where a comma was written that a closing bracket may make trailing.
+    let comma: Option<u64> = .None
+    let held: Vec<u8> = []
+    while i < body.len() {
+        let c = body.byte(i)
+        if in_string {
+            out.push_byte(c)
+            if c == '\\' && i + 1 < body.len() {
+                i += 1
+                out.push_byte(body.byte(i))
+            } else if c == '"' {
+                in_string = false
+            }
+        } else if c == '/' && i + 1 < body.len() && body.byte(i + 1) == '/' {
+            while i < body.len() && body.byte(i) != '\n' { i += 1 }
+            continue
+        } else if c == ',' {
+            flush_comma(mut out, mut comma, mut held)
+            comma = .Some(i)
+        } else if comma is .Some(_) && (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            held.push(c)
+        } else {
+            if c == '}' || c == ']' {
+                if comma is .Some(_) {
+                    for b in held { out.push_byte(b) }
+                    held.clear()
+                    comma = .None
+                }
+            } else {
+                flush_comma(mut out, mut comma, mut held)
+            }
+            out.push_byte(c)
+            if c == '"' { in_string = true }
+        }
+        i += 1
+    }
+    flush_comma(mut out, mut comma, mut held)
+    out.into_str_lossy()
+}
+
+priv fn flush_comma(mut out: std.bytes.Bytes, mut comma: Option<u64>, mut held: Vec<u8>) {
+    if comma is .None { return }
+    out.push_byte(',')
+    for b in held { out.push_byte(b) }
+    held.clear()
+    comma = .None
+}
+
+/// The members of an object, in order; empty for anything else.
+pub fn members(value: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    let std.json.Value.Object { keys, values } = value.clone() else { return out }
+    for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) }
+    out
+}
+
+/// `base` with `key` set, keeping its position when it was there.
+pub fn with_key(base: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let done = false
+    for (name, old) in members(base) {
+        if name == key {
+            out.push(name.clone(), value.clone())
+            done = true
+        } else {
+            out.push(name.clone(), old.clone())
+        }
+    }
+    if !done { out.push(key.clone(), value.clone()) }
+    out.finish()
+}
+
+/// `base` with every member of `over` set on it. Anything but an object in `over` changes nothing.
+pub fn overlay(base: std.json.Value, over: std.json.Value) -> std.json.Value {
+    if !over.is_object() { return base.clone() }
+    let out = if base.is_object() { base.clone() } else { std.json.object().finish() }
+    for (name, value) in members(over) { out = with_key(out, name, value) }
+    out
+}

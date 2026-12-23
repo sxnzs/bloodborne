@@ -1,0 +1,194 @@
+// The action table with its documented default keys, overridden by the user's keybindings.json.
+namespace front
+
+// Action id, default chords separated by spaces, and what `/hotkeys` says it does.
+priv const ACTIONS: [(str, str, str); 90] = [
+    ("tui.editor.cursorUp", "up", "Move cursor up"),
+    ("tui.editor.cursorDown", "down", "Move cursor down"),
+    ("tui.editor.historyPrevious", "", "Previous prompt"),
+    ("tui.editor.historyNext", "", "Next prompt"),
+    ("tui.editor.cursorLeft", "left ctrl+b", "Move cursor left"),
+    ("tui.editor.cursorRight", "right ctrl+f", "Move cursor right"),
+    ("tui.editor.cursorWordLeft", "alt+left ctrl+left alt+b", "Move cursor word left"),
+    ("tui.editor.cursorWordRight", "alt+right ctrl+right alt+f", "Move cursor word right"),
+    ("tui.editor.cursorLineStart", "home ctrl+a", "Move to line start"),
+    ("tui.editor.cursorLineEnd", "end ctrl+e", "Move to line end"),
+    ("tui.editor.jumpForward", "ctrl+]", "Jump forward to character"),
+    ("tui.editor.jumpBackward", "ctrl+alt+]", "Jump backward to character"),
+    ("tui.editor.pageUp", "pageUp ctrl+pageUp", "Page up in editor"),
+    ("tui.editor.pageDown", "pageDown ctrl+pageDown", "Page down in editor"),
+    ("tui.editor.deleteCharBackward", "backspace shift+backspace", "Delete character backward"),
+    ("tui.editor.deleteCharForward", "delete shift+delete ctrl+d", "Delete character forward"),
+    ("tui.editor.deleteWordBackward", "ctrl+w alt+backspace", "Delete word backward"),
+    ("tui.editor.deleteWordForward", "alt+d alt+delete", "Delete word forward"),
+    ("tui.editor.deleteToLineStart", "ctrl+u", "Delete to line start"),
+    ("tui.editor.deleteToLineEnd", "ctrl+k", "Delete to line end"),
+    ("tui.editor.yank", "ctrl+y", "Paste deleted text"),
+    ("tui.editor.yankPop", "alt+y", "Cycle deleted text"),
+    ("tui.editor.undo", "ctrl+-", "Undo"),
+    ("tui.input.newLine", "shift+enter ctrl+j", "New line"),
+    ("tui.input.submit", "enter", "Submit"),
+    ("tui.input.tab", "tab", "Complete"),
+    ("tui.input.copy", "ctrl+c", "Copy selection"),
+    ("tui.select.up", "up", "Selection up"),
+    ("tui.select.down", "down", "Selection down"),
+    ("tui.select.pageUp", "pageUp", "List page up"),
+    ("tui.select.pageDown", "pageDown", "List page down"),
+    ("tui.select.confirm", "enter", "Confirm"),
+    ("tui.select.cancel", "escape ctrl+c", "Cancel"),
+    ("tui.altScreen.pageUp", "pageUp", "Scroll up one page"),
+    ("tui.altScreen.pageDown", "pageDown", "Scroll down one page"),
+    ("tui.altScreen.halfPageUp", "", "Scroll up half a page"),
+    ("tui.altScreen.halfPageDown", "", "Scroll down half a page"),
+    ("tui.altScreen.lineUp", "", "Scroll up one line"),
+    ("tui.altScreen.lineDown", "", "Scroll down one line"),
+    ("tui.altScreen.previousPrompt", "ctrl+shift+up ctrl+up", "Previous prompt in transcript"),
+    ("tui.altScreen.nextPrompt", "ctrl+shift+down ctrl+down", "Next prompt in transcript"),
+    ("tui.altScreen.top", "ctrl+home", "Scroll to top"),
+    ("tui.altScreen.bottom", "ctrl+end", "Follow new output"),
+    ("tui.altScreen.search", "ctrl+shift+f", "Search the transcript"),
+    ("tui.altScreen.searchNext", "enter ctrl+g", "Next search match"),
+    ("tui.altScreen.searchPrevious", "shift+enter ctrl+shift+g", "Previous search match"),
+    ("tui.altScreen.searchClose", "escape", "Close the search"),
+    ("app.interrupt", "escape", "Cancel or abort"),
+    ("app.clear", "ctrl+c", "Clear editor, twice to exit"),
+    ("app.exit", "ctrl+d", "Exit when editor is empty"),
+    ("app.suspend", "ctrl+z", "Suspend"),
+    ("app.editor.external", "ctrl+g", "External editor"),
+    ("app.clipboard.pasteImage", "ctrl+v", "Paste image"),
+    ("app.session.new", "", "New session"),
+    ("app.session.tree", "", "Session tree"),
+    ("app.session.fork", "", "Fork session"),
+    ("app.session.resume", "", "Resume session"),
+    ("app.session.togglePath", "ctrl+p", "Toggle path display"),
+    ("app.session.toggleSort", "ctrl+s", "Toggle sort"),
+    ("app.session.toggleNamedFilter", "ctrl+n", "Toggle named filter"),
+    ("app.model.select", "ctrl+l", "Select model"),
+    ("app.model.cycleForward", "ctrl+p", "Next model"),
+    ("app.model.cycleBackward", "shift+ctrl+p", "Previous model"),
+    ("app.thinking.cycle", "shift+tab", "Cycle thinking level"),
+    ("app.thinking.save", "ctrl+s", "Save thinking level"),
+    ("app.thinking.toggle", "ctrl+t", "Show or hide thinking"),
+    ("app.tools.expand", "ctrl+o", "Expand or collapse tool output"),
+    ("app.message.copy", "ctrl+x", "Copy last response"),
+    ("app.message.followUp", "alt+enter", "Queue follow-up message"),
+    ("app.message.dequeue", "alt+up", "Restore queued messages"),
+    ("app.session.rename", "ctrl+r", "Rename session"),
+    ("app.session.delete", "ctrl+d", "Delete session"),
+    ("app.session.deleteNoninvasive", "ctrl+backspace", "Delete session when the query is empty"),
+    ("app.tree.foldOrUp", "ctrl+left alt+left", "Fold tree branch or move up"),
+    ("app.tree.unfoldOrDown", "ctrl+right alt+right", "Unfold tree branch or move down"),
+    ("app.tree.editLabel", "shift+l", "Edit tree label"),
+    ("app.tree.toggleLabelTimestamp", "shift+t", "Toggle tree label timestamps"),
+    ("app.tree.filter.default", "ctrl+d", "Tree filter: default view"),
+    ("app.tree.filter.noTools", "ctrl+t", "Tree filter: hide tool results"),
+    ("app.tree.filter.userOnly", "ctrl+u", "Tree filter: user messages only"),
+    ("app.tree.filter.labeledOnly", "ctrl+l", "Tree filter: labeled entries only"),
+    ("app.tree.filter.all", "ctrl+a", "Tree filter: show all entries"),
+    ("app.tree.filter.cycleForward", "ctrl+o", "Tree filter: cycle forward"),
+    ("app.tree.filter.cycleBackward", "shift+ctrl+o", "Tree filter: cycle backward"),
+    ("app.models.save", "ctrl+s", "Save model selection"),
+    ("app.models.enableAll", "ctrl+a", "Enable all models"),
+    ("app.models.clearAll", "ctrl+x", "Clear all models"),
+    ("app.models.toggleProvider", "ctrl+p", "Toggle all models for provider"),
+    ("app.models.reorderUp", "alt+up", "Move model up in order"),
+    ("app.models.reorderDown", "alt+down", "Move model down in order"),
+]
+
+priv struct Binding {
+    action: str
+    chords: Vec<Chord>
+}
+
+/// Every action with the chords that trigger it.
+pub struct Keybindings {
+    priv rows: Vec<Binding>
+}
+
+/// The documented defaults.
+pub fn default_keybindings() -> Keybindings {
+    let rows: Vec<Binding> = []
+    for entry in ACTIONS {
+        let chords: Vec<Chord> = []
+        for text in std.text.split_whitespace(entry.1) {
+            if chord_from(text) is .Some(chord) { chords.push(chord.clone()) }
+        }
+        rows.push(Binding { action: entry.0.clone(), chords })
+    }
+    Keybindings { rows }
+}
+
+/// Applies a keybindings.json document: a configured value replaces the default of that action and
+/// an empty list disables it. Returns what was ignored, for a notice.
+pub fn Keybindings.apply_json(mut keys: Keybindings, text: str) -> Vec<str> {
+    let problems: Vec<str> = []
+    let doc = std.json.Value.parse(text) catch { std.json.Bad { .. } => .Null }
+    if !doc.is_object() {
+        problems.push("keybindings.json is not a JSON object")
+        return problems
+    }
+    for row in mut keys.rows {
+        let value = doc.get(row.action) ?? .Null
+        if value.is_null() { continue }
+        let chords: Vec<Chord> = []
+        let ok = read_chords(value, mut chords)
+        if ok {
+            row.chords = chords
+        } else {
+            let name = row.action.clone()
+            problems.push("keybindings.json: invalid keys for $name")
+        }
+    }
+    problems
+}
+
+priv fn read_chords(value: std.json.Value, mut out: Vec<Chord>) -> bool {
+    if value.as_str() is .Some(text) {
+        let .Some(chord) = chord_from(text) else { return false }
+        out.push(chord.clone())
+        return true
+    }
+    if !value.is_array() { return false }
+    for i in 0..value.len() {
+        let item = value.at(i) ?? .Null
+        let .Some(text) = item.as_str() else { return false }
+        let .Some(chord) = chord_from(text) else { return false }
+        out.push(chord.clone())
+    }
+    true
+}
+
+/// Whether the event triggers `action`.
+pub fn Keybindings.is(keys: Keybindings, ev: terminal.Event, action: str) -> bool {
+    for row in keys.rows {
+        if row.action == action {
+            for chord in row.chords {
+                if chord.matches(ev) { return true }
+            }
+            return false
+        }
+    }
+    false
+}
+
+/// The chords of an action as `ctrl+b/left`, empty when it has none.
+pub fn Keybindings.label(keys: Keybindings, action: str) -> str {
+    for row in keys.rows {
+        if row.action == action {
+            let names: Vec<str> = []
+            for chord in row.chords { names.push(chord.text()) }
+            return std.text.join(names, "/")
+        }
+    }
+    ""
+}
+
+/// Each bound action as its keys and description, for `/hotkeys`.
+pub fn Keybindings.listing(keys: Keybindings) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for entry in ACTIONS {
+        let label = keys.label(entry.0)
+        if !label.is_empty() { out.push((label, entry.2.clone())) }
+    }
+    out
+}

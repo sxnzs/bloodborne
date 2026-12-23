@@ -1,0 +1,210 @@
+// `--provider`, `--model` and `--models` from the command line, with their messages.
+namespace ai
+
+pub enum CliModel {
+    Chosen { model: wire.Model, thinking: Option<wire.Thinking>, warning: str },
+    Refused { message: str },
+}
+
+/// Resolves `--model text` under `--provider`. `asked` is `--thinking` if given. With `--api-key`
+/// stored credentials do not choose the provider for it.
+pub fn resolve_cli_model(
+    models: Vec<wire.Model>,
+    provider: str,
+    text: str,
+    asked: Option<wire.Thinking>,
+    usable: Set<str>,
+    inline_key: bool,
+) -> CliModel {
+    if models.is_empty() {
+        return .Refused { message: "No models available. Check your installation or add models to models.json." }
+    }
+    let named = ""
+    if !provider.is_empty() {
+        for m in models {
+            if lower(m.provider) == lower(provider) {
+                named = m.provider.clone()
+                break
+            }
+        }
+        if named.is_empty() {
+            return .Refused { message: "Unknown provider \"$provider\". Use --list-models to see available providers/models." }
+        }
+    }
+    let none: Set<str> = Set.new()
+    let ready = if inline_key { none } else { usable.clone() }
+    match resolve_reference(models, text, named, .Strict, true, ready) {
+        .Found { at, thinking, warning } => .Chosen { model: models[at].clone(), thinking, warning: warning.clone() },
+        .Ambiguous { candidates, usable: count, .. } => {
+            let names: Vec<str> = []
+            for i in candidates { names.push("${models[i].provider}/${models[i].id}") }
+            names.sort()
+            let hint = if inline_key {
+                "--api-key does not choose a provider."
+            } else if count == 0 {
+                "No matching provider is authenticated."
+            } else {
+                "More than one matching provider is authenticated."
+            }
+            .Refused { message: "Model \"$text\" is ambiguous across providers: ${std.text.join(names, ", ")}. $hint Use --provider or provider/model." }
+        }
+        .Missing => custom_model(models, named, text, asked),
+    }
+}
+
+// An unknown id under a known provider is sent as typed, described like the provider's default.
+priv fn custom_model(models: Vec<wire.Model>, named: str, text: str, asked: Option<wire.Thinking>) -> CliModel {
+    let missing = "Model \"$text\" not found. Use --list-models to see available models."
+    let typed = std.text.trim(text)
+    let provider = named.clone()
+    let rest = typed.clone()
+    let pool: Vec<u64> = []
+    for i in 0..models.len() {
+        if named.is_empty() || models[i].provider == named { pool.push(i) }
+    }
+    if split_provider(models, pool, typed) is .Some(split) {
+        let (prefix, after) = split
+        if named.is_empty() || prefix == named {
+            provider = prefix.clone()
+            rest = after.clone()
+        }
+    }
+    let theirs: Vec<wire.Model> = []
+    for m in models {
+        if m.provider == provider { theirs.push(m.clone()) }
+    }
+    if provider.is_empty() || theirs.is_empty() { return .Refused { message: missing } }
+    let (base, suffix) = split_thinking(rest)
+    // With `--thinking` the suffix stays part of the id.
+    let id = if asked is .Some(_) { rest.clone() } else { base }
+    let fallback: Option<wire.Thinking> = if asked is .Some(_) { .None } else { suffix }
+    let .Some(model) = default_model(theirs) else { return .Refused { message: missing } }
+    model.id = id.clone()
+    model.name = id.clone()
+    if (asked ?? (fallback ?? .Off)) != .Off { model.reasoning = true }
+    .Chosen { model, thinking: fallback, warning: "Model \"$id\" not found for provider \"$provider\". Using custom model id." }
+}
+
+pub struct Scoped {
+    pub model: wire.Model,
+    pub thinking: Option<wire.Thinking>,
+}
+
+pub struct Scope {
+    pub models: Vec<Scoped> = [],
+    pub warnings: Vec<str> = [],
+}
+
+/// Resolves `--models` and `enabledModels` patterns against the models with credentials.
+pub fn resolve_scope(patterns: Vec<str>, models: Vec<wire.Model>) -> Scope {
+    let out = Scope {}
+    let every: Set<str> = Set.new()
+    for m in models { every.insert(m.provider.clone()) }
+    for pattern in patterns {
+        if pattern.contains("*") || pattern.contains("?") || pattern.contains("[") {
+            scope_glob(mut out, pattern, models, every)
+            continue
+        }
+        match resolve_reference(models, pattern, "", .Lenient, true, every) {
+            .Missing => out.warnings.push("No models match pattern \"$pattern\""),
+            .Found { at, thinking, warning } => {
+                if !warning.is_empty() { out.warnings.push(warning.clone()) }
+                add_scoped(mut out, models[at], thinking)
+            }
+            .Ambiguous { candidates, thinking, warning, .. } => {
+                if !warning.is_empty() { out.warnings.push(warning.clone()) }
+                warn_ambiguous(mut out, pattern, models, candidates)
+                for i in candidates { add_scoped(mut out, models[i], thinking) }
+            }
+        }
+    }
+    out
+}
+
+priv fn scope_glob(mut out: Scope, pattern: str, models: Vec<wire.Model>, every: Set<str>) {
+    let (glob, thinking) = split_thinking(pattern)
+    let matched: Vec<u64> = []
+    // Ids such as `model[1m]` are not globs.
+    match resolve_reference(models, glob, "", .Kept, false, every) {
+        .Found { at, .. } => matched.push(at),
+        .Ambiguous { candidates, .. } => {
+            warn_ambiguous(mut out, pattern, models, candidates)
+            for i in candidates { matched.push(i) }
+        }
+        .Missing => {
+            let wanted = lower(glob)
+            for i in 0..models.len() {
+                if glob_matches(wanted, lower("${models[i].provider}/${models[i].id}"))
+                    || glob_matches(wanted, lower(models[i].id)) {
+                    matched.push(i)
+                }
+            }
+        }
+    }
+    if matched.is_empty() { out.warnings.push("No models match pattern \"$pattern\"") }
+    for i in matched { add_scoped(mut out, models[i], thinking) }
+}
+
+priv fn add_scoped(mut out: Scope, model: wire.Model, thinking: Option<wire.Thinking>) {
+    for s in out.models {
+        if s.model.provider == model.provider && s.model.id == model.id { return }
+    }
+    out.models.push(Scoped { model: model.clone(), thinking })
+}
+
+priv fn warn_ambiguous(mut out: Scope, pattern: str, models: Vec<wire.Model>, candidates: Vec<u64>) {
+    let providers: Vec<str> = []
+    for i in candidates {
+        let name = models[i].provider.clone()
+        let seen = false
+        for p in providers {
+            if p == name { seen = true }
+        }
+        if !seen { providers.push(name) }
+    }
+    providers.sort()
+    out.warnings.push("Pattern \"$pattern\" matches several providers: ${std.text.join(providers, ", ")}. Use provider/id to choose one.")
+}
+
+/// Shell-style matching where `*` and `?` stop at "/", `**` crosses it and `[..]` is a set.
+pub fn glob_matches(pattern: str, text: str) -> bool {
+    if pattern.is_empty() { return text.is_empty() }
+    let c = pattern.byte(0)
+    if c == '*' {
+        let deep = pattern.len() > 1 && pattern.byte(1) == '*'
+        let skipped = if deep { 2u64 } else { 1u64 }
+        let rest = pattern[skipped..].clone()
+        for skip in 0..text.len() + 1 {
+            if glob_matches(rest, text[skip..].clone()) { return true }
+            if skip < text.len() && text.byte(skip) == '/' && !deep { return false }
+        }
+        return false
+    }
+    if text.is_empty() { return false }
+    let first = text.byte(0)
+    if c == '?' { return first != '/' && glob_matches(pattern[1..].clone(), text[1..].clone()) }
+    if c == '[' {
+        let found: Option<u64> = try pattern[1..].find("]")
+        if found is .Some(end) && end > 0 {
+            if !in_set(pattern[1..end + 1].clone(), first) { return false }
+            return glob_matches(pattern[end + 2..].clone(), text[1..].clone())
+        }
+    }
+    c == first && glob_matches(pattern[1..].clone(), text[1..].clone())
+}
+
+priv fn in_set(set: str, c: u8) -> bool {
+    let negated = set.byte(0) == '!' || set.byte(0) == '^'
+    let i = if negated { 1u64 } else { 0u64 }
+    let hit = false
+    while i < set.len() {
+        if i + 2 < set.len() && set.byte(i + 1) == '-' {
+            if c >= set.byte(i) && c <= set.byte(i + 2) { hit = true }
+            i += 3
+        } else {
+            if set.byte(i) == c { hit = true }
+            i += 1
+        }
+    }
+    hit != negated
+}

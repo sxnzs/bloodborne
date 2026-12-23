@@ -1,0 +1,45 @@
+// Which thinking levels a model offers, as packages/ai/src/models.ts decides it.
+namespace front
+
+priv const LEVELS: [wire.Thinking; 7] = [.Off, .Minimal, .Low, .Medium, .High, .XHigh, .Max]
+
+/// Levels of the model. Without a model, only `off`.
+pub fn thinking_levels(model: Option<wire.Model>) -> Vec<wire.Thinking> {
+    let out: Vec<wire.Thinking> = []
+    let .Some(chosen) = model else {
+        out.push(.Off)
+        return out
+    }
+    if !chosen.reasoning {
+        out.push(.Off)
+        return out
+    }
+    let map = std.json.Value.parse(chosen.thinking_map) catch { std.json.Bad { .. } => .Null }
+    for level in LEVELS {
+        let name = level.name()
+        let mapped: Option<std.json.Value> = if map.is_object() { optional(map, name) } else { .None }
+        if mapped is .Some(value) && value.is_null() { continue }
+        // The two highest levels exist only where the model maps them.
+        if (level == .XHigh || level == .Max) && mapped is .None { continue }
+        out.push(level)
+    }
+    out
+}
+
+priv fn optional(map: std.json.Value, name: str) -> Option<std.json.Value> {
+    let found = map.get(name) catch { std.NotFound { .. } => return .None }
+    .Some(found.clone())
+}
+
+/// The theme color of a level, for the editor border and the footer.
+pub fn level_color(level: wire.Thinking) -> Tok {
+    match level {
+        .Off => .ThinkingOff,
+        .Minimal => .ThinkingMinimal,
+        .Low => .ThinkingLow,
+        .Medium => .ThinkingMedium,
+        .High => .ThinkingHigh,
+        .XHigh => .ThinkingXhigh,
+        .Max => .ThinkingMax,
+    }
+}

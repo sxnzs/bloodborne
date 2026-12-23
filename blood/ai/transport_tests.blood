@@ -1,0 +1,217 @@
+// Both transports against the same local server.
+namespace ai
+
+priv struct Seen {
+    status: u16 = 0,
+    reply: Option<str> = .None,
+    body: str = "",
+    pieces: u64 = 0,
+    first_ns: u64 = 0,
+    last_ns: u64 = 0,
+}
+
+// Sends and records what arrived; `stop_after` pieces the switch is pulled.
+priv fn exchange(call: HttpCall, pull_after: u64) -> (Seen, str)
+    needs { Transport, Switch, std.sys.Clock } {
+    let seen = Seen {}
+    let how = "done"
+    try {
+        Transport.send(call) { got =>
+            match got {
+                .Head { status, headers } => {
+                    seen.status = status
+                    seen.reply = header_value(headers, "X-Reply")
+                }
+                .Chunk { bytes } => {
+                    seen.body.push(std.text.from_utf8_lossy(bytes.view_of()))
+                    seen.pieces += 1
+                    seen.last_ns = std.sys.Clock.now()
+                    if seen.pieces == 1 { seen.first_ns = seen.last_ns }
+                    if seen.pieces == pull_after { Switch.pull() }
+                }
+            }
+            true
+        }?
+    } catch {
+        TransportError.Aborted => { how = "aborted" }
+        TransportError.Network { detail } => { how = "network: $detail" }
+    }
+    (seen, how)
+}
+
+priv fn checked_exchanges(base: str) needs { Transport, Switch, std.sys.Clock, std.test.Asserts } {
+    try { check_plain_exchanges(base)? } catch { std.json.Bad { .. } => assert false }
+}
+
+priv fn check_plain_exchanges(base: str) needs { Transport, Switch, std.sys.Clock, std.test.Asserts }
+    fails { std.json.Bad } {
+    let body = "{\"text\":\"a \\\"quoted\\\" \\\\ value,\\ttab and é ✓\",\"at\":\"@not-a-file\"}"
+    let headers: Vec<Header> = [
+        Header { name: "content-type", value: "application/json" },
+        Header { name: "x-secret", value: "sk-test-\"made-up\"\\value" },
+        Header { name: "user-agent", value: "bloodborne/1.2.3" },
+    ]
+    let (echo, how) = exchange(HttpCall { url: "$base/echo", headers, body: body.clone() }, 0)
+    assert how == "done"
+    assert echo.status == 200
+    assert echo.reply is .Some(r) && r == "yes"
+    let c = std.json.Cursor.new(echo.body)
+    assert c.field("method")?.as_str()? == "POST"
+    assert c.field("body")?.as_str()? == body
+    assert c.field("secret")?.as_str()? == "sk-test-\"made-up\"\\value"
+    // One line, with the caller's name rather than the HTTP library's.
+    assert c.field("agent")?.as_str()? == "bloodborne/1.2.3"
+    assert !(c.field("leaked")?.as_bool()?)
+
+    let (listed, _) = exchange(HttpCall { method: "GET", url: "$base/echo" }, 0)
+    assert std.json.Cursor.new(listed.body).field("method")?.as_str()? == "GET"
+
+    let (bad, how_bad) = exchange(HttpCall { url: "$base/bad", body: "{}" }, 0)
+    assert how_bad == "done"
+    assert bad.status == 400
+    assert bad.body == "{\"error\":{\"message\":\"bad request\"}}"
+
+    let (nobody, how_refused) = exchange(HttpCall { url: "http://127.0.0.1:1/", body: "{}" }, 0)
+    assert how_refused.starts_with("network: ")
+    assert nobody.status == 0
+}
+
+priv fn check_incremental(base: str) needs { Transport, Switch, std.sys.Clock, std.test.Asserts } {
+    let (slow, how) = exchange(HttpCall { url: "$base/slow", body: "{}" }, 0)
+    assert how == "done"
+    assert slow.body == "onetwothree"
+    assert slow.pieces >= 2
+    // The server leaves 250 ms between pieces, so buffering would collapse this to nothing.
+    assert slow.last_ns - slow.first_ns > 300_000_000
+}
+
+test "curl delivers requests intact and responses as they arrive" {
+    provide { std.sys.Host, std.tasks.PoolTasks, AbortSwitch, Transport.Curl } {
+        let (listener, base) = listen_local()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener, stop) }
+            checked_exchanges(base)
+            check_control(base)
+            check_incremental(base)
+            stop.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "curl leaves a silent response when aborted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, AbortSwitch, Transport.Curl } {
+        let (listener, base) = listen_local()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener, stop) }
+            let began = std.sys.Clock.now()
+            let (seen, how) = exchange(HttpCall { url: "$base/hang", body: "{}" }, 1)
+            let took = std.sys.Clock.now() - began
+            stop.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move server)
+            assert how == "aborted"
+            assert seen.pieces == 1
+            assert took < 2_000_000_000
+        }
+    }
+}
+
+test "curl reports a silent response as a network error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, AbortSwitch, Transport.Curl } {
+        let (listener, base) = listen_local()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener, stop) }
+            let (_, how) = exchange(HttpCall { url: "$base/hang", body: "{}", idle_ms: 300 }, 0)
+            stop.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move server)
+            assert how == "network: No data for 0 seconds"
+        }
+    }
+}
+
+test "curl sends a body too large for its config through a private file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, AbortSwitch, Transport.Curl } {
+        let (listener, base) = listen_local()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener, stop) }
+            let (seen, how) = exchange(HttpCall { url: "$base/echo", body: std.text.repeat("x", 11_000_000) }, 0)
+            stop.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move server)
+            assert how == "done"
+            assert number(settings(seen.body), "length", 0.0) == 11000000.0
+        }
+    }
+}
+
+priv fn check_control(base: str) needs { Transport, Switch, std.sys.Clock, std.test.Asserts } {
+    let (echo, _) = exchange(HttpCall { url: "$base/echo", body: "{}" }, 0)
+    assert flag(settings(echo.body), "scanned", false)
+}
+
+test "native transport delivers requests intact and responses as they arrive" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        AbortSwitch,
+        Transport.Native,
+    } {
+        let (listener, base) = listen_local()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener, stop) }
+            checked_exchanges(base)
+            check_incremental(base)
+            stop.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "curl takes an idle limit of zero as no limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, AbortSwitch, Transport.Curl } {
+        let (listener, base) = listen_local()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener, stop) }
+            // The server is silent for 250 ms between pieces.
+            let (slow, how) = exchange(HttpCall { url: "$base/slow", body: "{}", idle_ms: 0 }, 0)
+            stop.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move server)
+            assert how == "done"
+            assert slow.body == "onetwothree"
+        }
+    }
+}
+
+test "the native transport takes an idle limit of zero as no limit" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        AbortSwitch,
+        Transport.Native,
+    } {
+        let (listener, base) = listen_local()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener, stop) }
+            let (slow, how) = exchange(HttpCall { url: "$base/slow", body: "{}", idle_ms: 0 }, 0)
+            stop.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move server)
+            assert how == "done"
+            assert slow.body == "onetwothree"
+        }
+    }
+}

@@ -1,0 +1,65 @@
+// Google Vertex credentials: an API key, or an access token with a project and location.
+//
+// Application default credentials and service account key files need an RS256 signature, and
+// Blood's library has no RSASSA-PKCS1-v1_5 signing, so neither is read.
+namespace ai
+
+// The TypeScript build's stand-in key for "use default credentials".
+const VERTEX_MARKER: str = "gcp-vertex-credentials"
+
+const VERTEX_TOKEN_VARIABLE: str = "GOOGLE_CLOUD_ACCESS_TOKEN"
+
+const VERTEX_UNSUPPORTED: str = "Vertex AI application default credentials and service account key files are not supported by this build. Set GOOGLE_CLOUD_API_KEY, or set GOOGLE_CLOUD_ACCESS_TOKEN (for example \"!gcloud auth print-access-token\") with GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION."
+
+/// Whether `key` can be sent: not empty, the default-credentials marker or a `<placeholder>`.
+pub fn is_vertex_api_key(key: str) -> bool {
+    let typed = std.text.trim(key)
+    !typed.is_empty() && typed != VERTEX_MARKER && !is_placeholder(typed)
+}
+
+// `<name>`: one non-empty run with no `>` inside angle brackets.
+priv fn is_placeholder(key: str) -> bool {
+    if key.len() < 3 || key.byte(0) != '<' || key.byte(key.len() - 1) != '>' { return false }
+    for i in 1..key.len() - 1 {
+        if key.byte(i) == '>' { return false }
+    }
+    true
+}
+
+/// `GOOGLE_CLOUD_PROJECT`, else `GCLOUD_PROJECT`, else "".
+pub fn vertex_project(env: Map<str, str>) -> str {
+    let cloud = env_value(env, "GOOGLE_CLOUD_PROJECT")
+    if cloud.is_empty() { env_value(env, "GCLOUD_PROJECT") } else { cloud }
+}
+
+/// Whether an access token and everything it needs are configured.
+pub fn has_vertex_token(env: Map<str, str>) -> bool {
+    !env_value(env, VERTEX_TOKEN_VARIABLE).is_empty() && !vertex_project(env).is_empty()
+        && !env_value(env, "GOOGLE_CLOUD_LOCATION").is_empty()
+}
+
+/// The bearer credential, None when Vertex is not configured at all. A `!command` value runs for
+/// every request: access tokens expire within an hour, so none is kept.
+pub fn vertex_token_auth(env: Map<str, str>) -> std.Result<Option<Auth>, str> needs { std.sys.Process } {
+    let configured = env_value(env, VERTEX_TOKEN_VARIABLE)
+    if configured.is_empty() {
+        let meant = !vertex_project(env).is_empty() || !env_value(env, "GOOGLE_APPLICATION_CREDENTIALS").is_empty()
+        return if meant { .Err(VERTEX_UNSUPPORTED) } else { .Ok(.None) }
+    }
+    if vertex_project(env).is_empty() {
+        return .Err("Vertex AI requires a project ID. Set GOOGLE_CLOUD_PROJECT/GCLOUD_PROJECT or pass project in options.")
+    }
+    if env_value(env, "GOOGLE_CLOUD_LOCATION").is_empty() {
+        return .Err("Vertex AI requires a location. Set GOOGLE_CLOUD_LOCATION or pass location in options.")
+    }
+    let token: str = if is_command_value(configured) {
+        let .Some(said) = command_output(configured[1..].clone()) else {
+            return .Err(config_value_error(configured, VERTEX_TOKEN_VARIABLE, env))
+        }
+        said.clone()
+    } else {
+        configured.clone()
+    }
+    let headers: Vec<Header> = [Header { name: "authorization", value: "Bearer $token" }]
+    .Ok(.Some(Auth { headers, env: env.clone() }))
+}

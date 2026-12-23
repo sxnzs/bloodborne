@@ -1,0 +1,25 @@
+// The YAML block at the top of a skill or prompt template.
+namespace agent
+
+/// A markdown file split into its fields and its text.
+pub struct Markdown {
+    pub name: Option<str> = .None
+    pub description: str = ""
+    pub manual_only: bool = false
+    pub body: str
+}
+
+/// Splits `text`. A file without a closed block is all body. It fails if the block is not YAML.
+pub fn read_markdown(text: str) -> Markdown fails { yaml.Error } {
+    let all = without_bom(text).replace("\r\n", "\n").replace("\r", "\n")
+    if !all.starts_with("---") { return Markdown { body: all } }
+    let rest = all[3..all.len()].clone()
+    let .Some(at) = (try rest.find("\n---")).ok() else { return Markdown { body: all } }
+    let out = Markdown { body: rest[at + 4..rest.len()].trim() }
+    let doc = yaml.parse(rest[0..at].clone())?
+    let .Some(root) = doc.root_id() else { return out }
+    if doc.get(root, "name") is .Some(id) { out.name = doc.as_str(id) }
+    if doc.get(root, "description") is .Some(id) { out.description = doc.as_str(id) ?? "" }
+    if doc.get(root, "disable-model-invocation") is .Some(id) { out.manual_only = doc.as_bool(id) ?? false }
+    out
+}

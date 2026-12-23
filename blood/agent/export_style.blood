@@ -1,0 +1,91 @@
+// The stylesheet of an HTML export: the theme's colors as CSS variables and the page backgrounds.
+namespace agent
+
+priv struct Backgrounds {
+    page: str
+    card: str
+    info: str
+}
+
+/// The viewer's stylesheet in the colors of `theme`.
+pub fn export_css(theme: wire.ExportTheme) -> str {
+    let base: str = "#343541"
+    let vars: str = ""
+    for c in theme.colors {
+        if c.name == "userMessageBg" && !c.value.is_empty() { base = c.value.clone() }
+        vars.push("--${c.name}: ${c.value};\n      ")
+    }
+    let derived = derived_backgrounds(base)
+    let page: str = theme.page_bg.clone() ?? derived.page.clone()
+    let card: str = theme.card_bg.clone() ?? derived.card.clone()
+    let info: str = theme.info_bg.clone() ?? derived.info.clone()
+    vars.push("--exportPageBg: $page;\n      --exportCardBg: $card;\n      --exportInfoBg: $info;")
+    fill(PAGE_CSS, [("{{THEME_VARS}}", vars), ("{{BODY_BG}}", page), ("{{CONTAINER_BG}}", card), ("{{INFO_BG}}", info)])
+}
+
+// Darker backgrounds around a dark message color, lighter ones around a light one.
+priv fn derived_backgrounds(base: str) -> Backgrounds {
+    let .Some((r, g, b)) = hex_channels(base) else {
+        return Backgrounds { page: "rgb(24, 24, 30)", card: "rgb(30, 30, 36)", info: "rgb(60, 55, 40)" }
+    }
+    if 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b) > 0.5 {
+        let less_blue: u64 = if b > 20 { b - 20 } else { 0 }
+        return Backgrounds { page: scaled(r, g, b, 0.96), card: base.clone(), info: rgb(r + 10, g + 5, less_blue) }
+    }
+    Backgrounds { page: scaled(r, g, b, 0.7), card: scaled(r, g, b, 0.85), info: rgb(r + 20, g + 15, b) }
+}
+
+priv fn hex_channels(color: str) -> Option<(u64, u64, u64)> {
+    if color.len() != 7 || !color.starts_with("#") { return .None }
+    let value = std.num.parse_u64_radix(color[1..], 16) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(((value >> 16) & 255, (value >> 8) & 255, value & 255))
+}
+
+priv fn linear(channel: u64) -> f64 {
+    let s = channel.to_f64() / 255.0
+    if s <= 0.03928 { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+priv fn scaled(r: u64, g: u64, b: u64, factor: f64) -> str {
+    rgb(times(r, factor), times(g, factor), times(b, factor))
+}
+
+priv fn times(channel: u64, factor: f64) -> u64 {
+    std.f64.to_u64(std.f64.round(channel.to_f64() * factor))
+}
+
+priv fn rgb(r: u64, g: u64, b: u64) -> str {
+    "rgb(${byte_of(r)}, ${byte_of(g)}, ${byte_of(b)})"
+}
+
+priv fn byte_of(channel: u64) -> u64 { if channel > 255 { 255 } else { channel } }
+
+/// `template` with each placeholder replaced once. Inserted text is never searched again.
+fn fill(template: str, values: Vec<(str, str)>) -> str {
+    let out: str = ""
+    let rest: view str = template
+    let used: Set<str> = Set.new()
+    while (try std.text.find(rest, "{{")).ok() is .Some(open) {
+        out.push(rest[0..open])
+        rest = rest[open..]
+        let taken: u64 = 0
+        for (name, value) in values {
+            if !used.contains(name) && rest.starts_with(name) {
+                out.push(value)
+                used.insert(name.clone())
+                taken = name.len()
+                break
+            }
+        }
+        if taken == 0 {
+            out.push("{{")
+            taken = 2
+        }
+        rest = rest[taken..]
+    }
+    out.push(rest)
+    out
+}

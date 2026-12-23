@@ -1,0 +1,279 @@
+// Edit matching: find each oldText in the LF form of a file, exactly or after folding typography,
+// and splice the replacements into the original bytes.
+namespace tools
+
+/// One `{oldText, newText}` pair as the model wrote it.
+pub struct EditPair {
+    pub old: str
+    pub new: str
+}
+
+/// Replace `len` bytes at byte `at` of the LF content with `text`.
+pub struct Replacement {
+    pub edit: u64
+    pub at: u64
+    pub len: u64
+    pub text: str
+}
+
+/// `text` with every CRLF and lone CR made LF.
+pub fn normalize_to_lf(text: str) -> str {
+    if !text.contains("\r") { return text.clone() }
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+/// The view fuzzy matching searches: compatibility forms folded, trailing space stripped, and
+/// curly quotes, dashes and special spaces made ASCII.
+pub fn fuzzy_normalize(text: str) -> str {
+    let folded = nfkc(text)
+    let out = ""
+    let first = true
+    for line in folded.split("\n") {
+        if !first { out.push("\n") }
+        first = false
+        out.push(plain_typography(trim_line_end(line)))
+    }
+    out
+}
+
+/// Where each edit applies, in order of position. Every oldText must match exactly one region.
+pub fn match_edits(content: str, edits: Vec<EditPair>, path: str) -> Vec<Replacement> fails { Refusal } {
+    let total = edits.len()
+    for i in 0u64..total {
+        if edits[i].old == "" {
+            let which = if total == 1 { "oldText" } else { "edits[$i].oldText" }
+            fail Refusal { message: "$which must not be empty in $path." }
+        }
+    }
+    let fuzzy = fuzzy_normalize(content)
+    let found: Vec<Replacement> = []
+    for i in 0u64..total {
+        let old = normalize_to_lf(edits[i].old)
+        let (at, len) = locate(content, fuzzy, old, path, i, total)?
+        found.push(Replacement { edit: i, at, len, text: normalize_to_lf(edits[i].new) })
+    }
+    sort_by_position(mut found)
+    for i in 1u64..found.len() {
+        if found[i - 1].at + found[i - 1].len > found[i].at {
+            let a = found[i - 1].edit
+            let b = found[i].edit
+            fail Refusal {
+                message: "edits[$a] and edits[$b] overlap in $path. Merge them into one edit or target disjoint regions.",
+            }
+        }
+    }
+    found
+}
+
+/// The LF content with the replacements applied. Refuses when nothing would change.
+pub fn apply_replacements(content: str, found: Vec<Replacement>, path: str) -> str fails { Refusal } {
+    let out = ""
+    let from: u64 = 0
+    for r in found {
+        out.push(content[from..r.at])
+        out.push(r.text)
+        from = r.at + r.len
+    }
+    out.push(content[from..content.len])
+    if out == content {
+        let message = if found.len() == 1 {
+            "No changes made to $path. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected."
+        } else {
+            "No changes made to $path. The replacements produced identical content."
+        }
+        fail Refusal { message }
+    }
+    out
+}
+
+/// The replacements applied to `original` itself: text outside them keeps its bytes and line
+/// endings, and new line breaks take the ending of the line where the replaced range starts.
+pub fn apply_to_original(original: str, found: Vec<Replacement>) -> str {
+    let crlfs = crlf_positions(original)
+    let out = ""
+    let from: u64 = 0
+    for r in found {
+        let start = to_original(crlfs, r.at)
+        append_part(mut out, original[from..start])
+        let ending = ending_at(original, start)
+        if ending == "\n" { append_part(mut out, r.text) } else {
+            append_part(mut out, r.text.replace("\n", ending))
+        }
+        from = to_original(crlfs, r.at + r.len)
+    }
+    append_part(mut out, original[from..original.len])
+    out
+}
+
+priv fn locate(content: str, fuzzy: str, old: str, path: str, index: u64, total: u64) -> (u64, u64)
+    fails { Refusal } {
+    let needle = fuzzy_normalize(old)
+    let exact = find_from(content, old, 0)
+    let loose = if needle == "" { Option.None<u64> } else { find_from(fuzzy, needle, 0) }
+    if exact.is_none() && loose.is_none() { fail not_found(path, index, total) }
+    let exact_count = count_occurrences(content, old)
+    let loose_count = if needle == "" { 0u64 } else { count_occurrences(fuzzy, needle) }
+    let count = if exact_count > loose_count { exact_count } else { loose_count }
+    if count > 1 { fail duplicate(path, index, total, count) }
+    if exact is .Some(at) { return (at, old.len) }
+    let at = loose ?? 0
+    let start = original_boundary(content, fuzzy, at, path)?
+    let end = original_boundary(content, fuzzy, at + needle.len, path)?
+    if fuzzy_normalize(content[start..end]) != needle { fail not_found(path, index, total) }
+    (start, end - start)
+}
+
+priv fn not_found(path: str, index: u64, total: u64) -> Refusal {
+    let message = if total == 1 {
+        "Could not find the exact text in $path. The old text must match exactly including all whitespace and newlines."
+    } else {
+        "Could not find edits[$index] in $path. The oldText must match exactly including all whitespace and newlines."
+    }
+    Refusal { message }
+}
+
+priv fn duplicate(path: str, index: u64, total: u64, count: u64) -> Refusal {
+    let message = if total == 1 {
+        "Found $count occurrences of the text in $path. The text must be unique. Please provide more context to make it unique."
+    } else {
+        "Found $count occurrences of edits[$index] in $path. Each oldText must be unique. Please provide more context to make it unique."
+    }
+    Refusal { message }
+}
+
+priv fn find_from(text: str, needle: str, from: u64) -> Option<u64> {
+    try { .Some(from + text[from..text.len].find(needle)?) } catch { std.NotFound => .None }
+}
+
+// Overlapping occurrences count, so "aa" occurs twice in "aaa".
+priv fn count_occurrences(text: str, needle: str) -> u64 {
+    let count: u64 = 0
+    let from: u64 = 0
+    while find_from(text, needle, from) is .Some(at) {
+        count += 1
+        from = at + 1
+        while from < text.len && (text.byte(from) & 0xC0u8) == 0x80u8 { from += 1 }
+        if from >= text.len { break }
+    }
+    count
+}
+
+// The byte of `source` that byte `offset` of its fuzzy view came from.
+priv fn original_boundary(source: str, fuzzy: str, offset: u64, path: str) -> u64 fails { Refusal } {
+    let start: u64 = 0
+    let line_start: u64 = 0
+    for i in 0u64..offset {
+        if fuzzy.byte(i) == '\n' {
+            line_start = i + 1
+            start = next_line(source, start)
+        }
+    }
+    let column = offset - line_start
+    if column == 0 { return start }
+    let end = find_from(source, "\n", start) ?? source.len
+    let line = source[start..end]
+    // Only folding changes widths. Stripped whitespace is not reached unless the match goes past it.
+    let width: u64 = 0
+    let at: u64 = 0
+    while at < line.len {
+        let next = std.text.next_grapheme(line, at)
+        let grapheme = line[at..next].clone()
+        let folded = plain_typography(nfkc(grapheme))
+        width += folded.len
+        if width == column { return start + next }
+        if width > column { break }
+        at = next
+    }
+    fail Refusal { message: "Cannot split a normalized character in $path. Use the original text." }
+}
+
+priv fn next_line(text: str, start: u64) -> u64 {
+    match find_from(text, "\n", start) {
+        .Some(at) => at + 1,
+        .None => text.len,
+    }
+}
+
+priv fn sort_by_position(mut found: Vec<Replacement>) {
+    found.sort_by({ a, b => a.at.cmp(b.at) })
+}
+
+priv fn trim_line_end(line: str) -> str {
+    let end = line.len
+    while end > 0 {
+        let byte = line.byte(end - 1)
+        if byte == ' ' || byte == '\t' || byte == 11u8 || byte == 12u8 || byte == '\r' {
+            end -= 1
+        } else if end >= 3 && byte == 0xBFu8 && line.byte(end - 2) == 0xBBu8 && line.byte(end - 3) == 0xEFu8 {
+            end -= 3
+        } else {
+            break
+        }
+    }
+    line[0u64..end].clone()
+}
+
+priv fn plain_typography(line: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < line.len {
+        let (cp, width) = scalar_at(line, i)
+        if cp >= 0x2018u32 && cp <= 0x201Bu32 {
+            out.push("'")
+        } else if cp >= 0x201Cu32 && cp <= 0x201Fu32 {
+            out.push("\"")
+        } else if (cp >= 0x2010u32 && cp <= 0x2015u32) || cp == 0x2212u32 {
+            out.push("-")
+        } else if cp == 0xA0u32 || (cp >= 0x2002u32 && cp <= 0x200Au32) || cp == 0x202Fu32
+            || cp == 0x205Fu32 || cp == 0x3000u32 {
+            out.push(" ")
+        } else {
+            out.push(line[i..i + width])
+        }
+        i += width
+    }
+    out
+}
+
+priv fn crlf_positions(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0u64..text.len {
+        if text.byte(i) == '\r' && i + 1 < text.len && text.byte(i + 1) == '\n' { out.push(i) }
+    }
+    out
+}
+
+// Only CRLF changes length when normalizing: each one before an LF offset adds a byte.
+priv fn to_original(crlfs: Vec<u64>, offset: u64) -> u64 {
+    let low: u64 = 0
+    let high = crlfs.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if crlfs[mid] - mid < offset { low = mid + 1 } else { high = mid }
+    }
+    offset + low
+}
+
+priv fn append_part(mut out: str, part: str) {
+    if part.len == 0 { return }
+    // A CR before the seam and an LF after it would merge into one line break.
+    if out.ends_with("\r") && part.byte(0) == '\n' { out.push("\n") }
+    out.push(part)
+}
+
+// The ending of the line holding `offset`: its own, or the previous one's for an unterminated last
+// line. A lone CR only counts in a file with no LF at all.
+priv fn ending_at(text: str, offset: u64) -> str {
+    let feed = find_from(text, "\n", offset)
+    if feed.is_none() {
+        let i = if offset < text.len { offset + 1 } else { text.len }
+        while i > 0 && feed.is_none() {
+            i -= 1
+            if text.byte(i) == '\n' { feed = .Some(i) }
+        }
+    }
+    match feed {
+        .Some(at) => if at > 0 && text.byte(at - 1) == '\r' { "\r\n" } else { "\n" },
+        .None => if text.contains("\r") { "\r" } else { "\n" },
+    }
+}

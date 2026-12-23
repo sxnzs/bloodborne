@@ -1,0 +1,54 @@
+// Redirect URIs, loopback settings and metadata document rules.
+namespace mcp
+
+priv fn loopback_of(settings: OAuthSettings) -> LoopbackSettings {
+    let made = try loopback_settings(settings)
+    match move made {
+        .Ok(found) => found,
+        .Err(_) => LoopbackSettings { url: "", host: "", redirect_host: "", port: .None, path: "", fixed_redirect_url: .None },
+    }
+}
+
+test "without settings the server takes any port on 127.0.0.1" {
+    let found = loopback_of(OAuthSettings {})
+    assert found.url == "http://127.0.0.1/callback"
+    assert found.host == "127.0.0.1" && found.port == .None && found.fixed_redirect_url == .None
+    assert loopback_redirect_url(found, 4100) == "http://127.0.0.1:4100/callback"
+}
+
+test "a configured port fixes the redirect URI" {
+    let by_port = loopback_of(OAuthSettings { callback_port: .Some(3118) })
+    assert by_port.fixed_redirect_url == .Some("http://127.0.0.1:3118/callback")
+    let by_url = loopback_of(OAuthSettings { callback_url: "http://localhost:8080/oauth/callback" })
+    assert by_url.fixed_redirect_url == .Some("http://localhost:8080/oauth/callback")
+    assert by_url.host == "127.0.0.1" && by_url.redirect_host == "localhost"
+    assert by_url.port == .Some(8080) && by_url.path == "/oauth/callback"
+    let both = loopback_of(OAuthSettings { callback_url: "http://localhost/cb", callback_port: .Some(9) })
+    assert both.fixed_redirect_url == .Some("http://localhost:9/cb")
+}
+
+test "an IPv6 loopback keeps its brackets in the URI and drops them for listening" {
+    let found = loopback_of(OAuthSettings { callback_url: "http://[::1]/callback" })
+    assert found.host == "::1" && found.redirect_host == "::1"
+    assert loopback_redirect_url(found, 5) == "http://[::1]:5/callback"
+}
+
+test "metadata documents are offered only for listed redirect URIs" {
+    let documents: Option<MetadataDocuments> = .Some(MetadataDocuments { base_url: "https://pi.dev/oauth" })
+    let url = "http://127.0.0.1:9/callback"
+    assert offers_metadata_document(OAuthSettings {}, documents, url)
+    assert !offers_metadata_document(OAuthSettings {}, .None, url)
+    assert !offers_metadata_document(OAuthSettings {}, documents, "http://[::1]:9/callback")
+    assert !offers_metadata_document(OAuthSettings {}, documents, "http://127.0.0.1:9/other")
+    assert !offers_metadata_document(OAuthSettings { client_name: "n" }, documents, url)
+    assert !offers_metadata_document(OAuthSettings { client_id: "c" }, documents, url)
+    assert !offers_metadata_document(OAuthSettings { client_registration: "dcr" }, documents, url)
+    assert offers_metadata_document(OAuthSettings { client_registration: "cimd" }, .None, url)
+}
+
+test "the callback id is the first nine bytes of the URL's SHA-256" {
+    assert callback_id("https://mcp.example.com/mcp") == "epMNJ6P1xGQ9"
+    assert callback_id("https://mcp.example.com/mcp#part") == "epMNJ6P1xGQ9"
+    assert callback_id("https://mcp.example.com") == "YEwySW5xKb8M"
+    assert server_specific_path("/callback/", "https://mcp.example.com/mcp") == "/callback/epMNJ6P1xGQ9"
+}

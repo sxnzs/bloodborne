@@ -1,0 +1,19 @@
+// Anthropic subscription tokens belong to Anthropic's own applications, so none is ever sent.
+namespace ai
+
+/// What is shown instead of sending such a token. It does not repeat the token.
+pub const SUBSCRIPTION_REFUSED: str = "Anthropic subscription tokens are not supported: this build uses Anthropic API keys only. Set ANTHROPIC_API_KEY."
+
+/// Whether `value` holds a Claude subscription token.
+pub fn is_subscription_token(value: str) -> bool {
+    value.contains("sk-ant-oat")
+}
+
+/// Whether the key or any header would carry one.
+pub fn carries_subscription_token(key: str, headers: Vec<Header>) -> bool {
+    if is_subscription_token(key) { return true }
+    for h in headers {
+        if is_subscription_token(h.value) { return true }
+    }
+    false
+}

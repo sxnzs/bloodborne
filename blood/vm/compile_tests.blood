@@ -1,0 +1,128 @@
+// What the compiler accepts and refuses, ported from the Rust frontend tests.
+namespace vm
+
+/// The refusal of `source`, or "compiled".
+priv fn refusal(source: str) -> str {
+    let tried = try compile(source)
+    match tried {
+        .Ok(_program) => "compiled",
+        .Err(refused) => refused.message,
+    }
+}
+
+priv fn refuses(source: str, message: str) -> bool {
+    let found = refusal(source)
+    if !found.contains(message) { dbg(found.clone()) }
+    found.contains(message)
+}
+
+test "the shipped examples compile" {
+    for source in [COUNT_FN, FIBONACCI, FIND, PREFILTER, RECORDS] {
+        assert refusal(source) == "compiled"
+    }
+}
+
+test "partial and damaged sources are refused without a trap" {
+    let source = FIND
+    let accepted: u64 = 0
+    for i in 0u64..source.len() {
+        if refusal(source[0..i].clone()) == "compiled" { accepted += 1 }
+        let byte = source.byte(i)
+        if byte == ' ' || byte == '\n' { continue }
+        let damaged = "${source[0..i]}${source[i + 1..]}"
+        if refusal(damaged) == "compiled" { accepted += 1 }
+    }
+    assert accepted < source.len()
+}
+
+test "names are scoped and calls are typed" {
+    assert refuses("fn main(){ let n = 1; n = 2 }", "immutable")
+    assert refuses("fn main(){ let n = 1; let n = 2 }", "duplicate local")
+    assert refuses("fn main(){ if true { let n = 1 }; let z = n }", "unknown variable")
+    assert refuses("fn main(){ add(true) } fn add(n:u64) {}", "expected U64")
+    assert refuses("fn main(){ f(); } fn f()->bool{ if true { return true } }", "expected Bool")
+    assert refuses("fn main(){ let n = if true { 0 } else { false } }", "found Bool")
+    assert refuses("fn main(){break}", "not inside loop")
+    assert refuses("fn main(){} fn main(){}", "duplicate name")
+    assert refuses("fn main(n: u8) {}", "no arguments")
+    assert refuses("fn main(){loop {let n = 1 + if true {break} else {0}}}", "unbalanced expression")
+}
+
+test "effects apply across calls" {
+    assert refuses("fn main() {\n  println(42)\n}", "2:3: call requires needs { Output }")
+    assert refuses("fn main() {f()} fn f() needs {Output} {print(1)}", "requires needs")
+    assert refuses("fn main() needs { Net } {}", "only `Output`")
+    assert refuses("fn main(){std.os.read()}", "expected `simd`")
+    assert refuses("fn main() {unsafe {}}", "unknown variable")
+    assert refusal("fn main() needs { Output } { f() } priv fn f() needs { Output } { println(input()) }")
+        == "compiled"
+}
+
+test "literals stay in range and conversions are typed" {
+    assert refusal("fn main(){let a:i32=-2147483648; let b=0xffu8; let c:u64=18_446_744_073_709_551_615}")
+        == "compiled"
+    assert refuses("fn main(){let a:u8=256}", "out of range")
+    assert refuses("fn main(){let a:u32=-1}", "out of range")
+    assert refuses("fn main(){let a=18446744073709551616}", "out of range for U64")
+    assert refuses("fn main(){let a=-9223372036854775809}", "out of range for I64")
+    assert refuses("fn main(){let a=1i32+1u32}", "expected I32")
+    assert refuses("fn main(){let a=\"x\".to_u64()}", "unsupported method")
+    assert refuses("fn main(){let a=1 && true}", "expected Bool")
+    assert refuses("fn main(){let a=0x}", "invalid integer")
+    assert refuses("fn main(){let a=\"x\".slice(0)}", "expected `,`")
+    assert refuses("fn main(){let a=\"x\".slice(0, 1, 2)}", "expected `)`")
+    assert refuses("fn main(){let a=\"x\".slice(\"a\", 1)}", "expected U64")
+    assert refuses("fn main(){let a=1u64.slice(0, 1)}", "unsupported method")
+}
+
+test "range loops and text functions are checked" {
+    assert refuses("fn main(){ for i in 0..3 {} let n = i }", "unknown variable")
+    assert refuses("fn main(){ for i in 0..3 { i += 1 } }", "immutable")
+    assert refuses("fn main(){ for i in 0..true {} }", "expected U64")
+    assert refuses("fn main(){ for i in 0..3u32 {} }", "expected U64")
+    assert refuses("fn main(){ let c = '' }", "single byte")
+    assert refuses("fn main(){ let c = 'λ' }", "single byte")
+    assert refuses("fn main(){ let c = 'ab' }", "single byte")
+    assert refuses("fn main(){ let c = input().byte(1u8) }", "expected U64")
+    assert refuses("fn main(){ let s = input()[0..false] }", "expected U64")
+    assert refuses("fn main(){ std.text.unknown() }", "unknown std.text")
+    assert refuses("fn main(){ std.text.is_ascii_digit(1); is_ascii_digit(1) }", "unknown function")
+    assert refuses("fn main(){ std.text.is_ascii_digit(1)", "end of file")
+}
+
+test "split views are typed and scoped" {
+    assert refuses(r#"fn main(){ let x = "a".contains(1) }"#, "expected Str")
+    assert refuses(r#"fn main(){ input().split(1); }"#, "expected Str")
+    assert refuses(r#"fn main(){ for i:u64 in input().split(",") {} }"#, "expected Str")
+    assert refuses(r#"fn main(){ for i:str in 0..1 {} }"#, "expected U64")
+    assert refuses(r#"fn main(){ for i in input().split(",") {} let s=i }"#, "unknown variable")
+    assert refuses(r#"fn main(){ let s = input().split("/")[true] }"#, "expected U64")
+    assert refuses(r#"fn main(){ std.text.find_from("", "", 0); }"#, "unknown std.text")
+    assert refuses(r#"fn main(){ let s = input().split(","); s.byte(0); }"#, "unsupported method")
+}
+
+test "malformed and deeply nested input is refused" {
+    assert refuses("", "missing fn main")
+    assert refuses("fn main(){", "end of file")
+    assert refuses("fn main(){let a=\"x}", "unterminated")
+    assert refuses(r#"fn main(){let a="\x"}"#, "invalid string escape")
+    assert refuses("fn main(){let a=1 let b=2}", "expected newline")
+    assert refuses("fn main(){☃}", "unexpected character")
+    assert refuses("fn main() { return; let a=1 }", "unreachable")
+    let open = std.text.repeat("(", 5000)
+    let close = std.text.repeat(")", 5000)
+    assert refuses("fn main(){let n=${open}1$close}", "nesting limit")
+    let negated = std.text.repeat("!", 5000)
+    assert refuses("fn main(){let n=${negated}true}", "nesting limit")
+    let blocks = std.text.repeat("if true {", 5000)
+    let ends = std.text.repeat("}", 5000)
+    assert refuses("fn main(){$blocks$ends}", "nesting limit")
+}
+
+test "locals are limited" {
+    let body = ""
+    for i in 0u64..257 {
+        body.push("let a$i = 1\n")
+    }
+    assert refuses("fn main(){\n$body}", "local variable limit exceeded")
+}

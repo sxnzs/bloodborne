@@ -1,0 +1,194 @@
+// The ConverseStream body where the recorded audit conversation does not reach: the cases of the
+// TypeScript's bedrock tests.
+namespace ai
+
+priv fn converse_model(id: str) -> wire.Model {
+    test_model("bedrock-converse-stream", "amazon-bedrock", id)
+}
+
+priv fn converse_claude() -> wire.Model {
+    converse_model("us.anthropic.claude-sonnet-4-5-20250929-v1:0")
+}
+
+priv fn converse_nova() -> wire.Model {
+    converse_model("amazon.nova-pro-v1:0")
+}
+
+priv fn converse_ask(model: wire.Model, messages: Vec<wire.Message>) -> wire.Request {
+    wire.Request { model: model.clone(), system: "", messages: messages.clone(), tools: [] }
+}
+
+// The body as canonical JSON, or the refusal.
+priv fn converse_body(req: wire.Request, flags: BedrockFlags) -> str {
+    match bedrock_body(req, req.model, flags) {
+        .Ok(body) => converse_canonical(body),
+        .Err(problem) => problem.clone(),
+    }
+}
+
+priv fn converse_canonical(json: str) -> str {
+    let parsed = try std.json.Value.parse(json)
+    match parsed {
+        .Ok(value) => value.encode(),
+        .Err(_) => "not JSON: $json",
+    }
+}
+
+// The member `name` of the body as canonical JSON, "null" when absent.
+priv fn converse_member(req: wire.Request, name: str) -> str {
+    child(settings(converse_body(req, BedrockFlags { retention: .Off })), name).encode()
+}
+
+priv fn converse_messages(model: wire.Model, messages: Vec<wire.Message>) -> str {
+    converse_member(converse_ask(model, messages), "messages")
+}
+
+priv fn converse_said(content: Vec<wire.Block>) -> wire.Message {
+    .User { content: content.clone(), at_ms: 1 }
+}
+
+priv fn converse_call(id: str, args: str) -> wire.Block {
+    .Call(wire.ToolCall { id: id.clone(), name: "read", args: args.clone(), thought_signature: .None })
+}
+
+priv fn converse_thought(text: str, signature: str, redacted: bool) -> wire.Block {
+    let signed: Option<str> = if signature.is_empty() { .None } else { .Some(signature.clone()) }
+    .Thinking { text: text.clone(), signature: signed, redacted }
+}
+
+priv fn converse_failed(id: str, text: str, image: str) -> wire.Message {
+    .ToolResult(wire.ToolResult {
+        call_id: id.clone(),
+        tool: "read",
+        content: [.Text { text: text.clone() }, .Image { data: image.clone(), mime: "image/png" }],
+        is_error: true,
+        at_ms: 3,
+    })
+}
+
+test "blank text becomes a placeholder and empty replies are left out" {
+    let blank = converse_said([.Text { text: "  \n" }])
+    assert converse_messages(converse_claude(), [blank]) == converse_canonical(r#"[{"role":"user","content":[{"text":"<empty>"}]}]"#)
+    let reply = reply_from(converse_claude(), [.Text { text: " " }])
+    assert converse_messages(converse_claude(), [.Assistant(reply)]) == "[]"
+    let partly = converse_said([.Text { text: " " }, .Text { text: "kept" }])
+    assert converse_messages(converse_claude(), [partly]) == converse_canonical(r#"[{"role":"user","content":[{"text":"kept"}]}]"#)
+}
+
+test "images carry their format, and a type Bedrock has no name for is refused" {
+    let seen = converse_said([.Image { data: "AAAA", mime: "image/jpg" }, .Image { data: "BBBB", mime: "image/webp" }])
+    let want = r#"[{"role":"user","content":[{"image":{"source":{"bytes":"AAAA"},"format":"jpeg"}},{"image":{"source":{"bytes":"BBBB"},"format":"webp"}}]}]"#
+    assert converse_messages(converse_claude(), [seen]) == converse_canonical(want)
+    let odd = converse_said([.Image { data: "AAAA", mime: "image/bmp" }])
+    assert converse_body(converse_ask(converse_claude(), [odd]), BedrockFlags {}) == "Unknown image type: image/bmp"
+}
+
+test "empty property names are removed from replayed tool input only" {
+    let args = r#"{"path":"a","edits":[{"oldText":"b","":""}],"":1}"#
+    let reply = reply_from(converse_claude(), [converse_call("tool-1", args)])
+    let got = converse_messages(converse_claude(), [.Assistant(reply), result("tool-1", "done")])
+    let want = r#"[{"role":"assistant","content":[{"toolUse":{"toolUseId":"tool-1","name":"read","input":{"path":"a","edits":[{"oldText":"b"}]}}}]},{"role":"user","content":[{"toolResult":{"toolUseId":"tool-1","content":[{"text":"done"}],"status":"success"}}]}]"#
+    assert got == converse_canonical(want)
+}
+
+test "Claude's error results give their images after every result, other models keep them inside" {
+    let calls = reply_from(converse_claude(), [converse_call("call-1", "{}"), converse_call("call-2", "{}")])
+    let messages: Vec<wire.Message> = [.Assistant(calls), converse_failed("call-1", "Script failed", "AAAA"), result("call-2", "")]
+    let got = converse_messages(converse_claude(), messages)
+    let want = r#"{"role":"user","content":[{"toolResult":{"toolUseId":"call-1","content":[{"text":"Script failed"},{"text":"(image attached after the tool results)"}],"status":"error"}},{"toolResult":{"toolUseId":"call-2","content":[{"text":"<empty>"}],"status":"success"}},{"text":"Images from the error result of tool call call-1 (read):"},{"image":{"source":{"bytes":"AAAA"},"format":"png"}}]}"#
+    assert got.ends_with("${converse_canonical(want)}]")
+    let nova = reply_from(converse_nova(), [converse_call("call-1", "{}")])
+    let kept = converse_messages(converse_nova(), [.Assistant(nova), converse_failed("call-1", "Script failed", "AAAA")])
+    let inside = r#"{"role":"user","content":[{"toolResult":{"toolUseId":"call-1","content":[{"text":"Script failed"},{"image":{"source":{"bytes":"AAAA"},"format":"png"}}],"status":"error"}}]}"#
+    assert kept.ends_with("${converse_canonical(inside)}]")
+}
+
+test "Claude takes signed reasoning, unsigned becomes text, and others take no signature" {
+    let claude = reply_from(converse_claude(), [converse_thought("signed", "c2ln", false), converse_thought("cut", "", false)])
+    let want = r#"[{"role":"assistant","content":[{"reasoningContent":{"reasoningText":{"text":"signed","signature":"c2ln"}}},{"text":"cut"}]}]"#
+    assert converse_messages(converse_claude(), [.Assistant(claude)]) == converse_canonical(want)
+    let nova = reply_from(converse_nova(), [converse_thought("I should read it.", "", false)])
+    let plain = r#"[{"role":"assistant","content":[{"reasoningContent":{"reasoningText":{"text":"I should read it."}}}]}]"#
+    assert converse_messages(converse_nova(), [.Assistant(nova)]) == converse_canonical(plain)
+}
+
+test "redacted reasoning goes back as its bytes, and a model can refuse reasoning altogether" {
+    let gpt = converse_model("openai.gpt-5.6-sol")
+    let reply = reply_from(gpt, [converse_thought("", "c2VjcmV0", true), converse_call("tool-1", "{}")])
+    let got = converse_messages(gpt, [.Assistant(reply), result("tool-1", "body")])
+    assert got.starts_with("[${converse_canonical(r#"{"role":"assistant","content":[{"reasoningContent":{"redactedContent":"c2VjcmV0"}},{"toolUse":{"toolUseId":"tool-1","name":"read","input":{}}}]}"#)},")
+    let broken = reply_from(gpt, [converse_thought("", "not base64!", true), .Text { text: "done" }])
+    assert converse_messages(gpt, [.Assistant(broken)]) == converse_canonical(r#"[{"role":"assistant","content":[{"text":"done"}]}]"#)
+    let kimi = converse_model("us.moonshotai.kimi-k3")
+    kimi.compat = r#"{"supportsReasoningReplay":false}"#
+    let thought = reply_from(kimi, [converse_thought("plan", "", false), .Text { text: "done" }])
+    assert converse_messages(kimi, [.Assistant(thought)]) == converse_canonical(r#"[{"role":"assistant","content":[{"text":"done"}]}]"#)
+}
+
+test "cache points follow the retention, the model and AWS_BEDROCK_FORCE_CACHE" {
+    let req = converse_ask(converse_claude(), [user("hi")])
+    req.system = "S"
+    let long = converse_body(req, BedrockFlags { retention: .Long })
+    assert long.contains(converse_canonical(r#"[{"text":"S"},{"cachePoint":{"type":"default","ttl":"1h"}}]"#))
+    assert long.contains(converse_canonical(r#"[{"text":"hi"},{"cachePoint":{"type":"default","ttl":"1h"}}]"#))
+    assert !converse_body(req, BedrockFlags { retention: .Off }).contains("cachePoint")
+    let nova = converse_ask(converse_nova(), [user("hi")])
+    assert !converse_body(nova, BedrockFlags {}).contains("cachePoint")
+    assert converse_body(nova, BedrockFlags { force_cache: true }).contains("cachePoint")
+    let old = converse_ask(converse_model("anthropic.claude-3-haiku-20240307-v1:0"), [user("hi")])
+    assert !converse_body(old, BedrockFlags { force_cache: true }).contains("cachePoint")
+}
+
+test "temperature, the tool choice and system updates" {
+    let req = converse_ask(converse_claude(), [user("hi"), .System { text: "now be brief", at_ms: 2 }])
+    req.system = "S"
+    req.tools = [read_tool()]
+    req.temperature = .Some(0.5)
+    req.max_tokens = .Some(1000)
+    assert converse_member(req, "inferenceConfig") == converse_canonical(r#"{"maxTokens":1000,"temperature":0.5}"#)
+    assert converse_member(req, "system").contains("now be brief")
+    assert !converse_member(req, "toolConfig").contains("toolChoice")
+    req.tool_choice = .Any
+    assert converse_member(req, "toolConfig").contains(r#""toolChoice":{"any":{}}"#)
+    req.tool_choice = .Only { name: "read" }
+    assert converse_member(req, "toolConfig").contains(r#""toolChoice":{"tool":{"name":"read"}}"#)
+    req.tool_choice = .Never
+    assert converse_member(req, "toolConfig") == "null"
+}
+
+priv fn converse_fields(model: wire.Model, level: wire.Thinking, flags: BedrockFlags) -> str {
+    let req = converse_ask(model, [user("hi")])
+    req.thinking = level
+    child(settings(converse_body(req, flags)), "additionalModelRequestFields").encode()
+}
+
+test "GovCloud gets neither display nor block binding" {
+    let adaptive = converse_model("us-gov.anthropic.claude-opus-4-8")
+    let want = r#"{"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#
+    assert converse_fields(adaptive, .High, BedrockFlags { gov_cloud: true }) == converse_canonical(want)
+    let budget = converse_model("us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0")
+    let bounded = r#"{"thinking":{"type":"enabled","budget_tokens":16384},"anthropic_beta":["interleaved-thinking-2025-05-14"]}"#
+    assert converse_fields(budget, .High, BedrockFlags { gov_cloud: true }) == converse_canonical(bounded)
+}
+
+test "a profile's name stands in for the model id its ARN hides" {
+    let model = converse_model("arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/x7")
+    model.name = "Claude Opus 4.8"
+    assert converse_fields(model, .XHigh, BedrockFlags {}).contains(r#""effort":"xhigh""#)
+    let req = converse_ask(model, [user("hi")])
+    assert converse_body(req, BedrockFlags {}).contains("cachePoint")
+}
+
+test "GPT takes an effort word, gpt-oss a flat one, and others only what their map lists" {
+    let gpt = converse_model("openai.gpt-5.6-sol")
+    assert converse_fields(gpt, .Minimal, BedrockFlags {}) == r#"{"reasoning":{"effort":"low"}}"#
+    assert converse_fields(gpt, .Off, BedrockFlags {}) == "null"
+    let oss = converse_model("openai.gpt-oss-120b-1:0")
+    assert converse_fields(oss, .Max, BedrockFlags {}) == r#"{"reasoning_effort":"high"}"#
+    let kimi = converse_model("us.moonshotai.kimi-k3.1")
+    kimi.thinking_map = r#"{"off":"none","minimal":null,"low":"low"}"#
+    assert converse_fields(kimi, .Off, BedrockFlags {}) == r#"{"reasoning_effort":"none"}"#
+    assert converse_fields(kimi, .Low, BedrockFlags {}) == r#"{"reasoning_effort":"low"}"#
+    assert converse_fields(kimi, .Minimal, BedrockFlags {}) == "null"
+    assert converse_fields(converse_nova(), .High, BedrockFlags {}) == "null"
+}

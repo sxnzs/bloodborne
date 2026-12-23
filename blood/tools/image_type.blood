@@ -1,0 +1,92 @@
+// Image sniffing: which of the supported image types a file's first bytes say it is.
+namespace tools
+
+/// How much of a file the sniffing looks at.
+pub const SNIFF_BYTES: u64 = 4100
+
+/// "image/jpeg", "image/png", "image/gif", "image/webp" or "image/bmp"; `.None` for anything else.
+pub fn detect_image_type(bytes: [u8]) -> Option<str> {
+    let head = if bytes.len() > SNIFF_BYTES { bytes[0u64..SNIFF_BYTES] } else { bytes }
+    if starts_at(head, 0, [0xFFu8, 0xD8u8, 0xFFu8]) {
+        if head.len() > 3 && head[3u64] == 0xF7u8 { return .None }
+        return .Some("image/jpeg")
+    }
+    if starts_at(head, 0, [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]) {
+        return if is_still_png(head) { .Some("image/png") } else { .None }
+    }
+    if ascii_at(head, 0, "GIF87a") || ascii_at(head, 0, "GIF89a") { return .Some("image/gif") }
+    if ascii_at(head, 0, "RIFF") && ascii_at(head, 8, "WEBP") { return .Some("image/webp") }
+    if ascii_at(head, 0, "BM") && is_bmp(head) { return .Some("image/bmp") }
+    .None
+}
+
+priv fn starts_at(bytes: [u8], at: u64, prefix: [u8]) -> bool {
+    if bytes.len() < at + prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if bytes[at + i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn ascii_at(bytes: [u8], at: u64, text: str) -> bool {
+    if bytes.len() < at + text.len { return false }
+    for i in 0u64..text.len {
+        if bytes[at + i] != text.byte(i) { return false }
+    }
+    true
+}
+
+priv fn le16(bytes: [u8], at: u64) -> u64 {
+    byte_at(bytes, at) + (byte_at(bytes, at + 1) << 8)
+}
+
+priv fn le32(bytes: [u8], at: u64) -> u64 {
+    le16(bytes, at) + (le16(bytes, at + 2) << 16)
+}
+
+priv fn be32(bytes: [u8], at: u64) -> u64 {
+    (byte_at(bytes, at) << 24) + (byte_at(bytes, at + 1) << 16) + (byte_at(bytes, at + 2) << 8)
+        + byte_at(bytes, at + 3)
+}
+
+priv fn byte_at(bytes: [u8], at: u64) -> u64 {
+    if at < bytes.len() { bytes[at].to_u64() } else { 0 }
+}
+
+// A PNG with an IHDR first and no animation chunk before its pixels.
+priv fn is_still_png(bytes: [u8]) -> bool {
+    if bytes.len() < 16 || be32(bytes, 8) != 13 || !ascii_at(bytes, 12, "IHDR") { return false }
+    let at: u64 = 8
+    while at + 8 <= bytes.len() {
+        let length = be32(bytes, at)
+        if ascii_at(bytes, at + 4, "acTL") { return false }
+        if ascii_at(bytes, at + 4, "IDAT") { return true }
+        let next = at + 8 + length + 4
+        if next <= at || next > bytes.len() { return true }
+        at = next
+    }
+    true
+}
+
+priv fn is_bmp(bytes: [u8]) -> bool {
+    if bytes.len() < 26 { return false }
+    let file_size = le32(bytes, 2)
+    let pixel_offset = le32(bytes, 10)
+    let header = le32(bytes, 14)
+    if file_size != 0 && file_size < 26 { return false }
+    if pixel_offset < 14 + header { return false }
+    if file_size != 0 && pixel_offset >= file_size { return false }
+    let planes: u64 = 0
+    let depth: u64 = 0
+    if header == 12 {
+        planes = le16(bytes, 22)
+        depth = le16(bytes, 24)
+    } else if header >= 40 && header <= 124 {
+        if bytes.len() < 30 { return false }
+        planes = le16(bytes, 26)
+        depth = le16(bytes, 28)
+    } else {
+        return false
+    }
+    planes == 1 && (depth == 1 || depth == 4 || depth == 8 || depth == 16 || depth == 24 || depth == 32)
+}

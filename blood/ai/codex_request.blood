@@ -1,0 +1,35 @@
+// The OpenAI Codex Responses request: ChatGPT backend URL, honest `bloodborne` originator header,
+// and the Responses body.
+namespace ai
+
+const DEFAULT_CODEX_BASE_URL: str = "https://chatgpt.com/backend-api"
+
+/// Resolves the Codex Responses endpoint URL from `base_url`.
+pub fn codex_url(base_url: str) -> str {
+    let base = without_trailing_slash(if base_url.is_empty() { DEFAULT_CODEX_BASE_URL } else { base_url })
+    if base.ends_with("/codex/responses") { return base }
+    if base.ends_with("/codex") { return "$base/responses" }
+    "$base/codex/responses"
+}
+
+/// The OpenAI Codex Responses request for `req`. `account_id` comes from `codex_account_id`.
+pub fn codex_request(req: wire.Request, model: wire.Model, opts: Options, account_id: str) -> HttpCall {
+    let headers: Vec<Header> = [
+        Header { name: "content-type", value: "application/json" },
+        Header { name: "accept", value: "text/event-stream" },
+    ]
+    for h in opts.identity { set_header(mut headers, h.name, h.value) }
+    if !opts.api_key.is_empty() { set_header(mut headers, "authorization", "Bearer ${opts.api_key}") }
+    set_header(mut headers, "chatgpt-account-id", account_id)
+    set_header(mut headers, "OpenAI-Beta", "responses=experimental")
+    set_header(mut headers, "originator", OAUTH_AGENT)
+    if opts.retention != .Off && !req.session_id.is_empty() {
+        set_header(mut headers, "session_id", req.session_id)
+    }
+    for h in opts.headers { set_header(mut headers, h.name, h.value) }
+    HttpCall {
+        url: codex_url(model.base_url),
+        headers,
+        body: codex_responses_body(req, model, opts),
+    }
+}

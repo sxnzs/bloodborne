@@ -1,0 +1,118 @@
+// Transcript types shared by every package: content blocks, messages, usage and stop reasons.
+namespace wire
+
+/// One tool call as the model wrote it. `args` is the raw JSON object text.
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub args: str
+    pub thought_signature: Option<str> = .None
+}
+
+/// One piece of message content.
+pub enum Block {
+    Text { text: str, signature: Option<str> = .None }
+    Thinking { text: str, signature: Option<str> = .None, redacted: bool = false }
+    Image { data: str, mime: str }
+    Call(ToolCall)
+}
+
+/// Why an assistant message ended. `Pending` marks one still being written, `Deferred` one whose result is fetched later.
+@derive(Copy, Eq)
+pub enum StopReason { Stop, Length, ToolUse, Error, Aborted, Pending, Deferred }
+
+/// Money spent on one response, in US dollars.
+@derive(Copy)
+pub struct Cost {
+    pub input: f64 = 0.0
+    pub output: f64 = 0.0
+    pub cache_read: f64 = 0.0
+    pub cache_write: f64 = 0.0
+    pub total: f64 = 0.0
+}
+
+/// Token counts for one response.
+@derive(Copy)
+pub struct Usage {
+    pub input: u64 = 0
+    pub output: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    pub total: u64 = 0
+    /// The part of `cache_write` kept for an hour, when the provider reports it.
+    pub cache_write_1h: Option<u64> = .None
+    /// The part of `output` spent on reasoning, when the provider reports it.
+    pub reasoning: Option<u64> = .None
+    pub cost: Cost = Cost {}
+}
+
+/// One finished or partial model response.
+pub struct AssistantMessage {
+    pub content: Vec<Block> = []
+    pub api: str
+    pub provider: str
+    pub model: str
+    /// The model the provider says it used.
+    pub response_model: Option<str> = .None
+    pub response_id: Option<str> = .None
+    /// The provider's own name for the effort level it was asked for.
+    pub provider_thinking: Option<str> = .None
+    /// The level the agent asked for.
+    pub thinking: Option<Thinking> = .None
+    pub usage: Usage = Usage {}
+    pub stop: StopReason = .Stop
+    /// The provider's own word for why it stopped.
+    pub raw_stop: Option<str> = .None
+    pub error: Option<str> = .None
+    pub at_ms: u64 = 0
+}
+
+/// What one tool call returned. `details` is raw JSON text for renderers, never sent to the model.
+pub struct ToolResult {
+    pub call_id: str
+    pub tool: str
+    pub content: Vec<Block> = []
+    pub details: str = "null"
+    pub is_error: bool = false
+    pub at_ms: u64 = 0
+}
+
+/// A command the user ran, with what it printed.
+pub struct ShellRun {
+    pub command: str
+    pub output: str = ""
+    /// Missing when the command was stopped before it ended.
+    pub exit_code: Option<i64> = .None
+    pub cancelled: bool = false
+    pub truncated: bool = false
+    /// Where the whole output is, when `output` is cut.
+    pub full_output_path: Option<str> = .None
+    /// Kept out of the model's context.
+    pub hidden: bool = false
+    pub at_ms: u64 = 0
+}
+
+/// What a summary stands for.
+@derive(Copy, Eq)
+pub enum SummaryKind { Compaction, Branch }
+
+/// Text that replaces earlier messages. Providers never see it: the core turns it into a user message first.
+pub struct Summary {
+    pub kind: SummaryKind
+    pub text: str
+    /// The context size before a compaction.
+    pub tokens_before: u64 = 0
+    /// The entry a left branch ended at.
+    pub from_id: str = ""
+    pub at_ms: u64 = 0
+}
+
+/// One transcript message. `Shell` and `Summary` are for front ends, and never reach a provider.
+pub enum Message {
+    System { text: str, at_ms: u64 }
+    User { content: Vec<Block>, at_ms: u64 }
+    Assistant(AssistantMessage)
+    ToolResult(ToolResult)
+    Shell(ShellRun)
+    Summary(Summary)
+}

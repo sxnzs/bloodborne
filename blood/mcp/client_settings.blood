@@ -1,0 +1,118 @@
+// The OAuth client of one server: its settings, redirect URIs and Client ID Metadata Documents.
+namespace mcp
+
+/// Client settings of one server. `client_secret` is already resolved.
+pub struct OAuthSettings {
+    pub client_id: str = ""
+    pub client_secret: str = ""
+    pub callback_port: Option<u16> = .None
+    pub callback_url: str = ""
+    pub scope: str = ""
+    pub client_name: str = ""
+    /// "auto", "dcr" or "cimd"; "" means "auto".
+    pub client_registration: str = ""
+    /// Used instead of discovery, and trusted as configured.
+    pub auth_server_metadata_url: str = ""
+}
+
+/// The Client ID Metadata Documents an application publishes: `<base_url>/client.json` and, per server,
+/// `<base_url>/<callback id>/client.json`. They list loopback `/callback` redirect URIs on any port.
+pub struct MetadataDocuments {
+    pub base_url: str
+}
+
+/// Redirect URI when the settings name none and no client is stored.
+pub const DEFAULT_REDIRECT_URL: str = "http://127.0.0.1/callback"
+
+/// Whether the published documents list `redirect_url`: any loopback port, IPv4 only, path `/callback`.
+pub fn lists_redirect_url(redirect_url: str) -> bool {
+    let parsed = try std.url.parse(redirect_url)
+    let .Ok(url) = move parsed else { return false }
+    bare_host(url.host) != "::1" && url.path == "/callback"
+}
+
+/// Where the loopback server listens and which redirect URI it serves.
+pub struct LoopbackSettings {
+    /// The redirect URI as configured, without the port unless one is configured.
+    pub url: str
+    /// Address to listen on.
+    pub host: str
+    /// Host name in the redirect URI.
+    pub redirect_host: str
+    pub port: Option<u16>
+    pub path: str
+    /// The exact redirect URI, when the port is fixed.
+    pub fixed_redirect_url: Option<str>
+}
+
+priv fn bare_host(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") { return host[1..host.len() - 1].clone() }
+    host.clone()
+}
+
+/// The loopback settings of `callback_url` and `callback_port`.
+pub fn loopback_settings(settings: OAuthSettings) -> LoopbackSettings fails { SignInRefused } {
+    let configured = if settings.callback_url.is_empty() { DEFAULT_REDIRECT_URL.clone() } else { settings.callback_url.clone() }
+    let parsed = try std.url.parse(configured)
+    let .Ok(url) = move parsed else { fail SignInRefused { message: "Invalid oauth.callbackUrl $configured" } }
+    let address = bare_host(url.host)
+    let port: Option<u16> = if url.port.is_some() { url.port } else { settings.callback_port }
+    let fixed: Option<str> = if url.port.is_some() {
+        // Servers compare the URI as a string, so a configured one is sent as written.
+        .Some(settings.callback_url.clone())
+    } else if port is .Some(number) {
+        .Some(with_port(url, number))
+    } else {
+        .None
+    }
+    // `localhost` is served on 127.0.0.1; browsers fall back to it when ::1 refuses.
+    let host = if address == "localhost" { "127.0.0.1" } else { address.clone() }
+    LoopbackSettings {
+        url: configured, host, redirect_host: address, port, path: url.path.clone(), fixed_redirect_url: fixed,
+    }
+}
+
+priv fn with_port(url: std.url.Url, port: u16) -> str {
+    let query = match url.query.clone() {
+        .Some(q) => "?$q",
+        .None => "",
+    }
+    "${url.scheme}://${url.host}:$port${url.path}$query"
+}
+
+/// The redirect URI of a loopback server that listens on `port`.
+pub fn loopback_redirect_url(loopback: LoopbackSettings, port: u16) -> str {
+    if loopback.fixed_redirect_url.clone() is .Some(fixed) { return fixed }
+    let host = if loopback.redirect_host.contains(":") { "[${loopback.redirect_host}]" } else { loopback.redirect_host.clone() }
+    "http://$host:$port${loopback.path}"
+}
+
+/// Whether the client may identify with a metadata document instead of registering. "auto" registers
+/// when the user asked for a client name or the documents do not list the redirect URI.
+pub fn offers_metadata_document(settings: OAuthSettings, documents: Option<MetadataDocuments>, redirect_url: str) -> bool {
+    let registration = if settings.client_registration.is_empty() { "auto" } else { settings.client_registration.clone() }
+    if registration != "auto" { return registration == "cimd" }
+    settings.client_id.is_empty() && settings.client_name.is_empty() && documents.is_some() &&
+        lists_redirect_url(redirect_url)
+}
+
+/// 12 characters naming a server URL in callback paths, computed as Codex does.
+pub fn callback_id(server_url: str) -> str {
+    let text = server_url.clone()
+    let parsed = try std.url.parse(server_url)
+    if parsed is .Ok(url) {
+        let href = url.href()
+        let found: Option<u64> = try href.find("#")
+        text = href[0..found ?? href.len()].clone()
+    }
+    let digest = std.crypto.sha256(std.bytes.of_str(text).view_of())
+    let id = ""
+    std.enc.push_base64(mut id, digest[0..9], 9, .UrlNoPad)
+    id
+}
+
+/// The path of the redirect URI of a server's own metadata document: `<path>/<callback id>`.
+pub fn server_specific_path(path: str, server_url: str) -> str {
+    let base = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    "$base/${callback_id(server_url)}"
+}

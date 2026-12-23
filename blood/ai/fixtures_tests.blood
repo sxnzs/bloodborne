@@ -1,0 +1,97 @@
+// Made-up models and transcripts shared by the adapter tests.
+namespace ai
+
+priv fn test_model(api: str, provider: str, id: str) -> wire.Model {
+    wire.Model {
+        id: id.clone(),
+        name: id.clone(),
+        api: api.clone(),
+        provider: provider.clone(),
+        base_url: "https://api.example.invalid",
+        reasoning: true,
+        images: true,
+        context_window: 200_000,
+        max_tokens: 32_000,
+        price: wire.Price { input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75 },
+    }
+}
+
+priv fn user(text: str) -> wire.Message {
+    .User { content: [.Text { text: text.clone() }], at_ms: 1 }
+}
+
+priv fn reply_from(model: wire.Model, content: Vec<wire.Block>) -> wire.AssistantMessage {
+    wire.AssistantMessage {
+        content: content.clone(),
+        api: model.api.clone(),
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        at_ms: 2,
+    }
+}
+
+priv fn result(id: str, text: str) -> wire.Message {
+    .ToolResult(wire.ToolResult {
+        call_id: id.clone(),
+        tool: "read",
+        content: [.Text { text: text.clone() }],
+        at_ms: 3,
+    })
+}
+
+priv fn read_tool() -> wire.ToolSpec {
+    wire.ToolSpec {
+        name: "read",
+        description: "Read a file",
+        schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"title\":\"drop\"}",
+        read_only: true,
+    }
+}
+
+// Two JSON texts hold the same value, whatever their spacing.
+priv fn same_json(got: str, want: str) -> bool fails { std.json.Bad } {
+    let a = std.json.Value.parse(got)?.encode()
+    let b = std.json.Value.parse(want)?.encode()
+    a == b
+}
+
+// Feeds a recorded stream to a decoder in small pieces, then ends it.
+priv fn play(mut d: Decoder, stream: str) -> Vec<wire.Delta> {
+    let parser = Sse {}
+    let bytes = std.bytes.of_str(stream)
+    let out: Vec<wire.Delta> = []
+    let at = 0u64
+    while at < bytes.len() {
+        let end = std.num.min(at + 7, bytes.len())
+        for ev in parser.push(bytes.view_of()[at..end]) {
+            for delta in d.feed(ev) { out.push(delta.clone()) }
+        }
+        at = end
+    }
+    for ev in parser.end() {
+        for delta in d.feed(ev) { out.push(delta.clone()) }
+    }
+    for delta in d.finish() { out.push(delta.clone()) }
+    out
+}
+
+// One line per delta, for comparing a whole run at once.
+priv fn shape(deltas: Vec<wire.Delta>) -> str {
+    let lines: Vec<str> = []
+    for d in deltas {
+        lines.push(match d {
+            .Start => "start",
+            .Text { index, text } => "text $index $text",
+            .Thinking { index, text } => "thinking $index $text",
+            .CallStart { index, id, name } => "call $index $id $name",
+            .CallArgs { index, json } => "args $index $json",
+            .BlockEnd { index } => "end $index",
+        })
+    }
+    std.text.join(lines, "|")
+}
+
+// An event with a name and one line of data.
+priv fn named(name: str, data: str) -> str {
+    "event: $name\ndata: $data\n\n"
+}

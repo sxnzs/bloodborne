@@ -1,0 +1,82 @@
+// Signing in to Meta with a device code, under the Muse Code CLI's public client id. The identity token
+// is stored as `refresh`; `access` is a Model API key minted from it, good for about a day. The requests
+// name bloodborne.
+namespace ai
+
+const META_CLIENT_ID: str = "1031625952748946"
+const META_GRANT: str = "urn:ietf:params:oauth:grant-type:device_code"
+const META_KEY_LIFETIME_SECONDS: f64 = 86_400.0
+
+priv fn meta_login(hosts: OAuthHosts, show: wire.LoginStep -> (), reply: () -> wire.LoginReply)
+    -> std.Result<OAuthToken, str> needs { Transport, wire.Abort, std.sys.Clock } {
+    let started = oauth_form("${hosts.meta}/oidc/device/authorization/", [("client_id", META_CLIENT_ID)])?
+    if !reply_ok(started) {
+        return .Err("Meta device authorization failed with status ${started.status}${said(started.json, [])}")
+    }
+    let device = word(started.json, "device_code", "")
+    let user_code = word(started.json, "user_code", "")
+    let full = oauth.trusted_http_url(word(started.json, "verification_uri_complete", ""))
+    let url: Option<str> = if full.is_some() {
+        full
+    } else {
+        oauth.trusted_http_url(word(started.json, "verification_uri", ""))
+    }
+    let invalid = "Invalid Meta device authorization response"
+    if device.is_empty() || user_code.is_empty() { return .Err(invalid) }
+    let .Some(shown) = url else { return .Err(invalid) }
+    show_code(show, shown, user_code)
+    let timing = oauth.DeviceCodeTiming {
+        interval_seconds: seconds_in(started.json, "interval"),
+        expires_in_seconds: seconds_in(started.json, "expires_in"),
+        wait_before_first_poll: true,
+    }
+    let token_url = "${hosts.meta}/oidc/device/token/"
+    let granted = await_device(timing, reply, || meta_poll(token_url, device))?
+    show(wire.LoginStep { message: "Enabling Meta Model API access..." })
+    meta_mint(hosts, word(granted, "access_token", ""))
+}
+
+priv fn meta_poll(url: str, device: str) -> oauth.DevicePoll needs { Transport } {
+    let answer = oauth_form(url, [("grant_type", META_GRANT), ("device_code", device.clone()), ("client_id", META_CLIENT_ID)])
+    let reply = match answer {
+        .Ok(reply) => reply.clone(),
+        .Err(why) => return .Failed { message: why.clone() },
+    }
+    if reply_ok(reply) && !word(reply.json, "access_token", "").is_empty() {
+        return .Complete { value: reply.json.encode() }
+    }
+    let error = word(reply.json, "error", "")
+    if error == "authorization_pending" { return .Pending }
+    if error == "slow_down" { return .SlowDown { interval_seconds: seconds_in(reply.json, "interval") } }
+    if error == "access_denied" { return .Failed { message: "Meta login was denied." } }
+    if error == "expired_token" {
+        return .Failed { message: "Meta device authorization expired. Please restart login." }
+    }
+    let why = said(reply.json, [device.clone()])
+    .Failed { message: "Meta device token request failed with status ${reply.status}$why" }
+}
+
+// Exchanges an identity token for a Model API key.
+priv fn meta_mint(hosts: OAuthHosts, identity: str) -> std.Result<OAuthToken, str>
+    needs { Transport, std.sys.Clock } {
+    let headers: Vec<Header> = [
+        Header { name: "authorization", value: "Bearer $identity" }, Header { name: "x-api-version", value: "1.0.0" },
+    ]
+    let reply = oauth_post("${hosts.meta_api}/muse-code/key", "application/json", headers, "{}")?
+    let why = said(reply.json, [identity.clone()])
+    // The identity token cannot be renewed, so only a new sign-in helps.
+    if reply.status == 401 || reply.status == 403 {
+        return .Err("Meta session expired (status ${reply.status}). Run `/login meta` to sign in again.$why")
+    }
+    if !reply_ok(reply) { return .Err("Meta API key mint failed with status ${reply.status}$why") }
+    let key = word(reply.json, "api_key", "")
+    if key.is_empty() {
+        let setup: str = if oauth.trusted_http_url(word(reply.json, "action_url", "")) is .Some(at) {
+            " Complete setup at $at"
+        } else {
+            ""
+        }
+        return .Err("Meta did not issue an API key.$setup")
+    }
+    .Ok(OAuthToken { access: key, refresh: identity.clone(), expires: expiry_after(META_KEY_LIFETIME_SECONDS) })
+}

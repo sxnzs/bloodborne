@@ -1,0 +1,96 @@
+// The Messages request against the JSON it must send.
+namespace ai
+
+test "a first turn with a tool, budget thinking and the cache breakpoints" {
+    let model = test_model("anthropic-messages", "anthropic", "claude-test")
+    let req = wire.Request {
+        model: model.clone(),
+        system: "You help.",
+        messages: [user("Read a")],
+        tools: [read_tool()],
+        thinking: .Low,
+        max_tokens: .Some(8000),
+    }
+    let call = anthropic_request(req, model, Options { api_key: "sk-test-made-up" })
+    assert call.url == "https://api.example.invalid/v1/messages?beta=true"
+    assert header_value(call.headers, "x-api-key") is .Some(k) && k == "sk-test-made-up"
+    assert header_value(call.headers, "authorization") is .None
+    assert header_value(call.headers, "anthropic-beta") is .Some(b) && b == "interleaved-thinking-2025-05-14"
+    assert same_json(call.body, """
+        {"model":"claude-test",
+         "messages":[{"role":"user","content":[{"type":"text","text":"Read a","cache_control":{"type":"ephemeral"}}]}],
+         "max_tokens":10048,"stream":true,
+         "system":[{"type":"text","text":"You help.","cache_control":{"type":"ephemeral"}}],
+         "tools":[{"name":"read","description":"Read a file","eager_input_streaming":true,
+           "input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]},
+           "cache_control":{"type":"ephemeral"}}],
+         "thinking":{"type":"enabled","budget_tokens":2048,"display":"summarized"}}
+        """)?
+}
+
+test "a tool round trip with thinking, images in an error result and long retention" {
+    let model = test_model("anthropic-messages", "anthropic", "claude-test")
+    let failed = wire.ToolResult {
+        call_id: "toolu_1",
+        tool: "read",
+        content: [.Image { data: "QUJD", mime: "image/png" }],
+        is_error: true,
+    }
+    let req = wire.Request {
+        model: model.clone(),
+        system: "",
+        messages: [
+            user("go"),
+            .Assistant(reply_from(model, [
+                .Thinking { text: "hm", signature: .Some("sig==") },
+                .Thinking { text: "", signature: .Some("opaque"), redacted: true },
+                .Thinking { text: "cut off" },
+                .Call(wire.ToolCall { id: "toolu_1", name: "read", args: "{\"path\":\"a\"}" }),
+            ])),
+            .ToolResult(failed),
+        ],
+        max_tokens: .Some(100),
+    }
+    let call = anthropic_request(req, model, Options { api_key: "k", retention: .Long })
+    assert header_value(call.headers, "anthropic-beta") is .None
+    assert same_json(call.body, """
+        {"model":"claude-test","messages":[
+          {"role":"user","content":[{"type":"text","text":"go"}]},
+          {"role":"assistant","content":[
+            {"type":"thinking","thinking":"hm","signature":"sig=="},
+            {"type":"redacted_thinking","data":"opaque"},
+            {"type":"text","text":"cut off"},
+            {"type":"tool_use","id":"toolu_1","name":"read","input":{"path":"a"}}]},
+          {"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_1",
+             "content":"(image attached after the tool results)","is_error":true},
+            {"type":"text","text":"Images from the error result of tool call toolu_1 (read):"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"},
+             "cache_control":{"type":"ephemeral","ttl":"1h"}}]}],
+         "max_tokens":100,"stream":true,"thinking":{"type":"disabled"}}
+        """)?
+}
+
+test "the request carries the key and no other identity" {
+    let model = test_model("anthropic-messages", "anthropic", "claude-test")
+    model.compat = "{\"forceAdaptiveThinking\":true}"
+    model.thinking_map = "{\"xhigh\":\"xhigh\"}"
+    let req = wire.Request { model: model.clone(), system: "S", messages: [user("x")], tools: [read_tool()], thinking: .XHigh }
+    let call = anthropic_request(req, model, Options { api_key: "made-up", retention: .Off })
+    assert header_value(call.headers, "x-api-key") is .Some(k) && k == "made-up"
+    assert header_value(call.headers, "authorization") is .None
+    assert header_value(call.headers, "anthropic-beta") is .None
+    let c = std.json.Cursor.new(call.body)
+    assert c.field("tools")?.index(0)?.field("name")?.as_str()? == "read"
+    assert c.field("system")?.index(0)?.field("text")?.as_str()? == "S"
+    assert c.field("output_config")?.field("effort")?.as_str()? == "xhigh"
+    assert c.field("thinking")?.field("type")?.as_str()? == "adaptive"
+}
+
+test "configured headers win over computed ones" {
+    let model = test_model("anthropic-messages", "anthropic", "claude-test")
+    let req = wire.Request { model: model.clone(), system: "", messages: [user("x")], thinking: .High }
+    let headers: Vec<Header> = [Header { name: "Anthropic-Beta", value: "mine-1" }]
+    let call = anthropic_request(req, model, Options { api_key: "k", headers })
+    assert header_value(call.headers, "anthropic-beta") is .Some(b) && b == "mine-1"
+}

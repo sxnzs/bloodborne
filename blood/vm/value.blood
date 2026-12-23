@@ -1,0 +1,52 @@
+// What the machine's stack holds, and the runtime faults that stop a program.
+namespace vm
+
+/// Bytes `from..from + len` of one of the run's texts. Text is never copied while a program runs.
+@derive(Copy)
+pub struct Span {
+    pub text: u64
+    pub from: u64
+    pub len: u64
+}
+
+@derive(Copy)
+pub enum Value {
+    Num(u64),
+    Text(Span),
+    Parts(Span, Span),
+    Lanes([u8; 32]),
+}
+
+/// Why a program stopped, as the short word its trap message names.
+pub struct Fault {
+    pub what: str
+}
+
+pub fn number_of(value: Value) -> u64 fails { Fault } {
+    match value {
+        .Num(bits) => bits,
+        _ => { fail Fault { what: "invalid_value" } }
+    }
+}
+
+pub fn span_of(value: Value) -> Span fails { Fault } {
+    match value {
+        .Text(span) => span,
+        _ => { fail Fault { what: "invalid_value" } }
+    }
+}
+
+pub fn lanes_of(value: Value) -> [u8; 32] fails { Fault } {
+    match value {
+        .Lanes(lanes) => lanes,
+        _ => { fail Fault { what: "invalid_value" } }
+    }
+}
+
+/// Take the top of the stack. The verifier has already shown it is there.
+pub fn take_top(mut stack: Vec<Value>) -> Value {
+    let top = stack.len() - 1
+    let value = stack[top]
+    stack.truncate(top)
+    value
+}

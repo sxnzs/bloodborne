@@ -1,0 +1,97 @@
+// RPC mode on stdin and stdout: feeds lines and core events to the protocol.
+namespace front
+
+// Image prompts arrive base64 encoded on one line.
+priv const RPC_LINE_LIMIT: u64 = 67_108_864
+
+priv enum RpcInput {
+    Line(str)
+    /// Input closed, or could not be read further.
+    End { problem: Option<str> }
+    Event(wire.Event)
+}
+
+/// Serves RPC until stdin closes and the core has quit. Returns the exit code.
+pub fn run_rpc(
+    commands: std.sync.Channel<wire.Command>,
+    events: std.sync.Channel<wire.Event>,
+) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let inbox: std.sync.Channel<RpcInput> = std.sync.Channel.unbounded()
+    let code: u8 = 0
+    scope {
+        let reader = fork { rpc_read(inbox) }
+        let forwarder = fork { rpc_forward(events, inbox) }
+        code = rpc_serve(commands, inbox)
+        let _ = reader.join()
+        let _ = forwarder.join()
+    }
+    std.sync.Channel.release(move inbox)
+    code
+}
+
+priv fn rpc_read(inbox: std.sync.Channel<RpcInput>) needs { std.sys.Stdio } {
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(RPC_LINE_LIMIT))
+    loop {
+        let problem: str = ""
+        let found: Option<str> = reader.next_line() catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.io.TooLong { .. } => {
+                problem = "Failed to parse command: input is not readable as UTF-8 lines"
+                .None
+            }
+        }
+        if found is .Some(line) {
+            let _ = inbox.send(.Line(line.clone()))
+        } else {
+            let _ = inbox.send(.End { problem: if problem.is_empty() { .None } else { .Some(problem) } })
+            return
+        }
+    }
+}
+
+priv fn rpc_forward(events: std.sync.Channel<wire.Event>, inbox: std.sync.Channel<RpcInput>) {
+    loop {
+        let event: wire.Event = events.recv() catch { std.sync.ChannelClosed => .Closed }
+        let last = event is .Closed
+        let _ = inbox.send(.Event(event))
+        if last { return }
+    }
+}
+
+// Ends once input has ended and the core has closed.
+priv fn rpc_serve(commands: std.sync.Channel<wire.Command>, inbox: std.sync.Channel<RpcInput>) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let rpc = RpcSession {}
+    let ended = false
+    let code: u8 = 0
+    let writable = true
+    while !(ended && rpc.closed) {
+        let input: RpcInput = inbox.recv() catch { std.sync.ChannelClosed => return 1 }
+        let step = match input {
+            .Line(line) => rpc.line(line),
+            .End { problem } => {
+                ended = true
+                if problem is .Some(text) {
+                    std.sys.Stdio.eprintln(text)
+                    code = 1
+                }
+                rpc.end()
+            }
+            .Event(event) => {
+                // The core is only expected to close after `Quit`, which follows the end of input.
+                if event is .Closed && !ended { code = 1 }
+                rpc.event(event, std.sys.Clock.now() / 1_000_000)
+            }
+        }
+        for command in step.send { let _ = commands.send(command.clone()) }
+        for record in step.out {
+            if !writable { break }
+            let framed = record.clone()
+            framed.push("\n")
+            let open = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(framed)) catch { std.sys.IoError { .. } => false }
+            if !open {
+                writable = false
+                code = 1
+            }
+        }
+    }
+    code
+}

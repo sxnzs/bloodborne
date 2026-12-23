@@ -1,0 +1,366 @@
+// JSON for messages, in the shape session files and JSON mode share (packages/coding-agent/docs/message-types.md).
+namespace wire
+
+/// The name session files use for a stop reason.
+pub fn StopReason.name(s: StopReason) -> str {
+    match s {
+        .Stop => "stop",
+        .Length => "length",
+        .ToolUse => "toolUse",
+        .Error => "error",
+        .Aborted => "aborted",
+        .Pending => "pending",
+        .Deferred => "deferred",
+    }
+}
+
+priv fn stop_from(name: str) -> StopReason {
+    if name == "length" { return .Length }
+    if name == "toolUse" { return .ToolUse }
+    if name == "error" { return .Error }
+    if name == "aborted" { return .Aborted }
+    if name == "pending" { return .Pending }
+    if name == "deferred" { return .Deferred }
+    .Stop
+}
+
+/// The name settings and session files use for a thinking level.
+pub fn Thinking.name(t: Thinking) -> str {
+    match t {
+        .Off => "off",
+        .Minimal => "minimal",
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+        .XHigh => "xhigh",
+        .Max => "max",
+    }
+}
+
+const LEVELS: [Thinking; 7] = [.Off, .Minimal, .Low, .Medium, .High, .XHigh, .Max]
+
+/// The thinking level called `name`, if there is one.
+pub fn thinking_from(name: str) -> Option<Thinking> {
+    for level in LEVELS {
+        if level.name() == name { return .Some(level) }
+    }
+    .None
+}
+
+/// A whole message as one JSON object.
+pub fn Message.to_json(m: Message) -> str {
+    match m {
+        .Assistant(a) => a.to_json(),
+        .ToolResult(r) => r.to_json(),
+        .Shell(run) => run.to_json(),
+        .Summary(s) => s.to_json(),
+        .System { text, at_ms } => {
+            let w = std.json.Writer.new()
+            w.object() { mut w =>
+                w.field_str("role", "system")
+                w.field_str("content", text)
+                w.field_u64("timestamp", at_ms)
+            }
+            w.finish()
+        }
+        .User { content, at_ms } => {
+            let w = std.json.Writer.new()
+            w.object() { mut w =>
+                w.field_str("role", "user")
+                put_blocks(mut w, content)
+                w.field_u64("timestamp", at_ms)
+            }
+            w.finish()
+        }
+    }
+}
+
+/// An assistant message as one JSON object.
+pub fn AssistantMessage.to_json(m: AssistantMessage) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("role", "assistant")
+        put_blocks(mut w, m.content)
+        w.field_str("api", m.api)
+        w.field_str("provider", m.provider)
+        w.field_str("model", m.model)
+        if m.response_model is .Some(name) { w.field_str("responseModel", name) }
+        if m.response_id is .Some(id) { w.field_str("responseId", id) }
+        if m.provider_thinking is .Some(level) { w.field_str("providerThinkingLevel", level) }
+        if m.thinking is .Some(level) { w.field_str("thinkingLevel", level.name()) }
+        w.key("usage")
+        put_usage(mut w, m.usage)
+        w.field_str("stopReason", m.stop.name())
+        if m.raw_stop is .Some(word) { w.field_str("rawStopReason", word) }
+        if m.error is .Some(e) { w.field_str("errorMessage", e) }
+        w.field_u64("timestamp", m.at_ms)
+    }
+    w.finish()
+}
+
+/// A tool result as one JSON object. `details` is left out when it is null.
+pub fn ToolResult.to_json(r: ToolResult) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("role", "toolResult")
+        w.field_str("toolCallId", r.call_id)
+        w.field_str("toolName", r.tool)
+        put_blocks(mut w, r.content)
+        if r.details != "null" { put_raw(mut w, "details", r.details, "null") }
+        w.field_bool("isError", r.is_error)
+        w.field_u64("timestamp", r.at_ms)
+    }
+    w.finish()
+}
+
+/// A command the user ran as one JSON object.
+pub fn ShellRun.to_json(r: ShellRun) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("role", "bashExecution")
+        w.field_str("command", r.command)
+        w.field_str("output", r.output)
+        if r.exit_code is .Some(code) { w.field_i64("exitCode", code) }
+        w.field_bool("cancelled", r.cancelled)
+        w.field_bool("truncated", r.truncated)
+        if r.full_output_path is .Some(path) { w.field_str("fullOutputPath", path) }
+        w.field_u64("timestamp", r.at_ms)
+        if r.hidden { w.field_bool("excludeFromContext", true) }
+    }
+    w.finish()
+}
+
+/// A summary as one JSON object.
+pub fn Summary.to_json(s: Summary) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("role", if s.kind == .Compaction { "compactionSummary" } else { "branchSummary" })
+        w.field_str("summary", s.text)
+        if s.kind == .Compaction { w.field_u64("tokensBefore", s.tokens_before) } else { w.field_str("fromId", s.from_id) }
+        w.field_u64("timestamp", s.at_ms)
+    }
+    w.finish()
+}
+
+/// One content block as a JSON object.
+pub fn Block.to_json(b: Block) -> str {
+    let w = std.json.Writer.new()
+    put_block(mut w, b)
+    w.finish()
+}
+
+/// Token counts and cost as a JSON object.
+pub fn Usage.to_json(u: Usage) -> str {
+    let w = std.json.Writer.new()
+    put_usage(mut w, u)
+    w.finish()
+}
+
+priv fn put_blocks(mut w: std.json.Writer, blocks: Vec<Block>) {
+    w.field_array("content") { mut w =>
+        for b in blocks { put_block(mut w, b) }
+    }
+}
+
+priv fn put_block(mut w: std.json.Writer, b: Block) {
+    w.object() { mut w =>
+        match b {
+            .Text { text, signature } => {
+                w.field_str("type", "text")
+                w.field_str("text", text)
+                if signature is .Some(s) { w.field_str("textSignature", s) }
+            }
+            .Thinking { text, signature, redacted } => {
+                w.field_str("type", "thinking")
+                w.field_str("thinking", text)
+                if signature is .Some(s) { w.field_str("thinkingSignature", s) }
+                if redacted { w.field_bool("redacted", true) }
+            }
+            .Image { data, mime } => {
+                w.field_str("type", "image")
+                w.field_str("data", data)
+                w.field_str("mimeType", mime)
+            }
+            .Call(c) => {
+                w.field_str("type", "toolCall")
+                w.field_str("id", c.id)
+                w.field_str("name", c.name)
+                put_raw(mut w, "arguments", c.args, "{}")
+                if c.thought_signature is .Some(s) { w.field_str("thoughtSignature", s) }
+            }
+        }
+    }
+}
+
+// Models can stop halfway through writing arguments, so raw JSON is checked before it is embedded.
+priv fn put_raw(mut w: std.json.Writer, name: str, json: str, fallback: str) {
+    let valid = (try std.json.Value.parse(json)).is_ok()
+    w.key(name)
+    try { w.raw(if valid { json } else { fallback })? } catch { std.json.Bad { .. } => w.null() }
+}
+
+priv fn put_usage(mut w: std.json.Writer, u: Usage) {
+    w.object() { mut w =>
+        w.field_u64("input", u.input)
+        w.field_u64("output", u.output)
+        w.field_u64("cacheRead", u.cache_read)
+        w.field_u64("cacheWrite", u.cache_write)
+        if u.cache_write_1h is .Some(n) { w.field_u64("cacheWrite1h", n) }
+        if u.reasoning is .Some(n) { w.field_u64("reasoning", n) }
+        w.field_u64("totalTokens", u.total)
+        w.field_object("cost") { mut w =>
+            put_money(mut w, "input", u.cost.input)
+            put_money(mut w, "output", u.cost.output)
+            put_money(mut w, "cacheRead", u.cost.cache_read)
+            put_money(mut w, "cacheWrite", u.cost.cache_write)
+            put_money(mut w, "total", u.cost.total)
+        }
+    }
+}
+
+// JavaScript writes a whole number without a fraction, and existing sessions look that way.
+priv fn put_money(mut w: std.json.Writer, name: str, v: f64) {
+    if v == v.to_u64().to_f64() { w.field_u64(name, v.to_u64()) } else { w.field_f64(name, v) }
+}
+
+/// Reads a message of any role `Message` has. Other roles, such as `custom`, fail, so the caller can keep
+/// the original line. Fields `Message` has no place for are dropped.
+pub fn message_from_json(text: [u8]) -> Message fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    let role = c.field("role")?.as_str()?
+    let at_ms = millis(c)?
+    if role == "user" { return .User { content: blocks_from(c)?, at_ms } }
+    if role == "assistant" { return .Assistant(assistant_from(c, at_ms)?) }
+    if role == "toolResult" {
+        return .ToolResult(ToolResult {
+            call_id: c.field("toolCallId")?.as_str()?,
+            tool: c.field("toolName")?.as_str()?,
+            content: blocks_from(c)?,
+            details: raw_or(c, "details", "null")?,
+            is_error: c.bool_or("isError", false)?,
+            at_ms,
+        })
+    }
+    if role == "system" { return .System { text: system_text(c)?, at_ms } }
+    if role == "bashExecution" {
+        return .Shell(ShellRun {
+            command: c.str_or("command", "")?,
+            output: c.str_or("output", "")?,
+            exit_code: c.opt_i64("exitCode")?,
+            cancelled: c.bool_or("cancelled", false)?,
+            truncated: c.bool_or("truncated", false)?,
+            full_output_path: c.opt_str("fullOutputPath")?,
+            hidden: c.bool_or("excludeFromContext", false)?,
+            at_ms,
+        })
+    }
+    if role == "compactionSummary" {
+        return .Summary(Summary { kind: .Compaction, text: c.str_or("summary", "")?, tokens_before: c.u64_or("tokensBefore", 0)?, at_ms })
+    }
+    if role == "branchSummary" {
+        return .Summary(Summary { kind: .Branch, text: c.str_or("summary", "")?, from_id: c.str_or("fromId", "")?, at_ms })
+    }
+    fail std.json.Bad { at: 0, field: .Some("role"), expected: "a known message role", found: .Str }
+}
+
+priv fn assistant_from(c: std.json.Cursor, at_ms: u64) -> AssistantMessage fails { std.json.Bad } {
+    AssistantMessage {
+        content: blocks_from(c)?,
+        api: c.str_or("api", "")?,
+        provider: c.str_or("provider", "")?,
+        model: c.str_or("model", "")?,
+        response_model: c.opt_str("responseModel")?,
+        response_id: c.opt_str("responseId")?,
+        provider_thinking: c.opt_str("providerThinkingLevel")?,
+        thinking: thinking_from(c.str_or("thinkingLevel", "")?),
+        raw_stop: c.opt_str("rawStopReason")?,
+        usage: usage_from(c)?,
+        stop: stop_from(c.str_or("stopReason", "stop")?),
+        error: c.opt_str("errorMessage")?,
+        at_ms,
+    }
+}
+
+// Timestamps are JavaScript numbers, so a fraction is legal.
+priv fn millis(c: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    c.f64_or("timestamp", 0.0)?.to_u64()
+}
+
+priv fn raw_or(c: std.json.Cursor, key: str, fallback: str) -> str fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return fallback.clone() }
+    std.text.from_utf8_lossy(v.raw()?)
+}
+
+// Content is either a plain string or an array of blocks.
+priv fn blocks_from(c: std.json.Cursor) -> Vec<Block> fails { std.json.Bad } {
+    let .Some(v) = c.opt_field("content")? else { return [] }
+    if v.kind()? is .Str { return [.Text { text: v.as_str()? }] }
+    let out: Vec<Block> = []
+    while v.next_elem()? is .Some(e) {
+        if block_from(e)? is .Some(b) { out.push(b.clone()) }
+    }
+    out
+}
+
+priv fn block_from(c: std.json.Cursor) -> Option<Block> fails { std.json.Bad } {
+    let kind = c.field("type")?.as_str()?
+    if kind == "text" {
+        return .Some(.Text { text: c.str_or("text", "")?, signature: c.opt_str("textSignature")? })
+    }
+    if kind == "thinking" {
+        return .Some(.Thinking {
+            text: c.str_or("thinking", "")?,
+            signature: c.opt_str("thinkingSignature")?,
+            redacted: c.bool_or("redacted", false)?,
+        })
+    }
+    if kind == "image" {
+        return .Some(.Image { data: c.str_or("data", "")?, mime: c.str_or("mimeType", "")? })
+    }
+    if kind == "toolCall" {
+        return .Some(.Call(ToolCall {
+            id: c.field("id")?.as_str()?,
+            name: c.field("name")?.as_str()?,
+            args: raw_or(c, "arguments", "{}")?,
+            thought_signature: c.opt_str("thoughtSignature")?,
+        }))
+    }
+    .None
+}
+
+priv fn usage_from(c: std.json.Cursor) -> Usage fails { std.json.Bad } {
+    let .Some(u) = c.opt_field("usage")? else { return Usage {} }
+    let out = Usage {
+        input: u.u64_or("input", 0)?,
+        output: u.u64_or("output", 0)?,
+        cache_read: u.u64_or("cacheRead", 0)?,
+        cache_write: u.u64_or("cacheWrite", 0)?,
+        total: u.u64_or("totalTokens", 0)?,
+        cache_write_1h: u.opt_u64("cacheWrite1h")?,
+        reasoning: u.opt_u64("reasoning")?,
+    }
+    let .Some(k) = u.opt_field("cost")? else { return out }
+    out.cost = Cost {
+        input: k.f64_or("input", 0.0)?,
+        output: k.f64_or("output", 0.0)?,
+        cache_read: k.f64_or("cacheRead", 0.0)?,
+        cache_write: k.f64_or("cacheWrite", 0.0)?,
+        total: k.f64_or("total", 0.0)?,
+    }
+    out
+}
+
+// The prompt a system message carries: its content, then every section that was not removed.
+priv fn system_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let parts: Vec<str> = []
+    for b in blocks_from(c)? {
+        if b is .Text { text, .. } && !text.is_empty() { parts.push(text.clone()) }
+    }
+    if c.opt_field("sections")? is .Some(s) {
+        let fields = s
+        while fields.next_field()? is .Some(f) {
+            if f.value.kind()? is .Str { parts.push(f.value.as_str()?) }
+        }
+    }
+    std.text.join(parts, "\n\n")
+}

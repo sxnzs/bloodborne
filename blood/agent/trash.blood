@@ -1,0 +1,31 @@
+// Deleting a session file: into the system's trash if it has a `trash` command, for good otherwise.
+namespace agent
+
+const TRASH_TIMEOUT_NS: u64 = 15_000_000_000
+
+/// Moves files to the trash.
+pub shareable service Trash {
+    /// Tries to move `path` to the trash. The caller checks whether the file is gone.
+    fn put(path: str)
+}
+
+/// Runs the `trash` command.
+pub layer Trash.Live: Trash needs { std.sys.Process } {
+    fn put(path: str) {
+        let cmd = std.sys.command("trash")
+        cmd.args = if path.starts_with("-") { ["--", path.clone()] } else { [path.clone()] }
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        cmd.timeout_ns = TRASH_TIMEOUT_NS
+        let _ = try std.sys.Process.run_status(cmd)
+    }
+}
+
+/// Deletes the session file at `path` and says how. Anything that is not a session is left alone.
+pub fn delete_session(path: str) -> str needs { Trash, std.sys.Fs } fails { SessionError } {
+    let _ = Session.read(path)?
+    Trash.put(path)
+    if !(std.sys.Fs.exists(path) ?? false) { return "Session moved to trash" }
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), reason: kind.message() } }
+    "Session deleted"
+}

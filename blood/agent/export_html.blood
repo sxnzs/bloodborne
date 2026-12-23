@@ -1,0 +1,92 @@
+// HTML export: the session as base64 data inside the reference's viewer page.
+namespace agent
+
+/// Why an export or an import failed, as the user reads it.
+pub struct ExportError { pub text: str }
+
+/// What the agent is using now, which the page shows for a session that recorded none of it.
+pub struct ExportState {
+    pub system: str = ""
+    pub tools: Vec<wire.ToolSpec> = []
+}
+
+/// Writes the page of the running session and returns where, as asked or by the default name. `base` is
+/// where the program was started.
+pub fn export_session_html(s: Session, out: str, base: str, home: str, state: ExportState, theme: wire.ExportTheme) -> str
+    needs { std.sys.Fs } fails { ExportError } {
+    let .Some(file) = s.path else { fail ExportError { text: "Cannot export in-memory session to HTML" } }
+    if !is_file(file) { fail ExportError { text: "Nothing to export yet - start a conversation first" } }
+    write_page(session_page(s, state, theme), out, file, base, home)?
+}
+
+/// Writes the page of a session file, which is only read.
+pub fn export_file_html(input: str, out: str, base: str, home: str, theme: wire.ExportTheme) -> str
+    needs { std.sys.Fs } fails { ExportError } {
+    let path = absolute(input, base, home)
+    if !is_file(path) { fail ExportError { text: "File not found: $path" } }
+    let read = try Session.read(path)
+    let s = match read {
+        .Ok(found) => found.clone(),
+        .Err(e) => fail ExportError { text: e.text() },
+    }
+    write_page(session_page(s, ExportState {}, theme), out, path, base, home)?
+}
+
+/// The page for a session. Nothing from the session is markup: it travels as base64.
+pub fn session_page(s: Session, state: ExportState, theme: wire.ExportTheme) -> str {
+    let data = std.enc.base64_str(page_data(s, state), .Standard)
+    fill(PAGE_HTML, [
+        ("{{CSS}}", export_css(theme)), ("{{JS}}", PAGE_JS.clone()), ("{{SESSION_DATA}}", data),
+        ("{{MARKED_JS}}", MARKED_JS.clone()), ("{{MARKED_CJK_FRIENDLY_JS}}", MARKED_CJK_JS.clone()),
+        ("{{HIGHLIGHT_JS}}", HIGHLIGHT_JS.clone()),
+    ])
+}
+
+// The object the viewer script reads. Header and entries keep the text of the file.
+priv fn page_data(s: Session, state: ExportState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    raw_field(mut w, "header", s.header_text())
+    w.key("entries")
+    w.begin_array()
+    for e in s.entries { w.raw(e.line) ?? w.null() }
+    w.end_array()
+    w.key("leafId")
+    if s.leaf is .Some(id) { w.str(id) } else { w.null() }
+    if !state.system.is_empty() { w.field_str("systemPrompt", state.system) }
+    if !state.tools.is_empty() {
+        w.key("tools")
+        w.array() { mut w =>
+            for t in state.tools {
+                w.object() { mut w =>
+                    w.field_str("name", t.name)
+                    w.field_str("description", t.description)
+                    raw_field(mut w, "parameters", t.schema)
+                }
+            }
+        }
+    }
+    if rendered_tools(s) is .Some(rendered) { raw_field(mut w, "renderedTools", rendered) }
+    w.end_object()
+    w.finish()
+}
+
+// Text that is not JSON would break the whole page, so it becomes null.
+priv fn raw_field(mut w: std.json.Writer, name: str, json: str) {
+    w.key(name)
+    w.raw(json) ?? w.null()
+}
+
+priv fn write_page(page: str, out: str, session_file: str, base: str, home: str) -> str needs { std.sys.Fs } fails { ExportError } {
+    let shown = out.clone()
+    if shown.is_empty() {
+        let name: str = std.path.file_name(session_file) ?? "session"
+        let stem: str = std.text.strip_suffix(name, ".jsonl") ?? name.clone()
+        shown = "bloodborne-session-$stem.html"
+    } else if shown.starts_with("~") {
+        shown = absolute(shown, base, home)
+    }
+    let path = absolute(shown, base, home)
+    try { std.sys.write_text(path, page)? } catch { std.sys.IoError { kind, .. } => fail ExportError { text: "$path: ${kind.message()}" } }
+    shown
+}

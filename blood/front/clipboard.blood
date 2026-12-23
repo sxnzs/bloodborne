@@ -1,0 +1,87 @@
+// What ctrl+v puts into the prompt: an image saved to a file, or the clipboard text.
+namespace front
+
+priv const LIST_TIMEOUT_NS: u64 = 1_000_000_000
+priv const READ_TIMEOUT_NS: u64 = 5_000_000_000
+priv const IMAGE_TYPES: [(str, str); 4] = [("image/png", "png"), ("image/jpeg", "jpg"), ("image/webp", "webp"), ("image/gif", "gif")]
+
+/// What the clipboard gave.
+pub enum Pasted {
+    /// The path of the file the image was written to.
+    Image(str)
+    Text(str)
+    Nothing
+    Failed(str)
+}
+
+// What one backend says about images.
+priv enum Picture {
+    Found { bytes: std.bytes.Bytes, extension: str }
+    Empty
+    /// The program is missing or failed, so another may be asked.
+    Unavailable
+}
+
+/// Reads an image through `wl-paste` or `xclip`, else text through those or `xsel`.
+pub fn read_clipboard() -> Pasted needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    let wayland_display: str = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    let session_type: str = std.sys.Env.var("XDG_SESSION_TYPE") ?? ""
+    let picture: Picture = .Unavailable
+    if !wayland_display.is_empty() || session_type == "wayland" { picture = wayland_image() }
+    if picture is .Unavailable { picture = x11_image() }
+    if picture is .Found { bytes, extension } { return save_image(bytes.view_of(), extension) }
+    let x_display: str = std.sys.Env.var("DISPLAY") ?? ""
+    if !wayland_display.is_empty() {
+        if program_output("wl-paste", ["--no-newline", "--type", "text"], READ_TIMEOUT_NS) is .Some(found) { return text_of(found.view_of()) }
+    }
+    if !x_display.is_empty() {
+        if program_output("xclip", ["-selection", "clipboard", "-out"], READ_TIMEOUT_NS) is .Some(found) { return text_of(found.view_of()) }
+        if program_output("xsel", ["--clipboard", "--output"], READ_TIMEOUT_NS) is .Some(found) { return text_of(found.view_of()) }
+    }
+    .Nothing
+}
+
+priv fn text_of(bytes: [u8]) -> Pasted {
+    if bytes.len() == 0 { return .Nothing }
+    .Text(str.from_utf8_lossy(bytes).clone())
+}
+
+priv fn wayland_image() -> Picture needs { std.sys.Process, std.sys.Clock } {
+    let .Some(listed) = program_output("wl-paste", ["--list-types"], LIST_TIMEOUT_NS) else { return .Unavailable }
+    let .Some((kind, extension)) = image_type(str.from_utf8_lossy(listed.view_of())) else { return .Empty }
+    let .Some(bytes) = program_output("wl-paste", ["--type", kind, "--no-newline"], READ_TIMEOUT_NS) else { return .Unavailable }
+    if bytes.len() == 0 { return .Empty }
+    .Found { bytes, extension }
+}
+
+priv fn x11_image() -> Picture needs { std.sys.Process, std.sys.Clock } {
+    let .Some(listed) = program_output("xclip", ["-selection", "clipboard", "-t", "TARGETS", "-o"], LIST_TIMEOUT_NS) else { return .Unavailable }
+    let .Some((kind, extension)) = image_type(str.from_utf8_lossy(listed.view_of())) else { return .Empty }
+    let .Some(bytes) = program_output("xclip", ["-selection", "clipboard", "-t", kind, "-o"], READ_TIMEOUT_NS) else { return .Unavailable }
+    if bytes.len() == 0 { return .Empty }
+    .Found { bytes, extension }
+}
+
+// The offered type to ask for, in the order of `IMAGE_TYPES`, and its file extension.
+priv fn image_type(offered: str) -> Option<(str, str)> {
+    for wanted in IMAGE_TYPES {
+        for line in std.text.split(offered, "\n") {
+            let full = line.trim()
+            let semicolon = std.text.find(full, ";") catch { std.NotFound { .. } => full.len() }
+            if std.text.lower(full[..semicolon].trim()) == wanted.0 { return .Some((full.clone(), wanted.1.clone())) }
+        }
+    }
+    .None
+}
+
+priv fn save_image(bytes: [u8], extension: str) -> Pasted needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let made: Result<str, std.os.Errno> = try std.os.temp_dir(std.sys.temp_dir(), "bloodborne-clipboard")
+    let directory = match made {
+        .Ok(path) => path,
+        .Err(_) => return .Failed("Failed to paste from clipboard: no temporary directory"),
+    }
+    let path = "$directory/pi-clipboard.$extension"
+    let written = try std.sys.Fs.write_atomic(path, bytes)
+    if written.is_err() { return .Failed("Failed to paste from clipboard: cannot write the image") }
+    .Image(path)
+}

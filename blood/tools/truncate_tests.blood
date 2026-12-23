@@ -1,0 +1,86 @@
+// Head and tail limits, continuation data and match-line cutting.
+namespace tools
+
+priv fn numbered(n: u64) -> str {
+    let out = ""
+    for i in 1u64..n + 1 { out.push("line-$i\n") }
+    out
+}
+
+priv fn repeated(piece: str, n: u64) -> str {
+    std.text.repeat(piece, n)
+}
+
+test "output within both limits is returned whole" {
+    let t = truncate_head("a\nb\n", 2000, 51200)
+    assert !t.truncated()
+    assert t.content == "a\nb\n"
+    assert t.total_lines == 2u64
+    assert t.output_bytes == 4u64
+}
+
+test "a trailing newline is not an extra line" {
+    let t = truncate_tail(numbered(4000), 2000, 51200)
+    assert t.total_lines == 4000u64
+    assert t.output_lines == 2000u64
+    assert t.by == "lines"
+    assert t.content.starts_with("line-2001\n")
+    assert t.content.ends_with("line-4000")
+}
+
+test "head stops at the byte limit on a whole line" {
+    let t = truncate_head(repeated("abcdefghi\n", 10), 2000, 25)
+    assert t.by == "bytes"
+    assert t.output_lines == 2u64
+    assert t.content == "abcdefghi\nabcdefghi"
+    assert t.output_bytes == 19u64
+}
+
+test "a first line over the byte limit keeps nothing" {
+    let t = truncate_head(repeated("x", 100), 2000, 50)
+    assert t.first_line_too_long
+    assert t.content == ""
+    assert t.output_lines == 0u64
+}
+
+test "the tail shows the end of an over-long last line after a short line" {
+    let long = repeated("y", 219000)
+    let t = truncate_tail("first line\n${long}END\n", 2000, 51200)
+    assert t.partial_line
+    assert t.content.ends_with("yyyyEND")
+    assert t.output_bytes == 51200u64
+}
+
+test "the tail shows an over-long line followed by a blank line" {
+    let long = repeated("y", 60000)
+    for eol in ["\n", "\r\n"] {
+        let t = truncate_tail("first line$eol${long}END$eol$eol", 2000, 51200)
+        assert t.partial_line
+        assert t.content.starts_with("yyyy")
+        assert t.content.contains("yEND")
+        assert t.output_lines == 2u64
+    }
+}
+
+test "a tail cut never splits a character" {
+    let t = truncate_tail(repeated("\u{20AC}", 10), 2000, 8)
+    assert t.content == "\u{20AC}\u{20AC}"
+    assert t.output_bytes == 6u64
+}
+
+test "a match line is cut at the unit limit without splitting a pair" {
+    let a499 = repeated("a", 499)
+    let cut = truncate_match_line("$a499\u{1F600}tail") ?? ""
+    assert cut == "$a499... [truncated]"
+    let a498 = repeated("a", 498)
+    let kept = truncate_match_line("$a498\u{1F600}tail") ?? ""
+    assert kept == "$a498\u{1F600}... [truncated]"
+    assert truncate_match_line(repeated("a", 500)).is_none()
+}
+
+test "sizes read as TypeScript prints them" {
+    assert format_size(512) == "512B"
+    assert format_size(51200) == "50.0KB"
+    assert format_size(1536) == "1.5KB"
+    assert format_size(5 * 1024 * 1024 + 512 * 1024) == "5.5MB"
+}

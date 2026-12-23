@@ -1,0 +1,244 @@
+// What Bedrock's ConverseStream answers with: the reply's events, and the errors in and before it.
+namespace ai
+
+const BEDROCK_REDACTED_PLACEHOLDER: str = "[Reasoning redacted]"
+
+const BEDROCK_RETENTION_HINT: str = " See https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html for supported data retention modes."
+
+/// One message of the binary stream as the event a `Decoder` takes: named after the event, or
+/// "exception:<type>", or "error" for an error Bedrock has no type for.
+pub fn bedrock_sse(frame: AwsFrame) -> SseEvent {
+    let kind: str = header_value(frame.headers, ":message-type") ?? ""
+    if kind == "exception" {
+        let name: str = header_value(frame.headers, ":exception-type") ?? ""
+        return SseEvent { name: "exception:$name", data: frame.payload.clone() }
+    }
+    if kind == "error" {
+        let message: str = header_value(frame.headers, ":error-message") ?? "UnknownError"
+        return SseEvent { name: "error", data: message }
+    }
+    let name: str = header_value(frame.headers, ":event-type") ?? ""
+    SseEvent { name, data: frame.payload.clone() }
+}
+
+/// Applies one event of the stream. Events this build does not know are skipped.
+pub fn bedrock_event(mut d: Decoder, ev: SseEvent, mut out: Vec<wire.Delta>) {
+    if ev.name == "error" {
+        d.reply.fail_with(ev.data)
+    } else if ev.name.starts_with("exception:") {
+        d.reply.fail_with(bedrock_exception(ev.name[10..].clone(), ev.data))
+    } else {
+        let parsed = try parse_lenient(ev.data)
+        match parsed {
+            .Ok(event) => bedrock_apply(mut d, ev.name, event.clone(), mut out),
+            .Err(_) => d.reply.fail_with("Could not parse Bedrock stream event ${ev.name}: ${ev.data}"),
+        }
+    }
+}
+
+/// Ends the reply: the stream must have said why it stopped, and that it answered.
+pub fn bedrock_end(mut d: Decoder) {
+    if !d.blocked.is_empty() {
+        d.reply.fail_with(d.blocked)
+    } else if d.reply.stop is .None {
+        d.reply.fail_with("Bedrock stream ended without a stop reason")
+    }
+}
+
+/// The message for a request Bedrock refused, worded as the AWS SDK and the TypeScript word it:
+/// the wording is what retry and context-overflow detection match.
+pub fn bedrock_http_error(status: u16, headers: Vec<Header>, body: str) -> str {
+    let text = std.text.trim(body)
+    let value = settings(text)
+    let named: str = header_value(headers, "x-amzn-errortype") ?? word(value, "code", word(value, "__type", ""))
+    let kind = bedrock_error_name(named)
+    let message = word(value, "message", word(value, "Message", ""))
+    if message.is_empty() {
+        let plain: str = if text.is_empty() { "$status status code (no body)" } else { "$status: ${clipped(text)}" }
+        return if kind.is_empty() { plain } else { bedrock_worded(kind, plain) }
+    }
+    bedrock_worded(if kind.is_empty() { "Unknown" } else { kind }, message)
+}
+
+// `com.amazon#ValidationException:http://...` is `ValidationException`.
+priv fn bedrock_error_name(named: str) -> str {
+    let colon: Option<u64> = try named.find(":")
+    let head: str = named[0..colon ?? named.len()].clone()
+    let hash: Option<u64> = try head.find("#")
+    if hash is .Some(at) { return head[at + 1..].clone() }
+    head
+}
+
+priv fn bedrock_exception(kind: str, payload: str) -> str {
+    let value = settings(payload)
+    let message = word(value, "message", word(value, "Message", ""))
+    let prefix = match bedrock_exception_name(kind) {
+        .Some(name) => name,
+        // An exception this build does not know says what it is in its payload.
+        .None => return bedrock_hinted(payload),
+    }
+    bedrock_worded(prefix, message)
+}
+
+priv fn bedrock_exception_name(kind: str) -> Option<str> {
+    if kind == "internalServerException" { return .Some("InternalServerException") }
+    if kind == "modelStreamErrorException" { return .Some("ModelStreamErrorException") }
+    if kind == "validationException" { return .Some("ValidationException") }
+    if kind == "throttlingException" { return .Some("ThrottlingException") }
+    if kind == "serviceUnavailableException" { return .Some("ServiceUnavailableException") }
+    .None
+}
+
+priv fn bedrock_worded(name: str, message: str) -> str {
+    let prefix: str = if name == "InternalServerException" {
+        "Internal server error"
+    } else if name == "ModelStreamErrorException" {
+        "Model stream error"
+    } else if name == "ValidationException" {
+        "Validation error"
+    } else if name == "ThrottlingException" {
+        "Throttling error"
+    } else if name == "ServiceUnavailableException" {
+        "Service unavailable"
+    } else {
+        name.clone()
+    }
+    "$prefix: ${bedrock_hinted(message)}"
+}
+
+priv fn bedrock_hinted(message: str) -> str {
+    if !lower(message).contains("data retention mode") { return message.clone() }
+    "$message$BEDROCK_RETENTION_HINT"
+}
+
+priv fn bedrock_apply(mut d: Decoder, kind: str, event: std.json.Value, mut out: Vec<wire.Delta>) {
+    if kind == "messageStart" {
+        if word(event, "role", "") != "assistant" {
+            d.reply.fail_with("Unexpected assistant message start but got user message start instead")
+        }
+    } else if kind == "contentBlockStart" {
+        bedrock_block_start(mut d, event, mut out)
+    } else if kind == "contentBlockDelta" {
+        bedrock_block_delta(mut d, event, mut out)
+    } else if kind == "contentBlockStop" {
+        if d.slots.remove(bedrock_slot(event)) is .Some(at) { out.push(.BlockEnd { index: at }) }
+    } else if kind == "messageStop" {
+        bedrock_stop(mut d, word(event, "stopReason", ""))
+    } else if kind == "metadata" {
+        bedrock_usage(mut d, child(event, "usage"))
+    }
+}
+
+// Events name a block by its position in Bedrock's message.
+priv fn bedrock_slot(event: std.json.Value) -> str {
+    "${number(event, "contentBlockIndex", 0.0).to_u64()}"
+}
+
+priv fn bedrock_block_start(mut d: Decoder, event: std.json.Value, mut out: Vec<wire.Delta>) {
+    let tool = child(child(event, "start"), "toolUse")
+    if !tool.is_object() { return }
+    let at = d.reply.open_call(word(tool, "toolUseId", ""), word(tool, "name", ""), mut out)
+    d.slots.insert(bedrock_slot(event), at)
+}
+
+// Text and reasoning have no start event: their first delta opens the block.
+priv fn bedrock_block_delta(mut d: Decoder, event: std.json.Value, mut out: Vec<wire.Delta>) {
+    let slot = bedrock_slot(event)
+    let delta = child(event, "delta")
+    let text = child(delta, "text")
+    let tool = child(delta, "toolUse")
+    let reasoning = child(delta, "reasoningContent")
+    if !text.is_null() {
+        let at = bedrock_open(mut d, slot, .Text)
+        if d.reply.drafts[at].kind == .Text { d.reply.add_text(at, word(delta, "text", ""), mut out) }
+    } else if tool.is_object() {
+        let found: Option<u64> = bedrock_found(d, slot)
+        let .Some(at) = found else { return }
+        if d.reply.drafts[at].kind == .Call { d.reply.add_args(at, word(tool, "input", ""), mut out) }
+    } else if reasoning.is_object() {
+        let at = bedrock_open(mut d, slot, .Thinking)
+        if d.reply.drafts[at].kind == .Thinking { bedrock_reasoning_delta(mut d, at, reasoning, mut out) }
+    }
+}
+
+priv fn bedrock_found(d: Decoder, slot: str) -> Option<u64> {
+    let .Some(at) = d.slots.get_view(slot) else { return .None }
+    .Some(at.to_owned())
+}
+
+priv fn bedrock_open(mut d: Decoder, slot: str, kind: DraftKind) -> u64 {
+    if bedrock_found(d, slot) is .Some(at) { return at }
+    let at = d.reply.open(Draft { kind })
+    d.slots.insert(slot.clone(), at)
+    at
+}
+
+// A block's signature holds Claude's signature or another model's encrypted reasoning, never
+// both. The encrypted bytes arrive in base64 pieces, kept as the base64 of all of them.
+priv fn bedrock_reasoning_delta(mut d: Decoder, at: u64, reasoning: std.json.Value, mut out: Vec<wire.Delta>) {
+    d.reply.add_thinking(at, word(reasoning, "text", ""), mut out)
+    if !d.reply.drafts[at].redacted { d.reply.drafts[at].signature.push(word(reasoning, "signature", "")) }
+    let piece = word(reasoning, "redactedContent", "")
+    if piece.is_empty() { return }
+    if !d.reply.drafts[at].redacted {
+        d.reply.drafts[at].redacted = true
+        d.reply.drafts[at].signature = ""
+        d.reply.add_thinking(at, BEDROCK_REDACTED_PLACEHOLDER, mut out)
+    }
+    let joined = bedrock_base64_bytes(d.reply.drafts[at].signature)
+    joined.append_move(bedrock_base64_bytes(piece))
+    d.reply.drafts[at].signature = std.enc.base64_str(joined.view_of(), .Standard)
+}
+
+priv fn bedrock_base64_bytes(text: str) -> Vec<u8> {
+    let decoded = try std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)
+    match decoded {
+        .Ok(bytes) => bytes.clone(),
+        .Err(_) => [],
+    }
+}
+
+// A reason that is not an answer is reported once the rest, the usage among it, has arrived.
+priv fn bedrock_stop(mut d: Decoder, reason: str) {
+    d.reply.raw_stop = .Some(reason.clone())
+    if reason == "end_turn" || reason == "stop_sequence" {
+        d.reply.stop = .Some(.Stop)
+    } else if reason == "max_tokens" || reason == "model_context_window_exceeded" {
+        d.reply.stop = .Some(.Length)
+    } else if reason == "tool_use" {
+        d.reply.stop = .Some(.ToolUse)
+    } else if reason.is_empty() {
+        d.reply.raw_stop = .None
+        d.blocked = "An unknown error occurred"
+    } else {
+        d.blocked = "Provider stopped with: $reason"
+    }
+}
+
+// `totalTokens` wins over the sum. Cache writes kept for an hour are charged differently.
+priv fn bedrock_usage(mut d: Decoder, usage: std.json.Value) {
+    if !usage.is_object() { return }
+    let input = number(usage, "inputTokens", 0.0).to_u64()
+    let output = number(usage, "outputTokens", 0.0).to_u64()
+    let told = number(usage, "totalTokens", 0.0).to_u64()
+    d.reply.counts = Counts {
+        input,
+        output,
+        cache_read: number(usage, "cacheReadInputTokens", 0.0).to_u64(),
+        cache_write: number(usage, "cacheWriteInputTokens", 0.0).to_u64(),
+        cache_write_1h: bedrock_hour_writes(child(usage, "cacheDetails")),
+        total: if told != 0 { told } else { input + output },
+    }
+}
+
+priv fn bedrock_hour_writes(details: std.json.Value) -> Option<u64> {
+    if !details.is_array() { return .None }
+    let total = 0u64
+    for i in 0..details.len() {
+        if details.at_view(i) is .Some(item) {
+            let detail = item.to_owned()
+            if word(detail, "ttl", "") == "1h" { total += number(detail, "inputTokens", 0.0).to_u64() }
+        }
+    }
+    .Some(total)
+}

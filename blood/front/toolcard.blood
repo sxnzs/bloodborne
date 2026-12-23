@@ -1,0 +1,331 @@
+// One tool call as rows: a header from its arguments, then its output, preview or diff.
+namespace front
+
+// Rows of output shown while collapsed, per tool (the reference renderers' limits).
+priv const BASH_ROWS: u64 = 5
+priv const WRITE_ROWS: u64 = 10
+priv const CLI_LINES: u64 = 12
+
+/// How tool blocks are drawn.
+pub struct CardStyle {
+    pub width: u64
+    pub expanded: bool
+    /// The keys that expand, for the hint.
+    pub expand_keys: str
+    pub home: str
+    pub cwd: str
+    /// How pictures are drawn; without one they are named in text.
+    pub images: Option<ImageProtocol> = .None
+    pub image_width: u64 = 60
+    /// Pixels of one cell, zero when unknown.
+    pub cell: CellSize = CellSize {}
+}
+
+/// The rows of one tool block, already wrapped to the width.
+pub fn tool_card(tool: ToolView, style: CardStyle) -> Vec<Line> {
+    let bg: Tok = match tool.state {
+        .Failed => .ToolErrorBg,
+        .Done => .ToolSuccessBg,
+        .Pending | .Running => .ToolPendingBg,
+    }
+    let body: Vec<Line> = []
+    let inner = style.width.saturating_sub(2)
+    // Arguments still streaming are not JSON yet.
+    let args = std.json.Value.parse(tool.args) catch { std.json.Bad { .. } => std.json.Value.Null }
+    for row in wrap(header(tool, args, style), inner) { body.push(row.clone()) }
+    for row in result_rows(tool, args, style, inner) { body.push(row.clone()) }
+    if tool.shell is .Some(end) {
+        for row in shell_end_rows(end, inner) { body.push(row.clone()) }
+    }
+    let rows: Vec<Line> = [Line { bg }]
+    for source in body {
+        let row = Line { bg }
+        row.spans.push(Span { text: " " })
+        for span in source.spans { row.spans.push(span.clone()) }
+        rows.push(move row)
+    }
+    for i in 0..tool.pictures.len() {
+        for row in picture_rows(tool.pictures[i], i, style, bg) { rows.push(row.clone()) }
+    }
+    rows.push(Line { bg })
+    rows
+}
+
+// The rows a picture takes, or one line naming it where it cannot be drawn.
+priv fn picture_rows(picture: ToolImage, index: u64, style: CardStyle, bg: Tok) -> Vec<Line> {
+    let bytes: Vec<u8> = []
+    if is_base64(picture.data) {
+        bytes = std.enc.base64_decode_vec(std.bytes.of_str(picture.data), .Standard) catch { std.Malformed { .. } => [] }
+    }
+    let size = image_size(bytes.view_of(), picture.mime)
+    let rows: Vec<Line> = []
+    // Kitty takes PNG only.
+    if style.images is .Some(protocol) && size is .Some(pixels) && (protocol == .Iterm2 || picture.mime == "image/png") {
+        let room = style.width.saturating_sub(2)
+        let most = std.num.max<u64>(std.num.min<u64>(room, style.image_width), 1)
+        let (columns, high) = image_cells(pixels, most, style.cell, protocol == .Kitty)
+        for r in 0..high {
+            rows.push(Line { bg, image: .Some(ImageRow { picture: index, row: r, rows: high, columns }) })
+        }
+        return rows
+    }
+    let mime = safe_one(picture.mime)
+    let shown: str = " [Image: [$mime]"
+    if size is .Some((width, height)) { shown.push(" ${width}x$height") }
+    shown.push("]")
+    rows.push(Line { spans: [Span { text: clip(shown, style.width), color: .ToolOutput }], bg })
+    rows
+}
+
+priv fn text_arg(args: std.json.Value, name: str) -> str {
+    let value = args.get(name) ?? std.json.Value.Null
+    safe(value.as_str() ?? "")
+}
+
+priv fn number_arg(args: std.json.Value, name: str) -> Option<u64> {
+    let value = args.get(name) ?? std.json.Value.Null
+    value.as_u64()
+}
+
+/// A path under the home directory written with `~`.
+pub fn short_path(path: str, home: str) -> str {
+    if home.is_empty() { return path.clone() }
+    if path == home { return "~" }
+    let prefix = "$home/"
+    if path.starts_with(prefix) {
+        let rest = path[prefix.len()..].clone()
+        return "~/$rest"
+    }
+    path.clone()
+}
+
+priv fn header(tool: ToolView, args: std.json.Value, style: CardStyle) -> Line {
+    let head = Line {}
+    let name = safe_one(tool.name)
+    let raw_path = if text_arg(args, "path").is_empty() { text_arg(args, "file_path") } else { text_arg(args, "path") }
+    let path = short_path(raw_path.replace("\n", " "), style.home)
+    match tool.name {
+        "bash" | "powershell" => {
+            let prompt: str = if tool.name == "bash" { "$" } else { "PS>" }
+            let command = text_arg(args, "command")
+            let shown: str = if command.is_empty() { "..." } else { command }
+            // A command kept out of the context is dimmed.
+            let hidden = if tool.shell is .Some(end) { end.hidden } else { false }
+            let color: Tok = if hidden { .Dim } else { .ToolTitle }
+            head.add("$prompt ${shown.replace("\n", "; ")}", color, BOLD)
+            if number_arg(args, "timeout") is .Some(seconds) { head.add(" (timeout ${seconds}s)", .Muted) }
+        }
+        "read" => {
+            title(mut head, name, path)
+            let offset = number_arg(args, "offset")
+            let limit = number_arg(args, "limit")
+            if offset is .Some(_) || limit is .Some(_) {
+                let first = offset ?? 1
+                let range = if limit is .Some(count) { ":$first-${first.saturating_add(count).saturating_sub(1)}" } else { ":$first" }
+                head.add(range, .Warning)
+            }
+        }
+        "write" | "edit" => title(mut head, name, path),
+        "bgrep" | "bfd" | "bdu" | "bjq" | "bawk" => cli_header(mut head, name, args),
+        "blood_scout" => {
+            head.add("blood_scout ", .ToolTitle, BOLD)
+            head.add(safe_one(text_arg(args, "symbol")), .Accent)
+            head.add(" in ${if path.is_empty() { "." } else { path }}", .ToolOutput)
+        }
+        "blood" => {
+            head.add("blood", .ToolTitle, BOLD)
+            let allow = strings_arg(args, "allow")
+            if !allow.is_empty() { head.add(" ${safe_one(std.text.join(allow, ", "))}", .Muted) }
+        }
+        _ => {
+            head.add(name, .ToolTitle, BOLD)
+            let flat = safe_one(tool.args)
+            if flat != "{}" { head.add(" ${clip(flat, 200)}", .Muted) }
+        }
+    }
+    head
+}
+
+priv fn strings_arg(args: std.json.Value, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let value = args.get(name) ?? std.json.Value.Null
+    if !value.is_array() { return out }
+    for i in 0..value.len() {
+        let item = value.at(i) ?? std.json.Value.Null
+        out.push(item.as_str() ?? "")
+    }
+    out
+}
+
+// An argument as it would be typed: quoted when a shell would need it.
+priv fn quoted(arg: str) -> str {
+    let plain = !arg.contains(" ") && !arg.contains("\t") && !arg.contains("\n") && !arg.contains("\"")
+        && !arg.contains("'") && !arg.contains("\\")
+    if plain { return arg.clone() }
+    let w = std.json.Writer.new()
+    w.str(arg)
+    w.finish()
+}
+
+priv fn cli_header(mut head: Line, name: str, args: std.json.Value) {
+    head.add(name, .ToolTitle, BOLD)
+    let shown: Vec<str> = []
+    for arg in strings_arg(args, "args") { shown.push(quoted(arg)) }
+    if !shown.is_empty() { head.add(" ${safe_one(std.text.join(shown, " "))}", .Accent) }
+    let value = args.get("stdin") ?? std.json.Value.Null
+    let stdin = value.as_str() ?? ""
+    if !stdin.is_empty() { head.add(" [stdin ${format_size(stdin.len())}]", .Muted) }
+}
+
+/// A byte count as the tools print it: 512B, 1.5KB, 2.0MB.
+pub fn format_size(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes}B" }
+    let unit: u64 = if bytes < 1024 * 1024 { 1024 } else { 1024 * 1024 }
+    let tenths = (bytes.saturating_mul(10) + unit / 2) / unit
+    let name: str = if unit == 1024 { "KB" } else { "MB" }
+    "${tenths / 10}.${tenths % 10}$name"
+}
+
+priv fn title(mut head: Line, name: str, path: str) {
+    head.add("$name ", .ToolTitle, BOLD)
+    if path.is_empty() {
+        head.add("...", .ToolOutput)
+    } else {
+        head.add(path, .Accent)
+    }
+}
+
+priv fn result_rows(tool: ToolView, args: std.json.Value, style: CardStyle, width: u64) -> Vec<Line> {
+    let failed = tool.state == .Failed
+    let output = safe(tool.output).trim()
+    match tool.name {
+        "edit" => edit_rows(tool, output, width),
+        "write" => write_rows(args, output, failed, style, width),
+        "read" => {
+            if !style.expanded && !failed { return [] }
+            let language = language_of_path(text_arg(args, "path"))
+            let lines = if failed { plain_lines(output, .Error) } else { highlight(output, language, .ToolOutput) }
+            spaced(wrap_all(lines, width))
+        }
+        "bash" | "powershell" => shell_rows(tool, output, style, width),
+        "bgrep" | "bfd" | "bdu" | "bjq" | "bawk" | "blood_scout" => cli_rows(tool, output, style, width),
+        "blood" => blood_rows(args, output, failed, style, width),
+        _ => listed(output, WRITE_ROWS, failed, style, width),
+    }
+}
+
+priv fn plain_lines(text: str, color: Tok) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    if text.is_empty() { return lines }
+    for row in std.text.split(text, "\n") { lines.push(line(row, color)) }
+    lines
+}
+
+// An empty row between the header and what follows it.
+priv fn spaced(rows: Vec<Line>) -> Vec<Line> {
+    if rows.is_empty() { return [] }
+    let out: Vec<Line> = [blank()]
+    for row in rows { out.push(row.clone()) }
+    out
+}
+
+priv fn hint(hidden: u64, what: str, style: CardStyle) -> Line {
+    let keys = style.expand_keys.clone()
+    line("... ($hidden $what, $keys to expand)", .Muted)
+}
+
+// The first rows of a result, with the number left out.
+priv fn head_rows(lines: Vec<Line>, max: u64, style: CardStyle, width: u64) -> Vec<Line> {
+    let rows = wrap_all(lines, width)
+    if style.expanded || rows.len() <= max { return spaced(rows) }
+    let shown: Vec<Line> = []
+    for i in 0..max { shown.push(rows[i].clone()) }
+    shown.push(hint(rows.len() - max, "more lines", style))
+    spaced(shown)
+}
+
+priv fn listed(output: str, max: u64, failed: bool, style: CardStyle, width: u64) -> Vec<Line> {
+    head_rows(plain_lines(output, if failed { .Error } else { .ToolOutput }), max, style, width)
+}
+
+// What a command the user typed came to, when that is worth saying.
+priv fn shell_end_rows(end: ShellEnd, width: u64) -> Vec<Line> {
+    let rows: Vec<Line> = []
+    if end.cancelled {
+        rows.push(line("(cancelled)", .Warning))
+    } else if end.exit_code is .Some(code) && code != 0 {
+        rows.push(line("(exit $code)", .Error))
+    }
+    if end.truncated {
+        let note: str = "Output truncated"
+        if end.full_output_path is .Some(path) { note = "Output truncated. Full output: ${safe_one(path)}" }
+        for row in wrap(line(note, .Warning), width) { rows.push(row.clone()) }
+    }
+    spaced(rows)
+}
+
+// Shells keep the end of their output in view.
+priv fn shell_rows(tool: ToolView, output: str, style: CardStyle, width: u64) -> Vec<Line> {
+    let color: Tok = if tool.state == .Failed { .Error } else { .ToolOutput }
+    let rows = wrap_all(plain_lines(output, color), width)
+    let shown: Vec<Line> = []
+    if style.expanded || rows.len() <= BASH_ROWS {
+        for row in rows { shown.push(row.clone()) }
+    } else {
+        shown.push(hint(rows.len() - BASH_ROWS, "earlier lines", style))
+        for i in rows.len() - BASH_ROWS..rows.len() { shown.push(rows[i].clone()) }
+    }
+    let out = spaced(shown)
+    let details = std.json.Value.parse(tool.details) catch { std.json.Bad { .. } => return out }
+    let path = safe_one(text_arg(details, "fullOutputPath"))
+    if !path.is_empty() {
+        for row in wrap(line("[Full output: $path]", .Warning), width) { out.push(row.clone()) }
+    }
+    out
+}
+
+// The first lines of a CLI result, then how it ended.
+priv fn cli_rows(tool: ToolView, output: str, style: CardStyle, width: u64) -> Vec<Line> {
+    let lines = plain_lines(output, if tool.state == .Failed { .Error } else { .ToolOutput })
+    let shown: Vec<Line> = []
+    let hidden = if style.expanded { 0 } else { lines.len().saturating_sub(CLI_LINES) }
+    for i in 0..lines.len() - hidden { shown.push(lines[i].clone()) }
+    if hidden > 0 { shown.push(hint(hidden, "more lines", style)) }
+    let details = std.json.Value.parse(tool.details) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let badges: Vec<str> = []
+    if number_arg(details, "exitCode") is .Some(code) && code != 0 { badges.push("exit $code") }
+    let truncated = details.get("truncated") ?? std.json.Value.Null
+    if truncated.as_bool() ?? false { badges.push("truncated") }
+    if !badges.is_empty() { shown.push(line("[${std.text.join(badges, ", ")}]", .Warning)) }
+    spaced(wrap_all(shown, width))
+}
+
+// The program given to the Blood VM, then what it printed.
+priv fn blood_rows(args: std.json.Value, output: str, failed: bool, style: CardStyle, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let source = text_arg(args, "source").trim_end()
+    if !source.is_empty() {
+        for row in head_rows(highlight(source, "blood", .ToolOutput), WRITE_ROWS, style, width) { out.push(row.clone()) }
+    }
+    for row in listed(output, CLI_LINES, failed, style, width) { out.push(row.clone()) }
+    out
+}
+
+priv fn write_rows(args: std.json.Value, output: str, failed: bool, style: CardStyle, width: u64) -> Vec<Line> {
+    let content = text_arg(args, "content").trim_end()
+    let out: Vec<Line> = []
+    if !content.is_empty() {
+        let language = language_of_path(text_arg(args, "path"))
+        for row in head_rows(highlight(content, language, .ToolOutput), WRITE_ROWS, style, width) { out.push(row.clone()) }
+    }
+    if failed {
+        for row in spaced(wrap_all(plain_lines(output, .Error), width)) { out.push(row.clone()) }
+    }
+    out
+}
+
+priv fn edit_rows(tool: ToolView, output: str, width: u64) -> Vec<Line> {
+    if tool.state == .Failed { return spaced(wrap_all(plain_lines(output, .Error), width)) }
+    let details = std.json.Value.parse(tool.details) catch { std.json.Bad { .. } => return [] }
+    spaced(wrap_all(diff_lines(text_arg(details, "diff")), width))
+}

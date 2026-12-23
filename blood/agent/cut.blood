@@ -1,0 +1,168 @@
+// Where compaction cuts: how much recent work is kept, and what goes into the summary.
+namespace agent
+
+/// When to compact and how much to keep.
+@derive(Copy)
+pub struct CompactionPolicy {
+    pub enabled: bool = true
+    pub reserve: u64 = 16384
+    pub keep_recent: u64 = 20000
+}
+
+/// Whether a context of `tokens` leaves less than the reserve free.
+pub fn CompactionPolicy.wants(p: CompactionPolicy, tokens: u64, window: u64) -> bool {
+    p.enabled && tokens + p.reserve > window
+}
+
+/// What a compaction will do, before any model is asked.
+pub struct Plan {
+    pub first_kept: str
+    pub history: Vec<wire.Message> = []
+    /// The start of a turn that is cut in the middle, summarised on its own.
+    pub turn_start: Vec<wire.Message> = []
+    pub split: bool = false
+    pub tokens_before: u64 = 0
+    pub previous: Option<str> = .None
+    pub read_files: Vec<str> = []
+    pub modified_files: Vec<str> = []
+}
+
+/// Plans a compaction, or returns nothing if there is nothing to summarise.
+pub fn Session.plan(s: Session, policy: CompactionPolicy) -> Option<Plan> {
+    let branch = s.branch()
+    if !branch.is_empty() && s.entries[branch[branch.len() - 1]].kind is .Compaction(_) { return .None }
+    let all = s.project()
+    if all.is_empty() { return .None }
+    let plan = Plan { first_kept: "", tokens_before: s.estimate(all).tokens }
+    let start: u64 = 0
+    if s.entries[all[0].index].kind is .Compaction(c) {
+        start = 1
+        plan.previous = .Some(c.summary.clone())
+        if !c.from_hook {
+            plan.read_files = c.read_files.clone()
+            plan.modified_files = c.modified_files.clone()
+        }
+    }
+    let cut = s.find_cut(all, start, policy.keep_recent)
+    if cut.first_kept >= all.len() { return .None }
+    plan.first_kept = s.entries[all[cut.first_kept].index].id.clone()
+    let history_end = cut.turn_start ?? cut.first_kept
+    plan.history = s.messages_between(all, start, history_end)
+    plan.split = cut.turn_start is .Some(_)
+    if plan.split { plan.turn_start = s.messages_between(all, history_end, cut.first_kept) }
+    if plan.history.is_empty() && plan.turn_start.is_empty() { return .None }
+    note_files(mut plan)
+    .Some(plan)
+}
+
+priv fn Session.messages_between(s: Session, all: Vec<Projected>, from: u64, to: u64) -> Vec<wire.Message> {
+    let out: Vec<wire.Message> = []
+    for i in from..to {
+        if s.entries[all[i].index].kind is .Compaction(_) { continue }
+        if all[i].message is .Some(m) { out.push(m.clone()) }
+    }
+    out
+}
+
+/// A cut in a list of projected entries. `turn_start` is set when the cut splits a turn.
+@derive(Copy)
+pub struct Cut {
+    pub first_kept: u64
+    pub turn_start: Option<u64> = .None
+}
+
+/// Walks back from the newest entry until `keep_recent` tokens are kept. A cut never falls on a
+/// tool result, because it must follow its call.
+pub fn Session.find_cut(s: Session, all: Vec<Projected>, start: u64, keep_recent: u64) -> Cut {
+    let points: Vec<u64> = []
+    for i in start..all.len() {
+        if s.can_cut_at(all[i]) { points.push(i) }
+    }
+    if points.is_empty() { return Cut { first_kept: start } }
+    let cut = points[0]
+    let kept: u64 = 0
+    let i = all.len()
+    while i > start {
+        i -= 1
+        kept += s.projected_tokens(all[i])
+        if kept == 0 || kept < keep_recent { continue }
+        cut = points[points.len() - 1]
+        for p in points {
+            if p >= i {
+                cut = p
+                break
+            }
+        }
+        if s.only_failed_attempts_after(all, cut) { cut += 1 }
+        break
+    }
+    // Entries that add nothing stay with the message after them.
+    while cut > start && all[cut - 1].message is .None && !(s.entries[all[cut - 1].index].kind is .Compaction(_)) { cut -= 1 }
+    if s.opens_turn(all[cut]) { return Cut { first_kept: cut } }
+    let t = cut
+    while t > start {
+        t -= 1
+        if s.opens_turn(all[t]) { return Cut { first_kept: cut, turn_start: .Some(t) } }
+    }
+    Cut { first_kept: cut }
+}
+
+priv fn Session.can_cut_at(s: Session, p: Projected) -> bool {
+    if s.entries[p.index].kind is .Compaction(_) { return false }
+    let .Some(m) = p.message else { return false }
+    !(m is .ToolResult(_))
+}
+
+priv fn Session.opens_turn(s: Session, p: Projected) -> bool {
+    p.message is .Some(_) && s.entries[p.index].starts_turn()
+}
+
+// After a retry, the last input is followed only by attempts that were edited out. The cut may then
+// move past that input, or it could never be summarised. Any other edit keeps the cut where it is.
+priv fn Session.only_failed_attempts_after(s: Session, all: Vec<Projected>, cut: u64) -> bool {
+    let omitted: Vec<str> = []
+    let failed_reply = false
+    for i in cut + 1..all.len() {
+        let e = s.entries[all[i].index].clone()
+        if e.kind is .Compaction(_) { return false }
+        if e.message() is .None { continue }
+        if all[i].message is .Some(_) { return false }
+        omitted.push(e.id.clone())
+        if e.is_assistant() { failed_reply = true }
+    }
+    for i in cut + 1..all.len() {
+        if s.entries[all[i].index].kind is .ContextEdit { target, content: .Some(_) } {
+            if !omitted.contains(target) { return false }
+        }
+    }
+    failed_reply
+}
+
+// Lists the files the summarised calls read and changed. A changed file is not listed as read.
+priv fn note_files(mut plan: Plan) {
+    for list in [plan.history.clone(), plan.turn_start.clone()] {
+        for m in list {
+            let .Assistant(a) = m else { continue }
+            for c in calls_of(a) {
+                let path = std.json.Cursor.new(c.args).str_or("path", "") ?? ""
+                if path.is_empty() { continue }
+                if c.name == "read" { plan.read_files.push(path.clone()) }
+                if c.name == "write" || c.name == "edit" { plan.modified_files.push(path.clone()) }
+            }
+        }
+    }
+    plan.modified_files = sorted_unique(plan.modified_files)
+    let modified = plan.modified_files.clone()
+    plan.read_files.retain { f => !modified.contains(f) }
+    plan.read_files = sorted_unique(plan.read_files)
+}
+
+priv fn sorted_unique(list: Vec<str>) -> Vec<str> {
+    let sorted = list.clone()
+    sorted.sort()
+    let out: Vec<str> = []
+    for s in sorted {
+        if out.is_empty() || out[out.len() - 1] != s { out.push(s.clone()) }
+    }
+    out
+}

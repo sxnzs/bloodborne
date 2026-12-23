@@ -1,0 +1,117 @@
+// auth.json, config values and which credential wins. Every value here is invented.
+namespace ai
+
+priv fn environment(pairs: Vec<(str, str)>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for (name, value) in pairs { out.insert(name.clone(), value.clone()) }
+    out
+}
+
+test "config values interpolate, escape and run commands" {
+    provide { std.sys.SystemProcess } {
+        let none = CommandCache {}
+        defer CommandCache.close(move none)
+        let env = environment([("A", "one"), ("B_2", "two")])
+        assert config_value("plain", env, none) is .Some(a) && a == "plain"
+        assert config_value("$$A-$${B_2}", env, none) is .Some(b) && b == "one-two"
+        assert config_value("$$$$A $$! $${not a name} $$ 1", env, none) is .Some(c) && c == "$$A ! $${not a name} $$ 1"
+        assert config_value("x$$MISSING", env, none) is .None
+        assert config_value("!printf ' hi \\n'", env, none) is .Some(d) && d == "hi"
+        assert config_value("!exit 1", env, none) is .None
+        assert config_value_error("$$X$${Y}", "key", env) == "Failed to resolve key from environment variables: X, Y"
+        assert config_value_error("!echo made-up", "key", env) == "Failed to resolve key from shell command"
+    }
+}
+
+test "auth.json is checked and its messages hold nothing from it" {
+    provide { std.sys.MemFs } {
+        assert read_auth_file("/none") is .Ok(empty) && members(empty).is_empty()
+        std.sys.Fs.write("/a", std.bytes.of_str("\u{FEFF}{\"openai\":{\"type\":\"api_key\",\"key\":\"k\"}}"))?
+        assert read_auth_file("/a") is .Ok(good) && members(good).len() == 1
+        std.sys.Fs.write("/b", std.bytes.of_str("{\"openai\":{\"type\":\"api_key\",\"key\":7}}"))?
+        assert read_auth_file("/b") is .Err(shape) && shape == "Invalid auth.json credential for provider \"openai\""
+        std.sys.Fs.write("/c", std.bytes.of_str("{\"made-up-secret\""))?
+        assert read_auth_file("/c") is .Err(broken) && broken == "Failed to read auth.json: not valid JSON"
+        std.sys.Fs.write("/d", std.bytes.of_str("[]"))?
+        assert read_auth_file("/d") is .Err(list) && list == "Invalid auth.json: expected an object"
+    }
+}
+
+priv fn key_of(provider: str, setup: ProviderSetup, creds: Credentials) -> str needs { std.sys.Process } {
+    let cache = CommandCache {}
+    defer CommandCache.close(move cache)
+    match resolve_auth(provider, setup, creds, cache) {
+        .Ok(found) => if found is .Some(auth) { auth.api_key.clone() } else { "none" },
+        .Err(problem) => problem.clone(),
+    }
+}
+
+test "the flag wins over auth.json, then models.json, then the environment" {
+    provide { std.sys.SystemProcess } {
+        let env = environment([("OPENAI_API_KEY", "from-env"), ("PI_KEY", "from-var")])
+        let stored = settings(r#"{"openai":{"type":"api_key","key":"$PI_KEY","env":{"PI_KEY":"from-auth"}}}"#)
+        let setup = ProviderSetup { api_key: "from-models" }
+        let all = Credentials { env: env.clone(), stored: stored.clone(), override_key: "from-flag" }
+        assert key_of("openai", setup, all) == "from-flag"
+        let no_flag = Credentials { env: env.clone(), stored: stored.clone() }
+        assert key_of("openai", setup, no_flag) == "from-auth"
+        let bare = Credentials { env: env.clone() }
+        assert key_of("openai", setup, bare) == "from-models"
+        assert key_of("openai", ProviderSetup {}, bare) == "from-env"
+        assert key_of("groq", ProviderSetup {}, bare) == "none"
+        assert has_auth("openai", ProviderSetup {}, bare) && !has_auth("groq", ProviderSetup {}, bare)
+        let unset = ProviderSetup { api_key: "$$NOPE" }
+        assert key_of("groq", unset, bare) == "Failed to resolve API key for provider \"groq\" from environment variable: NOPE"
+        let login = Credentials { env: env.clone(), stored: settings(r#"{"groq":{"type":"oauth","access":"a","refresh":"r","expires":1}}"#) }
+        assert key_of("groq", ProviderSetup {}, login) == "This build has no sign-in for this provider. Set an API key (groq)."
+    }
+}
+
+test "configured headers, authHeader and the Cloudflare gateway" {
+    provide { std.sys.SystemProcess } {
+        let cache = CommandCache {}
+        defer CommandCache.close(move cache)
+        let env = environment([("CLOUDFLARE_API_KEY", "cf"), ("CLOUDFLARE_ACCOUNT_ID", "acct"), ("T", "v")])
+        let creds = Credentials { env }
+        assert !has_auth("cloudflare-ai-gateway", ProviderSetup {}, creds)
+        creds.env.insert("CLOUDFLARE_GATEWAY_ID", "gate")
+        let .Ok(.Some(gate)) = resolve_auth("cloudflare-ai-gateway", ProviderSetup {}, creds, cache) else {
+            assert false
+            return
+        }
+        assert gate.api_key.is_empty() && header_value(gate.headers, "cf-aig-authorization") is .Some(c) && c == "Bearer cf"
+        assert fill_base_url("https://x/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}", gate.env) == "https://x/acct/gate"
+
+        let setup = ProviderSetup { api_key: "k", headers: [Header { name: "x-t", value: "$$T" }], auth_header: true }
+        let .Ok(.Some(local)) = resolve_auth("local", setup, creds, cache) else {
+            assert false
+            return
+        }
+        assert header_value(local.headers, "x-t") is .Some(t) && t == "v"
+        assert header_value(local.headers, "authorization") is .Some(a) && a == "Bearer k"
+    }
+}
+
+test "a command runs once for as long as the provider lives, unless it failed" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("ai-command")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let env: Map<str, str> = Map.new()
+        let cache = CommandCache {}
+        defer CommandCache.close(move cache)
+        let log = "${temp.path()}/runs"
+        // Prints how often it has run.
+        let counting = "!echo x >> '$log'; wc -l < '$log'"
+        assert config_value(counting, env, cache) is .Some(first) && first == "1"
+        assert config_value(counting, env, cache) is .Some(again) && again == "1"
+        let other = CommandCache {}
+        defer CommandCache.close(move other)
+        assert config_value(counting, env, other) is .Some(fresh) && fresh == "2"
+
+        let unlocked = "${temp.path()}/unlocked"
+        let locked = "!cat '$unlocked'"
+        assert config_value(locked, env, cache) is .None
+        std.sys.Fs.write(unlocked, std.bytes.of_str("made-up-key"))?
+        assert config_value(locked, env, cache) is .Some(key) && key == "made-up-key"
+    }
+}

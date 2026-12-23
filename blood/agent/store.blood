@@ -1,0 +1,91 @@
+// The session directory: where a project's sessions live, what is in it, and which one is newest.
+namespace agent
+
+/// The directory for sessions started in `cwd`, under the agent directory.
+pub fn session_dir(agent_dir: str, cwd: str) -> str {
+    let safe = cwd.replace("/", "-").replace("\\", "-").replace(":", "-")
+    // The leading slash is dropped, not turned into a dash.
+    let from: u64 = if cwd.starts_with("/") { 1 } else { 0 }
+    std.path.join(std.path.join(agent_dir, "sessions"), "--${safe[from..safe.len()]}--")
+}
+
+const NO_MESSAGES: str = "(no messages)"
+
+/// What a picker shows for one session file, or nothing if the file is not a session.
+pub fn session_info(path: str) -> Option<wire.SessionInfo> needs { std.sys.Fs } {
+    let .Some(s) = (try Session.read(path)).ok() else { return .None }
+    let info = wire.SessionInfo { path: path.clone(), id: s.header.id.clone(), cwd: s.header.cwd.clone(), name: s.name(), modified_ms: s.header.at_ms, parent: s.header.parent_session.clone() }
+    let newest: u64 = 0
+    let said: Vec<str> = []
+    for e in s.entries {
+        let .Chat(m) = e.kind else { continue }
+        info.messages += 1
+        let at = e.at_ms
+        match m {
+            .User { content, at_ms } => {
+                if at_ms > 0 { at = at_ms }
+                if info.first_prompt.is_empty() { info.first_prompt = content_text(content, " ") }
+                said.push(content_text(content, " "))
+            }
+            .Assistant(a) => {
+                if a.at_ms > 0 { at = a.at_ms }
+                said.push(content_text(a.content, " "))
+            }
+            _ => continue,
+        }
+        if at > newest { newest = at }
+    }
+    if newest > 0 { info.modified_ms = newest }
+    if info.first_prompt.is_empty() { info.first_prompt = NO_MESSAGES }
+    info.text = std.text.join(said, " ")
+    .Some(info)
+}
+
+/// Every session in `dir`, newest activity first. A missing directory has none.
+pub fn list_sessions(dir: str) -> Vec<wire.SessionInfo> needs { std.sys.Fs } {
+    let out: Vec<wire.SessionInfo> = []
+    for path in session_files(dir) {
+        if session_info(path) is .Some(i) { out.push(i.clone()) }
+    }
+    newest_first(mut out)
+    out
+}
+
+/// Every session of every project under the agent directory, newest activity first.
+pub fn list_all_sessions(agent_dir: str) -> Vec<wire.SessionInfo> needs { std.sys.Fs } {
+    let root = std.path.join(agent_dir, "sessions")
+    let out: Vec<wire.SessionInfo> = []
+    for d in std.sys.Fs.list(root) ?? [] {
+        if !(d.kind is .Dir) { continue }
+        for i in list_sessions(std.path.join(root, d.name)) { out.push(i.clone()) }
+    }
+    newest_first(mut out)
+    out
+}
+
+/// The session file in `dir` written last, of those started in `only_cwd` when it is given.
+pub fn latest_session(dir: str, only_cwd: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let best: Option<str> = .None
+    let best_ns: i64 = 0
+    for path in session_files(dir) {
+        let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { continue }
+        if best is .Some(_) && st.modified.ns <= best_ns { continue }
+        let .Some(header) = session_header(path) else { continue }
+        if !cwd_matches(header.cwd, only_cwd) { continue }
+        best_ns = st.modified.ns
+        best = .Some(path.clone())
+    }
+    best
+}
+
+priv fn session_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for f in std.sys.Fs.list(dir) ?? [] {
+        if f.name.ends_with(".jsonl") { out.push(std.path.join(dir, f.name)) }
+    }
+    out
+}
+
+priv fn newest_first(mut list: Vec<wire.SessionInfo>) {
+    list.sort_by { a, b => b.modified_ms.cmp(a.modified_ms) }
+}

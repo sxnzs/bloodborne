@@ -1,0 +1,11 @@
+// Which server-supplied URLs are shown as links.
+namespace oauth
+
+test "only http and https URLs are trusted, and they are normalized" {
+    assert trusted_http_url("https://auth.example/device?user_code=AB") == .Some("https://auth.example/device?user_code=AB")
+    assert trusted_http_url("http://127.0.0.1:8080/x") == .Some("http://127.0.0.1:8080/x")
+    assert trusted_http_url("file:///etc/passwd") == .None
+    assert trusted_http_url("javascript:alert(1)") == .None
+    assert trusted_http_url("not a url") == .None
+    assert trusted_http_url("") == .None
+}

@@ -1,0 +1,190 @@
+// Running commands: exit codes, truncation, timeouts, aborts and the process group.
+namespace tools
+
+priv fn run_bash(setup: Setup, json: str, on: str -> ()) -> Result<wire.ToolOutcome, Refusal>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } {
+    try {
+        let args = decode_args("bash", BASH_SCHEMA, json)?
+        bash_tool(setup, args, on)?
+    }
+}
+
+priv fn bash_says(setup: Setup, command: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } {
+    let w = std.json.Writer.new()
+    w.object() { mut w => w.field_str("command", command) }
+    match run_bash(setup, w.finish(), { text => {} }) {
+        .Ok(outcome) => said(outcome),
+        .Err(refusal) => refusal.message.clone(),
+    }
+}
+
+priv fn saved_path(output: str) -> str {
+    let start = try { output.find("Full output: ")? + 13 } catch { std.NotFound => 0u64 }
+    let rest = output[start..output.len]
+    let end = try { rest.find("]")? } catch { std.NotFound => 0u64 }
+    rest[0u64..end].clone()
+}
+
+test "commands run in the session directory with combined output" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-bash")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let setup = setup_in(temp.path())
+        assert bash_says(setup, "echo out; echo err >&2") == "out\nerr\n"
+        assert bash_says(setup, "pwd") == "${setup.cwd}\n"
+        assert bash_says(setup, "true") == "(no output)"
+        setup.command_prefix = "export FROM_PREFIX=yes"
+        assert bash_says(setup, "echo $$FROM_PREFIX") == "yes\n"
+    }
+}
+
+test "a failing command is an error result that keeps its output" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-exit")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let setup = setup_in(temp.path())
+        let got = match run_bash(setup, "{\"command\":\"echo boom; exit 7\"}", { text => {} }) {
+            .Ok(outcome) => outcome,
+            .Err(refusal) => wire.ToolOutcome {},
+        }
+        assert got.is_error
+        assert said(got) == "boom\n\n\nCommand exited with code 7"
+        assert bash_says(setup, "kill -TERM $$$$") == "(no output)\n\nCommand exited with code 143"
+    }
+}
+
+test "timeouts are validated, enforced and reported" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-timeout")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let setup = setup_in(temp.path())
+        assert settled(run_bash(setup, "{\"command\":\"x\",\"timeout\":0}", { text => {} })) == "Invalid timeout: must be a finite number of seconds"
+        assert settled(run_bash(setup, "{\"command\":\"x\",\"timeout\":1e10}", { text => {} })) == "Invalid timeout: maximum is 2147483.647 seconds"
+        let slow = settled(run_bash(setup, "{\"command\":\"echo started; sleep 20\",\"timeout\":0.5}", { text => {} }))
+        assert slow == "started\n\n\nCommand timed out after 0.5 seconds"
+    }
+}
+
+test "a timeout kills the whole group, also after the shell exited" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-group")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let setup = setup_in(temp.path())
+        let chatty = "(for i in $$(seq 1 60); do echo tick; sleep 0.05; done; echo done > survived) & exit 3"
+        let w = std.json.Writer.new()
+        w.object() { mut w =>
+            w.field_str("command", chatty)
+            w.field_f64("timeout", 0.6)
+        }
+        let got = settled(run_bash(setup, w.finish(), { text => {} }))
+        assert got.starts_with("tick\n")
+        assert got.contains("Command timed out after 0.6 seconds. The shell exited with code 3 after ")
+        std.sys.Clock.sleep(std.time.millis(3500))
+        assert contents("${setup.cwd}/survived") == "<missing>"
+    }
+}
+
+test "quiet background processes are left running" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-background")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let setup = setup_in(temp.path())
+        assert bash_says(setup, "(sleep 0.8; echo done > later) & echo hi") == "hi\n"
+        std.sys.Clock.sleep(std.time.millis(1500))
+        assert contents("${setup.cwd}/later") == "done\n"
+    }
+}
+
+test "an abort kills the command and says so" {
+    provide { std.sys.Host, Stopped } {
+        let temp = std.test.TempDir.with_prefix("tools-abort-bash")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let setup = setup_in(temp.path())
+        assert bash_says(setup, "sleep 20; echo no > ran") == "Command aborted"
+        assert contents("${setup.cwd}/ran") == "<missing>"
+    }
+}
+
+test "long output keeps the last lines and saves everything privately" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-long")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let setup = setup_in(temp.path())
+        let got = bash_says(setup, "for i in $$(seq -w 1 4000); do echo line-$$i; done")
+        assert got.starts_with("line-2001\n")
+        assert got.contains("line-4000\n\n[Showing lines 2001-4000 of 4000. Full output: ${setup.cwd}/pi-bash-")
+        let path = saved_path(got)
+        assert contents(path).starts_with("line-0001\n")
+        assert contents(path).ends_with("line-4000\n")
+        assert (std.sys.Fs.stat(path)?.mode & 0o777u16) == 0o600u16
+    }
+}
+
+test "an over-long last line shows its end" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-line")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let setup = setup_in(temp.path())
+        let got = bash_says(setup, "echo first line; head -c 219000 /dev/zero | tr '\\0' y; echo END")
+        assert got.contains("yyyyEND")
+        assert got.contains("[Showing last 50.0KB of line 2 ")
+        assert got.contains("Full output: ")
+    }
+}
+
+test "updates carry the output so far" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-update")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let setup = setup_in(temp.path())
+        let seen: Vec<str> = []
+        let done = run_bash(setup, "{\"command\":\"echo one; sleep 0.4; echo two\"}", { text => seen.push(text.clone()) })
+        assert settled(done) == "accepted: one\ntwo\n"
+        assert seen.len() >= 3
+        assert seen[0u64] == ""
+        assert seen[1u64] == "one\n"
+        assert seen[seen.len() - 1] == "one\ntwo\n"
+    }
+}
+
+test "a missing directory or shell is reported" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let setup = setup_in("/no/such/dir")
+        assert bash_says(setup, "true") == "Working directory does not exist: /no/such/dir\nCannot execute bash commands."
+        let other = setup_in("/tmp")
+        other.shell = "/no/such/shell"
+        assert bash_says(other, "true") == "Custom shell path not found: /no/such/shell"
+    }
+}
+
+test "the environment drops session variables and prefers the tool directory" {
+    let env = shell_environment([("PATH", "/usr/bin"), ("PI_SESSION_ID", "s"), ("HOME", "/h")], "/h/bin")
+    assert env == ["PATH=/h/bin:/usr/bin", "HOME=/h"]
+    assert shell_environment([("PATH", "/h/bin:/usr/bin")], "/h/bin") == ["PATH=/h/bin:/usr/bin"]
+}
+
+test "characters split across chunks are decoded once" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let capture = new_capture("/tmp", "pi-bash")
+        take_output(mut capture, [0xE2u8, 0x82u8])
+        assert capture.shown().content == ""
+        take_output(mut capture, [0xACu8, 0x0Au8, 0xFFu8])
+        end_output(mut capture)
+        assert capture.shown().content == "\u{20AC}\n\u{FFFD}"
+        assert capture.total_lines() == 2
+    }
+}
+
+test "an abort during a run keeps what was printed and kills the group" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("tools-abort-mid")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let setup = setup_in(temp.path())
+        provide { StopAt(std.sys.Clock.now() + 500000000) } {
+            assert bash_says(setup, "echo begun; (sleep 1.5; echo no > child) & sleep 20") == "begun\n\n\nCommand aborted"
+        }
+        std.sys.Clock.sleep(std.time.millis(1800))
+        assert contents("${setup.cwd}/child") == "<missing>"
+    }
+}

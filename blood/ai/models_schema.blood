@@ -1,0 +1,103 @@
+// What a models.json must look like, and the messages when it does not.
+namespace ai
+
+/// One line per problem, as `  - path: message`; empty when the file is usable.
+pub fn schema_problems(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if !value.is_object() {
+        out.push("  - root: must be object")
+        return out
+    }
+    if value.get_view("providers") is .None {
+        out.push("  - providers: must have required properties providers")
+        return out
+    }
+    let providers = child(value, "providers")
+    if !providers.is_object() { out.push("  - providers: must be object") }
+    for (name, config) in members(providers) { check_provider_shape(mut out, "providers.$name", config) }
+    out
+}
+
+priv fn check_provider_shape(mut out: Vec<str>, path: str, config: std.json.Value) {
+    if !config.is_object() {
+        out.push("  - $path: must be object")
+        return
+    }
+    for key in ["name", "baseUrl", "apiKey", "api"] { want_text(mut out, path, config, key) }
+    for key in ["compat", "headers", "modelOverrides"] { want_object(mut out, path, config, key) }
+    want_headers(mut out, path, config)
+    want_bool(mut out, path, config, "authHeader")
+    let models = child(config, "models")
+    if config.get_view("models") is .Some(_) && !models.is_array() { out.push("  - $path.models: must be array") }
+    for i in 0..models.len() {
+        let .Some(found) = models.at_view(i) else { continue }
+        let at = "$path.models.$i"
+        let model = found.to_owned()
+        if model.is_object() && model.get_view("id") is .None {
+            out.push("  - $at.id: must have required properties id")
+        }
+        check_model_shape(mut out, at, model)
+        let cost = child(model, "cost")
+        if cost.is_object() {
+            for key in ["input", "output", "cacheRead", "cacheWrite"] {
+                if cost.get_view(key) is .None { out.push("  - $at.cost.$key: must have required properties $key") }
+            }
+        }
+    }
+    for (id, change) in members(child(config, "modelOverrides")) {
+        check_model_shape(mut out, "$path.modelOverrides.$id", change)
+    }
+}
+
+priv fn check_model_shape(mut out: Vec<str>, path: str, model: std.json.Value) {
+    if !model.is_object() {
+        out.push("  - $path: must be object")
+        return
+    }
+    for key in ["id", "name", "api", "baseUrl"] { want_text(mut out, path, model, key) }
+    for key in ["compat", "headers", "cost", "thinkingLevelMap", "samplingParams"] { want_object(mut out, path, model, key) }
+    want_headers(mut out, path, model)
+    want_bool(mut out, path, model, "reasoning")
+    for key in ["contextWindow", "maxTokens"] {
+        let .Some(found) = model.get_view(key) else { continue }
+        let v = found.to_owned()
+        if !v.is_number() {
+            out.push("  - $path.$key: must be number")
+        } else if (v.as_f64() ?? 0.0) <= 0.0 {
+            out.push("  - $path.$key: must be > 0")
+        }
+    }
+    let input = child(model, "input")
+    if model.get_view("input") is .Some(_) && !input.is_array() { out.push("  - $path.input: must be array") }
+    for i in 0..input.len() {
+        let .Some(found) = input.at_view(i) else { continue }
+        let kind = found.to_owned().encode()
+        if kind != "\"text\"" && kind != "\"image\"" { out.push("  - $path.input.$i: must be equal to one of the allowed values") }
+    }
+}
+
+priv fn want_text(mut out: Vec<str>, path: str, object: std.json.Value, key: str) {
+    let .Some(found) = object.get_view(key) else { return }
+    let v = found.to_owned()
+    if !v.is_str() {
+        out.push("  - $path.$key: must be string")
+    } else if v.encode() == "\"\"" {
+        out.push("  - $path.$key: must not have fewer than 1 characters")
+    }
+}
+
+priv fn want_object(mut out: Vec<str>, path: str, object: std.json.Value, key: str) {
+    let .Some(found) = object.get_view(key) else { return }
+    if !found.to_owned().is_object() { out.push("  - $path.$key: must be object") }
+}
+
+priv fn want_bool(mut out: Vec<str>, path: str, object: std.json.Value, key: str) {
+    let .Some(found) = object.get_view(key) else { return }
+    if found.to_owned().as_bool() is .None { out.push("  - $path.$key: must be boolean") }
+}
+
+priv fn want_headers(mut out: Vec<str>, path: str, object: std.json.Value) {
+    for (name, v) in members(child(object, "headers")) {
+        if !v.is_str() { out.push("  - $path.headers.$name: must be string") }
+    }
+}

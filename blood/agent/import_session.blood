@@ -1,0 +1,39 @@
+// Importing a session file: a copy in the session folder, which is then the session in use.
+namespace agent
+
+/// Copies the file into `dir` under a free name and opens the copy. The source is only read, and a file
+/// that is not a session is not copied.
+pub fn import_session(input: str, dir: str, base: str, home: str) -> Session needs { std.sys.Fs } fails { ExportError } {
+    let source = absolute(input, base, home)
+    if !is_file(source) { fail ExportError { text: "File not found: $source" } }
+    let readable = try Session.read(source)
+    if readable is .Err(e) { fail ExportError { text: e.text() } }
+    let dest = copy_in(source, dir)?
+    let loaded = try Session.load(dest)
+    match loaded {
+        .Ok(found) => found.clone(),
+        .Err(e) => fail ExportError { text: e.text() },
+    }
+}
+
+// Returns where the file now is: itself when it was already there.
+priv fn copy_in(source: str, dir: str) -> str needs { std.sys.Fs } fails { ExportError } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let name: str = std.path.file_name(source) ?? "session.jsonl"
+        let dest = std.path.join(dir, name)
+        if is_file(dest) && std.sys.Fs.resolve(dest)? == std.sys.Fs.resolve(source)? { return dest }
+        let stem: str = std.text.strip_suffix(name, ".jsonl") ?? name.clone()
+        let ext: str = if stem == name { "" } else { ".jsonl" }
+        let n: u64 = 1
+        while (try std.sys.Fs.stat(dest)).ok() is .Some(_) {
+            dest = std.path.join(dir, "$stem-$n$ext")
+            n += 1
+        }
+        let bytes = std.sys.Fs.read(source)?
+        let fd = std.sys.Fs.open(dest, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        dest
+    } catch { std.sys.IoError { kind, .. } => fail ExportError { text: "$source: ${kind.message()}" } }
+}

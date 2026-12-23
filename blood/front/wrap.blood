@@ -1,0 +1,51 @@
+// Breaking styled lines into screen rows of a given width.
+namespace front
+
+/// The rows `source` takes at `width` cells. Words stay whole where they fit.
+pub fn wrap(source: Line, width: u64) -> Vec<Line> {
+    let plain = source.plain()
+    if width == 0 || cells(plain) <= width { return [source.clone()] }
+    let lead: u64 = 0
+    for span in source.cont { lead += cells(span.text) }
+    // A prefix that would leave no room is dropped.
+    let hang = if lead + 8 <= width { lead } else { 0 }
+    let rows: Vec<Line> = []
+    let start: u64 = 0
+    while start < plain.len() {
+        let room = if rows.is_empty() { width } else { width - hang }
+        let cut = ui.tokens.wrap_break_with(plain, start, plain.len(), room, .Unicode)
+        // A grapheme wider than the room still has to move on.
+        let next = if cut.next > start { cut.next } else { plain.len() }
+        let end = if cut.end > start { cut.end } else { next }
+        let row = Line { bg: source.bg }
+        if !rows.is_empty() && hang > 0 {
+            for span in source.cont { row.spans.push(span.clone()) }
+        }
+        slice_into(mut row, source, start, end)
+        rows.push(move row)
+        start = next
+    }
+    if rows.is_empty() { rows.push(Line { bg: source.bg }) }
+    rows
+}
+
+// Appends the bytes `start..end` of the line's text to `row`, keeping their styles.
+priv fn slice_into(mut row: Line, source: Line, start: u64, end: u64) {
+    let at: u64 = 0
+    for span in source.spans {
+        let next = at + span.text.len()
+        let from = if start > at { start } else { at }
+        let to = if end < next { end } else { next }
+        if from < to { row.add(span.text[from - at..to - at].clone(), span.color, span.attr) }
+        at = next
+    }
+}
+
+/// `wrap` for many lines.
+pub fn wrap_all(lines: Vec<Line>, width: u64) -> Vec<Line> {
+    let rows: Vec<Line> = []
+    for source in lines {
+        for row in wrap(source, width) { rows.push(row.clone()) }
+    }
+    rows
+}

@@ -1,0 +1,40 @@
+// Small text helpers the agent shares: JavaScript string lengths and joined content text.
+namespace agent
+
+/// The length JavaScript reports for `s`, in UTF-16 code units. Token estimates are built on it.
+pub fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x80 || b >= 0xC0 { n += 1 }
+        if b >= 0xF0 { n += 1 }
+    }
+    n
+}
+
+/// The longest prefix of `s` that is at most `units` UTF-16 code units and never splits a character.
+pub fn utf16_head(s: str, units: u64) -> str {
+    let used: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 0x80 && b < 0xC0 { continue }
+        let width: u64 = if b >= 0xF0 { 2 } else { 1 }
+        if used + width > units { return s[0..i] }
+        used += width
+    }
+    s.clone()
+}
+
+/// Every text block of `content`, joined with `sep`.
+pub fn content_text(content: Vec<wire.Block>, sep: str) -> str {
+    let parts: Vec<str> = []
+    for b in content {
+        if b is .Text { text, .. } { parts.push(text.clone()) }
+    }
+    std.text.join(parts, sep)
+}
+
+/// A user message holding one text block.
+pub fn user_text(text: str, at_ms: u64) -> wire.Message {
+    .User { content: [.Text { text: text.clone() }], at_ms }
+}

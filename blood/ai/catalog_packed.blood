@@ -1,0 +1,74 @@
+// The model data as one compressed text, so that the program needs no folder beside it.
+namespace ai
+
+/// The model data of a release.
+pub struct ModelData {
+    /// When it was generated, in milliseconds. Decides whether a downloaded catalog is newer.
+    pub generated_ms: Option<i64> = .None,
+    pub files: Vec<ModelFile> = [],
+}
+
+/// The models of one provider, as `{ api: { "chat:<id>": model } }`.
+pub struct ModelFile {
+    pub provider: str,
+    pub json: str,
+}
+
+/// Model data that cannot be packed or unpacked.
+pub struct BadData {
+    pub reason: str,
+}
+
+const UNPACKED_LIMIT: u64 = 32_000_000
+
+/// Reads a data folder: every `<provider>.json`, and the generation time from `.manifest.json`.
+pub fn read_data_folder(dir: str) -> ModelData needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for found in std.sys.Fs.list(dir)? {
+        if found.name.starts_with(".") || !found.name.ends_with(".json") { continue }
+        let provider = found.name[0..found.name.len() - 5].clone()
+        if !skipped_provider(provider) { names.push(provider) }
+    }
+    names.sort()
+    let out = ModelData {}
+    let manifest = std.text.from_utf8_lossy(std.sys.Fs.read("$dir/.manifest.json") ?? [])
+    out.generated_ms = parse_time(word(settings(manifest), "generatedAt", ""))
+    for provider in names {
+        let json = std.text.from_utf8_lossy(std.sys.Fs.read("$dir/$provider.json")?)
+        out.files.push(ModelFile { provider: provider.clone(), json })
+    }
+    out
+}
+
+priv fn parse_time(text: str) -> Option<i64> {
+    let .Some(t) = (try std.time.parse_rfc3339(text)).ok() else { return .None }
+    .Some(t.ns / 1_000_000)
+}
+
+/// The generation time on the first line, then `<provider> <json>` lines, compressed and in base64.
+pub fn pack_catalog(data: ModelData) -> str fails { BadData } {
+    let .Some(at) = data.generated_ms else { fail BadData { reason: "The model data has no .manifest.json with a generation time" } }
+    if data.files.is_empty() { fail BadData { reason: "The model data has no provider files" } }
+    let text: str = "$at\n"
+    for f in data.files {
+        let parsed = try std.json.Value.parse(f.json)
+        let .Ok(value) = parsed else { fail BadData { reason: "${f.provider}.json is not JSON" } }
+        text.push("${f.provider} ${value.encode()}\n")
+    }
+    std.enc.base64_str(std.compress.deflate.deflate_zlib_level(text, 9), .Standard)
+}
+
+/// Reads what `pack_catalog` wrote. Line breaks in it are ignored.
+pub fn unpack_catalog(packed: str) -> ModelData fails { BadData } {
+    let text = try {
+        let bytes = std.enc.base64_decode_vec(packed.replace("\n", ""), .Standard)?
+        std.text.from_utf8(std.compress.deflate.inflate_zlib(bytes, std.compress.deflate.Options { max_out: UNPACKED_LIMIT })?)?
+    } catch { _ => fail BadData { reason: "The built-in model data is damaged" } }
+    let lines = text.lines()
+    let out = ModelData { generated_ms: (try std.num.parse_i64(lines[0])).ok() }
+    for i in 1..lines.len() {
+        let space = lines[i].find(" ") ?? 0
+        if space > 0 { out.files.push(ModelFile { provider: lines[i][0..space].clone(), json: lines[i][space + 1..].clone() }) }
+    }
+    out
+}

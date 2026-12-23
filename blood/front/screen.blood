@@ -1,0 +1,284 @@
+// One frame: the transcript over the status, editor or selector, and footer.
+namespace front
+
+priv const SPINNER: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+priv const SPINNER_MS: u64 = 80
+priv const POPUP_ROWS: u64 = 8
+priv const OVERLAY_ROWS: u64 = 10
+
+/// The rows of a frame, the cursor cell and the room the next input works with.
+pub struct Frame {
+    pub rows: Vec<Line> = []
+    pub cursor: Option<(u64, u64)> = .None
+    pub room: Room = Room {}
+}
+
+/// Lays out the whole screen. Exactly `height` rows come back.
+pub fn compose(mut ui: Ui, mut transcript: Transcript, width: u64, height: u64, now_ms: u64) -> Frame {
+    let footer = footer_rows(ui.view, ui.branch, ui.home, width)
+    let panel = if ui.screen is .Some(open) {
+        screen_panel(ui, open, width, height)
+    } else if ui.overlay is .Some(overlay) {
+        overlay_panel(ui, overlay, width)
+    } else {
+        editor_panel(ui, width, height)
+    }
+    let above = status_rows(ui, width, now_ms)
+    // The editor keeps its place; the status and footer give way first on tiny screens.
+    let fixed = above.len() + panel.rows.len() + footer.len()
+    let page = if height > fixed + 1 { height - fixed } else { 1 }
+    let frame = Frame { room: Room { editor: width.saturating_sub(2), transcript: page } }
+    for row in transcript_rows(mut ui, mut transcript, width, page) { frame.rows.push(row.clone()) }
+    for row in above { frame.rows.push(row.clone()) }
+    let panel_top = frame.rows.len()
+    for row in panel.rows { frame.rows.push(row.clone()) }
+    for row in footer { frame.rows.push(row.clone()) }
+    // When everything does not fit, the top goes.
+    let cut = frame.rows.len().saturating_sub(height)
+    if cut > 0 {
+        let kept: Vec<Line> = []
+        for i in cut..frame.rows.len() { kept.push(frame.rows[i].clone()) }
+        frame.rows = kept
+    }
+    while frame.rows.len() < height { frame.rows.push(blank()) }
+    if panel.cursor is .Some((column, row)) && panel_top + row >= cut {
+        frame.cursor = .Some((column, panel_top + row - cut))
+    }
+    if ui.overlay is .None && ui.screen is .None && cut == 0 { search_box(mut frame, ui, width, page) }
+    frame
+}
+
+/// The frame of the regular mode: every row of the session, for the terminal to scroll.
+pub fn compose_scrollback(mut ui: Ui, mut transcript: Transcript, width: u64, height: u64, now_ms: u64) -> Frame {
+    transcript.update(ui.view, card_layout(ui, width))
+    let panel = if ui.screen is .Some(open) {
+        screen_panel(ui, open, width, height)
+    } else if ui.overlay is .Some(overlay) {
+        overlay_panel(ui, overlay, width)
+    } else {
+        editor_panel(ui, width, height)
+    }
+    let frame = Frame { room: Room { editor: width.saturating_sub(2), transcript: height } }
+    for row in header_rows(ui, width) { frame.rows.push(row.clone()) }
+    for row in transcript.window(0, transcript.height()) { frame.rows.push(row.clone()) }
+    for row in status_rows(ui, width, now_ms) { frame.rows.push(row.clone()) }
+    let panel_top = frame.rows.len()
+    for row in panel.rows { frame.rows.push(row.clone()) }
+    for row in footer_rows(ui.view, ui.branch, ui.home, width) { frame.rows.push(row.clone()) }
+    if panel.cursor is .Some((column, row)) { frame.cursor = .Some((column, panel_top + row)) }
+    frame
+}
+
+priv fn card_layout(ui: Ui, width: u64) -> Layout {
+    Layout {
+        width,
+        expanded: ui.expanded,
+        show_thinking: ui.show_thinking,
+        expand_keys: ui.keys.label("app.tools.expand"),
+        home: ui.home.clone(),
+        cwd: ui.view.status.cwd.clone(),
+        images: ui.images,
+        image_width: ui.image_width,
+        cell: ui.cell,
+    }
+}
+
+priv fn header_rows(ui: Ui, width: u64) -> Vec<Line> {
+    if !ui.show_header { return [] }
+    let title = Line {}
+    title.add(" bloodborne", .Accent, BOLD)
+    let interrupt = ui.keys.label("app.interrupt")
+    let clear = ui.keys.label("app.clear")
+    let exit = ui.keys.label("app.exit")
+    let expand = ui.keys.label("app.tools.expand")
+    let hints = " $interrupt to interrupt, $clear to clear (twice to exit), $exit to exit\n / for commands, ! to run a shell command, @ to name a file, $expand to expand tools"
+    let rows: Vec<Line> = [title]
+    for text in std.text.split(hints, "\n") { rows.push(line(clip(text, width), .Dim)) }
+    rows
+}
+
+priv fn transcript_rows(mut ui: Ui, mut transcript: Transcript, width: u64, page: u64) -> Vec<Line> {
+    transcript.update(ui.view, card_layout(ui, width))
+    let header = header_rows(ui, width)
+    let total = header.len() + transcript.height()
+    // New output below must not move what is being read.
+    if ui.scroll > 0 && total > ui.seen_rows { ui.scroll += total - ui.seen_rows }
+    ui.seen_rows = total
+    let most = total.saturating_sub(page)
+    if ui.scroll > most { ui.scroll = most }
+    reveal_match(mut ui, transcript, header, most, page)
+    let first = most - ui.scroll
+    ui.first_row = first
+    let rows: Vec<Line> = []
+    for i in 0..header.len() {
+        if i >= first && rows.len() < page { rows.push(header[i].clone()) }
+    }
+    let skip = first.saturating_sub(header.len())
+    for row in transcript.window(skip, page - rows.len()) { rows.push(row.clone()) }
+    while rows.len() < page { rows.push(blank()) }
+    mark_matches(ui, mut rows, first)
+    if ui.scroll > 0 {
+        let below = ui.scroll
+        rows[rows.len() - 1] = line(" ↓ $below more rows", .Accent)
+    }
+    rows
+}
+
+// Brings an open search up to date with the rows, and scrolls to a newly selected match that is
+// out of sight.
+priv fn reveal_match(mut ui: Ui, transcript: Transcript, header: Vec<Line>, most: u64, page: u64) {
+    let .Some(search) = ui.search.clone() else { return }
+    let stamp = (transcript.version(), header.len())
+    let rows: Option<Vec<str>> = .None
+    if search.is_stale(stamp) {
+        let text: Vec<str> = []
+        for row in header { text.push(row.plain()) }
+        for row in transcript.window(0, transcript.height()) { text.push(row.plain()) }
+        rows = .Some(text)
+    }
+    let target = search.refresh(stamp, rows)
+    ui.search = .Some(search)
+    let .Some(segment) = target else { return }
+    let first = most - ui.scroll
+    if segment.row >= first && segment.row < first + page { return }
+    let above = page / 3
+    let wanted = segment.row.saturating_sub(above)
+    ui.scroll = most - if wanted > most { most } else { wanted }
+}
+
+priv fn mark_matches(ui: Ui, mut rows: Vec<Line>, first: u64) {
+    let .Some(search) = ui.search else { return }
+    for i in 0..search.matches.len() {
+        let current = i == search.selected
+        for segment in search.matches[i].segments {
+            if segment.row < first || segment.row >= first + rows.len() { continue }
+            rows[segment.row - first].mark(segment.start, segment.end, if current { .Current } else { .Match })
+        }
+    }
+}
+
+// The query and the position among the matches, in a box over the top right of the transcript.
+priv fn search_box(mut frame: Frame, ui: Ui, width: u64, page: u64) {
+    let .Some(search) = ui.search else { return }
+    let wanted = width * 2 / 5
+    let size = std.num.min<u64>(if wanted > 32 { wanted } else { 32 }, width.saturating_sub(2))
+    if size < 8 || page < 3 || frame.rows.len() < 3 { return }
+    let inner = size - 2
+    let column = width - size - 1
+    let count = search.matches.len()
+    let result: str = if search.query.is_empty() {
+        ""
+    } else if count == 0 {
+        " No matches "
+    } else {
+        " ${search.selected + 1}/$count "
+    }
+    let room = inner.saturating_sub(cells(result) + 1)
+    let query = safe_one(search.query)
+    // The end of a long query is what is being typed.
+    while cells(query) > room.saturating_sub(1) && !query.is_empty() { query = query[std.text.next_grapheme(query, 0)..].clone() }
+    let shown: str = if query.is_empty() { clip("Find in transcript", room) } else { query.clone() }
+    let gap = " ".repeat(inner.saturating_sub(cells(shown) + cells(result) + 1))
+    let hint_color: Tok = if query.is_empty() { .Dim } else { .Text }
+    let top: Vec<Span> = [Span { text: "┌${"─".repeat(inner)}┐", color: .Border }]
+    let middle: Vec<Span> = [
+        Span { text: "│", color: .Border }, Span { text: " " }, Span { text: shown, color: hint_color },
+        Span { text: gap }, Span { text: result, color: .Dim }, Span { text: "│", color: .Border },
+    ]
+    let previous = ui.keys.label("tui.altScreen.searchPrevious")
+    let next = ui.keys.label("tui.altScreen.searchNext")
+    let buttons: str = " ↑ ${first_key(previous)} · ↓ ${first_key(next)} "
+    if cells(buttons) + 2 > inner { buttons = " ↑ ↓ " }
+    let rule = inner.saturating_sub(cells(buttons) + 1)
+    let bottom: Vec<Span> = [Span { text: "└${"─".repeat(rule)}$buttons─┘", color: .Border }]
+    frame.rows[0].overlay(column, size, top)
+    frame.rows[1].overlay(column, size, middle)
+    frame.rows[2].overlay(column, size, bottom)
+    frame.cursor = .Some((column + 2 + cells(query), 1))
+}
+
+priv fn first_key(label: str) -> str {
+    let end = std.text.find(label, "/") catch { std.NotFound { .. } => label.len() }
+    label[..end].clone()
+}
+
+priv fn status_rows(ui: Ui, width: u64, now_ms: u64) -> Vec<Line> {
+    let rows: Vec<Line> = []
+    let cancel = ui.keys.label("app.interrupt")
+    let message: str = match ui.view.activity {
+        .Idle => "",
+        .Working => "Working... ($cancel to interrupt)",
+        .Retrying { attempt, max, delay_ms, error: _ } => "Retrying ($attempt/$max) in ${delay_ms / 1000}s... ($cancel to cancel)",
+        .Compacting { reason: _ } => "Compacting context... ($cancel to cancel)",
+    }
+    if !message.is_empty() {
+        rows.push(blank())
+        let row = Line {}
+        let frame = SPINNER[now_ms / SPINNER_MS % SPINNER.len()]
+        row.add(" $frame ", .Accent)
+        row.add(clip(message, width.saturating_sub(3)), .Muted)
+        rows.push(move row)
+        if ui.view.activity is .Retrying { error, .. } {
+            let reason = safe_one(error)
+            rows.push(line(clip("   $reason", width), .Warning))
+        }
+    }
+    for queued in ui.queued {
+        let label: str = if queued.follow_up { "Follow-up" } else { "Steering" }
+        let text = safe_one(queued.text)
+        rows.push(line(clip(" $label: $text", width), .Dim))
+    }
+    if !ui.queued.is_empty() {
+        let dequeue = ui.keys.label("app.message.dequeue")
+        rows.push(line(clip(" ↳ $dequeue to edit all queued messages", width), .Dim))
+    }
+    rows
+}
+
+priv fn editor_panel(ui: Ui, width: u64, height: u64) -> Panel {
+    let color: Tok = if ui.editor.text.starts_with("!") { .BashMode } else { level_color(ui.view.status.thinking) }
+    let room = width.saturating_sub(2)
+    let text = ui.editor.text.clone()
+    let rows = layout_rows(text, room)
+    let (at, column) = cursor_at(text, rows, ui.editor.cursor)
+    let visible_most = if height * 3 / 10 > 5 { height * 3 / 10 } else { 5 }
+    let visible = if rows.len() < visible_most { rows.len() } else { visible_most }
+    let first = if at + 1 > visible { at + 1 - visible } else { 0 }
+    let panel = Panel {}
+    let above = if first > 0 { "↑ $first more" } else { "" }
+    panel.rows.push(border(width, color, above))
+    for i in first..first + visible {
+        let row = rows[i]
+        let shown = safe_one(text[row.start..row.end].clone())
+        panel.rows.push(line(" $shown", .Text))
+    }
+    let left = rows.len() - first - visible
+    let below = if left > 0 { "↓ $left more" } else { "" }
+    panel.rows.push(border(width, color, below))
+    let column_at = if column + 1 < width { column + 1 } else { width.saturating_sub(1) }
+    panel.cursor = .Some((column_at, at - first + 1))
+    if ui.completion is .Some(completion) {
+        for row in completion.picker.rows(width, POPUP_ROWS) { panel.rows.push(row.clone()) }
+    }
+    panel
+}
+
+priv fn overlay_panel(ui: Ui, overlay: Overlay, width: u64) -> Panel {
+    let panel = Panel {}
+    panel.rows.push(border(width, .BorderAccent, ""))
+    panel.rows.push(line(" ${overlay.picker.title}", .Accent))
+    let query = safe_one(overlay.picker.query)
+    panel.rows.push(line(clip(" > $query", width), .Text))
+    let column = cells(query) + 3
+    panel.cursor = .Some((if column < width { column } else { width.saturating_sub(1) }, 2))
+    if overlay.loading {
+        panel.rows.push(line("  Loading...", .Muted))
+    } else {
+        for row in overlay.picker.rows(width, OVERLAY_ROWS) { panel.rows.push(row.clone()) }
+    }
+    let confirm = ui.keys.label("tui.select.confirm")
+    let cancel = ui.keys.label("tui.select.cancel")
+    panel.rows.push(line(clip(" $confirm to select, $cancel to cancel", width), .Dim))
+    panel.rows.push(border(width, .BorderAccent, ""))
+    panel
+}

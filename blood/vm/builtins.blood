@@ -1,0 +1,130 @@
+// The built-in operations on the stack: output, text, conversions, bit counts and byte lanes.
+namespace vm
+
+/// The most bytes a program may print.
+pub const MAX_OUTPUT: u64 = 65536
+
+pub struct Data {
+    /// Every text a program can see: its string literals, its input and the tool replies.
+    pub texts: Vec<str>
+    /// The index in `texts` of the program's input.
+    pub input: u64
+    pub output: str
+}
+
+/// Run one built-in operation against the stack.
+pub fn run_builtin(mut data: Data, mut stack: Vec<Value>, builtin: Builtin) fails { Fault } {
+    match builtin {
+        .Input => {
+            let input = data.input
+            stack.push(.Text(Span { text: input, from: 0, len: data.texts[input].len() }))
+        }
+        .Print(ty) => {
+            print_value(mut data, take_top(mut stack), ty, false)?
+            stack.push(.Num(0))
+        }
+        .Println(ty) => {
+            print_value(mut data, take_top(mut stack), ty, true)?
+            stack.push(.Num(0))
+        }
+        .Len => {
+            let span = span_of(take_top(mut stack))?
+            stack.push(.Num(span.len))
+        }
+        .Split => {
+            let separator = span_of(take_top(mut stack))?
+            if separator.len == 0 { fail Fault { what: "empty_separator" } }
+            let text = span_of(take_top(mut stack))?
+            stack.push(.Parts(text, separator))
+        }
+        .UnpackSplit => {
+            match take_top(mut stack) {
+                .Parts(text, separator) => {
+                    stack.push(.Text(text))
+                    stack.push(.Text(separator))
+                }
+                _ => { fail Fault { what: "invalid_value" } }
+            }
+        }
+        .Index => {
+            let at = number_of(take_top(mut stack))?
+            let span = span_of(take_top(mut stack))?
+            if at >= span.len { fail Fault { what: "bounds_check" } }
+            stack.push(.Num(data.texts[span.text].byte(span.from + at).to_u64()))
+        }
+        .Load32 => {
+            let at = number_of(take_top(mut stack))?
+            let span = span_of(take_top(mut stack))?
+            if at > span.len || span.len - at < 32 { fail Fault { what: "bounds_check" } }
+            let lanes: [u8; 32] = [0; 32]
+            for i in 0u64..32 {
+                lanes[i] = data.texts[span.text].byte(span.from + at + i)
+            }
+            stack.push(.Lanes(lanes))
+        }
+        .Slice => slice(data, mut stack)?,
+        .Cast(from, to) => {
+            let bits = number_of(take_top(mut stack))?
+            let (negative, magnitude) = sign_magnitude(bits, from)
+            if !fits(to, negative, magnitude) { fail Fault { what: "integer_overflow" } }
+            stack.push(.Num(bits))
+        }
+        .Ones(ty) => {
+            let bits = number_of(take_top(mut stack))?
+            let width = bit_width(ty)
+            let kept = if width == 64 { bits } else { bits & ((1 << width) - 1) }
+            stack.push(.Num(std.u64.popcount(kept)))
+        }
+        .Zeros(ty) => {
+            let bits = number_of(take_top(mut stack))?
+            let zeros = if bits == 0 { 64 } else { std.u64.trailing_zeros(bits) }
+            let width = bit_width(ty)
+            stack.push(.Num(if zeros < width { zeros } else { width }))
+        }
+        .Splat => {
+            let byte = number_of(take_top(mut stack))?.to_u8()
+            stack.push(.Lanes([byte; 32]))
+        }
+        .Bitmask => {
+            let lanes = lanes_of(take_top(mut stack))?
+            let mask: u64 = 0
+            for i in 0u64..32 {
+                if lanes[i] >= 128 { mask |= 1 << i }
+            }
+            stack.push(.Num(mask))
+        }
+        .Assert => {
+            if number_of(take_top(mut stack))? == 0 { fail Fault { what: "assertion_failed" } }
+            stack.push(.Num(0))
+        }
+    }
+}
+
+priv fn slice(data: Data, mut stack: Vec<Value>) fails { Fault } {
+    let end = number_of(take_top(mut stack))?
+    let start = number_of(take_top(mut stack))?
+    let span = span_of(take_top(mut stack))?
+    if start > end || end > span.len { fail Fault { what: "bounds_check" } }
+    let whole = data.texts[span.text].len()
+    for edge in [span.from + start, span.from + end] {
+        if edge < whole && !std.text.is_char_boundary(data.texts[span.text], edge) {
+            fail Fault { what: "utf8_boundary" }
+        }
+    }
+    stack.push(.Text(Span { text: span.text, from: span.from + start, len: end - start }))
+}
+
+priv fn print_value(mut data: Data, value: Value, ty: Ty, newline: bool) fails { Fault } {
+    if ty == .Str {
+        let span = span_of(value)?
+        data.output.push(data.texts[span.text][span.from..span.from + span.len])
+    } else if ty == .Bool {
+        data.output.push(if number_of(value)? != 0 { "true" } else { "false" })
+    } else {
+        let (negative, magnitude) = sign_magnitude(number_of(value)?, ty)
+        if negative { data.output.push("-") }
+        data.output.push_u64(magnitude)
+    }
+    if newline { data.output.push("\n") }
+    if data.output.len() > MAX_OUTPUT { fail Fault { what: "host_memory_limit" } }
+}

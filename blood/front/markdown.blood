@@ -1,0 +1,317 @@
+// Markdown as styled lines: headings, lists, quotes, code blocks, tables and inline styles.
+namespace front
+
+priv struct Marks {
+    bold: u64 = 0
+    italic: u64 = 0
+    strike: u64 = 0
+    /// The destination of the open link and where its text started.
+    link: Option<str> = .None
+    link_text: str = ""
+}
+
+priv struct Writer {
+    base: Tok
+    base_attr: u64
+    lines: Vec<Line> = []
+    /// Quote bars and list indent in front of every row.
+    prefix: Vec<Span> = []
+    /// Prefix lengths to restore when containers close.
+    stack: Vec<u64> = []
+    /// Marker of a list item whose first row is not written yet.
+    marker: Option<Span> = .None
+}
+
+/// Renders `source`. Text takes `base` and `base_attr` unless markdown gives it another style.
+pub fn markdown(source: str, base: Tok, base_attr: u64 = 0) -> Vec<Line> {
+    let out = Writer { base, base_attr }
+    md.parse_events(safe(source), .Gfm, { batch, inlines =>
+        for i in 0..batch.events.len {
+            block(mut out, batch.events[i], batch, mut inlines)
+            // Paragraphs of a tight list sit directly under each other.
+            if batch.events[i] is .Para { .. } && md.is_tight_para(batch.events, i) { trim_gap(mut out) }
+        }
+    })
+    while !out.lines.is_empty() && is_gap(out.lines[out.lines.len() - 1]) { out.lines.truncate(out.lines.len() - 1) }
+    out.lines
+}
+
+priv fn bytes_text(bytes: [u8]) -> str { str.from_utf8_lossy(bytes) }
+
+priv fn block(mut out: Writer, event: md.Block, batch: md.Batch, mut inlines: md.Inlines) {
+    match event {
+        .Heading { level, text } => heading(mut out, level, text.slice(batch.text), mut inlines),
+        .Para { text, .. } => {
+            let rows = inline_rows(out, text.slice(batch.text), out.base, out.base_attr, false, mut inlines)
+            for row in move rows { put(mut out, move row) }
+            gap(mut out)
+        }
+        .Rule => {
+            put(mut out, [Span { text: "─".repeat(40), color: .MdHr }])
+            gap(mut out)
+        }
+        .Code { info, text } => code_block(mut out, bytes_text(info.slice(batch.text)), bytes_text(text.slice(batch.text))),
+        .Raw { text } => {
+            for row in std.text.split(bytes_text(text.slice(batch.text)).trim_end(), "\n") {
+                put(mut out, [Span { text: row.clone(), color: out.base, attr: out.base_attr }])
+            }
+            gap(mut out)
+        }
+        .Table { text, layout } => {
+            let source = text.slice(batch.text)
+            table(mut out, source, layout.body, batch.columns[layout.start..layout.end], mut inlines)
+        }
+        .Quote { count } => {
+            for _ in 0..count {
+                out.stack.push(out.prefix.len())
+                out.prefix.push(Span { text: "│ ", color: .MdQuoteBorder })
+            }
+        }
+        .EndQuote { count } => {
+            for _ in 0..count { leave(mut out) }
+            gap(mut out)
+        }
+        .Item { kind, position: _, task } => {
+            trim_gap_in_list(mut out)
+            item(mut out, kind, task)
+        }
+        .EndItem => {
+            trim_gap(mut out)
+            leave(mut out)
+        }
+        // Ends the last item of each list it closes; no `EndItem` comes for those.
+        .EndList { count, kind: _ } => {
+            for _ in 0..count { leave(mut out) }
+            gap(mut out)
+        }
+    }
+}
+
+// Writes one row behind the container prefix.
+priv fn put(mut out: Writer, move spans: Vec<Span>) {
+    let row = Line {}
+    for i in 0..out.prefix.len() {
+        let span = out.prefix[i].clone()
+        row.cont.push(span.clone())
+        row.spans.push(span)
+    }
+    if out.marker is .Some(marker) {
+        // The marker replaces the indent that continuation rows keep.
+        if !row.spans.is_empty() { row.spans.truncate(row.spans.len() - 1) }
+        row.spans.push(marker.clone())
+        out.marker = .None
+    }
+    for span in move spans { row.spans.push(move span) }
+    out.lines.push(move row)
+}
+
+// One empty row between blocks, never two.
+priv fn gap(mut out: Writer) {
+    if out.lines.is_empty() { return }
+    if is_gap(out.lines[out.lines.len() - 1]) { return }
+    let row = Line {}
+    for i in 0..out.prefix.len() { row.spans.push(out.prefix[i].clone()) }
+    out.lines.push(move row)
+}
+
+// Nothing but quote bars and indent.
+priv fn is_gap(row: Line) -> bool { row.plain().replace("│", "").trim().is_empty() }
+
+// A list that starts under a paragraph keeps the gap; an item under another item does not.
+priv fn trim_gap_in_list(mut out: Writer) {
+    if !out.stack.is_empty() { trim_gap(mut out) }
+}
+
+priv fn trim_gap(mut out: Writer) {
+    if !out.lines.is_empty() && is_gap(out.lines[out.lines.len() - 1]) {
+        out.lines.truncate(out.lines.len() - 1)
+    }
+}
+
+priv fn leave(mut out: Writer) {
+    trim_gap(mut out)
+    if !out.stack.is_empty() {
+        let depth = out.stack[out.stack.len() - 1]
+        out.stack.truncate(out.stack.len() - 1)
+        out.prefix.truncate(depth)
+    }
+    out.marker = .None
+}
+
+priv fn item(mut out: Writer, kind: md.ListKind, task: md.TaskState) {
+    let marker: str = match kind {
+        .Bullet => "- ",
+        .Ordered { start } => "$start. ",
+    }
+    match task {
+        .Checked => marker.push("[x] "),
+        .Unchecked => marker.push("[ ] "),
+        .None => {},
+    }
+    out.stack.push(out.prefix.len())
+    out.prefix.push(Span { text: " ".repeat(cells(marker)), color: .Plain })
+    out.marker = .Some(Span { text: marker, color: .MdListBullet })
+}
+
+priv fn heading(mut out: Writer, level: u64, source: [u8], mut inlines: md.Inlines) {
+    let attr = if level == 1 { BOLD | UNDERLINE } else { BOLD }
+    let rows = inline_rows(out, source, .MdHeading, attr, false, mut inlines)
+    let first = true
+    for row in rows {
+        let spans: Vec<Span> = []
+        if first && level > 2 { spans.push(Span { text: "${"#".repeat(level)} ", color: .MdHeading, attr }) }
+        for span in row { spans.push(span.clone()) }
+        put(mut out, spans)
+        first = false
+    }
+    gap(mut out)
+}
+
+priv fn code_block(mut out: Writer, info: str, code: str) {
+    let parts = std.text.split(info.trim(), " ")
+    let language = if parts.is_empty() { "" } else { parts[0].clone() }
+    put(mut out, [Span { text: "```$language", color: .MdCodeBlockBorder }])
+    let body: str = code.clone()
+    if body.ends_with("\n") { body = body[..body.len() - 1].clone() }
+    for source in highlight(body, language, .MdCodeBlock) {
+        let spans: Vec<Span> = [Span { text: "  " }]
+        for span in source.spans { spans.push(span.clone()) }
+        put(mut out, spans)
+    }
+    put(mut out, [Span { text: "```", color: .MdCodeBlockBorder }])
+    gap(mut out)
+}
+
+priv fn table(mut out: Writer, source: [u8], body_at: u64, columns: [md.TableColumn], mut inlines: md.Inlines) {
+    let rows: Vec<Vec<Vec<Span>>> = []
+    let header: Vec<Vec<Span>> = []
+    for column in columns { header.push(cell(out, column.cell.slice(source), BOLD, mut inlines)) }
+    rows.push(header)
+    let body = bytes_text(source[body_at..])
+    for text in std.text.split(body, "\n") {
+        if text.trim().is_empty() { continue }
+        let spans: Vec<md.Span> = []
+        let bytes = std.bytes.of_str(text)
+        md.split_table_row(bytes, mut spans)
+        let row: Vec<Vec<Span>> = []
+        for i in 0..columns.len {
+            if i < spans.len() {
+                row.push(cell(out, spans[i].slice(bytes), 0, mut inlines))
+            } else {
+                row.push([])
+            }
+        }
+        rows.push(row)
+    }
+    write_table(mut out, rows)
+}
+
+priv fn cell(out: Writer, source: [u8], attr: u64, mut inlines: md.Inlines) -> Vec<Span> {
+    let rows = inline_rows(out, source, out.base, out.base_attr | attr, true, mut inlines)
+    let spans: Vec<Span> = []
+    for row in rows {
+        for span in row { spans.push(span.clone()) }
+    }
+    spans
+}
+
+priv fn write_table(mut out: Writer, rows: Vec<Vec<Vec<Span>>>) {
+    let widths: Vec<u64> = []
+    for row in rows {
+        for i in 0..row.len() {
+            let width: u64 = 0
+            for span in row[i] { width += cells(span.text) }
+            if i == widths.len() { widths.push(width) }
+            if width > widths[i] { widths[i] = width }
+        }
+    }
+    for r in 0..rows.len() {
+        let spans: Vec<Span> = []
+        for i in 0..rows[r].len() {
+            if i > 0 { spans.push(Span { text: " │ ", color: .MdCodeBlockBorder }) }
+            let width: u64 = 0
+            for span in rows[r][i] {
+                width += cells(span.text)
+                spans.push(span.clone())
+            }
+            if width < widths[i] { spans.push(Span { text: " ".repeat(widths[i] - width) }) }
+        }
+        put(mut out, spans)
+        if r == 0 {
+            let rule: str = ""
+            for i in 0..widths.len() {
+                if i > 0 { rule.push("─┼─") }
+                rule.push("─".repeat(widths[i]))
+            }
+            put(mut out, [Span { text: rule, color: .MdCodeBlockBorder }])
+        }
+    }
+    gap(mut out)
+}
+
+// The rows of one run of inline markdown. Line breaks in the source start new rows.
+priv fn inline_rows(out: Writer, source: [u8], base: Tok, base_attr: u64, is_cell: bool, mut inlines: md.Inlines) -> Vec<Vec<Span>> {
+    let rows: Vec<Vec<Span>> = []
+    let row: Vec<Span> = []
+    let marks = Marks {}
+    let quoted = out.prefix.len() > 0 && out.prefix[0].color == .MdQuoteBorder
+    let color: Tok = if quoted && base == out.base { .MdQuote } else { base }
+    let attr = if quoted { base_attr | ITALIC } else { base_attr }
+    if is_cell {
+        inlines.parse_cell(source) { event => inline_event(mut rows, mut row, mut marks, event, color, attr) }
+    } else {
+        inlines.parse(source) { event => inline_event(mut rows, mut row, mut marks, event, color, attr) }
+    }
+    rows.push(row)
+    rows
+}
+
+priv fn inline_event(mut rows: Vec<Vec<Span>>, mut row: Vec<Span>, mut marks: Marks, event: md.Inline, color: Tok, attr: u64) {
+    match event {
+        .Text { text } | .Html { text } => word(mut row, mut marks, bytes_text(text), color, attr),
+        .Code { text } => word(mut row, mut marks, bytes_text(text), .MdCode, attr),
+        .Autolink { kind: _, text, safe: _ } => row.push(Span { text: bytes_text(text), color: .MdLink, attr: attr | UNDERLINE }),
+        .Open { tag } => mark(mut marks, tag, true),
+        .Close { tag } => mark(mut marks, tag, false),
+        .Link { dest, title: _, safe: _ } => {
+            marks.link = .Some(bytes_text(dest))
+            marks.link_text = ""
+        }
+        .EndLink => end_link(mut row, mut marks),
+        .Image { dest: _, title: _, safe: _ } => word(mut row, mut marks, "[image] ", .Muted, attr),
+        .EndImage => {},
+        .Break { kind: _ } => rows.push(std.mem.replace(mut row, [])),
+    }
+}
+
+priv fn mark(mut marks: Marks, tag: md.Tag, open: bool) {
+    let step: u64 = 1
+    match tag {
+        .Strong => marks.bold = if open { marks.bold + step } else { marks.bold.saturating_sub(step) },
+        .Em => marks.italic = if open { marks.italic + step } else { marks.italic.saturating_sub(step) },
+        .Del => marks.strike = if open { marks.strike + step } else { marks.strike.saturating_sub(step) },
+    }
+}
+
+priv fn word(mut row: Vec<Span>, mut marks: Marks, text: str, color: Tok, base_attr: u64) {
+    let attr = base_attr
+    if marks.bold > 0 { attr |= BOLD }
+    if marks.italic > 0 { attr |= ITALIC }
+    if marks.strike > 0 { attr |= STRIKE }
+    let shown = color
+    if marks.link is .Some(_) {
+        marks.link_text.push(text)
+        shown = .MdLink
+        attr |= UNDERLINE
+    }
+    row.push(Span { text: text.clone(), color: shown, attr })
+}
+
+// A link whose text is not its address shows the address after it.
+priv fn end_link(mut row: Vec<Span>, mut marks: Marks) {
+    if marks.link is .Some(dest) {
+        let shown = dest.strip_prefix("mailto:") ?? dest
+        if marks.link_text != dest && marks.link_text != shown { row.push(Span { text: " ($dest)", color: .MdLinkUrl }) }
+    }
+    marks.link = .None
+}

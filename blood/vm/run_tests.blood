@@ -1,0 +1,242 @@
+// What programs print and how they stop, ported from the Rust execution tests.
+namespace vm
+
+/// Run a finished program, answering no calls. A stop is its message.
+pub fn output_of(source: str, input: str) -> str {
+    let compiled = try compile(source)
+    let program = match move compiled {
+        .Ok(found) => found,
+        .Err(refused) => { return refused.message }
+    }
+    let started = try start(move program, input, [])
+    let run = match move started {
+        .Ok(found) => found,
+        .Err(refused) => { return refused.message }
+    }
+    loop {
+        let stepped = try run.resume()
+        match move stepped {
+            .Ok(found) => match move found {
+                .Done(output) => { return output }
+                _ => {}
+            },
+            .Err(trap) => { return trap.message }
+        }
+    }
+    ""
+}
+
+priv fn traps(body: str, what: str) -> bool {
+    let found = output_of("fn main() needs { Output } {\n$body\n}", "")
+    let wanted = found.starts_with("blood trap: $what in main at line ")
+    if !wanted { dbg(found.clone()) }
+    wanted
+}
+
+test "the prefilter rejects false candidates at every lane boundary" {
+    let tail = std.text.repeat("d", 32)
+    for i in [0u64, 1, 5, 12, 26, 27, 28, 31, 32, 33, 55, 63, 128] {
+        let lead = std.text.repeat("b", i)
+        for rest in ["blood", "bzzzd", "bxxxdλblood", "bloodblood"] {
+            let data = "bzzzd$lead$rest$tail"
+            let offset = data.find("blood") ?? data.len()
+            assert output_of(PREFILTER, data) == "$offset\n"
+        }
+    }
+}
+
+test "the two-byte search agrees across lane boundaries" {
+    for i in [0u64, 1, 7, 30, 31, 32, 33, 63, 64, 100] {
+        let lead = std.text.repeat("x", i)
+        for rest in ["fn", "fn λ fn", "f", ""] {
+            let data = "$lead$rest"
+            let offset = data.find("fn") ?? data.len()
+            assert output_of(FIND, data) == "$offset\n"
+        }
+    }
+}
+
+test "the record counter and the counting examples run" {
+    assert output_of(RECORDS, "") == "0\n"
+    assert output_of(RECORDS, "\n") == "1\n"
+    assert output_of(RECORDS, "hello\n\nworld") == "3\n"
+    assert output_of(RECORDS, "a\nb\n") == "2\n"
+    assert output_of(FIBONACCI, "") == "144\n"
+    assert output_of(COUNT_FN, "fn a\nx\nfn fn\nfn ") == "3\n"
+}
+
+test "control flow, printing and a runtime trap" {
+    let source = r#"fn rec(n:u64) -> u64 {
+        if n == 0 { return 1 }
+        n * rec(n - 1)
+    }
+    fn show(s:str) needs { Output } {println(s)}
+    fn main() needs { Output } {
+        let mut i:u32 = 0
+        loop {
+            i += 1
+            if i == 2 { continue }
+            if i > 3 { break }
+            print(i)
+        }
+        show("::λ\"\\{}")
+        println(rec(6))
+        println(true || 42 / 0 == 2)
+        println(false && input()[999] == 0)
+        println(1u64 << 63)
+        println(-8i32.count_ones())
+        println(18446744073709551615u64.count_ones())
+        println(-9i32 / 2)
+        println(input()[0])
+    }"#
+    assert output_of(source, "λ")
+        == "13::λ\"\\{}\n720\ntrue\nfalse\n9223372036854775808\n29\n64\n-4\n206\n"
+    let empty = output_of(source, "")
+    assert empty.contains("bounds_check") && empty.contains("main")
+}
+
+test "slices stay on character boundaries" {
+    let source = r#"fn main() needs { Output } {
+        let s = input()
+        let head = s.slice(0, 1)
+        println(head)
+        println(s.slice(1, 3))
+        println(s.slice(3, 4))
+        println(s.slice(4, 4).len())
+        println(head == "a")
+        println(s.slice(0, 4).slice(1, 3))
+        println(s.slice(0, s.len()).len())
+    }"#
+    assert output_of(source, "aλb") == "a\nλ\nb\n0\ntrue\nλ\n4\n"
+    let ranges = [("0, 5", "bounds_check"), ("4, 1", "bounds_check"), ("2, 4", "utf8_boundary"),
+        ("0, 2", "utf8_boundary"), ("2, 2", "utf8_boundary")]
+    for case in ranges {
+        let (range, what) = case.clone()
+        let found = output_of("fn main() needs { Output } {\nprintln(input().slice($range))\n}", "aλb")
+        assert found == "blood trap: $what in main at line 2"
+    }
+}
+
+test "range loops evaluate their bounds once and continue at the increment" {
+    let source = r#"namespace demo;
+    fn bound() -> u64 needs { Output } { print("b"); 4 }
+    fn is_ascii_digit(c: u8) -> bool { false }
+    pub fn main() needs { Output } {
+        let i = 1
+        for i: u64 in i..bound() {
+            if i == 2 { continue }
+            for j in 0..i {
+                if j == 2 { break }
+                print(j)
+            }
+        }
+        println(i)
+        for _ in 4..3 { assert(false) }
+        for _ in 0..0 { assert(false) }
+        for k in 18446744073709551614..18446744073709551615 { println(k) }
+        let s = "λ3\n"
+        println(s[0..s.len - 2])
+        println(std.text.is_ascii_alnum(s.byte(2)))
+        println(is_ascii_digit('3'))
+        println(std.text.find_byte_in(s, 1, s.len, '\n'))
+        println(std.text.find_byte_in(s, 0, 2, '3'))
+    }"#
+    assert output_of(source, "") == "b0011\n18446744073709551614\nλ\ntrue\nfalse\n3\n2\n"
+}
+
+test "split views and text search" {
+    let source = r#"fn sep() -> str needs { Output } { print("s"); "λ" }
+    fn matches_at() -> bool { false }
+    fn main() needs { Output } {
+        let mut text = input()
+        let parts = text.split(sep())
+        text = ""
+        println(parts.len())
+        println(parts[1].clone())
+        for p: str in parts {
+            if p == "skip" { continue }
+            if p == "stop" { break }
+            print("["); print(p); print("]")
+        }
+        for p in std.text.split("aaaaa", "aa") { print(p.len) }
+        println("")
+        assert(!matches_at())
+        assert("aab".contains("ab") && !"λ".contains("β"))
+        assert("λz".starts_with("λ") && "zλ".ends_with("λ"))
+        assert(!"λ".starts_with("λλ") && !"x".ends_with("xy"))
+        assert("".contains("") && "a".starts_with("") && "".ends_with(""))
+        assert("a\0b".contains("\0"))
+        println("$$name")
+    }"#
+    assert output_of(source, "λéλλskipλ") == "s5\né\n[][é][][]001\n$$name\n"
+    assert output_of(source, "aλstopλb") == "s3\nstop\n[a]001\n$$name\n"
+}
+
+test "text search is metered" {
+    let source = r#"fn main() { input().contains("aaaaaaaaaaaaaaaaaaab"); }"#
+    let found = output_of(source, std.text.repeat("a", 5000))
+    assert found.starts_with("blood trap: step_budget_exceeded in std.text.")
+}
+
+test "every runtime limit is a trap naming its place" {
+    assert traps("255u8 + 1;", "integer_overflow")
+    assert traps("0u64 - 1;", "integer_overflow")
+    assert traps("18446744073709551615u64 * 18446744073709551615u64;", "integer_overflow")
+    assert traps("2147483647i32 + 1i32;", "integer_overflow")
+    assert traps("let n:i32 = -2147483648; n / -1i32;", "integer_overflow")
+    assert traps("let n:i64 = -9223372036854775808; n / -1i64;", "integer_overflow")
+    assert traps("1 / 0;", "division_by_zero")
+    assert traps("1u32 << 32;", "shift_out_of_bounds")
+    assert traps("std.simd.u8x32.load(input(), 0);", "bounds_check")
+    assert traps("let parts = \"abc\".split(input())", "empty_separator")
+    assert traps("assert(false)", "assertion_failed")
+    assert traps("main()", "host_depth_limit")
+    assert traps("loop {}", "step_budget_exceeded")
+    assert traps("loop {println(42)}", "host_memory_limit")
+}
+
+test "the deepest call chain is sixty-four frames" {
+    let source = "fn f(n:u64) { if n > 0 { f(n - 1) } }\nfn main() { f(DEPTH) }"
+    assert output_of(source.replace("DEPTH", "62"), "") == ""
+    assert output_of(source.replace("DEPTH", "63"), "").contains("host_depth_limit")
+}
+
+test "signed arithmetic, shifts, bit counts and casts" {
+    let source = r#"fn main() needs { Output } {
+        println(-7i32 % 2i32)
+        println(-7i64 / 2i64)
+        println(-8i32 >> 1i32)
+        println(1i32 << 31i32)
+        println(3i32 << 31i32)
+        println(255u8 << 4u8)
+        println(0u32.trailing_zeros())
+        println(-1i32.count_ones())
+        println(8i64.trailing_zeros())
+        let low:i32 = -2147483648
+        println(low % -1i32)
+        println(low < 0i32)
+        println(5u64.to_i32())
+    }"#
+    assert output_of(source, "")
+        == "-1\n-3\n-4\n-2147483648\n-2147483648\n240\n32\n32\n3\n0\ntrue\n5\n"
+    assert traps("let n:i32 = -1; println(n.to_u64())", "integer_overflow")
+    assert traps("println(300u64.to_u8())", "integer_overflow")
+    assert traps("println(18446744073709551615u64.to_i64())", "integer_overflow")
+    assert traps("1i32 << -1i32;", "shift_out_of_bounds")
+}
+
+test "generated arithmetic matches this language's" {
+    let source = "fn main() needs { Output } {\n"
+    let expected = ""
+    let state: u32 = 0x9e3779b9
+    for _ in 0u64..60 {
+        state = std.u32.wrapping_add(std.u32.wrapping_mul(state, 1664525), 1013904223)
+        let n = state
+        let bits = state % 32
+        source.push("println((($${n}u32 << $bits) ^ ($${n}u32 >> 3)) & 0xffffff)\n".replace("$${n}", "$n"))
+        let value = ((n << bits) ^ (n >> 3)) & 0xffffff
+        expected.push("$value\n")
+    }
+    source.push("}")
+    assert output_of(source, "") == expected
+}

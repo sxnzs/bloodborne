@@ -1,0 +1,36 @@
+// The `write` tool: create or replace a whole file.
+namespace tools
+
+pub const WRITE_DESCRIPTION: str = "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories."
+
+pub const WRITE_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"path\",\"content\"],\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to write (relative or absolute)\"},\"content\":{\"type\":\"string\",\"description\":\"Content to write to the file\"}}}"
+
+/// Writes `content` to `path`, creating parent directories, one writer per file at a time.
+pub fn write_tool(setup: Setup, turns: view std.sync.Mutex<Turns>, args: std.json.Value) -> wire.ToolOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, wire.Abort } fails { Refusal } {
+    let shown = str_arg(args, "path")
+    let content = str_arg(args, "content")
+    let path = resolve_path(shown, setup.cwd, setup.home)
+    let done = in_turn(turns, queue_key(path), { => try write_file(path, content) })
+    match done {
+        .Ok(wrote) => text_outcome("Successfully wrote to $shown"),
+        .Err(refusal) => { fail refusal }
+    }
+}
+
+/// Fails the call when the caller has asked to stop.
+pub fn check_abort() needs { wire.Abort } fails { Refusal } {
+    if wire.Abort.requested() { fail Refusal { message: "Operation aborted" } }
+}
+
+priv fn write_file(path: str, content: str) needs { std.sys.Fs, std.sys.Random, wire.Abort } fails { Refusal } {
+    check_abort()?
+    let dir = parent_dir(path)
+    let tried = try std.sys.Fs.make_dir_all(dir)
+    match tried {
+        .Ok(made) => {}
+        .Err(error) => { fail Refusal { message: fs_message(error.kind, "mkdir", dir) } }
+    }
+    check_abort()?
+    write_replacing(path, std.bytes.of_str(content).view_of(), .None)?
+}

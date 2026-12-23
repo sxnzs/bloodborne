@@ -1,0 +1,199 @@
+// From arguments to a ready engine: settings, trust, resources, session and model, in that order.
+namespace app
+
+/// Where the program runs.
+pub struct Place {
+    pub cwd: str
+    pub home: str
+    pub agent_dir: str
+    /// The session directory from the environment.
+    pub session_dir: Option<str> = .None
+}
+
+/// What is known before a provider or tool exists.
+pub struct Prepared {
+    pub settings: agent.Settings
+    pub trust: agent.Trust
+    pub session_dir: Option<str>
+    pub session: agent.Session
+    pub notices: Vec<str>
+}
+
+/// Everything `agent.serve` needs.
+pub struct Ready {
+    pub setup: agent.Setup
+    pub session: agent.Session
+    pub settings: agent.Settings
+}
+
+/// The program cannot start. The text is for the user.
+pub struct Refused {
+    pub reason: str
+}
+
+/// `path` made absolute against `base`, with a leading `~` replaced.
+pub fn absolute(path: str, base: str, home: str) -> str { agent.absolute(path, base, home) }
+
+/// What the command line says about where settings and resources come from.
+pub fn sources_of(a: Args, place: Place) -> agent.Sources {
+    agent.Sources {
+        cwd: place.cwd.clone(), home: place.home.clone(), agent_dir: place.agent_dir.clone(), trust: a.trust,
+        system_prompt: a.system_prompt.clone(), append_prompt: a.append_prompt.clone(), no_context: a.no_context,
+        skills: a.skills.clone(), no_skills: a.no_skills, templates: a.templates.clone(), no_templates: a.no_templates,
+        themes: a.themes.clone(), no_themes: a.no_themes,
+    }
+}
+
+const UNTRUSTED: str = "This project has its own settings or resources, and they were not loaded because the folder is not trusted. Start with --approve to load them for one run."
+
+/// Loads the settings that count in `cwd`.
+pub fn load_settings(from: agent.Sources, cwd: str, mut notices: Vec<str>) -> (agent.Settings, agent.Trust) needs { std.sys.Fs } fails { Refused } {
+    try { from.load_settings(cwd, mut notices)? } catch { agent.BadTrust { reason } => fail Refused { reason: reason.clone() } }
+}
+
+/// Loads the settings and opens the session.
+pub fn prepare(a: Args, place: Place) -> Prepared needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    let notices = a.warnings.clone()
+    let from = sources_of(a, place)
+    let (settings, trust) = load_settings(from, place.cwd, mut notices)?
+    let dir = session_folder(a, place, settings)
+    let session = open_session(a, place, dir)?
+    if a.cwd_here { session.header.cwd = place.cwd.clone() }
+    let cwd = session.header.cwd.clone()
+    if !(std.sys.Fs.exists(cwd) ?? false) { fail Refused { reason: gone_folder(session, place.cwd) } }
+    // Without a directory of the user's own, new sessions go to the folder of the session's project.
+    if dir == .Some(agent.session_dir(place.agent_dir, place.cwd)) && !chosen_dir(a, place, settings) {
+        dir = .Some(agent.session_dir(place.agent_dir, cwd))
+    }
+    // An opened session can belong to another folder, with settings and trust of its own.
+    if cwd != place.cwd {
+        notices = a.warnings.clone()
+        let (own, decided) = load_settings(from, cwd, mut notices)?
+        settings = own
+        trust = decided
+    }
+    if trust is .Ask { notices.push(UNTRUSTED.clone()) }
+    Prepared { settings, trust, session_dir: dir, session, notices }
+}
+
+/// Builds the engine's setup and picks the model. `all` is the whole catalog, with or without credentials.
+pub fn start(a: Args, place: Place, move p: Prepared, all: Vec<wire.Model>) -> Ready
+    needs { wire.Provider, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    let settings = p.settings.clone()
+    let from = sources_of(a, place)
+    let trusted = p.trust is .Yes
+    let session = p.session.clone()
+    let notices = p.notices.clone()
+    let cwd = session.header.cwd.clone()
+    let scope = ai.resolve_scope(a.models.clone() ?? settings.scope.clone(), wire.Provider.models())
+    for w in scope.warnings { notices.push(w.clone()) }
+    let choice = initial_model(a, settings, session, all, scope, mut notices)?
+    let found = from.load(settings, cwd, trusted, mut notices)
+    let setup = agent.Setup {
+        sources: from,
+        scoped: scoped_ids(scope),
+        trusted,
+        ask_trust: p.trust is .Ask,
+        resources: found.list.clone(),
+        cwd: cwd.clone(),
+        agent_dir: place.agent_dir.clone(),
+        settings: settings.clone(),
+        prompt: found.prompt.clone(),
+        templates: found.templates.clone(),
+        session_dir: p.session_dir.clone(),
+        model: choice.model.clone(),
+        thinking: choice.thinking,
+    }
+    if found.extension_notice() is .Some(text) { notices.push(text.clone()) }
+    setup.notices = notices
+    if a.name is .Some(n) { name_session(mut session, n.trim())? }
+    Ready { setup, session, settings }
+}
+
+priv fn name_session(mut s: agent.Session, name: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    if name.is_empty() { fail Refused { reason: "--name requires a value" } }
+    let failure = named(mut s, name)
+    if failure is .Some(e) { fail Refused { reason: e.text() } }
+}
+
+priv fn named(mut s: agent.Session, name: str) -> Option<agent.SessionError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let done = try s.append("session_info") { mut w => w.field_str("name", name) }
+    match done {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.clone()),
+    }
+}
+
+priv fn chosen_dir(a: Args, place: Place, settings: agent.Settings) -> bool {
+    a.session_dir is .Some(_) || place.session_dir is .Some(_) || settings.session_dir is .Some(_)
+}
+
+/// The folder for sessions: the option, the environment, the setting, then the project's own folder.
+pub fn session_folder(a: Args, place: Place, settings: agent.Settings) -> Option<str> {
+    if a.no_session { return .None }
+    let chosen = a.session_dir.clone()
+    if chosen is .None { chosen = place.session_dir.clone() }
+    if chosen is .None { chosen = settings.session_dir.clone() }
+    if chosen is .Some(d) { return .Some(absolute(d, place.cwd, place.home)) }
+    .Some(agent.session_dir(place.agent_dir, place.cwd))
+}
+
+priv fn scoped_ids(scope: ai.Scope) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in scope.models { out.push("${s.model.provider}/${s.model.id}") }
+    out
+}
+
+// A new session starts in the scope: with the saved model if it is there, else with the first one.
+priv fn first_in_scope(scope: ai.Scope, settings: agent.Settings) -> Option<ai.Scoped> {
+    if scope.models.is_empty() { return .None }
+    for s in scope.models { if settings.provider == .Some(s.model.provider.clone()) && settings.model == .Some(s.model.id.clone()) { return .Some(s.clone()) } }
+    .Some(scope.models[0].clone())
+}
+
+priv struct Initial {
+    model: Option<wire.Model> = .None
+    thinking: wire.Thinking = .Medium
+}
+
+// The command line wins, then what the session last used, then the settings, then the first model.
+priv fn initial_model(a: Args, settings: agent.Settings, session: agent.Session, all: Vec<wire.Model>, scope: ai.Scope, mut notices: Vec<str>) -> Initial needs { wire.Provider } fails { Refused } {
+    let models = wire.Provider.models()
+    let used = session.branch_settings()
+    let out = Initial {}
+    if settings.thinking is .Some(n) { out.thinking = wire.thinking_from(n) ?? out.thinking }
+    if used.thinking is .Some(n) { out.thinking = wire.thinking_from(n) ?? out.thinking }
+    if a.model is .Some(pattern) {
+        let usable: Set<str> = Set.new()
+        for m in models { usable.insert(m.provider.clone()) }
+        match ai.resolve_cli_model(all, a.provider.clone() ?? "", pattern, a.thinking, usable, a.api_key is .Some(_)) {
+            .Chosen { model, thinking, warning } => {
+                out.model = .Some(model.clone())
+                if thinking is .Some(t) { out.thinking = t }
+                if !warning.is_empty() { notices.push(warning.clone()) }
+            }
+            .Refused { message } => fail Refused { reason: message.clone() },
+        }
+    }
+    if out.model is .None && !session.has_conversation() {
+        if first_in_scope(scope, settings) is .Some(s) {
+            out.model = .Some(s.model.clone())
+            out.thinking = s.thinking ?? out.thinking
+        }
+    }
+    if out.model is .None { out.model = exact(models, used.provider, used.model) }
+    if out.model is .None {
+        if used.model is .Some(id) { notices.push("Could not restore model ${used.provider ?? ""}/$id") }
+        out.model = exact(models, settings.provider, settings.model)
+    }
+    if out.model is .None { out.model = ai.default_model(models) }
+    if a.thinking is .Some(t) { out.thinking = t }
+    out
+}
+
+priv fn exact(models: Vec<wire.Model>, provider: Option<str>, id: Option<str>) -> Option<wire.Model> {
+    let .Some(p) = provider else { return .None }
+    let .Some(i) = id else { return .None }
+    for m in models { if m.provider == p && m.id == i { return .Some(m.clone()) } }
+    .None
+}

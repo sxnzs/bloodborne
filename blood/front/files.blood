@@ -1,0 +1,22 @@
+// The files under the working directory, for `@` completion.
+namespace front
+
+priv const FILES_MAX: u64 = 20_000
+
+/// Paths below `root`, relative to it, directories with a trailing slash. Ignored files and
+/// `.git` are left out; hidden files are kept.
+pub fn list_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let options = walk.Options.new([root.clone()])
+    options.hidden = true
+    let walker = walk.Walk.new(options)
+    let out: Vec<str> = []
+    while out.len() < FILES_MAX {
+        let next = walker.next()
+        let .Some(entry) = next else { break }
+        if entry.rel.is_empty() || entry.rel == "." { continue }
+        let path = entry.rel.clone()
+        if entry.kind == .Dir { path.push("/") }
+        out.push(path)
+    }
+    out
+}

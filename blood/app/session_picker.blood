@@ -1,0 +1,34 @@
+// `--resume`: the interactive session list, shown before anything else is loaded.
+namespace app
+
+/// Shows the sessions and returns the file of the one chosen. Nothing when the user gives up.
+pub fn pick_session(place: Place, dir: str, theme: str) -> Option<str>
+    needs { std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    let commands: std.sync.Channel<wire.Command> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move commands)
+    let events: std.sync.Channel<wire.Event> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move events)
+    let chosen: Option<str> = .None
+    scope {
+        let lister = fork { list_for_picker(commands, events, place, dir) }
+        let options = front.InteractiveOptions { cwd: place.cwd.clone(), home: place.home.clone(), agent_dir: place.agent_dir.clone(), theme: theme.clone(), theme_files: front.themes_in(place.agent_dir), pick_session: true }
+        let _ = front.run_interactive(commands, events, move options)
+        chosen = std.tasks.Task.join_ok(move lister)
+    }
+    chosen
+}
+
+/// Answers the picker in the core's place. Returns what was picked once the screen is closed.
+pub fn list_for_picker(commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>, place: Place, dir: str) -> Option<str> needs { std.sys.Fs } {
+    let chosen: Option<str> = .None
+    while (try commands.recv()).ok() is .Some(c) {
+        match c {
+            .ListSessions { all_dirs } => { let _ = events.send(.Sessions(agent.sessions_listing(place.agent_dir, dir, place.cwd, all_dirs))) }
+            .Resume { path } => { chosen = .Some(path.clone()) }
+            .Quit => break,
+            _ => {}
+        }
+    }
+    let _ = events.send(.Closed)
+    chosen
+}

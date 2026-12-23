@@ -1,0 +1,140 @@
+// Checks the turn policy against every entry of the T1 (62) and A1 (20) tables.
+namespace agent
+
+/// One row: the frame as the table spells it, and its verdict.
+priv struct Row { frame: str, want: str }
+
+priv fn row(frame: str, want: str) -> Row { Row { frame: frame.clone(), want: want.clone() } }
+
+priv fn bit(c: u8) -> bool { c == '1' }
+
+priv fn seen(c: u8) -> Seen {
+    if c == '-' { return .Unread }
+    if c == '1' { .Waiting } else { .Empty }
+}
+
+priv fn stop_of(c: u8) -> Option<wire.StopReason> {
+    match c {
+        's' => .Some(.Stop),
+        't' => .Some(.ToolUse),
+        'l' => .Some(.Length),
+        'a' => .Some(.Aborted),
+        'e' => .Some(.Error),
+        _ => .None,
+    }
+}
+
+priv fn verdict_response(a: ResponseAction) -> str {
+    match a { .Halt => "halt", .Finish => "finish", .Truncate => "truncate", .Dispatch => "dispatch" }
+}
+
+priv fn verdict_step(s: NextStep) -> str {
+    match s { .Steering => "steering", .FollowUp => "followup", .Turn => "next", .End => "end" }
+}
+
+priv fn verdict_agent(f: str) -> str {
+    let op = f.byte(2)
+    if op == 'P' { return if repoll(bit(f.byte(3))) { "steering" } else { "keep" } }
+    if op == 'X' {
+        return if execution(bit(f.byte(3)), bit(f.byte(4))) is .Sequential { "sequential" } else { "parallel" }
+    }
+    if op == 'D' {
+        let pending: Pending = match f.byte(3) { 'a' => .Absent, 'c' => .Clean, _ => .Dirty }
+        return match declaration(pending, bit(f.byte(4))) { .Keep => "keep", .Insert => "insert", .Replace => "replace" }
+    }
+    match resume_from(bit(f.byte(3)), bit(f.byte(4)), bit(f.byte(5))) {
+        .Context => "context",
+        .Steering => "steering",
+        .FollowUp => "followup",
+        .Reject => "reject",
+    }
+}
+
+priv fn verdict_turn(f: str) -> Option<str> {
+    let op = f.byte(2)
+    if op == 'R' {
+        // The table's `p` and `d` rows are pending and deferred responses, which `wire` does not have.
+        let .Some(stop) = stop_of(f.byte(3)) else { return .None }
+        return .Some(verdict_response(after_response(stop, bit(f.byte(4)))))
+    }
+    if op == 'B' {
+        let flags: Vec<bool> = []
+        for i in 3..f.len() { flags.push(bit(f.byte(i))) }
+        return .Some(if batch_wants_more(flags) { "more" } else { "settled" })
+    }
+    let hook: Hook = match f.byte(3) { 'c' => .Continue, 'n' => .NoHook, _ => .End }
+    .Some(verdict_step(schedule(hook, bit(f.byte(4)), seen(f.byte(5)), seen(f.byte(6)))))
+}
+
+priv fn digit(on: bool) -> str { if on { "1" } else { "0" } }
+
+/// The table's own rules for T1, written out apart from the policy.
+priv fn turn_rows() -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for tag in ["s", "t", "l", "a", "e", "p", "d"] {
+        for calls in [false, true] {
+            let halt = tag == "a" || tag == "e"
+            let want = if halt { "halt" } else if !calls { "finish" } else if tag == "l" { "truncate" } else { "dispatch" }
+            rows.push(row("T1R$tag${digit(calls)}", want))
+        }
+    }
+    for more in [false, true] {
+        let m = digit(more)
+        rows.push(row("T1Fe$m--", "end"))
+        for hook in ["c", "n"] {
+            rows.push(row("T1F$hook$m--", "steering"))
+            rows.push(row("T1F$hook${m}1-", "next"))
+            rows.push(row("T1F$hook${m}0-", if more { "next" } else { "followup" }))
+            if !more {
+                rows.push(row("T1F$hook${m}01", "next"))
+                rows.push(row("T1F$hook${m}00", if hook == "c" { "next" } else { "end" }))
+            }
+        }
+    }
+    for width in 1u64..=4 {
+        for bits in 0u64..(1u64 << width) {
+            let flags: str = ""
+            for i in 0..width { flags.push(digit((bits >> (width - 1 - i)) & 1 == 1)) }
+            rows.push(row("T1B$flags", if flags.contains("0") { "more" } else { "settled" }))
+        }
+    }
+    rows
+}
+
+priv fn agent_rows() -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for a in [false, true] {
+        let da = digit(a)
+        rows.push(row("A1P$da", if a { "keep" } else { "steering" }))
+        for p in ["a", "c", "d"] {
+            let want = if !a && p != "d" { "keep" } else if p == "a" { "insert" } else { "replace" }
+            rows.push(row("A1D$p$da", want))
+        }
+        for b in [false, true] {
+            rows.push(row("A1X$da${digit(b)}", if a || b { "sequential" } else { "parallel" }))
+            for c in [false, true] {
+                let want = if !a { "context" } else if b { "steering" } else if c { "followup" } else { "reject" }
+                rows.push(row("A1R$da${digit(b)}${digit(c)}", want))
+            }
+        }
+    }
+    rows
+}
+
+test "every T1 table entry has the policy's verdict" {
+    let rows = turn_rows()
+    assert rows.len() == 62
+    let skipped: u64 = 0
+    for r in rows {
+        if verdict_turn(r.frame) is .Some(got) { assert "${r.frame} $got" == "${r.frame} ${r.want}" } else { skipped += 1 }
+    }
+    assert skipped == 4
+}
+
+test "every A1 table entry has the policy's verdict" {
+    let rows = agent_rows()
+    assert rows.len() == 20
+    for r in rows { assert "${r.frame} ${verdict_agent(r.frame)}" == "${r.frame} ${r.want}" }
+}
+
+test "an empty batch wants more" { assert batch_wants_more([]) }

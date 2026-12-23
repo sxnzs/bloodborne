@@ -1,0 +1,327 @@
+// Argument decoding: loose model JSON coerced to the tool's schema, and the refusals the model reads.
+namespace tools
+
+/// The arguments of one call coerced to `schema`. Properties the schema does not name are kept and ignored.
+pub fn decode_args(tool: str, schema: str, raw: str) -> std.json.Value fails { Refusal } {
+    let text = if raw.trim() == "" { "{}" } else { raw }
+    let given = parse_args(tool, text)?
+    let rules = parse_args(tool, schema)?
+    let w = std.json.Writer.new()
+    put_coerced(mut w, given, rules)
+    let coerced = parse_args(tool, w.finish())?
+    let errors: Vec<str> = []
+    check_value(coerced, rules, "", mut errors)
+    if errors.len() > 0 {
+        let pretty = try { std.json.format_pretty(text)? } catch { std.json.Bad { .. } => text.clone() }
+        let list = std.text.join(errors, "\n")
+        fail Refusal {
+            message: "Validation failed for tool \"$tool\":\n$list\n\nReceived arguments:\n$pretty",
+        }
+    }
+    coerced
+}
+
+/// The string property `key`, or "" when it is absent.
+pub fn str_arg(args: std.json.Value, key: str) -> str {
+    let .Some(v) = args.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+/// The string property `key`, if it was given.
+pub fn opt_str_arg(args: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = args.get_view(key) else { return .None }
+    v.as_str()
+}
+
+/// The number property `key`, if it was given.
+pub fn num_arg(args: std.json.Value, key: str) -> Option<f64> {
+    let .Some(v) = args.get_view(key) else { return .None }
+    v.as_f64()
+}
+
+/// The boolean property `key`, false when it is absent.
+pub fn bool_arg(args: std.json.Value, key: str) -> bool {
+    let .Some(v) = args.get_view(key) else { return false }
+    v.as_bool() ?? false
+}
+
+/// The array-of-strings property `key`.
+pub fn str_list_arg(args: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = args.get_view(key) else { return out }
+    if v is .List { items } {
+        for i in 0u64..items.len() {
+            if items[i].as_str() is .Some(s) { out.push(s) }
+        }
+    }
+    out
+}
+
+priv fn parse_args(tool: str, text: str) -> std.json.Value fails { Refusal } {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { at, expected, .. } =>
+            fail Refusal { message: "Invalid arguments for tool \"$tool\": expected $expected at position $at" },
+    }
+}
+
+priv fn schema_str(rules: std.json.Value, key: str) -> str {
+    let .Some(v) = rules.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn schema_num(rules: std.json.Value, key: str) -> Option<f64> {
+    let .Some(v) = rules.get_view(key) else { return .None }
+    v.as_f64()
+}
+
+priv fn is_required(rules: std.json.Value, key: str) -> bool {
+    let .Some(list) = rules.get_view("required") else { return false }
+    if list is .List { items } {
+        for i in 0u64..items.len() {
+            if items[i].as_str() is .Some(name) && name == key { return true }
+        }
+    }
+    false
+}
+
+priv fn put_value(mut w: std.json.Writer, value: std.json.Value) {
+    try { w.raw(value.encode())? } catch { std.json.Bad { .. } => w.null() }
+}
+
+// The conversions TypeScript applies before checking, by the schema's type.
+priv fn put_coerced(mut w: std.json.Writer, value: std.json.Value, rules: std.json.Value) {
+    let kind = schema_str(rules, "type")
+    if kind == "object" { return put_coerced_object(mut w, value, rules) }
+    if kind == "array" { return put_coerced_array(mut w, value, rules) }
+    if kind == "string" {
+        return match value {
+            .Null => w.str("null"),
+            .Bool { value } => w.str(if value { "true" } else { "false" }),
+            .Number { value } => w.str(value.text),
+            _ => put_value(mut w, value),
+        }
+    }
+    if kind == "number" || kind == "integer" {
+        if to_number(value) is .Some(n) {
+            return put_number(mut w, if kind == "integer" { n.trunc() } else { n })
+        }
+    }
+    if kind == "boolean" {
+        if to_boolean(value) is .Some(b) { return w.bool(b) }
+    }
+    put_value(mut w, value)
+}
+
+priv fn put_coerced_object(mut w: std.json.Writer, value: std.json.Value, rules: std.json.Value) {
+    let .Object { keys, values } = value else { return put_value(mut w, value) }
+    let properties = rules.get_view("properties")
+    w.object() { mut w =>
+        for i in 0u64..keys.len() {
+            let key = keys[i]
+            if properties is .Some(p) && p.get_view(key) is .Some(item) {
+                // A null for an optional property is the same as leaving it out.
+                if !(values[i].is_null() && !is_required(rules, key)) {
+                    w.key(key)
+                    put_coerced(mut w, values[i], item)
+                }
+            } else {
+                w.key(key)
+                put_value(mut w, values[i])
+            }
+        }
+    }
+}
+
+priv fn put_coerced_array(mut w: std.json.Writer, value: std.json.Value, rules: std.json.Value) {
+    let .Some(item) = rules.get_view("items") else { return put_value(mut w, value) }
+    w.array() { mut w =>
+        match value {
+            .List { items } => {
+                for i in 0u64..items.len() { put_coerced(mut w, items[i], item) }
+            }
+            _ => put_coerced(mut w, value, item),
+        }
+    }
+}
+
+priv fn put_number(mut w: std.json.Writer, n: f64) {
+    if n == n.trunc() && n.abs() < 9007199254740992.0 { w.i64(n.to_i64()) } else { w.f64(n) }
+}
+
+priv fn to_number(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Null => .Some(0.0),
+        .Bool { value } => .Some(if value { 1.0 } else { 0.0 }),
+        .Number { .. } => value.as_f64(),
+        .Str { value } => number_from_text(value),
+        _ => .None,
+    }
+}
+
+priv fn number_from_text(text: str) -> Option<f64> {
+    let trimmed = text.trim()
+    if trimmed == "" { return .Some(0.0) }
+    if trimmed.lower() == "true" { return .Some(1.0) }
+    if trimmed.lower() == "false" { return .Some(0.0) }
+    try {
+        let n = std.num.parse_f64(trimmed)?
+        if n.is_finite() { .Some(n) } else { .None }
+    } catch {
+        std.Malformed => .None,
+    }
+}
+
+priv fn to_boolean(value: std.json.Value) -> Option<bool> {
+    match value {
+        .Null => .Some(false),
+        .Bool { value } => .Some(value),
+        .Number { .. } => {
+            let n = value.as_f64() ?? 2.0
+            if n == 0.0 { .Some(false) } else if n == 1.0 { .Some(true) } else { .None }
+        }
+        .Str { value } => {
+            if value.lower() == "false" || value == "0" { .Some(false) }
+            else if value.lower() == "true" || value == "1" { .Some(true) }
+            else { .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn type_name(value: std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { .. } => {
+            let n = value.as_f64() ?? 0.5
+            if n == n.trunc() { "integer" } else { "number" }
+        }
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+priv fn has_type(value: std.json.Value, kind: str) -> bool {
+    let actual = type_name(value)
+    actual == kind || (kind == "number" && actual == "integer")
+}
+
+priv fn join_path(path: str, part: str) -> str {
+    if path == "" { part.clone() } else { "$path.$part" }
+}
+
+priv fn refuse_at(mut errors: Vec<str>, path: str, message: str) {
+    let shown = if path == "" { "root" } else { path }
+    errors.push("  - $shown: $message")
+}
+
+priv fn check_value(value: std.json.Value, rules: std.json.Value, path: str, mut errors: Vec<str>) {
+    let kind = schema_str(rules, "type")
+    if kind != "" && !has_type(value, kind) {
+        let actual = type_name(value)
+        return refuse_at(mut errors, path, "expected $kind, got $actual")
+    }
+    check_enum(value, rules, path, mut errors)
+    match value {
+        .Str { value } => check_string(value, rules, path, mut errors),
+        .Number { .. } => check_number(value.as_f64() ?? 0.0, rules, path, mut errors),
+        .Object { .. } => check_object(value, rules, path, mut errors),
+        .List { .. } => check_array(value, rules, path, mut errors),
+        _ => {}
+    }
+}
+
+priv fn check_enum(value: std.json.Value, rules: std.json.Value, path: str, mut errors: Vec<str>) {
+    let .Some(allowed) = rules.get_view("enum") else { return }
+    let .List { items } = allowed else { return }
+    let wanted = value.encode()
+    for i in 0u64..items.len() {
+        if items[i].encode() == wanted { return }
+    }
+    let listed = allowed.encode()
+    refuse_at(mut errors, path, "expected one of $listed")
+}
+
+priv fn check_string(text: str, rules: std.json.Value, path: str, mut errors: Vec<str>) {
+    let length = code_points(text)
+    if schema_num(rules, "minLength") is .Some(low) && length < low.to_u64() {
+        let least = low.to_u64()
+        refuse_at(mut errors, path, "expected at least $least characters")
+    }
+    if schema_num(rules, "maxLength") is .Some(high) && length > high.to_u64() {
+        let most = high.to_u64()
+        refuse_at(mut errors, path, "expected at most $most characters")
+    }
+    let pattern = schema_str(rules, "pattern")
+    if pattern != "" && !matches_pattern(pattern, text) {
+        refuse_at(mut errors, path, "expected to match $pattern")
+    }
+}
+
+priv fn code_points(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0u64..text.len {
+        if (text.byte(i) & 0xC0u8) != 0x80u8 { n += 1 }
+    }
+    n
+}
+
+priv fn matches_pattern(pattern: str, text: str) -> bool {
+    try {
+        let m = regex.compile_pcre_with(pattern, regex.PcreOptions {})?
+        m.is_match(std.bytes.of_str(text).view_of())
+    } catch {
+        regex.Refused { .. } => false,
+    }
+}
+
+priv fn check_number(n: f64, rules: std.json.Value, path: str, mut errors: Vec<str>) {
+    if schema_num(rules, "minimum") is .Some(low) && n < low {
+        let shown = low.to_i64()
+        refuse_at(mut errors, path, "expected >= $shown")
+    }
+    if schema_num(rules, "maximum") is .Some(high) && n > high {
+        let shown = high.to_i64()
+        refuse_at(mut errors, path, "expected <= $shown")
+    }
+}
+
+priv fn check_object(value: std.json.Value, rules: std.json.Value, path: str, mut errors: Vec<str>) {
+    if rules.get_view("required") is .Some(required) && required is .List { items } {
+        for i in 0u64..items.len() {
+            let key = items[i].as_str() ?? ""
+            if value.get_view(key).is_none() { refuse_at(mut errors, join_path(path, key), "missing") }
+        }
+    }
+    let .Some(properties) = rules.get_view("properties") else { return }
+    let .Object { keys, values } = properties else { return }
+    for i in 0u64..keys.len() {
+        if value.get_view(keys[i]) is .Some(v) {
+            check_value(v, values[i], join_path(path, keys[i]), mut errors)
+        }
+    }
+}
+
+priv fn check_array(value: std.json.Value, rules: std.json.Value, path: str, mut errors: Vec<str>) {
+    let .List { items } = value else { return }
+    if rules.get_view("items") is .Some(item) {
+        for i in 0u64..items.len() {
+            check_value(items[i], item, join_path(path, "$i"), mut errors)
+        }
+    }
+    if schema_num(rules, "maxItems") is .Some(high) && items.len() > high.to_u64() {
+        let most = high.to_u64()
+        refuse_at(mut errors, path, "expected at most $most items")
+    }
+    if rules.get_view("uniqueItems") is .Some(flag) && flag.as_bool() == .Some(true) {
+        let seen: Set<str> = Set.new()
+        for i in 0u64..items.len() {
+            if !seen.insert(items[i].encode()) {
+                return refuse_at(mut errors, path, "expected unique items")
+            }
+        }
+    }
+}

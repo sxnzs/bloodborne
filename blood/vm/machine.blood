@@ -1,0 +1,163 @@
+// The interpreter: explicit frames instead of native recursion, so a hostile program cannot overflow
+// the stack. It stops at each tool call and resumes with the reply.
+namespace vm
+
+/// The instruction budget of one run, the deepest call chain and the most tool calls.
+pub const MAX_STEPS: u64 = 1000000
+pub const MAX_FRAMES: u64 = 64
+pub const MAX_CALLS: u64 = 32
+/// The most bytes of arguments one tool call may pass, and the most one reply may hold.
+pub const MAX_TOOL_BYTES: u64 = 65536
+
+@derive(Copy)
+pub struct Frame {
+    pub function: u64
+    pub pc: u64
+    /// Where this frame's locals and stack values begin.
+    pub locals: u64
+    pub stack: u64
+}
+
+pub struct Machine {
+    pub program: Program
+    pub data: Data
+    pub stack: Vec<Value> = []
+    pub locals: Vec<Value> = []
+    pub frames: Vec<Frame> = []
+    pub steps: u64 = 1000000
+    pub calls: u64 = 0
+    /// The function and line of the instruction last started, for trap messages.
+    pub function: u64 = 0
+    pub line: u64 = 0
+}
+
+/// Why `advance` came back.
+pub enum Advance {
+    /// The program waits for this call's reply.
+    Call { tool: u64, piped: bool, arguments: Vec<str> },
+    /// The slice is used up and the program has not finished.
+    Busy,
+    Done,
+}
+
+/// A machine about to run `main` with `input`.
+pub fn boot(move program: Program, input: str) -> Machine {
+    let texts = program.strings.clone()
+    texts.push(input.clone())
+    let data = Data { texts, input: program.strings.len(), output: "" }
+    let main = program.main
+    let machine = Machine { program, data }
+    enter(mut machine, main)
+    machine.function = main
+    machine
+}
+
+/// Push a frame for `function`, taking its arguments off the stack.
+priv fn enter(mut m: Machine, function: u64) {
+    let params = m.program.functions[function].params
+    let slots = m.program.functions[function].locals
+    let base = m.locals.len()
+    let bottom = m.stack.len() - params
+    for i in 0u64..params {
+        m.locals.push(m.stack[bottom + i])
+    }
+    m.stack.truncate(bottom)
+    for _ in params..slots {
+        m.locals.push(.Num(0))
+    }
+    m.frames.push(Frame { function, pc: 0, locals: base, stack: bottom })
+}
+
+/// Run at most `slice` instructions.
+pub fn advance(mut m: Machine, slice: u64) -> Advance fails { Fault } {
+    for _ in 0u64..slice {
+        let top = m.frames.len() - 1
+        let frame = m.frames[top]
+        let instr = m.program.functions[frame.function].code[frame.pc]
+        m.function = frame.function
+        m.line = instr.line
+        if m.steps == 0 { fail Fault { what: "step_budget_exceeded" } }
+        m.steps -= 1
+        m.frames[top].pc = frame.pc + 1
+        match instr.op {
+            .Num(bits) => m.stack.push(.Num(bits)),
+            .Str(index) => {
+                let len = m.data.texts[index].len()
+                m.stack.push(.Text(Span { text: index, from: 0, len }))
+            }
+            .Load(slot) => m.stack.push(m.locals[frame.locals + slot]),
+            .Store(slot) => m.locals[frame.locals + slot] = take_top(mut m.stack),
+            .Discard => { take_top(mut m.stack) }
+            .Jump(to) => m.frames[top].pc = to,
+            .JumpFalse(to) => {
+                if number_of(take_top(mut m.stack))? == 0 { m.frames[top].pc = to }
+            }
+            .Call(function) => {
+                if m.frames.len() >= MAX_FRAMES { fail Fault { what: "host_depth_limit" } }
+                enter(mut m, function)
+            }
+            .Tool { tool, piped, argc } => {
+                let arguments = tool_arguments(mut m, argc)?
+                return .Call { tool, piped, arguments }
+            }
+            .Intrinsic(builtin) => run_builtin(mut m.data, mut m.stack, builtin)?,
+            .Binary(bin, ty) => operate(mut m, bin, ty)?,
+            .Ret => {
+                let value = take_top(mut m.stack)
+                m.stack.truncate(frame.stack)
+                m.locals.truncate(frame.locals)
+                m.frames.truncate(top)
+                if m.frames.is_empty() { return .Done }
+                m.stack.push(value)
+            }
+        }
+    }
+    .Busy
+}
+
+priv fn operate(mut m: Machine, bin: Bin, ty: Ty) fails { Fault } {
+    let b = take_top(mut m.stack)
+    let a = take_top(mut m.stack)
+    if ty == .U8x32 || ty == .Mask {
+        m.stack.push(.Lanes(lanes_binary(bin, lanes_of(a)?, lanes_of(b)?)))
+    } else if ty == .Str {
+        let same = same_text(m.data, span_of(a)?, span_of(b)?)
+        m.stack.push(.Num(truth(same == (bin == .Eq))))
+    } else {
+        m.stack.push(.Num(integer_binary(bin, ty, number_of(a)?, number_of(b)?)?))
+    }
+}
+
+priv fn same_text(data: Data, a: Span, b: Span) -> bool {
+    data.texts[a.text][a.from..a.from + a.len] == data.texts[b.text][b.from..b.from + b.len]
+}
+
+/// Copy the arguments of a tool call off the stack, within the call and size limits.
+priv fn tool_arguments(mut m: Machine, argc: u64) -> Vec<str> fails { Fault } {
+    if m.calls >= MAX_CALLS { fail Fault { what: "host_step_limit" } }
+    let bottom = m.stack.len() - argc
+    let arguments: Vec<str> = []
+    let remaining = MAX_TOOL_BYTES
+    for i in 0u64..argc {
+        match m.stack[bottom + i] {
+            .Text(span) => {
+                if span.len > remaining { fail Fault { what: "tool_arguments_too_large" } }
+                remaining -= span.len
+                arguments.push(m.data.texts[span.text][span.from..span.from + span.len].clone())
+            }
+            _ => { fail Fault { what: "invalid_tool_argument" } }
+        }
+    }
+    m.stack.truncate(bottom)
+    arguments
+}
+
+/// Give the program the reply to the call it is waiting on.
+pub fn answer(mut m: Machine, move reply: str) fails { Fault } {
+    let len = reply.len()
+    if len > MAX_TOOL_BYTES { fail Fault { what: "tool_output_too_large" } }
+    m.calls += 1
+    let index = m.data.texts.len()
+    m.data.texts.push(reply)
+    m.stack.push(.Text(Span { text: index, from: 0, len }))
+}

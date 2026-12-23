@@ -1,0 +1,197 @@
+// Truncation: keep the head or the tail of tool output within a line limit and a byte limit.
+namespace tools
+
+pub const MAX_LINES: u64 = 2000
+pub const MAX_BYTES: u64 = 51200
+/// Longest grep match line, in UTF-16 units as the TypeScript counts them.
+pub const GREP_LINE_UNITS: u64 = 500
+/// "No line limit", as the number `details` shows (JavaScript's largest safe integer).
+pub const NO_LINE_LIMIT: u64 = 9007199254740991
+
+/// What was kept of some output, and what was cut.
+pub struct Truncation {
+    pub content: str
+    /// "lines", "bytes", or "" when nothing was cut.
+    pub by: str
+    pub total_lines: u64
+    pub total_bytes: u64
+    pub output_lines: u64
+    pub output_bytes: u64
+    /// The tail kept only the end of one over-long line.
+    pub partial_line: bool = false
+    /// The first line alone is over the byte limit, so the head kept nothing.
+    pub first_line_too_long: bool = false
+    pub max_lines: u64
+    pub max_bytes: u64
+}
+
+/// Whether anything was cut.
+pub fn Truncation.truncated(t: Truncation) -> bool { t.by != "" }
+
+/// The `truncation` object tools put in `details`.
+pub fn Truncation.put_json(t: Truncation, mut w: std.json.Writer) {
+    w.object() { mut w =>
+        w.field_str("content", t.content)
+        w.field_bool("truncated", t.truncated())
+        if t.by == "" { w.field_null("truncatedBy") } else { w.field_str("truncatedBy", t.by) }
+        w.field_u64("totalLines", t.total_lines)
+        w.field_u64("totalBytes", t.total_bytes)
+        w.field_u64("outputLines", t.output_lines)
+        w.field_u64("outputBytes", t.output_bytes)
+        w.field_bool("lastLinePartial", t.partial_line)
+        w.field_bool("firstLineExceedsLimit", t.first_line_too_long)
+        w.field_u64("maxLines", t.max_lines)
+        w.field_u64("maxBytes", t.max_bytes)
+    }
+}
+
+/// `bytes` as TypeScript shows a size: B, KB or MB.
+pub fn format_size(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes}B" }
+    if bytes < 1024 * 1024 {
+        let kb = one_decimal(bytes, 1024)
+        return "${kb}KB"
+    }
+    let mb = one_decimal(bytes, 1024 * 1024)
+    "${mb}MB"
+}
+
+// JavaScript's toFixed(1): round half up on the exact quotient.
+priv fn one_decimal(value: u64, unit: u64) -> str {
+    let tenths = (value * 10 + unit / 2) / unit
+    let whole = tenths / 10
+    let tenth = tenths % 10
+    "$whole.$tenth"
+}
+
+/// The first lines of `text` that fit, never a partial line.
+pub fn truncate_head(text: str, max_lines: u64, max_bytes: u64) -> Truncation {
+    let starts = line_starts(text)
+    let total = starts.len()
+    let bytes = text.len
+    if total <= max_lines && bytes <= max_bytes {
+        return whole_text(text, total, max_lines, max_bytes)
+    }
+    if total > 0 && line_len(text, starts, 0) > max_bytes {
+        return Truncation {
+            content: "", by: "bytes", total_lines: total, total_bytes: bytes, output_lines: 0,
+            output_bytes: 0, first_line_too_long: true, max_lines, max_bytes,
+        }
+    }
+    let kept: u64 = 0
+    let used: u64 = 0
+    let by = "lines"
+    while kept < total && kept < max_lines {
+        let extra = line_len(text, starts, kept) + if kept > 0 { 1u64 } else { 0u64 }
+        if used + extra > max_bytes {
+            by = "bytes"
+            break
+        }
+        used += extra
+        kept += 1
+    }
+    let content = if kept == 0 { "" } else { text[0u64..line_end(text, starts, kept - 1)].clone() }
+    Truncation {
+        content, by, total_lines: total, total_bytes: bytes, output_lines: kept, output_bytes: used,
+        max_lines, max_bytes,
+    }
+}
+
+/// The last lines of `text` that fit. One over-long line at the end is cut to its last bytes.
+pub fn truncate_tail(text: str, max_lines: u64, max_bytes: u64) -> Truncation {
+    let starts = line_starts(text)
+    let total = starts.len()
+    let bytes = text.len
+    if total <= max_lines && bytes <= max_bytes {
+        return whole_text(text, total, max_lines, max_bytes)
+    }
+    let first = total
+    let used: u64 = 0
+    let by = "lines"
+    let blank = true
+    let partial: Option<str> = .None
+    while first > 0 && total - first < max_lines {
+        let i = first - 1
+        let kept = total - first
+        let extra = line_len(text, starts, i) + if kept > 0 { 1u64 } else { 0u64 }
+        if used + extra > max_bytes {
+            by = "bytes"
+            // Show the end of this line when nothing else was kept, or only blank lines were.
+            let line = text[starts[i]..line_end(text, starts, i)].clone()
+            if kept == 0 {
+                partial = .Some(utf8_tail(line, max_bytes))
+            } else if line.trim() != "" && blank && used + 1 < max_bytes {
+                partial = .Some(utf8_tail(line, max_bytes - used - 1))
+            }
+            break
+        }
+        if text[starts[i]..line_end(text, starts, i)].trim() != "" { blank = false }
+        used += extra
+        first = i
+    }
+    let kept = total - first
+    let rest = if kept == 0 { "" } else { text[starts[first]..line_end(text, starts, total - 1)].clone() }
+    let .Some(end_of_line) = partial else {
+        return Truncation {
+            content: rest, by, total_lines: total, total_bytes: bytes, output_lines: kept,
+            output_bytes: used, max_lines, max_bytes,
+        }
+    }
+    let content = if kept == 0 { end_of_line.clone() } else { "$end_of_line\n$rest" }
+    Truncation {
+        output_bytes: content.len, content, by, total_lines: total, total_bytes: bytes,
+        output_lines: kept + 1, partial_line: true, max_lines, max_bytes,
+    }
+}
+
+/// `line` cut to `GREP_LINE_UNITS` UTF-16 units, with a marker; `.None` when it already fits.
+pub fn truncate_match_line(line: str) -> Option<str> {
+    let units: u64 = 0
+    let i: u64 = 0
+    while i < line.len {
+        let lead = line.byte(i)
+        let width: u64 = if lead < 0x80u8 { 1 } else if lead < 0xE0u8 { 2 } else if lead < 0xF0u8 { 3 } else { 4 }
+        units += if width == 4 { 2u64 } else { 1u64 }
+        if units > GREP_LINE_UNITS {
+            let kept = line[0u64..i]
+            return .Some("$kept... [truncated]")
+        }
+        i += width
+    }
+    .None
+}
+
+priv fn whole_text(text: str, total: u64, max_lines: u64, max_bytes: u64) -> Truncation {
+    Truncation {
+        content: text.clone(), by: "", total_lines: total, total_bytes: text.len,
+        output_lines: total, output_bytes: text.len, max_lines, max_bytes,
+    }
+}
+
+// Where each counted line starts. A final newline does not open another line.
+priv fn line_starts(text: str) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    if text.len == 0 { return starts }
+    starts.push(0)
+    for i in 0u64..text.len - 1 {
+        if text.byte(i) == '\n' { starts.push(i + 1) }
+    }
+    starts
+}
+
+priv fn line_end(text: str, starts: Vec<u64>, i: u64) -> u64 {
+    if i + 1 < starts.len() { return starts[i + 1] - 1 }
+    if text.byte(text.len - 1) == '\n' { text.len - 1 } else { text.len }
+}
+
+priv fn line_len(text: str, starts: Vec<u64>, i: u64) -> u64 {
+    line_end(text, starts, i) - starts[i]
+}
+
+// The last `max_bytes` bytes of `line`, starting on a character.
+priv fn utf8_tail(line: str, max_bytes: u64) -> str {
+    if line.len <= max_bytes { return line.clone() }
+    let from = line.len - max_bytes
+    while from < line.len && (line.byte(from) & 0xC0u8) == 0x80u8 { from += 1 }
+    line[from..line.len].clone()
+}

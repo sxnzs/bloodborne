@@ -1,0 +1,104 @@
+// The two status rows under the editor: where the session is, and its use, cost and model.
+namespace front
+
+/// Token counts in the reference's short form: 950, 1.2k, 12k, 1.5M.
+pub fn format_tokens(count: u64) -> str {
+    if count < 1000 { return "$count" }
+    if count < 10000 {
+        let tenths = (count + 50) / 100
+        return "${tenths / 10}.${tenths % 10}k"
+    }
+    if count < 1000000 { return "${(count + 500) / 1000}k" }
+    if count < 10000000 {
+        let tenths = (count + 50000) / 100000
+        return "${tenths / 10}.${tenths % 10}M"
+    }
+    "${(count + 500000) / 1000000}M"
+}
+
+priv fn fixed3(value: f64) -> str {
+    let thousandths: u64 = (value * 1000.0 + 0.5).to_u64()
+    let whole = thousandths / 1000
+    let part = thousandths % 1000
+    let zeros: str = if part < 10 { "00" } else if part < 100 { "0" } else { "" }
+    "$whole.$zeros$part"
+}
+
+// How many providers the known models come from: with more than one, the footer says which.
+priv fn provider_count(models: Vec<wire.Model>) -> u64 {
+    let seen: Vec<str> = []
+    for model in models {
+        if !seen.contains(model.provider) { seen.push(model.provider.clone()) }
+    }
+    seen.len()
+}
+
+/// The footer rows for a screen `width` cells wide.
+pub fn footer_rows(view: View, branch: Option<str>, home: str, width: u64) -> Vec<Line> {
+    let status = view.status.clone()
+    let place = short_path(safe_one(status.cwd), home)
+    let checked_out: Option<str> = if status.git_branch is .Some(name) { .Some(name.clone()) } else { branch.clone() }
+    if checked_out is .Some(name) {
+        let shown = safe_one(name)
+        place.push(" ($shown)")
+    }
+    if status.session_name is .Some(name) {
+        let shown = safe_one(name)
+        place.push(" • $shown")
+    }
+    let top = Line {}
+    top.add(clip(place, width), .Dim)
+    let usage = status.usage
+    let parts: Vec<str> = []
+    if usage.input > 0 { parts.push("↑${format_tokens(usage.input)}") }
+    if usage.output > 0 { parts.push("↓${format_tokens(usage.output)}") }
+    if usage.cache_read > 0 { parts.push("R${format_tokens(usage.cache_read)}") }
+    if usage.cache_write > 0 { parts.push("W${format_tokens(usage.cache_write)}") }
+    if (usage.cache_read > 0 || usage.cache_write > 0) && view.cache_hit is .Some(tenths) {
+        parts.push("CH${tenths / 10}.${tenths % 10}%")
+    }
+    if usage.cost.total > 0.0 || status.subscription {
+        let plan: str = if status.subscription { " (sub)" } else { "" }
+        let amount = fixed3(usage.cost.total)
+        parts.push("$$${amount}$plan")
+    }
+    let left = std.text.join(parts, " ")
+    let context: str = ""
+    let color: Tok = .Dim
+    let window = if status.model is .Some(model) { model.context_window } else { 0 }
+    if window > 0 {
+        let tenths = status.context_tokens.saturating_mul(1000) / window
+        let auto: str = if status.auto_compaction { " (auto)" } else { "" }
+        context = "${tenths / 10}.${tenths % 10}%/${format_tokens(window)}$auto"
+        if tenths > 900 { color = .Error } else if tenths > 700 { color = .Warning }
+    }
+    let right: str = "no-model"
+    if status.model is .Some(model) {
+        right = safe_one(model.id)
+        if model.reasoning {
+            let level = status.thinking.name()
+            let label: str = if status.thinking == .Off { "thinking off" } else { level }
+            right.push(" • $label")
+        }
+    }
+    let bottom = Line {}
+    bottom.add(clip(left, width), .Dim)
+    if !context.is_empty() {
+        if !left.is_empty() && bottom.width() < width { bottom.add(" ", .Dim) }
+        bottom.add(clip(context, width.saturating_sub(bottom.width())), color)
+    }
+    let used = bottom.width()
+    if status.model is .Some(model) && provider_count(view.models.items) > 1 {
+        let full = "(${safe_one(model.provider)}) $right"
+        if used + 2 + cells(full) <= width { right = full }
+    }
+    let need = cells(right)
+    if used + 2 + need <= width {
+        bottom.add(" ".repeat(width - used - need), .Plain)
+        bottom.add(right, .Dim)
+    } else if width > used + 6 {
+        bottom.add("  ", .Plain)
+        bottom.add(clip(right, width - used - 2), .Dim)
+    }
+    [top, bottom]
+}

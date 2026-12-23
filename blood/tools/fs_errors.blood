@@ -1,0 +1,51 @@
+// File system failures worded the way the TypeScript tools report them (Node's error messages).
+namespace tools
+
+/// The POSIX code Node prints for `kind`.
+pub fn error_code(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "ENOENT",
+        .Denied => "EACCES",
+        .Exists => "EEXIST",
+        .NotDir => "ENOTDIR",
+        .IsDir => "EISDIR",
+        .Invalid => "EINVAL",
+        .NotEmpty => "ENOTEMPTY",
+        .TimedOut => "ETIMEDOUT",
+        .BrokenPipe => "EPIPE",
+        .UnexpectedEof => "EOF",
+        .WouldBlock => "EAGAIN",
+        .Other { code } => other_code(code),
+    }
+}
+
+/// Node's message for a failed system call `op` on `path`.
+pub fn fs_message(kind: std.sys.IoKind, op: str, path: str) -> str {
+    let code = error_code(kind)
+    let text = describe(code)
+    "$code: $text, $op '$path'"
+}
+
+priv fn other_code(code: i32) -> str {
+    if code == 1i32 { return "EPERM" }
+    if code == 28i32 { return "ENOSPC" }
+    if code == 30i32 { return "EROFS" }
+    if code == 36i32 { return "ENAMETOOLONG" }
+    if code == 40i32 { return "ELOOP" }
+    "errno $code"
+}
+
+priv fn describe(code: str) -> str {
+    if code == "ENOENT" { return "no such file or directory" }
+    if code == "EACCES" { return "permission denied" }
+    if code == "EEXIST" { return "file already exists" }
+    if code == "ENOTDIR" { return "not a directory" }
+    if code == "EISDIR" { return "illegal operation on a directory" }
+    if code == "ENOTEMPTY" { return "directory not empty" }
+    if code == "EPERM" { return "operation not permitted" }
+    if code == "ENOSPC" { return "no space left on device" }
+    if code == "EROFS" { return "read-only file system" }
+    if code == "ENAMETOOLONG" { return "name too long" }
+    if code == "ELOOP" { return "too many symbolic links encountered" }
+    "i/o error"
+}

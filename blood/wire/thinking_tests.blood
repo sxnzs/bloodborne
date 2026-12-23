@@ -1,0 +1,19 @@
+// The levels models offer and the clamp to them.
+namespace wire
+
+priv fn thinker(map: str) -> Model {
+    Model { id: "m", name: "M", api: "a", provider: "p", base_url: "", reasoning: true, thinking_map: map.clone() }
+}
+
+test "a level the model lacks becomes the next higher one, else the next lower" {
+    let m = thinker(r#"{"off":null,"minimal":null,"medium":null}"#)
+    assert m.nearest_level(.Off) == .Low && m.nearest_level(.Medium) == .High
+    assert m.nearest_level(.Low) == .Low && m.nearest_level(.Max) == .High
+    assert thinker(r#"{"xhigh":"x"}"#).nearest_level(.Max) == .XHigh
+}
+
+test "a model that does not reason only offers off" {
+    let m = thinker("{}")
+    m.reasoning = false
+    assert m.nearest_level(.High) == .Off
+}

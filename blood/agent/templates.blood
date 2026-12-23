@@ -1,0 +1,192 @@
+// Prompt templates: markdown files the user calls as `/name args`.
+namespace agent
+
+/// One template.
+pub struct Template {
+    pub name: str
+    pub description: str = ""
+    pub body: str
+    pub path: str = ""
+}
+
+const FIRST_LINE_LIMIT: u64 = 60
+
+/// The templates directly inside `dir`, by name. Files that cannot be read as templates are named in `warnings`.
+pub fn templates_in(dir: str, mut warnings: Vec<str>) -> Vec<Template> needs { std.sys.Fs } {
+    let out: Vec<Template> = []
+    let entries = std.sys.Fs.list(dir) ?? []
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        if !e.name.ends_with(".md") || !is_file(path) { continue }
+        if read_template(path) is .Some(t) { out.push(t.clone()) } else { warnings.push("$path: failed to parse prompt template file") }
+    }
+    out
+}
+
+/// One template file. Without a description it uses the first line of its text.
+pub fn read_template(path: str) -> Option<Template> needs { std.sys.Fs } {
+    let .Some(bytes) = (try std.sys.Fs.read(path)).ok() else { return .None }
+    let .Some(m) = (try read_markdown(std.text.from_utf8_lossy(bytes))).ok() else { return .None }
+    let file = std.path.file_name(path) ?? ""
+    let t = Template { name: file[0..file.len() - 3].clone(), description: m.description.clone(), body: m.body.clone(), path: path.clone() }
+    if t.description.is_empty() {
+        for line in m.body.split("\n") {
+            if line.trim().is_empty() { continue }
+            let shown: str = utf16_head(line, FIRST_LINE_LIMIT).clone()
+            if utf16_len(line) > FIRST_LINE_LIMIT { shown.push("...") }
+            t.description = shown
+            break
+        }
+    }
+    .Some(t)
+}
+
+/// Replaces `/name args` with the template's text. Any other prompt comes back unchanged.
+pub fn expand_template(text: str, templates: Vec<Template>) -> str {
+    if !text.starts_with("/") { return text.clone() }
+    let end: u64 = 1
+    while end < text.len() && !blank(text.byte(end)) { end += 1 }
+    let name = text[1..end].clone()
+    for t in templates {
+        if t.name == name { return fill_in(t.body, split_args(text[end..text.len()].clone())) }
+    }
+    text.clone()
+}
+
+priv fn blank(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+/// Splits arguments at spaces. Quotes group words when they open an argument. An unclosed quote is plain text.
+pub fn split_args(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if blank(text.byte(i)) {
+            i += 1
+            continue
+        }
+        let word: str = ""
+        let q = text.byte(i)
+        if q == '"' || q == '\'' {
+            if closing_quote(text, i) is .Some(end) {
+                word = unescaped(text[i + 1..end].clone(), q)
+                i = end + 1
+            }
+        }
+        let from = i
+        while i < text.len() && !blank(text.byte(i)) { i += 1 }
+        word.push(text[from..i])
+        out.push(word)
+    }
+    out
+}
+
+priv fn closing_quote(text: str, open: u64) -> Option<u64> {
+    let q = text.byte(open)
+    let i = open + 1
+    while i < text.len() {
+        if text.byte(i) == '\\' && i + 1 < text.len() && text.byte(i + 1) == q {
+            i += 2
+            continue
+        }
+        if text.byte(i) == q { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn unescaped(text: str, q: u8) -> str {
+    if q == '"' { text.replace("\\\"", "\"") } else { text.replace("\\'", "'") }
+}
+
+/// Fills `$1`, `$@`, `$ARGUMENTS`, `${1:-default}`, `${@:-default}` and `${@:2:3}`. Values are not filled in again.
+pub fn fill_in(body: str, args: Vec<str>) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < body.len() {
+        if body.byte(i) == '$' {
+            if placeholder(body, i, args) is .Some(p) {
+                out.push(body[from..i])
+                out.push(p.text)
+                i = p.end
+                from = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(body[from..body.len()])
+    out
+}
+
+priv struct Filled {
+    text: str
+    end: u64
+}
+
+priv fn placeholder(body: str, at: u64, args: Vec<str>) -> Option<Filled> {
+    let rest = body[at + 1..body.len()].clone()
+    if rest.starts_with("{") {
+        let .Some(close) = (try rest.find("}")).ok() else { return .None }
+        let .Some(text) = braced(rest[1..close].clone(), args) else { return .None }
+        return .Some(Filled { text, end: at + 2 + close })
+    }
+    let len = target_len(rest)
+    if len == 0 { return .None }
+    .Some(Filled { text: value_of(rest[0..len].clone(), args), end: at + 1 + len })
+}
+
+// The length of `@`, `ARGUMENTS` or a number at the start of `text`.
+priv fn target_len(text: str) -> u64 {
+    if text.starts_with("ARGUMENTS") { return 9 }
+    if text.starts_with("@") { return 1 }
+    digits(text)
+}
+
+priv fn digits(text: str) -> u64 {
+    let n: u64 = 0
+    while n < text.len() && text.byte(n) >= '0' && text.byte(n) <= '9' { n += 1 }
+    n
+}
+
+priv fn value_of(target: str, args: Vec<str>) -> str {
+    if target == "@" || target == "ARGUMENTS" { return std.text.join(args, " ") }
+    let n = number(target)
+    if n == 0 || n > args.len() { "" } else { args[n - 1].clone() }
+}
+
+// Longer numbers than any argument list has are cut off, so the sum cannot overflow.
+priv fn number(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if n < 1_000_000 { n = n * 10 + (text.byte(i) - '0').to_u64() }
+    }
+    n
+}
+
+priv fn braced(inner: str, args: Vec<str>) -> Option<str> {
+    let len = target_len(inner)
+    if len == 0 { return .None }
+    let target = inner[0..len].clone()
+    let rest = inner[len..inner.len()].clone()
+    if rest.starts_with(":-") {
+        let value = value_of(target, args)
+        return .Some(if value.is_empty() { rest[2..rest.len()].clone() } else { value })
+    }
+    if target != "@" || !rest.starts_with(":") { return .None }
+    let start_text = rest[1..rest.len()].clone()
+    let a = digits(start_text)
+    if a == 0 { return .None }
+    let start = number(start_text[0..a].clone())
+    if start > 0 { start -= 1 }
+    let stop = args.len()
+    if a < start_text.len() {
+        let count = start_text[a + 1..start_text.len()].clone()
+        if start_text.byte(a) != ':' || count.is_empty() || digits(count) != count.len() { return .None }
+        if start + number(count) < stop { stop = start + number(count) }
+    }
+    let picked: Vec<str> = []
+    for i in start..stop { picked.push(args[i].clone()) }
+    .Some(std.text.join(picked, " "))
+}

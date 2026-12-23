@@ -1,0 +1,29 @@
+// The device code half of a sign-in: show a code, then poll until the user has entered it elsewhere.
+namespace ai
+
+// Shows where to go and what to enter there.
+priv fn show_code(show: wire.LoginStep -> (), url: str, code: str) {
+    show(wire.LoginStep { message: "Open this link and enter the code", url: .Some(url.clone()), code: .Some(code.clone()) })
+}
+
+// Polls until `poll` completes, and answers the server's JSON it completed with.
+priv fn await_device(timing: oauth.DeviceCodeTiming, reply: () -> wire.LoginReply, poll: () -> oauth.DevicePoll)
+    -> std.Result<std.json.Value, str> needs { wire.Abort, std.sys.Clock } {
+    let polled = try oauth.poll_device_code(timing, || reply() is .Cancelled, poll)
+    match polled {
+        .Ok(body) => {
+            let parsed = try std.json.Value.parse(body)
+            match parsed {
+                .Ok(json) => .Ok(json.clone()),
+                .Err(_) => .Err("Invalid device token response"),
+            }
+        }
+        .Err(refusal) => .Err(refusal.message.clone()),
+    }
+}
+
+// The URL to show, if it is one a browser may safely be pointed at.
+priv fn https_url(value: str) -> Option<str> {
+    let .Some(url) = oauth.trusted_http_url(value) else { return .None }
+    if url.starts_with("https://") { .Some(url) } else { .None }
+}

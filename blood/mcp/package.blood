@@ -1,0 +1,8 @@
+Package {
+    name: "mcp"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "wire", source: .Path { path: "../wire" } },
+        Dep { name: "ai", source: .Path { path: "../ai" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true },
+    ]
+}

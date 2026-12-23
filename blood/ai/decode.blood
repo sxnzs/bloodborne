@@ -1,0 +1,107 @@
+// One response being read: the API-independent state and the way into each adapter.
+namespace ai
+
+/// Reads the events of one response into a message. Each adapter owns its own events.
+pub struct Decoder {
+    pub model: wire.Model,
+    pub tiers: Vec<Tier> = [],
+    /// Prices to charge when another model answered.
+    pub price: wire.Price,
+    pub reply: Reply = Reply {},
+    /// The provider's name for a block (its index or id) to the block in `reply`.
+    pub slots: Map<str, u64> = Map.new(),
+    /// The provider announced a message.
+    pub started: bool = false,
+    /// The provider announced the end of it.
+    pub ended: bool = false,
+    /// The open text and reasoning blocks, for APIs that do not number their blocks.
+    pub text_block: Option<u64> = .None,
+    pub thinking_block: Option<u64> = .None,
+    /// Chat Completions replay data, stored as the thinking signature once the reply is read.
+    pub reasoning: ReasoningState = ReasoningState {},
+    /// Responses tool calls whose arguments are not complete yet.
+    pub unfinished: Vec<u64> = [],
+    /// Events that carried a chunk, for Google's truncation message.
+    pub chunks: u64 = 0,
+    /// Why the reply ends as an error once it is read: a prompt Google refused, or a Bedrock
+    /// stop reason that is not an answer.
+    pub blocked: str = "",
+    /// Makes the call ids this side invents unique across responses.
+    pub stamp: u64 = 0,
+}
+
+/// A decoder for a response from `model`.
+pub fn Decoder.of(model: wire.Model) -> Decoder {
+    Decoder { model: model.clone(), price: model.price }
+}
+
+// The services that stream Responses events.
+priv fn is_responses_api(api: str) -> bool {
+    api == "openai-responses" || api == "azure-openai-responses" || api == "openai-codex-responses"
+}
+
+// The two services that speak `streamGenerateContent`.
+priv fn is_google_api(api: str) -> bool {
+    api == "google-generative-ai" || api == "google-vertex"
+}
+
+/// Takes one event and returns what it added to the message.
+pub fn Decoder.feed(mut d: Decoder, ev: SseEvent) -> Vec<wire.Delta> {
+    let out: Vec<wire.Delta> = []
+    if d.failed() { return out }
+    if d.model.api == "anthropic-messages" { anthropic_event(mut d, ev, mut out) }
+    if d.model.api == "openai-completions" { completions_event(mut d, ev, mut out) }
+    if is_responses_api(d.model.api) { responses_event(mut d, ev, mut out) }
+    if is_google_api(d.model.api) { google_event(mut d, ev, mut out) }
+    if d.model.api == "bedrock-converse-stream" { bedrock_event(mut d, ev, mut out) }
+    if d.model.api == "mistral-conversations" { mistral_event(mut d, ev, mut out) }
+    out
+}
+
+/// Ends the response: a stream that stopped short of its end is a failure.
+pub fn Decoder.finish(mut d: Decoder) -> Vec<wire.Delta> {
+    let out: Vec<wire.Delta> = []
+    if d.failed() { return out }
+    if d.model.api == "anthropic-messages" { anthropic_end(mut d) }
+    if d.model.api == "openai-completions" { completions_end(mut d, mut out) }
+    if is_responses_api(d.model.api) { responses_end(mut d) }
+    if is_google_api(d.model.api) { google_end(mut d, mut out) }
+    if d.model.api == "bedrock-converse-stream" { bedrock_end(mut d) }
+    if d.model.api == "mistral-conversations" { mistral_end(mut d, mut out) }
+    out
+}
+
+/// Whether the response has already failed, so there is no point reading on.
+pub fn Decoder.failed(d: Decoder) -> bool {
+    d.reply.stop is .Some(s) && s == .Error
+}
+
+/// The message as it stands, stamped `at_ms`.
+pub fn Decoder.message(d: Decoder, at_ms: u64) -> wire.AssistantMessage {
+    let counts = d.reply.counts
+    if counts.total == 0 { counts.total = counts.input + counts.output + counts.cache_read + counts.cache_write }
+    let content = d.reply.blocks()
+    if d.model.api == "openai-completions" { sign_reasoning(mut content, d.reasoning) }
+    wire.AssistantMessage {
+        content,
+        api: d.model.api.clone(),
+        provider: d.model.provider.clone(),
+        model: d.model.id.clone(),
+        response_model: d.reply.response_model.clone(),
+        response_id: d.reply.response_id.clone(),
+        raw_stop: d.reply.raw_stop.clone(),
+        usage: priced(counts, d.price, d.tiers),
+        stop: d.reply.stop ?? .Stop,
+        error: d.reply.error.clone(),
+        at_ms,
+    }
+}
+
+// `data` as JSON text, repaired when a provider left raw control characters or bad escapes.
+priv fn event_json(data: str) -> str fails { std.json.Bad } {
+    let first = try std.json.Value.parse(data)
+    if first.is_ok() { return data.clone() }
+    let repaired = repair_json(data)
+    let _ = std.json.Value.parse(repaired)?
+    repaired
+}

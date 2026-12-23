@@ -1,0 +1,58 @@
+// The message shown when a provider answers with an HTTP error.
+namespace ai
+
+/// Longest error body kept in a message.
+pub const MAX_ERROR_BODY: u64 = 4000
+
+/// The message for a refused request, worded as each API's client words it.
+pub fn http_error(model: wire.Model, status: u16, body: str) -> str {
+    let text = std.text.trim(body)
+    let value = settings(text)
+    if model.api == "anthropic-messages" { return anthropic_error(status, text, value) }
+    if model.api == "google-generative-ai" || model.api == "google-vertex" { return google_error(status, text, value) }
+    let inner = child(value, "error")
+    let told = if inner.is_object() { clipped(inner.encode()) } else { "" }
+    let plain = if value.is_null() && !text.is_empty() {
+        "$status ${clipped(text)}"
+    } else {
+        "$status status code (no body)"
+    }
+    if model.api == "openai-responses" || model.api == "azure-openai-responses" {
+        let name: str = if model.api == "azure-openai-responses" {
+            "Azure OpenAI"
+        } else if model.provider == "openai" {
+            "OpenAI"
+        } else {
+            model.provider.clone()
+        }
+        let detail = if told.is_empty() { plain } else { told }
+        return "$name API error ($status): $detail"
+    }
+    if told.is_empty() { return plain }
+    let out = "$status: $told"
+    // Some providers behind OpenRouter put the upstream answer here.
+    let raw = word(child(inner, "metadata"), "raw", "")
+    if !raw.is_empty() && !out.contains(raw) { out = "$out\n$raw" }
+    out
+}
+
+priv fn anthropic_error(status: u16, text: str, value: std.json.Value) -> str {
+    if text.is_empty() { return "$status status code (no body)" }
+    if value.is_null() { return "$status $text" }
+    let message = word(value, "message", "")
+    "$status ${if message.is_empty() { value.encode() } else { message }}"
+}
+
+priv fn google_error(status: u16, text: str, value: std.json.Value) -> str {
+    if !value.is_null() { return value.encode() }
+    "{\"error\":{\"message\":${quoted(text)},\"code\":$status,\"status\":\"\"}}"
+}
+
+/// Cuts a long body and says how much was cut.
+pub fn clipped(text: str) -> str {
+    if text.len() <= MAX_ERROR_BODY { return text.clone() }
+    let end = MAX_ERROR_BODY
+    // Never split a UTF-8 sequence.
+    while end > 0 && text.byte(end) >= 0x80 && text.byte(end) < 0xC0 { end -= 1 }
+    "${text[0..end]}... [truncated ${text.len() - end} chars]"
+}

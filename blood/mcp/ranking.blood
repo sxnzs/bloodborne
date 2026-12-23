@@ -1,0 +1,264 @@
+// Okapi BM25 over a tool's name, its text and its server's text, which orders `tool_search` matches.
+namespace mcp
+
+const K1: f64 = 1.2
+const B: f64 = 0.75
+// A query term in the name beats any number of mentions in the text, which are worth at most K1 + 1.
+const NAME_WEIGHT: f64 = 3.0
+// Every tool of a server shares its text, so it helps find the server but not the tool in it.
+const NAMESPACE_WEIGHT: f64 = 0.5
+const STOP_WORDS: str = " a an and are as at be by for from in is it of on or that the this to with "
+
+/// A tool as the ranker sees it.
+pub struct SearchDocument {
+    pub name: str
+    /// Description and parameter names and descriptions, not the name.
+    pub text: str
+    /// Name, description and instructions of the server.
+    pub namespace_text: str = ""
+}
+
+/// Lower-cased words split at punctuation and identifier boundaries, without English stop words and in
+/// singular form. Han and kana characters are words of their own, since they are written without spaces.
+pub fn search_terms(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let previous: std.text.Char = ' '
+    let chars: Vec<std.text.Char> = []
+    for c in std.text.chars(text) { chars.push(c) }
+    for i in 0..chars.len() {
+        let c = chars[i]
+        let next: std.text.Char = if i + 1 < chars.len() { chars[i + 1] } else { ' ' }
+        // `threadRead` and `HTTPServer` are two words each.
+        let camel = (is_lower(previous) || is_digit(previous)) && is_upper(c)
+        let acronym = is_upper(previous) && is_upper(c) && is_lower(next)
+        if camel || acronym || is_unspaced(c) || is_unspaced(previous) || !std.text.is_alphanumeric(c) {
+            take_word(mut word, mut out)
+        }
+        if std.text.is_alphanumeric(c) { std.text.push_char(mut word, std.text.lower_char(c)) }
+        previous = c
+    }
+    take_word(mut word, mut out)
+    out
+}
+
+priv fn is_lower(c: std.text.Char) -> bool { c >= 'a' && c <= 'z' }
+priv fn is_upper(c: std.text.Char) -> bool { c >= 'A' && c <= 'Z' }
+priv fn is_digit(c: std.text.Char) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_unspaced(c: std.text.Char) -> bool {
+    let n: u32 = c
+    (n >= 0x3040 && n <= 0x30ff) || (n >= 0x3400 && n <= 0x9fff) || (n >= 0xf900 && n <= 0xfaff)
+}
+
+priv fn take_word(mut word: str, mut out: Vec<str>) {
+    if !word.is_empty() && !STOP_WORDS.contains(" $word ") { out.push(singular(word)) }
+    word = ""
+}
+
+priv fn is_plain(word: str) -> bool {
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') { return false }
+    }
+    true
+}
+
+priv fn singular(word: str) -> str {
+    let n = word.len()
+    if !is_plain(word) { return word.clone() }
+    if n > 4 && word.ends_with("ies") { return "${word[0..n - 3]}y" }
+    let es = word.ends_with("ches") || word.ends_with("shes") || word.ends_with("sses") || word.ends_with("xes") ||
+        word.ends_with("zes")
+    if n > 4 && es { return word[0..n - 2].clone() }
+    if n > 3 && word.ends_with("s") && !word.ends_with("ss") { return word[0..n - 1].clone() }
+    word.clone()
+}
+
+priv struct Indexed {
+    name: str
+    name_terms: Set<str>
+    local_name_terms: Vec<str>
+    counts: Map<str, u64>
+    length: u64
+    namespace_terms: Set<str>
+}
+
+priv fn term_set(text: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for term in search_terms(text) { out.insert(term.clone()) }
+    out
+}
+
+priv fn index_document(document: SearchDocument) -> Indexed {
+    let counts: Map<str, u64> = Map.new()
+    let length = 0u64
+    for term in search_terms(document.text) {
+        counts.insert(term.clone(), (counts.lookup_str(term) ?? 0) + 1)
+        length += 1
+    }
+    let segments = document.name.split("__")
+    let local: Vec<str> = []
+    for term in search_terms(segments[segments.len() - 1]) {
+        if !local.contains(term) { local.push(term.clone()) }
+    }
+    Indexed {
+        name: document.name.clone(), name_terms: term_set(document.name), local_name_terms: local, counts, length,
+        namespace_terms: term_set(document.namespace_text),
+    }
+}
+
+// Lower case with characters that cannot be in an identifier as `_`, so `dev-radius` names `dev_radius`.
+priv fn normalize_tool_name(name: str) -> str {
+    let out = ""
+    for c in std.text.chars(std.text.trim(name).lower()) {
+        let kept = is_lower(c) || is_digit(c) || c == '_' || c == '$'
+        let shown: std.text.Char = if kept { c } else { '_' }
+        std.text.push_char(mut out, shown)
+    }
+    out
+}
+
+priv struct Ranked {
+    name: str
+    score: f64
+    covered: u64
+    exact: bool
+}
+
+priv fn holds(document: Indexed, term: str) -> bool {
+    document.name_terms.contains_str(term) || document.counts.contains_str(term) ||
+        document.namespace_terms.contains_str(term)
+}
+
+priv fn score_document(
+    document: Indexed, terms: Vec<str>, weights: Vec<f64>, average: f64, exact_query: str,
+) -> Option<Ranked> {
+    let norm = K1 * (1.0 - B + B * document.length.to_f64() / average)
+    let score = 0.0
+    let covered = 0u64
+    for i in 0..terms.len() {
+        let term = terms[i].clone()
+        let count = (document.counts.lookup_str(term) ?? 0).to_f64()
+        let weight = count * (K1 + 1.0) / (count + norm)
+        if document.name_terms.contains_str(term) { weight += NAME_WEIGHT }
+        if document.namespace_terms.contains_str(term) { weight += NAMESPACE_WEIGHT }
+        if weight > 0.0 { covered += 1 }
+        score += weights[i] * weight
+    }
+    if score == 0.0 { return .None }
+    // Naming the whole tool is worth one more match of every term of the query.
+    if !document.local_name_terms.is_empty() && all_in(document.local_name_terms, terms) {
+        for value in weights { score += value }
+    }
+    let normalized = normalize_tool_name(document.name)
+    let exact = normalized == exact_query || normalized.ends_with("__$exact_query")
+    .Some(Ranked { name: document.name.clone(), score, covered, exact })
+}
+
+priv fn all_in(terms: Vec<str>, query: Vec<str>) -> bool {
+    for term in terms {
+        if !query.contains(term) { return false }
+    }
+    true
+}
+
+// An exact name first, then the number of query terms matched, then the score.
+priv fn better(a: Ranked, b: Ranked) -> bool {
+    if a.exact != b.exact { return a.exact }
+    if a.covered != b.covered { return a.covered > b.covered }
+    a.score > b.score
+}
+
+/// The names of the best matches, best first; equal ones keep the order of `documents`.
+pub fn rank_documents(query: str, documents: Vec<SearchDocument>, limit: u64) -> Vec<str> {
+    let terms: Vec<str> = []
+    for term in search_terms(query) {
+        if !terms.contains(term) { terms.push(term.clone()) }
+    }
+    if terms.is_empty() || documents.is_empty() || limit == 0 { return [] }
+    let indexed: Vec<Indexed> = []
+    let total = 0u64
+    for document in documents {
+        let entry = index_document(document)
+        total += entry.length
+        indexed.push(entry)
+    }
+    let count = indexed.len().to_f64()
+    let average = if total == 0 { 1.0 } else { total.to_f64() / count }
+    let weights: Vec<f64> = []
+    for term in terms {
+        let found = 0u64
+        for i in 0..indexed.len() {
+            if holds(indexed[i], term) { found += 1 }
+        }
+        weights.push(std.f64.ln(1.0 + (count - found.to_f64() + 0.5) / (found.to_f64() + 0.5)))
+    }
+    let exact_query = normalize_tool_name(query)
+    let ranked: Vec<Ranked> = []
+    for i in 0..indexed.len() {
+        if score_document(indexed[i], terms, weights, average, exact_query) is .Some(entry) {
+            // Insert after every entry that is at least as good, which keeps ties in document order.
+            let at = ranked.len()
+            while at > 0 && better(entry, ranked[at - 1]) { at -= 1 }
+            let _inserted = try ranked.insert(at, entry.clone())
+        }
+    }
+    let out: Vec<str> = []
+    for entry in ranked {
+        if out.len() >= limit { break }
+        out.push(entry.name.clone())
+    }
+    out
+}
+
+/// Search text of a tool: its description, then the names and descriptions of its parameters.
+pub fn tool_search_text(description: str, input_schema: str) -> str {
+    let parts: Vec<str> = [description.clone()]
+    let parsed = try std.json.Value.parse(input_schema)
+    if parsed is .Ok(root) { schema_text(root, root, mut parts, mut Set.new(), 0) }
+    let out = ""
+    for part in parts {
+        if std.text.trim(part).is_empty() { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(part)
+    }
+    out
+}
+
+// `seen` holds the references already followed, so recursive and shared definitions are read once.
+priv fn schema_text(
+    schema: std.json.Value, root: std.json.Value, mut parts: Vec<str>, mut seen: Set<str>, depth: u64,
+) {
+    if depth > 64 || !schema.is_object() { return }
+    if member(schema, "$$ref").as_str() is .Some(reference) {
+        if !seen.contains_str(reference) {
+            seen.insert(reference.clone())
+            schema_text(resolve_reference(root, reference), root, mut parts, mut seen, depth + 1)
+        }
+    }
+    if member(schema, "description").as_str() is .Some(text) { parts.push(text.clone()) }
+    if member(schema, "properties") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            parts.push(keys[i].clone())
+            schema_text(values[i], root, mut parts, mut seen, depth + 1)
+        }
+    }
+    schema_text(member(schema, "items"), root, mut parts, mut seen, depth + 1)
+    for name in ["anyOf", "oneOf", "allOf"] {
+        if member(schema, name) is .List { items } {
+            for i in 0..items.len() { schema_text(items[i], root, mut parts, mut seen, depth + 1) }
+        }
+    }
+}
+
+// A local reference such as `#/$defs/Filter`; anything else resolves to nothing.
+priv fn resolve_reference(root: std.json.Value, reference: str) -> std.json.Value {
+    if !reference.starts_with("#/") { return .Null }
+    let current = root.clone()
+    let path = reference[2..reference.len()].clone()
+    for segment in path.split("/") {
+        current = member(current, segment.replace("~1", "/").replace("~0", "~")).clone()
+    }
+    current
+}

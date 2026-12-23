@@ -1,0 +1,9 @@
+// The Blood port: every package, and the capabilities that packages reached through `http` may use.
+Workspace {
+    members: ["wire", "oauth", "ai", "catalog", "vm", "tools", "mcp", "front", "front/harness", "agent", "app"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

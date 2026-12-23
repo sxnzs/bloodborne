@@ -1,0 +1,141 @@
+// Getting an image ready for a model: convert BMP to PNG and shrink what is over the inline limits.
+namespace tools
+
+priv const MAX_SIDE: u64 = 2000
+/// 4.5 MB of base64, below the 5 MB providers accept.
+priv const MAX_ENCODED: u64 = 4718592
+priv const MAX_PIXELS: u64 = 64000000
+
+/// An image as it is sent, with the notes shown to the model about what changed.
+pub struct PreparedImage {
+    pub data: str
+    pub mime: str
+    pub notes: Vec<str> = []
+}
+
+/// `bytes` of type `mime` ready to inline, or the note saying why it was left out.
+pub fn prepare_image(bytes: [u8], mime: str, resize: bool) -> PreparedImage fails { Refusal } {
+    if mime != "image/bmp" { return finish_image(bytes, mime, mime, resize)? }
+    let png = convert_to_png(bytes)?
+    finish_image(png.view_of(), "image/png", mime, resize)?
+}
+
+priv fn finish_image(bytes: [u8], mime: str, source_mime: str, resize: bool) -> PreparedImage
+    fails { Refusal } {
+    if !resize {
+        let notes: Vec<str> = []
+        add_conversion_note(mut notes, source_mime, mime)
+        return PreparedImage { data: encode_base64(bytes), mime: mime.clone(), notes }
+    }
+    try { shrink(bytes, mime, source_mime)? } catch {
+        image.Error.Malformed => fail too_large(),
+        image.Error.Unsupported => fail too_large(),
+        image.Error.PixelLimit { .. } => fail too_large(),
+        Refusal { message } => fail Refusal { message },
+    }
+}
+
+priv fn too_large() -> Refusal {
+    Refusal { message: "[Image omitted: could not be resized below the inline image size limit.]" }
+}
+
+priv fn convert_to_png(bytes: [u8]) -> Vec<u8> fails { Refusal } {
+    try { image.png_encode(upright(bytes)?)? } catch {
+        image.Error.Malformed => fail unconvertible(),
+        image.Error.Unsupported => fail unconvertible(),
+        image.Error.PixelLimit { .. } => fail unconvertible(),
+    }
+}
+
+priv fn unconvertible() -> Refusal {
+    Refusal { message: "[Image omitted: could not be converted to a supported inline image format.]" }
+}
+
+// Decoded, and turned the way its EXIF orientation says it should be seen.
+priv fn upright(bytes: [u8]) -> image.Image fails { image.Error } {
+    let decoded = image.decode(bytes, image.Caps { max_pixels: MAX_PIXELS })?
+    let orientation = exif_orientation(bytes)
+    if orientation <= 1 { return decoded }
+    reorient(decoded, orientation)
+}
+
+priv fn shrink(bytes: [u8], mime: str, source_mime: str) -> PreparedImage fails { image.Error, Refusal } {
+    let picture = upright(bytes)?
+    let original_w = picture.w.to_u64()
+    let original_h = picture.h.to_u64()
+    let notes: Vec<str> = []
+    if original_w <= MAX_SIDE && original_h <= MAX_SIDE && (bytes.len() + 2) / 3 * 4 < MAX_ENCODED {
+        add_conversion_note(mut notes, source_mime, mime)
+        return PreparedImage { data: encode_base64(bytes), mime: mime.clone(), notes }
+    }
+    let width = original_w
+    let height = original_h
+    if width > MAX_SIDE {
+        height = rounded(height * MAX_SIDE, width)
+        width = MAX_SIDE
+    }
+    if height > MAX_SIDE {
+        width = rounded(width * MAX_SIDE, height)
+        height = MAX_SIDE
+    }
+    if width == 0 { width = 1 }
+    if height == 0 { height = 1 }
+    loop {
+        let resized = image.resample(picture, width.to_u32(), height.to_u32(), .Lanczos)?
+        if smallest_fitting(resized)? is .Some(found) {
+            let (data, sent_mime) = found
+            add_conversion_note(mut notes, source_mime, sent_mime)
+            let scale = hundredths(original_w, width)
+            notes.push(
+                "[Image: original ${original_w}x$original_h, displayed at ${width}x$height. Multiply coordinates by $scale to map to original image.]",
+            )
+            return PreparedImage { data: data.clone(), mime: sent_mime.clone(), notes }
+        }
+        let next_w = if width == 1 { 1u64 } else { at_least_one(width * 3 / 4) }
+        let next_h = if height == 1 { 1u64 } else { at_least_one(height * 3 / 4) }
+        if next_w == width && next_h == height { break }
+        width = next_w
+        height = next_h
+    }
+    fail too_large()
+}
+
+// The smaller of PNG and JPEG; lower JPEG qualities only when neither fits.
+priv fn smallest_fitting(picture: image.Image) -> Option<(str, str)> fails { image.Error } {
+    let png = encode_base64(image.png_encode(picture)?.view_of())
+    let jpeg = encode_base64(image.jpeg_encode(picture, 80u32)?.view_of())
+    let jpeg_first = jpeg.len < png.len
+    if jpeg_first && jpeg.len < MAX_ENCODED { return .Some((jpeg, "image/jpeg")) }
+    if png.len < MAX_ENCODED { return .Some((png, "image/png")) }
+    if jpeg.len < MAX_ENCODED { return .Some((jpeg, "image/jpeg")) }
+    for quality in [85u32, 70u32, 55u32, 40u32] {
+        let lower = encode_base64(image.jpeg_encode(picture, quality)?.view_of())
+        if lower.len < MAX_ENCODED { return .Some((lower, "image/jpeg")) }
+    }
+    .None
+}
+
+priv fn encode_base64(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .Standard)
+}
+
+priv fn add_conversion_note(mut notes: Vec<str>, from: str, to: str) {
+    if from != to { notes.push("[Image converted from $from to $to.]") }
+}
+
+priv fn at_least_one(n: u64) -> u64 {
+    if n == 0 { 1 } else { n }
+}
+
+priv fn rounded(numerator: u64, denominator: u64) -> u64 {
+    (numerator * 2 + denominator) / (denominator * 2)
+}
+
+// `a / b` with two decimals.
+priv fn hundredths(a: u64, b: u64) -> str {
+    let scaled = rounded(a * 100, b)
+    let whole = scaled / 100
+    let first = scaled % 100 / 10
+    let second = scaled % 10
+    "$whole.$first$second"
+}

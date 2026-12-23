@@ -1,0 +1,70 @@
+// `blood_scout`: the sample it builds, its arguments and its refusals.
+namespace tools
+
+priv fn run_scout(setup: Setup, json: str, callable: Vec<str>) -> str
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } {
+    let done = try {
+        let args = decode_args("blood_scout", SCOUT_SCHEMA, json)?
+        scout_tool(setup, args, callable)?
+    }
+    match done {
+        .Ok(outcome) => said(outcome),
+        .Err(refusal) => refusal.message.clone(),
+    }
+}
+
+test "a sample is clipped on a line, or inside one without splitting a character" {
+    let line = std.text.repeat("\u{E9}", 20)
+    let clipped = sample_section("Matches:", line, 5, 11)
+    let kept = std.text.repeat("\u{E9}", 5)
+    assert clipped == "Matches:\n$kept...\n[sample clipped; 1 lines returned by tool]\n"
+    assert sample_section("T:", "a\nb\nc\n", 2, 100) == "T:\na\nb\n[sample clipped; 3 lines returned by tool]\n"
+    assert sample_section("T:", "a\nb", 9, 100) == "T:\na\nb\n"
+    assert sample_section("T:", "", 9, 100) == ""
+}
+
+test "the arguments are validated" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let setup = setup_in("/tmp")
+        let both: Vec<str> = ["bgrep", "bfd"]
+        assert run_scout(setup, "{\"symbol\":\"a b\",\"path\":\".\"}", both).contains("symbol: expected to match")
+        assert run_scout(setup, "{\"symbol\":\"x;rm\",\"path\":\".\"}", both).contains("symbol: expected to match")
+        assert run_scout(setup, "{\"symbol\":\"a\",\"path\":\"a\\nb\"}", both).contains("path: expected to match")
+        assert run_scout(setup, "{\"symbol\":\"a\"}", both).contains("path: missing")
+    }
+}
+
+test "both nested tools must be callable" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let setup = setup_in("/tmp")
+        assert !scout_callable(["bgrep"])
+        assert scout_callable(["bfd", "bgrep"])
+        assert run_scout(setup, "{\"symbol\":\"a\",\"path\":\".\"}", ["bfd"]) == "Blood tool not callable: bgrep"
+    }
+}
+
+test "definitions, references and test paths are sampled" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let .Some(bin) = installed_tools() else { return }
+        let temp = std.test.TempDir.with_prefix("tools-scout")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        std.sys.Fs.make_dir_all("$dir/src/tests")?
+        put("$dir/src/users.ts", "export function lookupUser(id: number) {\n  return id * 2;\n}\n")?
+        put("$dir/src/a0.test.ts", "function lookupUser() {\n  return 'mock';\n}\n")?
+        put("$dir/src/tests/users.ts", "assert(lookupUser(21) === 42);\n")?
+        put("$dir/src/caller.ts", "const n = lookupUser(1);\n")?
+        put("$dir/src/fallback-only.ts", "// no whole word\n")?
+        let setup = setup_in(dir)
+        setup.bin_dir = bin.clone()
+        let report = run_scout(setup, "{\"symbol\":\"lookupUser\",\"path\":\"src\"}", ["bgrep", "bfd"])
+        assert report.starts_with("Sample: up to 2 hits/file, 240 columns.\nPossible definitions:\n")
+        assert report.contains("users.ts:1:export function lookupUser")
+        assert report.contains("caller.ts:1:const n = lookupUser(1);")
+        assert report.contains("Test paths:\n")
+        assert report.contains("a0.test.ts:1:function lookupUser")
+        let fallback = run_scout(setup, "{\"symbol\":\"fallback\",\"path\":\"src\"}", ["bgrep", "bfd"])
+        assert fallback.starts_with("No whole-word hits.\nFilename matches:\n")
+        assert fallback.contains("fallback-only.ts")
+    }
+}

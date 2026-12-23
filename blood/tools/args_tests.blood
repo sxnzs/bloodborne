@@ -1,0 +1,42 @@
+// Coercion of loose arguments and the refusals the model reads.
+namespace tools
+
+const SAMPLE: str = "{\"type\":\"object\",\"required\":[\"path\"],\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"number\"},\"deep\":{\"type\":\"boolean\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"timeout\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":60}}}"
+
+priv fn refusal(raw: str) -> str {
+    try {
+        let _ = decode_args("sample", SAMPLE, raw)?
+        "accepted"
+    } catch {
+        Refusal { message } => message,
+    }
+}
+
+test "loose values become what the schema says" {
+    let args = decode_args("sample", SAMPLE, "{\"path\":7,\"limit\":\"20\",\"deep\":\"TRUE\",\"args\":\"-n\",\"timeout\":2.9}")?
+    assert str_arg(args, "path") == "7"
+    assert (num_arg(args, "limit") ?? 0.0f64) == 20.0f64
+    assert bool_arg(args, "deep")
+    assert str_list_arg(args, "args") == ["-n"]
+    assert (num_arg(args, "timeout") ?? 0.0f64) == 2.0f64
+}
+
+test "a null optional property is left out" {
+    let args = decode_args("sample", SAMPLE, "{\"path\":\"a\",\"limit\":null}")?
+    assert num_arg(args, "limit").is_none()
+}
+
+test "a missing property is reported with what was received" {
+    assert refusal("{\"limit\":1}") == "Validation failed for tool \"sample\":\n  - path: missing\n\nReceived arguments:\n{\n  \"limit\": 1\n}"
+}
+
+test "wrong types and bounds name the path" {
+    assert refusal("{\"path\":{},\"timeout\":61}").contains("  - path: expected string, got object")
+    assert refusal("{\"path\":{},\"timeout\":61}").contains("  - timeout: expected <= 60")
+    assert refusal("{\"path\":\"a\",\"limit\":\"x\"}").contains("  - limit: expected number, got string")
+    assert refusal("[1]").contains("  - root: expected object, got array")
+}
+
+test "arguments that are not JSON are refused" {
+    assert refusal("{\"path\":").starts_with("Invalid arguments for tool \"sample\": ")
+}

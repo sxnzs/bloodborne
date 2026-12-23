@@ -1,0 +1,32 @@
+// What the provider layer is set up with.
+namespace app
+
+const TEST_DATA: str = r#"{"anthropic-messages":{"chat:big":{"id":"big","name":"Big","api":"anthropic-messages","provider":"p","baseUrl":"https://p.example"}}}"#
+
+priv fn config_with(words: Vec<str>, settings: str) -> ai.ProviderConfig needs { std.sys.Fs, std.sys.Env } fails { Refused, std.sys.IoError } {
+    put("/data/p.json", TEST_DATA)?
+    let said: Vec<str> = []
+    provider_config(parse_args(words), test_place(), agent.settings_from(settings, "{}"), mut said)?
+}
+
+test "a key from the command line goes to its model's provider" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOODBORNE_DATA_DIR", "/data")])?) } {
+        let c = config_with(["--model", "big", "--api-key", "made-up"], "{}")?
+        assert c.api_key == "made-up" && c.api_key_provider == "p"
+        assert config_with(["--model", "big"], "{}")?.api_key_provider == ""
+        let lost: Option<ai.ProviderConfig> = try config_with(["--model", "nothing-like-it", "--api-key", "made-up"], "{}")
+        assert lost is .None
+    }
+}
+
+test "provider retries and the idle limit come from the settings" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOODBORNE_DATA_DIR", "/data")])?) } {
+        let usual = config_with([], "{}")?
+        assert usual.max_retries == 0 && usual.max_retry_delay_ms == 60_000 && usual.idle_ms == 300_000
+        let own = config_with([], r#"{"httpIdleTimeoutMs":1000,"retry":{"provider":{"maxRetries":2,"maxRetryDelayMs":5}}}"#)?
+        assert own.max_retries == 2 && own.max_retry_delay_ms == 5 && own.idle_ms == 1000
+        // Curl reads 0 as "no patience", so "disabled" becomes a wait longer than any run.
+        assert config_with([], r#"{"httpIdleTimeoutMs":"disabled"}"#)?.idle_ms > 86_400_000
+        assert config_with([], r#"{"retry":{"maxDelayMs":7}}"#)?.max_retry_delay_ms == 7
+    }
+}

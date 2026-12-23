@@ -1,0 +1,109 @@
+// Switching found resources on and off with the entries of a settings list, as the TypeScript pi reads them.
+namespace agent
+
+/// The entries of one settings list and the folder their relative paths start from.
+pub struct Switches {
+    pub entries: Vec<str> = []
+    pub base: str = ""
+}
+
+/// Whether the resource at `path` is on. `!glob` turns matches off, then `+path` turns one on, then `-path` turns one off.
+pub fn Switches.allows(s: Switches, path: str) -> bool {
+    let on = true
+    for e in s.entries { if e.starts_with("!") && matches_glob(path, s.base, e[1..e.len()].clone()) { on = false } }
+    for e in s.entries { if e.starts_with("+") && names_path(path, s.base, e[1..e.len()].clone()) { on = true } }
+    for e in s.entries { if e.starts_with("-") && names_path(path, s.base, e[1..e.len()].clone()) { on = false } }
+    on
+}
+
+/// The entries that name a path to load from, without the ones that only switch.
+pub fn Switches.paths(s: Switches) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in s.entries { if !is_switch(e) && !e.contains("*") && !e.contains("?") { out.push(e.clone()) } }
+    out
+}
+
+/// The list with the resource at `path` switched on or off. Earlier switches for the same path are dropped.
+pub fn Switches.with(s: Switches, path: str, on: bool) -> Vec<str> {
+    let inside = path.starts_with("${s.base}/")
+    let name = if inside { std.path.relative(s.base, path) } else { path.clone() }
+    let out: Vec<str> = []
+    let named = false
+    for e in s.entries {
+        if is_switch(e) && !e.starts_with("!") && names_path(path, s.base, e[1..e.len()].clone()) { continue }
+        if e == name { named = true }
+        out.push(e.clone())
+    }
+    // A resource from elsewhere has to be in the list before the list can switch it.
+    if !inside && !named { out.push(name.clone()) }
+    out.push("${if on { "+" } else { "-" }}$name")
+    out
+}
+
+priv fn is_switch(e: str) -> bool { e.starts_with("!") || e.starts_with("+") || e.starts_with("-") }
+
+// A skill can be named by its file or by its folder.
+priv fn names_of(path: str) -> Vec<str> {
+    let out: Vec<str> = [path.clone()]
+    if path.ends_with("/SKILL.md") { out.push(path[0..path.len() - 9].clone()) }
+    out
+}
+
+priv fn names_path(path: str, base: str, entry: str) -> bool {
+    let wanted = if entry.starts_with("./") { entry[2..entry.len()].clone() } else { entry.clone() }
+    for p in names_of(path) { if wanted == p || wanted == std.path.relative(base, p) { return true } }
+    false
+}
+
+priv fn matches_glob(path: str, base: str, glob: str) -> bool {
+    let .Some(m) = (try regex.compile_pcre(glob_pattern(glob))).ok() else { return false }
+    for p in names_of(path) {
+        if m.is_match(p) || m.is_match(std.path.relative(base, p)) || m.is_match(std.path.file_name(p) ?? "") { return true }
+    }
+    false
+}
+
+// `*` and `?` stay inside a folder name, `**/` spans folders, `[..]` and `{a,b}` list choices.
+priv fn glob_pattern(glob: str) -> str {
+    let out: str = "^"
+    let i: u64 = 0
+    let depth: u64 = 0
+    while i < glob.len() {
+        let c = glob[i..i + 1].clone()
+        if glob[i..glob.len()].starts_with("**/") {
+            out.push("(?:.*/)?")
+            i += 3
+            continue
+        }
+        if glob[i..glob.len()].starts_with("**") {
+            out.push(".*")
+            i += 2
+            continue
+        }
+        match c {
+            "*" => out.push("[^/]*"),
+            "?" => out.push("[^/]"),
+            "{" => {
+                depth += 1
+                out.push("(?:")
+            }
+            "}" => {
+                if depth > 0 {
+                    depth -= 1
+                    out.push(")")
+                } else { out.push("\\}") }
+            }
+            "," => out.push(if depth > 0 { "|" } else { "," }),
+            "[" | "]" | "-" | "/" | "_" => out.push(c),
+            _ => {
+                let b = glob.byte(i)
+                // Punctuation is literal. Letters, digits and bytes above ASCII never need an escape.
+                if b < 128 && !alnum(b) { out.push("\\") }
+                out.push(c)
+            }
+        }
+        i += 1
+    }
+    out.push("$$")
+    out
+}

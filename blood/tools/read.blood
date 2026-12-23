@@ -1,0 +1,160 @@
+// The `read` tool: a range of a text file, or an image as an attachment.
+namespace tools
+
+pub const READ_DESCRIPTION: str = "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete."
+
+pub const READ_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"path\"],\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to read (relative or absolute)\"},\"offset\":{\"type\":\"number\",\"description\":\"Line number to start reading from (1-indexed)\"},\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of lines to read\"}}}"
+
+/// Reads `path`. Text comes truncated with a note on how to continue.
+pub fn read_tool(setup: Setup, args: std.json.Value) -> wire.ToolOutcome
+    needs { std.sys.Fs, wire.Abort } fails { Refusal } {
+    let (outcome, _range) = read_with_range(setup, args)?
+    outcome
+}
+
+/// What `read_tool` answers and, when its text ends in a note about the lines a `limit` left out, the
+/// lines without the note.
+pub fn read_with_range(setup: Setup, args: std.json.Value) -> (wire.ToolOutcome, Option<str>)
+    needs { std.sys.Fs, wire.Abort } fails { Refusal } {
+    let shown = str_arg(args, "path")
+    check_abort()?
+    let path = resolve_read_path(shown, setup.cwd, setup.home)
+    let bytes = read_bytes(path)?
+    check_abort()?
+    if detect_image_type(bytes.view_of()) is .Some(mime) {
+        let shown = image_outcome(bytes.view_of(), mime, setup.resize_images)
+        if shown.content.len() > 1 && !setup.blind_model.is_empty() { shown.details = blind_details(setup.blind_model) }
+        return (shown, .None)
+    }
+    text_range(bytes.view_of(), shown, num_arg(args, "offset"), num_arg(args, "limit"))?
+}
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Refusal } {
+    let found = try std.sys.Fs.stat(path)
+    let kind = match found {
+        .Ok(stat) => stat.kind,
+        .Err(error) => { fail Refusal { message: fs_message(error.kind, "access", path) } }
+    }
+    if kind is .Dir { fail Refusal { message: "EISDIR: illegal operation on a directory, read" } }
+    // A pipe or device could block forever or never end.
+    if !(kind is .File) { fail Refusal { message: "Cannot read a non-regular file: $path" } }
+    let loaded = try std.sys.Fs.read(path)
+    match loaded {
+        .Ok(bytes) => bytes,
+        .Err(error) => { fail Refusal { message: fs_message(error.kind, "access", path) } }
+    }
+}
+
+// Tells the user, not the model, that the picture will not be seen.
+priv fn blind_details(model: str) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w => w.field_str("imageUnsupportedByModel", model) }
+    w.finish()
+}
+
+priv fn image_outcome(bytes: [u8], mime: str, resize: bool) -> wire.ToolOutcome {
+    let prepared = try prepare_image(bytes, mime, resize)
+    match prepared {
+        .Ok(picture) => {
+            let note = "Read image file [${picture.mime}]"
+            for line in picture.notes { note.push("\n$line") }
+            wire.ToolOutcome {
+                content: [
+                    .Text { text: note },
+                    .Image { data: picture.data.clone(), mime: picture.mime.clone() },
+                ],
+            }
+        }
+        .Err(omitted) => {
+            let message = omitted.message
+            text_outcome("Read image file [$mime]\n$message")
+        }
+    }
+}
+
+// Lines are what `split("\n")` gives, so a final newline is followed by one empty line.
+priv fn text_range(bytes: [u8], shown: str, offset: Option<f64>, limit: Option<f64>)
+    -> (wire.ToolOutcome, Option<str>) fails { Refusal } {
+    let starts: Vec<u64> = [0]
+    for i in 0u64..bytes.len() {
+        if bytes[i] == '\n' { starts.push(i + 1) }
+    }
+    let total = starts.len().to_i64()
+    let asked = offset ?? 0.0
+    let start = if asked >= 1.0 { asked.to_i64() - 1 } else { 0i64 }
+    if start >= total {
+        let given = show_number(asked)
+        fail Refusal { message: "Offset $given is beyond end of file ($total lines total)" }
+    }
+    let end = total
+    let limited: Option<i64> = .None
+    if limit is .Some(wanted) {
+        let count = clamp_count(wanted)
+        let stop = if start + count < total { start + count } else { total }
+        limited = .Some(stop - start)
+        // A negative end counts back from the last line, as JavaScript's slice does.
+        end = if stop >= 0 { stop } else if total + stop > 0 { total + stop } else { 0i64 }
+    }
+    let selected = if end <= start { "" } else {
+        let from = starts[start.to_u64()]
+        let to = if end >= total { bytes.len() } else { starts[end.to_u64()] - 1 }
+        std.text.from_utf8_lossy(bytes[from..to])
+    }
+    let cut = truncate_head(selected, MAX_LINES, MAX_BYTES)
+    let first = start + 1
+    let limit_text = format_size(MAX_BYTES)
+    if cut.first_line_too_long {
+        let line_from = starts[start.to_u64()]
+        let line_to = if start + 1 < total { starts[(start + 1).to_u64()] - 1 } else { bytes.len() }
+        let size = format_size(line_to - line_from)
+        let note = detailed_outcome(
+            "[Line $first is $size, exceeds $limit_text limit. Use bash: sed -n '${first}p' $shown | head -c $MAX_BYTES]",
+            truncation_details(cut),
+        )
+        return (note, .None)
+    }
+    if cut.truncated() {
+        let last = first + cut.output_lines.to_i64() - 1
+        let next = last + 1
+        let why = if cut.by == "lines" { "" } else { " ($limit_text limit)" }
+        let content = cut.content
+        let partial = detailed_outcome(
+            "$content\n\n[Showing lines $first-$last of $total$why. Use offset=$next to continue.]",
+            truncation_details(cut),
+        )
+        return (partial, .None)
+    }
+    if limited is .Some(shown_lines) && start + shown_lines < total {
+        let remaining = total - (start + shown_lines)
+        let next = start + shown_lines + 1
+        let content = cut.content
+        let noted = text_outcome("$content\n\n[$remaining more lines in file. Use offset=$next to continue.]")
+        return (noted, .Some(content.clone()))
+    }
+    (text_outcome(cut.content), .None)
+}
+
+priv fn clamp_count(wanted: f64) -> i64 {
+    if wanted > 1000000000.0 { 1000000000i64 }
+    else if wanted < -1000000000.0 { -1000000000i64 }
+    else { wanted.to_i64() }
+}
+
+/// `n` as JavaScript prints it: no decimals for a whole number.
+pub fn show_number(n: f64) -> str {
+    if n == n.trunc() && n.abs() < 9007199254740992.0 {
+        let whole = n.to_i64()
+        return "$whole"
+    }
+    "$n"
+}
+
+/// The `details` object of a truncated result.
+pub fn truncation_details(cut: Truncation) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.key("truncation")
+        cut.put_json(mut w)
+    }
+    w.finish()
+}

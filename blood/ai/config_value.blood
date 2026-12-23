@@ -1,0 +1,143 @@
+// A key or header value as models.json and auth.json write it: a literal, `$NAME` or `${NAME}`
+// from the environment, or `!command` output.
+namespace ai
+
+const COMMAND_TIMEOUT_NS: u64 = 10_000_000_000
+
+/// What `!command` values printed, kept for the life of the provider so that a password manager
+/// is asked once. A failed command is not kept and runs again.
+pub struct CommandCache {
+    pub values: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new(Map.new()),
+}
+
+/// Ends the cache.
+pub fn CommandCache.close(move cache: CommandCache) {
+    let CommandCache { values } = move cache
+    let _ = std.sync.Mutex.into_inner(move values)
+}
+
+priv struct Template {
+    value: str = "",
+    missing: Vec<str> = [],
+}
+
+/// Whether the value is a shell command to run.
+pub fn is_command_value(config: str) -> bool {
+    config.starts_with("!")
+}
+
+/// The value `config` stands for, with `env` over nothing else; None when a variable is unset or
+/// the command fails or prints nothing.
+pub fn config_value(config: str, env: Map<str, str>, cache: CommandCache) -> Option<str>
+    needs { std.sys.Process } {
+    if is_command_value(config) { return cached_output(config, cache) }
+    let filled = fill_template(config, env)
+    if !filled.missing.is_empty() { return .None }
+    .Some(filled.value.clone())
+}
+
+/// Whether every variable `config` names is set. A command counts as set without running it.
+pub fn is_value_set(config: str, env: Map<str, str>) -> bool {
+    is_command_value(config) || fill_template(config, env).missing.is_empty()
+}
+
+/// Why `config` could not be resolved. It names variables, never a value or a command.
+pub fn config_value_error(config: str, what: str, env: Map<str, str>) -> str {
+    // The command is left out: a value written into it would be shown.
+    if is_command_value(config) { return "Failed to resolve $what from shell command" }
+    let missing = fill_template(config, env).missing.clone()
+    if missing.len() == 1 { return "Failed to resolve $what from environment variable: ${missing[0]}" }
+    "Failed to resolve $what from environment variables: ${std.text.join(missing, ", ")}"
+}
+
+// The lock is not held while the command runs: it may wait for the user.
+priv fn cached_output(config: str, cache: CommandCache) -> Option<str> needs { std.sys.Process } {
+    let kept: Option<str> = std.sync.Mutex.with(cache.values) { values =>
+        if values.get_view(config) is .Some(found) { .Some(found.to_owned()) } else { .None }
+    }
+    if kept is .Some(_) { return kept }
+    let .Some(value) = command_output(config[1..].clone()) else { return .None }
+    std.sync.Mutex.with(cache.values) { values =>
+        values.insert(config.clone(), value.clone())
+    }
+    .Some(value)
+}
+
+priv fn command_output(command: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", command.clone()]
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    cmd.timeout_ns = COMMAND_TIMEOUT_NS
+    let ran = try std.sys.Process.run_status(cmd)
+    let .Ok(output) = ran else { return .None }
+    if output.timed_out || !(output.status is .Code { code: 0 }) { return .None }
+    let said = std.text.trim(output.stdout)
+    if said.is_empty() { .None } else { .Some(said) }
+}
+
+priv fn is_name_byte(c: u8, first: bool) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (!first && c >= '0' && c <= '9')
+}
+
+priv fn name_end(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && is_name_byte(text.byte(i), i == from) { i += 1 }
+    i
+}
+
+// `$$` is a dollar and `$!` an exclamation mark; anything else that names no variable is literal.
+priv fn fill_template(config: str, env: Map<str, str>) -> Template {
+    let out = Template {}
+    let i = 0u64
+    while i < config.len() {
+        let found: Option<u64> = try config[i..].find("$")
+        let .Some(offset) = found else {
+            out.value.push(config[i..].clone())
+            break
+        }
+        let at = i + offset
+        out.value.push(config[i..at].clone())
+        let next: u8 = if at + 1 < config.len() { config.byte(at + 1) } else { 0 }
+        if next == '$' || next == '!' {
+            out.value.push(config[at + 1..at + 2].clone())
+            i = at + 2
+            continue
+        }
+        if next == '{' {
+            let close: Option<u64> = try config[at + 2..].find("}")
+            if close is .Some(width) {
+                let name = config[at + 2..at + 2 + width].clone()
+                if !name.is_empty() && name_end(name, 0) == name.len() {
+                    fill_name(mut out, name, env)
+                } else {
+                    out.value.push(config[at..at + 3 + width].clone())
+                }
+                i = at + 3 + width
+                continue
+            }
+        } else {
+            let end = name_end(config, at + 1)
+            if end > at + 1 {
+                fill_name(mut out, config[at + 1..end].clone(), env)
+                i = end
+                continue
+            }
+        }
+        out.value.push("$$")
+        i = at + 1
+    }
+    out
+}
+
+priv fn fill_name(mut out: Template, name: str, env: Map<str, str>) {
+    let value = env_value(env, name)
+    if !value.is_empty() {
+        out.value.push(value)
+        return
+    }
+    for seen in out.missing {
+        if seen == name { return }
+    }
+    out.missing.push(name.clone())
+}

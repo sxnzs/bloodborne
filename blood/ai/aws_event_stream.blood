@@ -1,0 +1,123 @@
+// The `application/vnd.amazon.eventstream` framing: binary messages fed as bytes that split anywhere.
+namespace ai
+
+/// One message of the stream. Only its text headers are kept: they carry its type.
+pub struct AwsFrame {
+    pub headers: Vec<Header> = [],
+    pub payload: str = "",
+}
+
+/// Why the stream cannot be read on. The messages are the ones the AWS SDK gives.
+pub struct AwsFrameError {
+    pub detail: str,
+}
+
+/// What has arrived of one stream and is not yet a whole message.
+pub struct AwsEventStream {
+    buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+// The total length, the header length and their checksum.
+const AWS_PRELUDE: u64 = 12
+// A prelude and the message checksum, with no headers and no payload.
+const AWS_FRAME_MIN: u64 = 16
+// AWS allows 16 MiB of payload and 128 KiB of headers.
+const AWS_FRAME_MAX: u64 = 16 * 1024 * 1024 + 128 * 1024
+
+/// Takes the next piece of the body.
+pub fn AwsEventStream.push(mut s: AwsEventStream, bytes: [u8]) {
+    s.buf.push_bytes(bytes)
+}
+
+/// Whether bytes remain that are not a whole message.
+pub fn AwsEventStream.cut_short(s: AwsEventStream) -> bool {
+    s.buf.len() > 0
+}
+
+/// The next whole message, or None until more bytes arrive.
+pub fn AwsEventStream.next(mut s: AwsEventStream) -> Option<AwsFrame> fails { AwsFrameError } {
+    let have = s.buf.len()
+    if have < AWS_PRELUDE { return .None }
+    let total = aws_frame_length(s.buf.view_of()[0..AWS_PRELUDE])?
+    if have < total { return .None }
+    let frame = aws_read_frame(s.buf.view_of()[0..total])?
+    s.buf.consume(total)
+    .Some(frame)
+}
+
+// The length of the message the prelude starts, once the prelude is known to be good.
+priv fn aws_frame_length(prelude: [u8]) -> u64 fails { AwsFrameError } {
+    let stored = aws_be(prelude, 8, 4)
+    let computed = std.hash.crc32(prelude[0..8]).to_u64()
+    if stored != computed {
+        fail AwsFrameError {
+            detail: "The prelude checksum specified in the message ($stored) does not match the calculated CRC32 checksum ($computed)",
+        }
+    }
+    let total = aws_be(prelude, 0, 4)
+    if total < AWS_FRAME_MIN || aws_be(prelude, 4, 4) > total - AWS_FRAME_MIN {
+        fail AwsFrameError { detail: "Provided message too short to accommodate event stream message overhead" }
+    }
+    if total > AWS_FRAME_MAX { fail AwsFrameError { detail: "Event stream message of $total bytes is too large" } }
+    total
+}
+
+priv fn aws_read_frame(frame: [u8]) -> AwsFrame fails { AwsFrameError } {
+    let end = frame.len() - 4
+    let stored = aws_be(frame, end, 4)
+    let computed = std.hash.crc32(frame[0..end]).to_u64()
+    if stored != computed {
+        fail AwsFrameError { detail: "The message checksum ($computed) did not match the expected value of $stored" }
+    }
+    let payload_at = AWS_PRELUDE + aws_be(frame, 4, 4)
+    AwsFrame {
+        headers: aws_text_headers(frame[AWS_PRELUDE..payload_at])?,
+        payload: std.text.from_utf8_lossy(frame[payload_at..end]),
+    }
+}
+
+// Each header is a name length, a name, a type and a value whose length the type gives.
+priv fn aws_text_headers(block: [u8]) -> Vec<Header> fails { AwsFrameError } {
+    let out: Vec<Header> = []
+    let at = 0u64
+    while at < block.len() {
+        let name_end = at + 1 + block[at].to_u64()
+        if name_end >= block.len() { fail aws_bad_header() }
+        let name = std.text.from_utf8_lossy(block[at + 1..name_end])
+        let kind = block[name_end]
+        at = name_end + 1
+        // Byte arrays (6) and strings (7) say how long they are.
+        let sized = kind == 6 || kind == 7
+        if sized && at + 2 > block.len() { fail aws_bad_header() }
+        let length: u64 = if sized { aws_be(block, at, 2) } else { aws_value_length(kind)? }
+        if sized { at += 2 }
+        if at + length > block.len() { fail aws_bad_header() }
+        if kind == 7 { out.push(Header { name, value: std.text.from_utf8_lossy(block[at..at + length]) }) }
+        at += length
+    }
+    out
+}
+
+// Booleans, the four integer widths, timestamps and UUIDs.
+priv fn aws_value_length(kind: u8) -> u64 fails { AwsFrameError } {
+    match kind {
+        0 | 1 => 0,
+        2 => 1,
+        3 => 2,
+        4 => 4,
+        5 | 8 => 8,
+        9 => 16,
+        _ => fail aws_bad_header(),
+    }
+}
+
+priv fn aws_bad_header() -> AwsFrameError {
+    AwsFrameError { detail: "Malformed event stream message header" }
+}
+
+// The big-endian number in `width` bytes at `at`.
+priv fn aws_be(bytes: [u8], at: u64, width: u64) -> u64 {
+    let out = 0u64
+    for i in at..at + width { out = (out << 8) | bytes[i].to_u64() }
+    out
+}

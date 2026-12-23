@@ -1,0 +1,151 @@
+// Chat Completions requests against expected JSON, and recorded chunk streams.
+namespace ai
+
+priv fn openai_model() -> wire.Model {
+    let model = test_model("openai-completions", "openai", "gpt-test")
+    model.base_url = "https://api.openai.com/v1"
+    model
+}
+
+test "a tool round trip for OpenAI's own endpoint" {
+    let model = openai_model()
+    let call = wire.ToolCall { id: "call_1", name: "read", args: "{\"path\":\"a\"}" }
+    let result = wire.ToolResult {
+        call_id: "call_1",
+        tool: "read",
+        content: [.Image { data: "QUJD", mime: "image/png" }],
+    }
+    let req = wire.Request {
+        model: model.clone(),
+        system: "You help.",
+        messages: [user("Read a"), .Assistant(reply_from(model, [.Text { text: "Sure." }, .Call(call)])), .ToolResult(result)],
+        tools: [read_tool()],
+        thinking: .High,
+        max_tokens: .Some(4000),
+        session_id: "session-1",
+    }
+    let http = completions_request(req, model, Options { api_key: "sk-made-up", retention: .Long })
+    assert http.url == "https://api.openai.com/v1/chat/completions"
+    assert header_value(http.headers, "authorization") is .Some(a) && a == "Bearer sk-made-up"
+    assert same_json(http.body, r#"
+        {"model":"gpt-test","messages":[
+          {"role":"developer","content":"You help."},
+          {"role":"user","content":[{"type":"text","text":"Read a"}]},
+          {"role":"assistant","content":"Sure.","tool_calls":[
+            {"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]},
+          {"role":"tool","content":"(see attached image)","tool_call_id":"call_1"},
+          {"role":"user","content":[{"type":"text","text":"Attached image(s) from tool result:"},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}}]}],
+         "stream":true,"prompt_cache_key":"session-1","prompt_cache_retention":"24h",
+         "stream_options":{"include_usage":true},"store":false,"max_completion_tokens":4000,
+         "tools":[{"type":"function","function":{"name":"read","description":"Read a file",
+           "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"title":"drop"}}}],
+         "reasoning_effort":"high"}
+        "#)?
+}
+
+test "DeepSeek gets its thinking switch, max_tokens and replayed reasoning" {
+    let model = test_model("openai-completions", "deepseek", "ds-test")
+    model.base_url = "https://api.deepseek.com"
+    let earlier = reply_from(model, [.Thinking { text: "think", signature: .Some("reasoning_content") }, .Text { text: "hi" }])
+    let req = wire.Request { model: model.clone(), system: "S", messages: [user("a"), .Assistant(earlier), user("b")], thinking: .Medium, max_tokens: .Some(100) }
+    let http = completions_request(req, model, Options { api_key: "k", sampling: "{\"temperature\":0.2}" })
+    assert same_json(http.body, r#"
+        {"model":"ds-test","messages":[
+          {"role":"system","content":"S"},
+          {"role":"user","content":[{"type":"text","text":"a"}]},
+          {"role":"assistant","content":"hi","reasoning_content":"think"},
+          {"role":"user","content":[{"type":"text","text":"b"}]}],
+         "stream":true,"stream_options":{"include_usage":true},"max_tokens":100,
+         "thinking":{"type":"enabled"},"reasoning_effort":"medium","temperature":0.2}
+        "#)?
+}
+
+test "OpenRouter Claude gets cache breakpoints, reasoning effort and routing" {
+    let model = test_model("openai-completions", "openrouter", "anthropic/claude-test")
+    model.base_url = "https://openrouter.ai/api/v1"
+    model.compat = "{\"openRouterRouting\":{\"only\":[\"anthropic\"]}}"
+    let req = wire.Request { model: model.clone(), system: "S", messages: [user("a")], tools: [read_tool()], session_id: "s9" }
+    let http = completions_request(req, model, Options { api_key: "k" })
+    assert header_value(http.headers, "x-session-id") is .Some(s) && s == "s9"
+    let c = std.json.Cursor.new(http.body)
+    let system = c.field("messages")?.index(0)?.field("content")?.index(0)?
+    assert system.field("cache_control")?.field("type")?.as_str()? == "ephemeral"
+    assert c.field("messages")?.index(1)?.field("content")?.index(0)?.field("cache_control")?.field("type")?.as_str()? == "ephemeral"
+    assert c.field("tools")?.index(0)?.field("cache_control")?.field("type")?.as_str()? == "ephemeral"
+    assert c.field("reasoning")?.field("effort")?.as_str()? == "none"
+    assert c.field("provider")?.field("only")?.index(0)?.as_str()? == "anthropic"
+}
+
+test "chat template values follow the level" {
+    let model = test_model("openai-completions", "local", "m")
+    model.compat = "{\"thinkingFormat\":\"chat-template\",\"thinkingTokenBudgetField\":\"budget\",\"chatTemplateKwargs\":{\"think\":{\"$$var\":\"thinking.enabled\"},\"n\":{\"$$var\":\"thinking.budget\"},\"effort\":{\"$$var\":\"thinking.effort\",\"omitWhenOff\":true},\"fixed\":1}}"
+    let on = completions_request(wire.Request { model: model.clone(), system: "", messages: [user("a")], thinking: .Low }, model, Options {})
+    let c = std.json.Cursor.new(on.body)
+    assert same_json(std.text.from_utf8_lossy(c.field("chat_template_kwargs")?.raw()?), "{\"think\":true,\"n\":2048,\"effort\":\"low\",\"fixed\":1}")?
+    assert c.field("budget")?.as_u64()? == 2048
+    let off = completions_request(wire.Request { model: model.clone(), system: "", messages: [user("a")] }, model, Options {})
+    let o = std.json.Cursor.new(off.body)
+    assert same_json(std.text.from_utf8_lossy(o.field("chat_template_kwargs")?.raw()?), "{\"think\":false,\"fixed\":1}")?
+}
+
+priv fn chunk(delta: str) -> str {
+    "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":$delta}]}\n\n"
+}
+
+priv fn last_chunk(reason: str) -> str {
+    "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"$reason\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":40}}}\n\ndata: [DONE]\n\n"
+}
+
+test "reasoning, text and two tool calls assembled from chunks" {
+    let d = Decoder.of(openai_model())
+    let stream = std.text.join([
+        chunk(r#"{"role":"assistant","content":""}"#),
+        chunk(r#"{"reasoning_content":"hm","reasoning":"hm"}"#),
+        chunk(r#"{"content":"Ok"}"#),
+        chunk(r#"{"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"read","arguments":""}}]}"#),
+        chunk(r#"{"tool_calls":[{"index":1,"id":"b","function":{"name":"read","arguments":"{\"p\":2}"}}]}"#),
+        chunk(r#"{"tool_calls":[{"index":0,"function":{"arguments":"{\"p\":1}"}}]}"#),
+        last_chunk("tool_calls"),
+    ], "")
+    let deltas = play(mut d, stream)
+    assert shape(deltas) == "thinking 0 hm|text 1 Ok|call 2 a read|call 3 b read|args 3 {\"p\":2}|args 2 {\"p\":1}|end 0|end 1|end 2|end 3"
+    let m = d.message(1)
+    assert m.stop == .ToolUse && m.error is .None
+    assert m.response_id is .Some(id) && id == "c1"
+    assert m.content[0] is .Thinking { signature, .. } && signature is .Some(s) && s == "reasoning_content"
+    assert m.content[2] is .Call(c) && c.args == "{\"p\":1}" && c.id == "a"
+    assert m.usage.input == 60 && m.usage.cache_read == 40 && m.usage.output == 20 && m.usage.total == 120
+}
+
+test "reasoning details are joined per entry and stored in the signature" {
+    let d = Decoder.of(openai_model())
+    let stream = std.text.join([
+        chunk(r#"{"reasoning":"a","reasoning_details":[{"type":"reasoning.text","index":0,"text":"a","format":"x"}]}"#),
+        chunk(r#"{"reasoning":"b","reasoning_details":[{"type":"reasoning.text","index":0,"text":"b","signature":"sg"}]}"#),
+        chunk(r#"{"reasoning_details":[{"type":"reasoning.encrypted","index":1,"data":"zz"}]}"#),
+        last_chunk("stop"),
+    ], "")
+    let _ = play(mut d, stream)
+    let m = d.message(1)
+    assert m.content[0] is .Thinking { signature, .. } && signature is .Some(s) && same_json(s, r#"
+        [{"type":"reasoning.text","index":0,"text":"ab","format":"x","signature":"sg"},
+         {"type":"reasoning.encrypted","index":1,"data":"zz"}]
+        "#)?
+    let replay = reasoning_replay(m.content)
+    assert replay is .Details { .. }
+}
+
+test "a missing finish reason, a filtered reply and a stream error fail" {
+    let cut = Decoder.of(openai_model())
+    let _ = play(mut cut, chunk(r#"{"content":"x"}"#))
+    assert cut.message(0).error is .Some(a) && a == "Stream ended without finish_reason"
+
+    let filtered = Decoder.of(openai_model())
+    let _ = play(mut filtered, last_chunk("content_filter"))
+    assert filtered.message(0).error is .Some(b) && b == "Provider finish_reason: content_filter"
+
+    let failed = Decoder.of(openai_model())
+    let _ = play(mut failed, "data: {\"error\":{\"message\":\"upstream broke\"}}\n\n")
+    assert failed.message(0).error is .Some(c) && c == "upstream broke"
+}

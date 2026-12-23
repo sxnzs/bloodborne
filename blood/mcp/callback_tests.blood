@@ -1,0 +1,99 @@
+// The callback server: which requests complete a sign-in and which are refused.
+namespace mcp
+
+priv fn judged(target: str) -> CallbackReply {
+    judge_callback(target, ["/callback", "/callback/abc"], "s1", "/callback")
+}
+
+priv fn why(reply: CallbackReply) -> str {
+    match reply.outcome.clone() {
+        .Some(found) => match found {
+            .Ok(_response) => "accepted",
+            .Err(message) => message,
+        },
+        .None => "waiting",
+    }
+}
+
+test "a response with the right state delivers the code and issuer" {
+    let reply = judged("/callback?code=a%20b+c&state=s1&iss=https%3A%2F%2Fauth.example")
+    assert reply.status == 200
+    assert reply.body == "Authorization complete. You may close this window."
+    let .Some(found) = reply.outcome.clone() else {
+        assert false
+        return
+    }
+    let .Ok(response) = found else {
+        assert false
+        return
+    }
+    assert response.code == "a b c"
+    assert response.iss == .Some("https://auth.example")
+}
+
+test "another path or state leaves the sign-in waiting" {
+    assert judged("/other?code=c&state=s1").status == 404
+    assert why(judged("/other?code=c&state=s1")) == "waiting"
+    assert judged("/callback?code=c&state=s2").status == 400
+    assert judged("/callback?code=c&state=s2").body == "Invalid or expired OAuth state"
+    assert why(judged("/callback?code=c&state=s2")) == "waiting"
+    assert why(judged("/callback?code=c")) == "waiting"
+}
+
+test "a response on another redirect URI ends the sign-in" {
+    let reply = judged("/callback/abc?code=c&state=s1")
+    assert reply.status == 400
+    assert why(reply) == "The authorization response arrived on another redirect URI"
+}
+
+test "an error response and a missing code are reported" {
+    assert why(judged("/callback?error=access_denied&state=s1")) == "access_denied"
+    assert why(judged("/callback?error=x&error_description=Not+today&state=s1")) == "Not today"
+    let missing = judged("/callback?state=s1&code=")
+    assert missing.status == 400
+    assert why(missing) == "OAuth callback did not include an authorization code"
+}
+
+priv fn request(port: u16, head: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(head).view_of())?
+    fd
+}
+
+priv fn answer(move fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let seen = std.bytes.Bytes.new()
+    loop {
+        let read = try std.sys.Net.recv_upto(fd, mut seen, 4096)
+        if read.is_err() || seen.len() > 4096 { break }
+        if read.ok() == .Some(0) { break }
+    }
+    std.sys.Net.close_quiet(move fd)
+    std.text.from_utf8_lossy(seen.view_of())
+}
+
+test "a listening server answers over loopback and skips a silent connection" {
+    provide { std.sys.Host } {
+        let done = try {
+            let server = CallbackServer.listen("127.0.0.1", 0)?
+            defer CallbackServer.close(move server)
+            let idle = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port), .None)?
+            defer std.sys.Net.close_quiet(move idle)
+            let real = request(server.port, "GET /callback?code=z&state=s1 HTTP/1.1\r\nhost: x\r\n\r\n")?
+            let outcome = server.serve_waiting(["/callback"], "s1", "/callback", 50)
+            let page = answer(move real)
+            assert page.starts_with("HTTP/1.1 200 OK\r\n")
+            assert page.ends_with("Authorization complete. You may close this window.")
+            let .Some(found) = outcome else {
+        assert false
+        return
+    }
+            let .Ok(response) = found else {
+        assert false
+        return
+    }
+            assert response.code == "z"
+        }
+        assert done.is_ok()
+    }
+}

@@ -1,0 +1,133 @@
+// The Mistral Chat Completions SSE stream decoder.
+// Handles both plain string `delta.content` and structured `{type:"text"|"thinking"}` chunks.
+namespace ai
+
+/// Applies one Mistral SSE event.
+pub fn mistral_event(mut d: Decoder, ev: SseEvent, mut out: Vec<wire.Delta>) {
+    let data = std.text.trim(ev.data)
+    if data.is_empty() || data == "[DONE]" { return }
+    let parsed = try parse_lenient(data)
+    match parsed {
+        .Ok(chunk) => apply_mistral_chunk(mut d, chunk.clone(), mut out),
+        .Err(_) => d.reply.fail_with("Could not parse a Mistral stream chunk: $data"),
+    }
+}
+
+/// Closes open blocks and ensures Mistral sent a finish reason.
+pub fn mistral_end(mut d: Decoder, mut out: Vec<wire.Delta>) {
+    for i in 0..d.reply.drafts.len() { out.push(.BlockEnd { index: i }) }
+    if !d.ended { d.reply.fail_with("Mistral stream ended without a finish reason") }
+}
+
+priv fn apply_mistral_chunk(mut d: Decoder, chunk: std.json.Value, mut out: Vec<wire.Delta>) {
+    if chunk.get_view("error") is .Some(e) && !e.is_null() {
+        let said = word(e.clone(), "message", "")
+        d.reply.fail_with(if said.is_empty() { e.encode() } else { said })
+        return
+    }
+    let id = word(chunk, "id", "")
+    if d.reply.response_id is .None && !id.is_empty() { d.reply.response_id = .Some(id) }
+    if chunk.get_view("usage") is .Some(u) && u.is_object() {
+        d.reply.counts = mistral_counts(u.clone())
+    }
+    let .Some(choices) = chunk.get_view("choices") else { return }
+    let .Some(first) = choices.at_view(0) else { return }
+    let choice = first.clone()
+    let reason = word(choice, "finish_reason", "")
+    if !reason.is_empty() { mistral_finish_reason(mut d, reason) }
+    if choice.get_view("delta") is .Some(delta) && delta.is_object() {
+        apply_mistral_delta(mut d, delta.clone(), mut out)
+    }
+}
+
+priv fn mistral_finish_reason(mut d: Decoder, reason: str) {
+    d.ended = true
+    d.reply.raw_stop = .Some(reason.clone())
+    if reason == "stop" {
+        d.reply.stop = .Some(.Stop)
+    } else if reason == "length" || reason == "model_length" {
+        d.reply.stop = .Some(.Length)
+    } else if reason == "tool_calls" {
+        d.reply.stop = .Some(.ToolUse)
+    } else {
+        d.reply.fail_with("Mistral finish_reason: $reason")
+    }
+}
+
+priv fn u64_of(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    found.as_u64()
+}
+
+priv fn mistral_counts(usage: std.json.Value) -> Counts {
+    let prompt = u64_of(usage, "prompt_tokens") ?? 0
+    let details = child(usage, "prompt_tokens_details")
+    let cached = u64_of(details, "cached_tokens") ?? (u64_of(usage, "num_cached_tokens") ?? 0)
+    let kept = if cached > prompt { prompt } else { cached }
+    let input = prompt - kept
+    let output = u64_of(usage, "completion_tokens") ?? 0
+    Counts { input, output, cache_read: kept, total: input + output + kept }
+}
+
+priv fn apply_mistral_delta(mut d: Decoder, delta: std.json.Value, mut out: Vec<wire.Delta>) {
+    if delta.get_view("content") is .Some(content) {
+        if content.as_str() is .Some(text) {
+            if !text.is_empty() {
+                let at = text_of(mut d)
+                d.reply.add_text(at, text, mut out)
+            }
+        } else if content is .List { .. } {
+            for i in 0..content.len() {
+                let .Some(part) = content.at_view(i) else { continue }
+                let kind = word(part.clone(), "type", "")
+                if kind == "text" {
+                    let text = word(part.clone(), "text", "")
+                    if !text.is_empty() {
+                        let at = text_of(mut d)
+                        d.reply.add_text(at, text, mut out)
+                    }
+                } else if kind == "thinking" {
+                    if part.get_view("thinking") is .Some(items) && items is .List { .. } {
+                        for j in 0..items.len() {
+                            let .Some(item) = items.at_view(j) else { continue }
+                            let thought = word(item.clone(), "text", "")
+                            if !thought.is_empty() {
+                                let at = thinking_of(mut d, "")
+                                d.reply.add_thinking(at, thought, mut out)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if delta.get_view("tool_calls") is .Some(calls) && calls is .List { .. } {
+        for i in 0..calls.len() {
+            let .Some(entry) = calls.at_view(i) else { continue }
+            mistral_add_call(mut d, entry.clone(), mut out)
+        }
+    }
+}
+
+priv fn mistral_add_call(mut d: Decoder, call: std.json.Value, mut out: Vec<wire.Delta>) {
+    let function = child(call, "function")
+    let name = word(function, "name", "")
+    let id = word(call, "id", "")
+    let index_key = if u64_of(call, "index") is .Some(n) { "mi:$n" } else { "" }
+    let id_key = if id.is_empty() { "" } else { "md:$id" }
+    let found: Option<u64> = .None
+    if !index_key.is_empty() && d.slots.get_view(index_key) is .Some(at) { found = .Some(at.to_owned()) }
+    if found is .None && !id_key.is_empty() && d.slots.get_view(id_key) is .Some(at) { found = .Some(at.to_owned()) }
+    let at = if found is .Some(known) { known } else { d.reply.open_call(id, name, mut out) }
+    if !index_key.is_empty() { d.slots.insert(index_key, at) }
+    if !id_key.is_empty() { d.slots.insert(id_key, at) }
+    if d.reply.drafts[at].id.is_empty() { d.reply.drafts[at].id = id }
+    if d.reply.drafts[at].name.is_empty() { d.reply.drafts[at].name = name }
+    if function.get_view("arguments") is .Some(args) {
+        if args.as_str() is .Some(text) {
+            if !text.is_empty() { d.reply.add_args(at, text, mut out) }
+        } else if args.is_object() {
+            d.reply.add_args(at, args.encode(), mut out)
+        }
+    }
+}

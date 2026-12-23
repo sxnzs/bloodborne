@@ -1,0 +1,133 @@
+// A filterable list: the model, session and thinking selectors and the completion menu.
+namespace front
+
+/// One choice. `value` is what choosing it acts on.
+pub struct PickItem {
+    pub label: str
+    pub detail: str = ""
+    pub value: str
+}
+
+/// A list narrowed by what is typed, with one row selected.
+pub struct Picker {
+    pub title: str = ""
+    pub items: Vec<PickItem> = []
+    pub query: str = ""
+    /// Indexes into `items` that match the query, best first.
+    pub shown: Vec<u64> = []
+    pub selected: u64 = 0
+}
+
+/// A picker over `items` with the whole list shown.
+pub fn Picker.new(title: str, move items: Vec<PickItem>) -> Picker {
+    let picker = Picker { title: title.clone(), items }
+    picker.filter()
+    picker
+}
+
+/// Replaces the choices, keeping the query.
+pub fn Picker.set_items(mut picker: Picker, move items: Vec<PickItem>) {
+    picker.items = items
+    picker.filter()
+}
+
+pub fn Picker.set_query(mut picker: Picker, query: str) {
+    picker.query = query.clone()
+    picker.filter()
+}
+
+// Ranks the items by fuzzy match on label and detail; an empty query keeps their order.
+priv fn Picker.filter(mut picker: Picker) {
+    picker.selected = 0
+    picker.shown = []
+    if picker.query.is_empty() {
+        for i in 0..picker.items.len() { picker.shown.push(i) }
+        return
+    }
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let scored: Vec<(i64, u64)> = []
+    for i in 0..picker.items.len() {
+        let label = picker.items[i].label.clone()
+        let detail = picker.items[i].detail.clone()
+        let hay = "$label $detail"
+        let score: i64 = 0
+        let matched = true
+        // Every word of the query has to match, in any order.
+        for word in std.text.split_whitespace(picker.query) {
+            let needle = word.clone()
+            if matcher.match_indices(needle, hay) is .Some(found) { score += found.score } else { matched = false }
+        }
+        if matched { scored.push((score, i)) }
+    }
+    // Equal scores keep their original order.
+    scored.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    for entry in scored { picker.shown.push(entry.1) }
+}
+
+/// Moves the selection, wrapping at both ends.
+pub fn Picker.step(mut picker: Picker, forward: u64, back: u64) {
+    let count = picker.shown.len()
+    if count == 0 { return }
+    picker.selected = (picker.selected + forward % count + count - back % count) % count
+}
+
+/// The selected choice.
+pub fn Picker.current(picker: Picker) -> Option<PickItem> {
+    if picker.selected >= picker.shown.len() { return .None }
+    .Some(picker.items[picker.shown[picker.selected]].clone())
+}
+
+/// Puts the selection on the choice with this value, when it is shown.
+pub fn Picker.select_value(mut picker: Picker, value: str) {
+    for i in 0..picker.shown.len() {
+        if picker.items[picker.shown[i]].value == value {
+            picker.selected = i
+            return
+        }
+    }
+}
+
+/// At most `max` choice rows around the selection, then the position when some are hidden.
+pub fn Picker.rows(picker: Picker, width: u64, max: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let count = picker.shown.len()
+    if count == 0 {
+        out.push(line("  No matches", .Muted))
+        return out
+    }
+    let visible = if max < 1 { 1 } else if count < max { count } else { max }
+    let first = if picker.selected < visible / 2 {
+        0
+    } else if picker.selected - visible / 2 + visible > count {
+        count - visible
+    } else {
+        picker.selected - visible / 2
+    }
+    let label_room: u64 = 0
+    for i in first..first + visible {
+        let size = cells(picker.items[picker.shown[i]].label)
+        if size > label_room { label_room = size }
+    }
+    let most = width.saturating_sub(4) * 2 / 3
+    if label_room > most && !picker.items[picker.shown[first]].detail.is_empty() { label_room = most }
+    for i in first..first + visible {
+        let item = picker.items[picker.shown[i]].clone()
+        let chosen = i == picker.selected
+        let row = Line { bg: if chosen { .SelectedBg } else { .Plain } }
+        row.add(if chosen { "→ " } else { "  " }, .Accent)
+        let label = clip(safe_one(item.label), width.saturating_sub(2))
+        let used = cells(label)
+        row.add(label, if chosen { .Accent } else { .Text })
+        let room = width.saturating_sub(4 + label_room)
+        if !item.detail.is_empty() && room > 6 {
+            row.add(" ".repeat(label_room.saturating_sub(used) + 2), .Plain)
+            row.add(clip(safe_one(item.detail), room), .Muted)
+        }
+        out.push(move row)
+    }
+    if visible < count {
+        let at = picker.selected + 1
+        out.push(line("  ($at/$count)", .Muted))
+    }
+    out
+}

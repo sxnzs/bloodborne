@@ -1,0 +1,22 @@
+// Mode names and the rule that keeps the harness from starting itself without end.
+namespace front_harness
+
+test "only exact mode names count" {
+    assert mode_of("drive") == .Some(.Drive) && mode_of("guard") == .Some(.Guard)
+    assert mode_of("tui") == .Some(.Tui) && mode_of("print") == .Some(.Print)
+    assert mode_of("json") == .Some(.Json) && mode_of("rpc") == .Some(.Rpc)
+    assert mode_of("") is .None && mode_of("Drive") is .None && mode_of("tui ") is .None && mode_of("--help") is .None
+}
+
+test "a started process can never drive, and only the driver's child can guard" {
+    assert mode_allowed(.Drive, "")
+    assert !mode_allowed(.Drive, "1") && !mode_allowed(.Drive, "2") && !mode_allowed(.Drive, "x")
+    assert mode_allowed(.Guard, "1")
+    assert !mode_allowed(.Guard, "") && !mode_allowed(.Guard, "2")
+    assert mode_allowed(.Shell, "1") && !mode_allowed(.Shell, "") && !mode_allowed(.Shell, "2")
+}
+
+test "only the driver's links are stand-ins" {
+    assert standin_of("wl-paste") == .Some(.Clipboard) && standin_of("/tmp/x/bin/fake-editor") == .Some(.Editor)
+    assert standin_of("/tmp/front-harness") is .None && standin_of("fake-editor-2") is .None
+}

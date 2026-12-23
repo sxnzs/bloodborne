@@ -1,0 +1,53 @@
+// Retry decisions, waits and error wording.
+namespace ai
+
+priv fn one(name: str, value: str) -> Vec<Header> {
+    [Header { name: name.clone(), value: value.clone() }]
+}
+
+test "which failures are retried" {
+    assert retryable(.None, [])
+    assert retryable(.Some(408), []) && retryable(.Some(409), []) && retryable(.Some(429), []) && retryable(.Some(529), [])
+    assert !retryable(.Some(400), []) && !retryable(.Some(401), [])
+    assert retryable(.Some(400), one("x-should-retry", "true"))
+    assert !retryable(.Some(500), one("X-Should-Retry", "false"))
+}
+
+test "the server's wait wins over backoff" {
+    let a = retry_delay(one("retry-after-ms", "50"), 0, 0, 0)
+    assert a.ms == 50 && a.from_server
+    assert retry_delay(one("retry-after", "2.5"), 0, 0, 0).ms == 2500
+    assert http_date_ms("Wed, 21 Oct 2015 07:28:00 GMT") is .Some(at) && at == 1445412480000
+    assert http_date_ms("Thu, 29 Feb 2024 00:00:00 GMT") is .Some(leap) && leap == 1709164800000
+    assert retry_delay(one("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT"), 0, 1445412478000, 0).ms == 2000
+    assert retry_delay(one("retry-after", "soon"), 1, 0, 0).ms == 1000
+}
+
+test "backoff doubles from half a second to eight, shortened by jitter" {
+    assert retry_delay([], 0, 0, 0).ms == 500 && retry_delay([], 2, 0, 0).ms == 2000
+    assert retry_delay([], 9, 0, 0).ms == 8000 && retry_delay([], 9, 0, 1000).ms == 6000
+}
+
+test "provider errors read as each client words them" {
+    let body = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#
+    let anthropic = test_model("anthropic-messages", "anthropic", "m")
+    assert http_error(anthropic, 529, body) == "529 $body"
+    assert http_error(anthropic, 500, "") == "500 status code (no body)"
+    assert http_error(anthropic, 502, "bad gateway\n") == "502 bad gateway"
+
+    let refusal = r#"{"error":{"message":"nope","metadata":{"raw":"upstream said no"}}}"#
+    let completions = test_model("openai-completions", "openrouter", "m")
+    let told = http_error(completions, 400, refusal)
+    assert told.starts_with("400: {") && told.ends_with("}}")
+    assert http_error(completions, 404, "{}") == "404 status code (no body)"
+
+    let responses = test_model("openai-responses", "openai", "m")
+    assert http_error(responses, 401, r#"{"error":{"message":"bad key"}}"#) == r#"OpenAI API error (401): {"message":"bad key"}"#
+    assert http_error(responses, 503, "down") == "OpenAI API error (503): 503 down"
+
+    let google = test_model("google-generative-ai", "google", "m")
+    assert http_error(google, 429, "slow down") == r#"{"error":{"message":"slow down","code":429,"status":""}}"#
+
+    let pad = std.text.repeat("x", 4100)
+    assert clipped(pad).ends_with("... [truncated 100 chars]")
+}

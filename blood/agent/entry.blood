@@ -1,0 +1,232 @@
+// One line of a session file: what the agent reads from it, beside the original text it keeps.
+namespace agent
+
+/// What an entry means to the agent. `Other` covers every kind it does not interpret.
+pub enum EntryKind {
+    /// Patches the prompt. Its sections and tools are replayed from the line itself.
+    System
+    /// A user, assistant or tool result message.
+    Chat(wire.Message)
+    /// A shell command the user ran. `text` is how the model sees it.
+    Shell { text: str, hidden: bool, at_ms: u64, chars: u64, run: wire.ShellRun }
+    /// A message an extension put in the context.
+    Custom { content: Vec<wire.Block>, at_ms: u64 }
+    BranchSummary { summary: str, from_id: str }
+    Compaction(CompactionInfo)
+    /// Changes what an earlier entry adds to the context. Without `content` the entry is left out.
+    ContextEdit { target: str, content: Option<Vec<wire.Block>> }
+    ModelChange { provider: str, id: str }
+    ThinkingChange { level: str }
+    Label { target: str, label: Option<str> }
+    Name { name: Option<str> }
+    Other
+}
+
+/// The parts of a compaction entry that later compactions and the context need.
+pub struct CompactionInfo {
+    pub summary: str
+    pub first_kept: str
+    pub tokens_before: u64 = 0
+    pub has_system: bool = false
+    pub from_hook: bool = false
+    pub read_files: Vec<str> = []
+    pub modified_files: Vec<str> = []
+}
+
+/// One session entry. `line` is the exact text of the file and the only thing ever written back.
+pub struct Entry {
+    pub id: str
+    pub parent: Option<str>
+    pub at_ms: u64
+    pub kind: EntryKind
+    pub line: str
+}
+
+const COMPACTION_PREFIX: str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
+const COMPACTION_SUFFIX: str = "\n</summary>"
+const BRANCH_PREFIX: str = "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n"
+const BRANCH_SUFFIX: str = "</summary>"
+
+/// Reads one entry line. It fails only when the line is not an object with a string `id`.
+/// A known kind with a broken body becomes `Other`, so the line still survives.
+pub fn entry_from_line(line: str) -> Entry fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let id = c.field("id")?.as_str()?
+    let parent = c.opt_str("parentId") ?? .None
+    let at_ms = iso_to_ms(c.str_or("timestamp", "") ?? "") ?? 0
+    let kind = kind_from(c) ?? .Other
+    Entry { id, parent, at_ms, kind, line: line.clone() }
+}
+
+priv fn kind_from(c: std.json.Cursor) -> EntryKind fails { std.json.Bad } {
+    let name = c.field("type")?.as_str()?
+    match name {
+        "message" => message_kind(c.field("message")?)?,
+        "custom_message" => .Custom { content: content_of(c)?, at_ms: iso_to_ms(c.str_or("timestamp", "")?) ?? 0 },
+        "branch_summary" => .BranchSummary { summary: c.str_or("summary", "")?, from_id: c.str_or("fromId", "")? },
+        "compaction" => .Compaction(compaction_from(c)?),
+        "context_edit" => .ContextEdit { target: c.field("targetId")?.as_str()?, content: replacement_of(c)? },
+        "model_change" => .ModelChange { provider: c.field("provider")?.as_str()?, id: c.field("modelId")?.as_str()? },
+        "thinking_level_change" => .ThinkingChange { level: c.field("thinkingLevel")?.as_str()? },
+        "label" => .Label { target: c.field("targetId")?.as_str()?, label: non_empty(c.opt_str("label")?) },
+        "session_info" => .Name { name: non_empty(c.opt_str("name")?) },
+        _ => .Other,
+    }
+}
+
+priv fn non_empty(s: Option<str>) -> Option<str> {
+    let .Some(text) = s else { return .None }
+    let t = text.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+priv fn message_kind(m: std.json.Cursor) -> EntryKind fails { std.json.Bad } {
+    let role = m.field("role")?.as_str()?
+    let at_ms = m.f64_or("timestamp", 0.0)?.to_u64()
+    match role {
+        "system" => .System,
+        "bashExecution" => .Shell {
+            text: shell_text(m)?,
+            hidden: m.bool_or("excludeFromContext", false)?,
+            at_ms,
+            chars: utf16_len(m.str_or("command", "")?) + utf16_len(m.str_or("output", "")?),
+            run: shell_run(m)?,
+        },
+        "custom" | "hookMessage" => .Custom { content: content_of(m)?, at_ms },
+        _ => .Chat(wire.message_from_json(m.raw()?)?),
+    }
+}
+
+priv fn shell_run(m: std.json.Cursor) -> wire.ShellRun fails { std.json.Bad } {
+    if wire.message_from_json(m.raw()?)? is .Shell(run) { run.clone() } else { wire.ShellRun { command: "" } }
+}
+
+/// How the model sees a shell command the user ran.
+priv fn shell_text(m: std.json.Cursor) -> str fails { std.json.Bad } {
+    let command = m.str_or("command", "")?
+    let output = m.str_or("output", "")?
+    let text = "Ran `$command`\n"
+    if output.is_empty() { text.push("(no output)") } else { text.push("```\n$output\n```") }
+    let code = m.opt_i64("exitCode")? ?? 0
+    if m.bool_or("cancelled", false)? {
+        text.push("\n\n(command cancelled)")
+    } else if code != 0 {
+        text.push("\n\nCommand exited with code $code")
+    }
+    if m.bool_or("truncated", false)? {
+        let note = "Output truncated"
+        if m.opt_str("fullOutputPath")? is .Some(p) {
+            note = "Output truncated. Full output: $p"
+        } else if m.opt_str("fullOutputError")? is .Some(e) {
+            note = "Output truncated. Could not save the full output: $e"
+        }
+        text.push("\n\n[$note]")
+    }
+    text
+}
+
+// Reuses the codec by reading any content field as if it belonged to a user message.
+priv fn content_of(c: std.json.Cursor) -> Vec<wire.Block> fails { std.json.Bad } {
+    let .Some(v) = c.opt_field("content")? else { return [] }
+    let raw = std.text.from_utf8_lossy(v.raw()?)
+    let wrapped = "{\"role\":\"user\",\"content\":$raw}"
+    if wire.message_from_json(wrapped)? is .User { content, .. } { content.clone() } else { [] }
+}
+
+priv fn replacement_of(c: std.json.Cursor) -> Option<Vec<wire.Block>> fails { std.json.Bad } {
+    let .Some(r) = c.opt_field("replacement")? else { return .None }
+    if r.kind()? is .Null { return .None }
+    .Some(content_of(r)?)
+}
+
+priv fn compaction_from(c: std.json.Cursor) -> CompactionInfo fails { std.json.Bad } {
+    let info = CompactionInfo {
+        summary: c.str_or("summary", "")?,
+        first_kept: c.str_or("firstKeptEntryId", "")?,
+        tokens_before: c.f64_or("tokensBefore", 0.0)?.to_u64(),
+        has_system: has_object(c, "systemMessage")?,
+        from_hook: c.bool_or("fromHook", false)?,
+    }
+    if has_object(c, "details")? {
+        let d = c.field("details")?
+        info.read_files = strings_of(d, "readFiles")?
+        info.modified_files = strings_of(d, "modifiedFiles")?
+    }
+    info
+}
+
+priv fn has_object(c: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return false }
+    v.kind()? is .Object
+}
+
+priv fn strings_of(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(v) = c.opt_field(key)? else { return out }
+    if !(v.kind()? is .Array) { return out }
+    let items = v
+    while items.next_elem()? is .Some(e) {
+        if e.kind()? is .Str { out.push(e.as_str()?) }
+    }
+    out
+}
+
+/// The message an entry adds to the context, before any edit. System entries add none here.
+pub fn Entry.message(e: Entry) -> Option<wire.Message> {
+    match e.kind {
+        .Chat(m) => .Some(m.clone()),
+        .Shell { text, hidden, at_ms, .. } => if hidden { .None } else { .Some(user_text(text, at_ms)) },
+        .Custom { content, at_ms } => .Some(.User { content: content.clone(), at_ms }),
+        .BranchSummary { summary, .. } => {
+            if summary.is_empty() { .None } else { .Some(user_text("$BRANCH_PREFIX$summary$BRANCH_SUFFIX", e.at_ms)) }
+        }
+        .Compaction(c) => .Some(user_text("$COMPACTION_PREFIX${c.summary}$COMPACTION_SUFFIX", e.at_ms)),
+        _ => .None,
+    }
+}
+
+/// How a front end shows an entry the model sees as `m`: shell runs and summaries keep their own role.
+pub fn Entry.shown(e: Entry, m: wire.Message) -> wire.Message {
+    match e.kind {
+        .Shell { run, .. } => .Shell(run.clone()),
+        .Compaction(c) => .Summary(wire.Summary { kind: .Compaction, text: c.summary.clone(), tokens_before: c.tokens_before, at_ms: e.at_ms }),
+        .BranchSummary { summary, from_id } => .Summary(wire.Summary { kind: .Branch, text: summary.clone(), from_id: from_id.clone(), at_ms: e.at_ms }),
+        _ => m.clone(),
+    }
+}
+
+/// The message an entry adds after `edit` replaced its content. Only messages can be edited.
+pub fn Entry.edited(e: Entry, content: Vec<wire.Block>) -> Option<wire.Message> {
+    match e.kind {
+        .Chat(m) => match m {
+            .User { at_ms, .. } => .Some(.User { content: content.clone(), at_ms }),
+            .Assistant(a) => .Some(.Assistant(wire.AssistantMessage { content: content.clone(), ..a.clone() })),
+            .ToolResult(r) => .Some(.ToolResult(wire.ToolResult { content: content.clone(), ..r.clone() })),
+            .System { .. } | .Shell(_) | .Summary(_) => .Some(m.clone()),
+        },
+        .Custom { at_ms, .. } => .Some(.User { content: content.clone(), at_ms }),
+        _ => e.message(),
+    }
+}
+
+/// Whether the entry holds conversation, even if an edit or `hidden` keeps it from the model.
+pub fn Entry.visible(e: Entry) -> bool {
+    match e.kind {
+        .System | .Chat(_) | .Shell { .. } | .Custom { .. } | .Compaction(_) => true,
+        .BranchSummary { summary, .. } => !summary.is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether the entry opens a turn: anything the model reads as user input.
+pub fn Entry.starts_turn(e: Entry) -> bool {
+    match e.kind {
+        .Chat(m) => m is .User { .. },
+        .Shell { .. } | .Custom { .. } => true,
+        .BranchSummary { summary, .. } => !summary.is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether the entry is a finished or partial assistant response.
+pub fn Entry.is_assistant(e: Entry) -> bool { e.kind is .Chat(.Assistant(_)) }

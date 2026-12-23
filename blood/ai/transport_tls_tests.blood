@@ -1,0 +1,259 @@
+// What the native transport refuses. The certificates are made here from throwaway keys.
+namespace ai
+
+const VALID_UNTIL: i64 = 2_000_000_000
+const LONG_EXPIRED: i64 = 1_650_000_000
+
+priv fn key_of_byte(tag: u8) -> [u8; 32] {
+    let key: [u8; 32] = [0u8; 32]
+    key[0] = tag
+    key[31] = tag
+    key
+}
+
+priv fn serial_of(tag: u8) -> [u8; 16] {
+    let serial: [u8; 16] = [0u8; 16]
+    serial[0] = 0x40u8
+    serial[15] = tag
+    serial
+}
+
+priv fn validity(until: i64) -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1_600_000_000i64 * 1_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: until * 1_000_000_000i64 },
+    }
+}
+
+priv fn authority(tag: u8) -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "blood test root $tag",
+        key: key_of_byte(tag),
+        serial: serial_of(tag),
+        validity: validity(VALID_UNTIL),
+    })?
+}
+
+// What the client is told to trust, as PEM.
+priv fn root_pem(tag: u8) -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_pem(authority(tag)?.view_of())
+}
+
+// A server holding a certificate for `host`, signed by root 1.
+priv fn tls_server(host: str, until: i64) -> std.Result<tls.TlsServer, str> {
+    try {
+        let root: Vec<u8> = authority(1u8)?
+        let leaf: Vec<u8> = tls.cert_leaf_p256(
+            host, validity(until), root.view_of(), key_of_byte(1u8), key_of_byte(2u8), serial_of(2u8),
+        )?
+        let chain = tls.cert_pem(leaf.view_of())
+        chain.push_bytes(tls.cert_pem(root.view_of()).view_of())
+        let key: Vec<u8> = tls.p256_pkcs8_pem(key_of_byte(2u8))?
+        let identity: tls.ServerIdentity = tls.ServerIdentity.from_pem(chain.view_of(), key.view_of(), ["localhost"])?
+        let server: tls.TlsServer = tls.TlsServer.from_config(
+            tls.ServerConfig { identities: [identity], alpn: ["http/1.1"] },
+        )?
+        .Ok(server)
+    } catch { _ => .Err("no test server") }
+}
+
+// Answers any request with `location`, a redirect, or "tls ok" when that is empty.
+priv struct Answer {
+    location: str,
+}
+
+impl http.Handler for Answer {
+    fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+
+    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let status: u16 = if h.location.is_empty() { 200 } else { 302 }
+        let body = if h.location.is_empty() { "tls ok" } else { "" }
+        let head = http.begin_response(mut tx, status, date)
+        if !h.location.is_empty() { let _ = http.push_header(mut tx, head, "Location", h.location) }
+        let _ = http.push_header(mut tx, head, "Content-Length", "${body.len}")
+        let _ = http.push_header(mut tx, head, "Connection", "close")
+        http.finish_headers(mut tx, move head)
+        tx.push_str(body)
+    }
+}
+
+priv fn accept_one(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    while std.sys.Clock.now() - began < 10_000_000_000 {
+        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(conn) = accepted else {
+            std.sys.Clock.sleep(std.time.millis(2))
+            continue
+        }
+        return .Some(conn)
+    }
+    .None
+}
+
+// Serves one TLS connection; a client that refuses the certificate ends it in the handshake.
+priv fn serve_tls(listener: std.os.Fd, host: str, until: i64, location: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let made = tls_server(host, until)
+    let .Ok(server) = made else { return }
+    let .Some(conn) = accept_one(listener) else {
+        server.close()
+        return
+    }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+    try {
+        let negotiated: http.Negotiated = http.accept_tls(move conn, server, http.H2Config.streaming(), deadline)?
+        match negotiated {
+            .Http1 { peer } => {
+                let answering = Answer { location: location.clone() }
+                http.H1Server.serve(move peer, mut answering, http.Config {})?
+            },
+            .Http2 { peer } => http.H2Socket.close(move peer),
+        }
+    } catch { _ => {} }
+    server.close()
+}
+
+// Answers in plain text to whatever arrives.
+priv fn serve_plaintext(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let .Some(conn) = accept_one(listener) else { return }
+    let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(reply)
+    let _ = flush(conn, mut tx)
+    std.sys.Clock.sleep(std.time.millis(200))
+    std.sys.Net.close(move conn) ?? ()
+}
+
+priv fn secret_call(url: str) -> HttpCall {
+    HttpCall { url: url.clone(), headers: [Header { name: "x-api-key", value: "made-up-secret" }], body: "{}", idle_ms: 5000 }
+}
+
+priv fn told(url: str) -> (Seen, str)
+    needs { Transport, Switch, std.sys.Clock } {
+    exchange(secret_call(url), 0)
+}
+
+// One request to a TLS server with a certificate for `host`.
+priv fn over_tls(host: str, until: i64, location: str) -> (Seen, str)
+    needs { Transport, Switch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let (listener, base) = listen_local()?
+    defer { std.sys.Net.close(move listener) ?? () }
+    scope {
+        let serving: std.tasks.Task<(), std.tasks.NoError> = fork { serve_tls(listener, host, until, location) }
+        let outcome = told(std.text.replace(base, "http://", "https://"))
+        std.tasks.Task.join_ok(move serving)
+        outcome
+    }
+}
+
+// One request answered in plain text although the URL says https.
+priv fn over_plaintext() -> (Seen, str)
+    needs { Transport, Switch, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let (listener, base) = listen_local()?
+    defer { std.sys.Net.close(move listener) ?? () }
+    scope {
+        let serving: std.tasks.Task<(), std.tasks.NoError> = fork { serve_plaintext(listener) }
+        let outcome = told(std.text.replace(base, "http://", "https://"))
+        std.tasks.Task.join_ok(move serving)
+        outcome
+    }
+}
+
+// Whether a connection is waiting on `listener`.
+priv fn was_dialled(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(conn) = accepted else { return false }
+    std.sys.Net.close(move conn) ?? ()
+    true
+}
+
+priv fn refused(outcome: (Seen, str)) -> bool {
+    let (seen, how) = outcome
+    how.starts_with("network: ") && !how.contains("made-up-secret") && seen.status == 0 && seen.body.is_empty()
+}
+
+test "the native transport refuses certificates it should not trust" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Root 1 signs the server. The first case is the control: nothing is wrong with it.
+        for (host, until, trusted, good) in [
+            ("127.0.0.1", VALID_UNTIL, 1u8, true),
+            ("127.0.0.1", VALID_UNTIL, 9u8, false),
+            ("127.0.0.1", LONG_EXPIRED, 1u8, false),
+            ("wrong.example", VALID_UNTIL, 1u8, false),
+        ] {
+            // A client keeps the roots it first loaded, so each case gets its own.
+            provide {
+                std.sys.TlsRoots.Test,
+                http.DnsLookup,
+                        AbortSwitch,
+                Transport.Native,
+            } {
+                std.sys.TlsRoots.TestControl.set_pem(root_pem(trusted)?.view_of())
+                let outcome = over_tls(host, until, "")?
+                if good {
+                    let (seen, how) = outcome
+                    assert how == "done" && seen.status == 200 && seen.body == "tls ok"
+                } else {
+                    assert refused(outcome)
+                }
+            }
+        }
+    }
+}
+
+test "the native transport does not go from https to http" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide {
+            std.sys.TlsRoots.Test,
+            http.DnsLookup,
+                AbortSwitch,
+            Transport.Native,
+        } {
+            std.sys.TlsRoots.TestControl.set_pem(root_pem(1u8)?.view_of())
+            let (plain, target) = listen_local()?
+            defer { std.sys.Net.close(move plain) ?? () }
+
+            // A redirect is handed back as it came, and its target is never dialled.
+            let (seen, how) = over_tls("127.0.0.1", VALID_UNTIL, "$target/echo")?
+            assert how == "done" && seen.status == 302
+            assert !was_dialled(plain)
+
+            // A plain reply where a handshake was expected.
+            assert refused(over_plaintext()?)
+        }
+    }
+}
+
+// Answers every name with this machine, as a rebound DNS record would.
+priv layer LoopbackLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        ["127.0.0.1"]
+    }
+}
+
+test "the native transport does not let a public name point inward" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.TlsRoots.Test, LoopbackLookup, AbortSwitch, Transport.Native } {
+            let (listener, base) = listen_local()?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let url = std.text.replace(base, "http://127.0.0.1", "https://api.example.test")
+            assert refused(told(url))
+            assert !was_dialled(listener)
+        }
+    }
+}
+
+test "private addresses are told from public ones" {
+    for address in ["::1", "127.0.0.1", "10.0.0.2", "172.20.0.1", "192.168.1.5", "fd00::1"] {
+        assert is_private_address(address)
+    }
+    for address in ["172.40.0.1", "8.8.8.8", "10.example.com", "api.example.com", "2001:db8::1"] {
+        assert !is_private_address(address)
+    }
+}
