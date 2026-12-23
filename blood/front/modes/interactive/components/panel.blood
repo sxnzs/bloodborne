@@ -7,25 +7,62 @@ pub struct Panel {
     pub cursor: Option<(u64, u64)> = .None
 }
 
-/// A panel that starts with an empty row and its title.
+/// A panel that starts with its upper edge and its title.
 pub fn Panel.titled(width: u64, title: str) -> Panel {
     let panel = Panel {}
-    panel.rows.push(blank())
-    panel.wrapped(width, title, .Text, BOLD)
+    panel.rows.push(top_edge(PANEL_BG))
+    panel.wrapped(width, title, .Accent, BOLD)
     panel
 }
+
+// The surface that panels and the editor share.
+priv const PANEL_BG: Tok = .ToolPendingBg
+
+/// Puts the panel on its surface, beside the rail. Rows with a background of their own keep it.
+pub fn Panel.raise(mut panel: Panel) {
+    for i in 0..panel.rows.len() {
+        if panel.rows[i].edge != .None { continue }
+        if panel.rows[i].bg == .Plain { panel.rows[i].bg = PANEL_BG }
+        panel.rows[i].rail = .BorderAccent
+    }
+}
+
+/// A row of a list, in line with the title. It was laid out for `choice_width` cells.
+pub fn Panel.choice(mut panel: Panel, row: Line) { panel.rows.push(inset(row, row.bg, .Plain)) }
+
+/// The cells a row of a list has, with a column left free at the end.
+pub fn choice_width(width: u64) -> u64 { content_width(width) }
+
+/// Alternatives with the one in use marked, then `rest`, on a row of its own where it does not fit.
+pub fn Panel.tabs(mut panel: Panel, width: u64, tabs: Vec<(str, bool)>, rest: str) {
+    let row = Line {}
+    for (name, on) in tabs {
+        row.add(if on { "  ● " } else { "  ○ " }, if on { .Accent } else { .Dim })
+        row.add(name, if on { .Text } else { .Dim }, if on { BOLD } else { 0 })
+    }
+    let fits = row.width() + 4 + cells(rest) < width
+    if fits && !rest.is_empty() { row.add("    $rest", .Muted) }
+    row.clip_to(width)
+    panel.rows.push(row)
+    if !fits { panel.note(width, rest, .Muted) }
+}
+
+/// Whether a screen with a list is high enough for empty rows between its parts.
+pub fn roomy(height: u64) -> bool { height >= 24 }
 
 /// An empty row, left out where the screen is too low for it.
 pub fn Panel.space(mut panel: Panel, airy: bool) {
     if airy { panel.rows.push(blank()) }
 }
 
-/// What keys do, as (keys, what) with the keys in a lighter color. Actions without keys are left out.
+/// What keys do, as (keys, what) with the keys standing out. Only the first key of an action is named,
+/// and actions without keys are left out.
 pub fn Panel.keys(mut panel: Panel, width: u64, hints: Vec<(str, str)>) {
     let row = Line {}
     let used: u64 = 0
-    for (keys, what) in hints {
-        if keys.is_empty() { continue }
+    for (label, what) in hints {
+        if label.is_empty() { continue }
+        let keys = short_key(label)
         let size = cells(keys) + cells(what) + 1
         if used > 0 && used + 2 + size > width {
             panel.rows.push(row.clone())
@@ -34,8 +71,8 @@ pub fn Panel.keys(mut panel: Panel, width: u64, hints: Vec<(str, str)>) {
         }
         let gap: u64 = 2
         row.add(" ".repeat(gap), .Plain)
-        row.add(clip(keys, width.saturating_sub(used + gap)), .Dim)
-        row.add(clip(" $what", width.saturating_sub(used + gap + cells(keys))), .Muted)
+        row.add(clip(keys, width.saturating_sub(used + gap)), .Text)
+        row.add(clip(" $what", width.saturating_sub(used + gap + cells(keys))), .Dim)
         used += gap + size
     }
     if used > 0 { panel.rows.push(row) }
@@ -107,10 +144,8 @@ priv fn count_graphemes(text: str) -> u64 {
     count
 }
 
-/// The closing border.
-pub fn Panel.close(mut panel: Panel, width: u64) {
-    panel.rows.push(border(width, .BorderMuted, ""))
-}
+/// The lower edge.
+pub fn Panel.close(mut panel: Panel) { panel.rows.push(bottom_edge(PANEL_BG)) }
 
 /// A horizontal rule with an optional label in it.
 pub fn border(width: u64, color: Tok, label: str) -> Line {
@@ -120,10 +155,10 @@ pub fn border(width: u64, color: Tok, label: str) -> Line {
     line("── $label $rest", color)
 }
 
-/// "key what" for the first key of an action, empty when it has none.
-pub fn key_hint(keys: Keybindings, action: str, what: str) -> str {
-    let label = first_key(keys.label(action))
-    if label.is_empty() { "" } else { "$label $what" }
+/// The first key of a label, as hints name it.
+pub fn short_key(label: str) -> str {
+    let key = first_key(label)
+    if key == "escape" { "esc" } else { key }
 }
 
 /// The first and the number of the rows to show so that `selected` is among at most `most`.

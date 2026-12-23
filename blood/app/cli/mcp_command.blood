@@ -18,7 +18,7 @@ Options:
 pub fn run_mcp_command(args: Vec<str>, place: Place, trusted: bool) -> u8
     needs { ai.Transport, wire.Abort, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
-        say("$MCP_USAGE\n")
+        say("${ink_for(1).usage(MCP_USAGE, USAGE_COLUMN)}\n")
         return 0
     }
     let sub = args[0].clone()
@@ -54,6 +54,8 @@ priv fn mcp_list(place: Place, trusted: bool) -> u8
         mgr.close()
         return 0
     }
+    let ink = ink_for(1)
+    if ink.on { say("${ink.masthead("MCP servers")}\n") }
     for s in report {
         let state: str = if !s.enabled {
             "disabled"
@@ -63,14 +65,19 @@ priv fn mcp_list(place: Place, trusted: bool) -> u8
             failed = true
             "failed"
         }
-        say("${s.name} [${s.source}] ${s.transport} — $state\n")
+        if ink.on {
+            let mark = if !s.enabled { ink.dim("◇") } else if s.connected { ink.good("✓") } else { ink.bad("✕") }
+            say("  $mark ${ink.bold(s.name)}  ${ink.dim("$state · ${s.transport} · ${s.source}")}\n")
+        } else {
+            say("${s.name} [${s.source}] ${s.transport} — $state\n")
+        }
         if s.enabled && !s.connected && !s.error.is_empty() {
-            say("  error: ${s.error}\n")
+            say(if ink.on { "    ${ink.bad(s.error)}\n" } else { "  error: ${s.error}\n" })
         }
         for t in s.tools {
             let exp_note: str = if t.exposure != s.server_exposure { " [${exposure_name(t.exposure)}]" } else { "" }
             let decl_note: str = if t.exposure == .Direct && !t.declarable { " (undeclarable)" } else { "" }
-            say("  - ${t.full_name}$exp_note$decl_note\n")
+            say(if ink.on { "    ${t.full_name}${ink.dim("$exp_note$decl_note")}\n" } else { "  - ${t.full_name}$exp_note$decl_note\n" })
         }
     }
     mgr.close()
@@ -186,7 +193,7 @@ priv fn mcp_add(args: Vec<str>, place: Place) -> u8 needs { std.sys.Env, std.sys
     let saved = try mcp.save_mcp_server(path, name, w.finish())
     match saved {
         .Ok(_) => {
-            say("Saved MCP server \"$name\" to $path\n")
+            say("${ink_for(1).done("Saved MCP server \"$name\" to $path")}\n")
             0
         }
         .Err(e) => mcp_err(e.message),
@@ -212,7 +219,7 @@ priv fn mcp_remove(args: Vec<str>, place: Place) -> u8 needs { std.sys.Env, std.
     let removed = try mcp.remove_mcp_server(path, name)
     match removed {
         .Ok(true) => {
-            say("Removed MCP server \"$name\" from $path\n")
+            say("${ink_for(1).done("Removed MCP server \"$name\" from $path")}\n")
             0
         }
         .Ok(false) => mcp_err("MCP server \"$name\" not found in $path"),

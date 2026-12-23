@@ -18,11 +18,39 @@ priv fn Ink.wrap(ink: Ink, code: str, text: str) -> str {
     "\x1b[${code}m$text\x1b[0m"
 }
 
+// The one color of the program's own: the crimson of its default theme, as near as 256 colors come.
+pub fn Ink.brand(ink: Ink, text: str) -> str { ink.wrap("1;38;5;203", text) }
 pub fn Ink.bold(ink: Ink, text: str) -> str { ink.wrap("1", text) }
 pub fn Ink.dim(ink: Ink, text: str) -> str { ink.wrap("2", text) }
 pub fn Ink.good(ink: Ink, text: str) -> str { ink.wrap("32", text) }
 pub fn Ink.warn(ink: Ink, text: str) -> str { ink.wrap("33", text) }
 pub fn Ink.bad(ink: Ink, text: str) -> str { ink.wrap("31", text) }
+
+/// The first line of a page: the program, then what the page is about.
+pub fn Ink.masthead(ink: Ink, about: str) -> str { "\n  ${ink.brand("◈")} ${ink.bold("BLOODBORNE")}  ${ink.dim(about)}\n" }
+
+/// Something that worked, with a mark in front for a person.
+pub fn Ink.done(ink: Ink, text: str) -> str { if ink.on { "${ink.good("✓")} $text" } else { text.clone() } }
+
+/// A usage text with its headings in color and what starts at `column` quieter than the options.
+pub fn Ink.usage(ink: Ink, text: str, column: u64) -> str {
+    if !ink.on { return text.clone() }
+    let out: Vec<str> = []
+    for l in std.text.split(text, "\n") {
+        if l.starts_with("Usage: ") {
+            out.push("${ink.brand("Usage:")}${l[6..].clone()}")
+        } else if l.starts_with("bloodborne") {
+            out.push("${ink.brand("bloodborne")}${ink.dim(l[10..].clone())}")
+        } else if !l.starts_with(" ") {
+            out.push(ink.brand(l))
+        } else if l.len() > column && l[column - 2..column] == "  " {
+            out.push("${l[..column].clone()}${ink.dim(l[column..].clone())}")
+        } else {
+            out.push(l.clone())
+        }
+    }
+    std.text.join(out, "\n")
+}
 
 /// `text` with spaces up to `width` cells.
 pub fn pad(text: str, width: u64) -> str {

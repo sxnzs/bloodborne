@@ -1,6 +1,94 @@
-// The built-in themes: this program's own three, which also paint the page, then dark and light,
+// The built-in themes: this program's own four, which also paint the page, then dark and light,
 // copied from the TypeScript package's theme files.
 namespace front
+
+// Bone on a black that leans to red, and one crimson. Failures are ember, so that they are not taken for it.
+const BLOOD_THEME: str = r##"
+{
+ "name": "blood",
+ "appearance": "dark",
+ "vars": {
+  "night": "#0a0708",
+  "raised": "#160f11",
+  "line": "#3b252a",
+  "bone": "#f3ebe7",
+  "linen": "#dccdc8",
+  "ash": "#ab9b97",
+  "smoke": "#918080",
+  "crimson": "#f03a55",
+  "rose": "#ff7486",
+  "peach": "#ebb298",
+  "mauve": "#cfa3b8",
+  "sage": "#97b88d",
+  "ember": "#ff9264",
+  "lamp": "#e9b44c"
+ },
+ "colors": {
+  "pageBg": "night",
+  "accent": "crimson",
+  "border": "smoke",
+  "borderAccent": "crimson",
+  "borderMuted": "line",
+  "success": "sage",
+  "error": "ember",
+  "warning": "lamp",
+  "muted": "ash",
+  "dim": "smoke",
+  "text": "bone",
+  "thinkingText": "ash",
+  "selectedBg": "#3a141c",
+  "scrollbarTrack": "raised",
+  "scrollbarThumb": "smoke",
+  "searchMatchBg": "#5a3a12",
+  "searchMatchText": "bone",
+  "userMessageBg": "#210f13",
+  "userMessageText": "bone",
+  "customMessageBg": "raised",
+  "customMessageText": "ash",
+  "customMessageLabel": "crimson",
+  "toolPendingBg": "raised",
+  "toolSuccessBg": "#11100e",
+  "toolErrorBg": "#24130d",
+  "toolTitle": "bone",
+  "toolOutput": "ash",
+  "mdHeading": "rose",
+  "mdLink": "mauve",
+  "mdLinkUrl": "smoke",
+  "mdCode": "peach",
+  "mdCodeBlock": "linen",
+  "mdCodeBlockBorder": "smoke",
+  "mdQuote": "ash",
+  "mdQuoteBorder": "crimson",
+  "mdHr": "line",
+  "mdListBullet": "crimson",
+  "toolDiffAdded": "sage",
+  "toolDiffRemoved": "rose",
+  "toolDiffContext": "smoke",
+  "syntaxComment": "smoke",
+  "syntaxKeyword": "rose",
+  "syntaxFunction": "peach",
+  "syntaxVariable": "linen",
+  "syntaxString": "sage",
+  "syntaxNumber": "lamp",
+  "syntaxType": "mauve",
+  "syntaxOperator": "ash",
+  "syntaxPunctuation": "ash",
+  "thinkingOff": "smoke",
+  "thinkingMinimal": "ash",
+  "thinkingLow": "#bb8b8c",
+  "thinkingMedium": "#d0707b",
+  "thinkingHigh": "#e2566a",
+  "thinkingXhigh": "crimson",
+  "thinkingMax": "#ff2947",
+  "bashMode": "lamp"
+ },
+ "export": {
+  "pageBg": "night",
+  "cardBg": "raised",
+  "infoBg": "#22170f"
+ }
+}
+"##
 
 // Obsidian and bone, with crimson for the hunter and brass for the workshop.
 const YHARNAM_THEME: str = r##"

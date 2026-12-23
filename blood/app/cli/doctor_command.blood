@@ -60,7 +60,7 @@ pub fn report_text(checks: Vec<Check>) -> str {
 pub fn report_page(checks: Vec<Check>, ink: Ink) -> str {
     let widest: u64 = 0
     for c in checks { widest = std.num.max<u64>(widest, front.cells(check_parts(c.text).0)) }
-    let lines: Vec<str> = [""]
+    let lines: Vec<str> = [ink.masthead("doctor")]
     let warnings: u64 = 0
     let missing: u64 = 0
     for c in checks {
@@ -76,9 +76,9 @@ pub fn report_page(checks: Vec<Check>, ink: Ink) -> str {
     let outcome: Vec<str> = []
     if missing > 0 { outcome.push(ink.bad("$missing missing")) }
     if warnings > 0 { outcome.push(ink.warn(counted(warnings, "warning"))) }
-    if outcome.is_empty() { outcome.push(ink.good("Everything is in place")) }
+    if outcome.is_empty() { outcome.push(ink.good("Everything is in place")) } else { outcome.push(ink.dim("${checks.len() - warnings - missing} fine")) }
     lines.push("")
-    lines.push("  ${std.text.join(outcome, ", ")}")
+    lines.push("  ${std.text.join(outcome, ink.dim(" · "))}")
     std.text.join(lines, "\n")
 }
 

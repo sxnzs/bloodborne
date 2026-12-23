@@ -70,9 +70,9 @@ test "shell output keeps its last rows until expanded" {
     let tool = done_tool("bash", "{\"command\":\"ls\",\"timeout\":5}", "1\n2\n3\n4\n5\n6\n7", "null")
     let short = joined(tool_card(tool, style(false)))
     assert short.contains("$ ls (timeout 5s)")
-    assert short.contains("… 2 earlier lines · ctrl+o") && !short.contains("\n  2\n") && short.contains("\n  7")
+    assert short.contains("… 2 earlier lines · ctrl+o") && !short.contains("\n    2\n") && short.contains("\n    7")
     let long = joined(tool_card(tool, style(true)))
-    assert long.contains("\n  1\n") && !long.contains("ctrl+o")
+    assert long.contains("\n    1\n") && !long.contains("ctrl+o")
 }
 
 test "a tool card shows its state in the rail, the glyph and the note at its right end" {
@@ -225,8 +225,8 @@ test "a rail is drawn over column 0 without being part of the text" {
     assert row.plain() == "  hello" && row.width() == 7
     let theme = builtin_theme(true)
     let shown = encode_row(theme, .Truecolor, row, 10)
-    // Crimson on the background of the row, then the text.
-    assert shown.starts_with("\x1b[0;38;2;220;38;38;48;2;24;16;18m$RAIL") && shown.contains("hello")
+    // The accent on the background of the row, then the text.
+    assert shown.starts_with("\x1b[0;38;2;240;58;85;48;2;33;15;19m$RAIL") && shown.contains("hello")
     assert std.text.split(shown, RAIL).len() == 2
     assert !encode_row(theme, .Truecolor, line("hello", .Text), 10).contains(RAIL)
     // Wrapped rows keep it.
@@ -242,10 +242,11 @@ test "the transcript search does not see rails, and a phrase matches across wrap
     let transcript = Transcript {}
     transcript.update(view, layout_of(16))
     let rows = transcript.window(0, 100)
-    // The empty row above, then the block with its padding, all of it beside the rail.
+    // The empty row above, then the block between its edges, with the text beside the rail.
     assert plain(rows) == ["", "", "  alpha beta", "  gamma delta", ""]
     assert rows[0].rail == .Plain
-    for i in 1..5 { assert rows[i].rail == .BorderAccent && rows[i].bg == .UserMessageBg }
+    for i in 2..4 { assert rows[i].rail == .BorderAccent && rows[i].bg == .UserMessageBg }
+    assert rows[1].edge == .Top { surface: .UserMessageBg } && rows[4].edge == .Bottom { surface: .UserMessageBg }
     let corpus = corpus_of(plain(rows))
     assert find(corpus, RAIL).is_empty()
     let hits = find(corpus, "beta gamma")
@@ -363,8 +364,10 @@ test "sign-in first asks how, with room around the choices" {
     let cache = Transcript {}
     let frame = compose(mut ui, mut cache, 60, 30, 0)
     let shown = joined(frame.rows)
-    let rule: str = "─".repeat(60)
-    assert shown.contains("$rule\n\n  Select authentication method:\n\n  › Sign in with an account\n    Sign in with an API key\n\n  ↑↓ navigate  enter select  escape/ctrl+c cancel\n\n$rule")
+    assert shown.contains("\n  Select authentication method:\n\n  › Sign in with an account\n    Sign in with an API key\n\n  ↑↓ navigate  enter select  esc cancel\n")
+    // The panel is one surface, and the choice stands out on it.
+    for row in frame.rows { if row.plain().contains("Sign in with an API key") { assert row.bg == .ToolPendingBg && row.rail == .BorderAccent } }
+    for row in frame.rows { if row.plain().contains("Sign in with an account") { assert row.bg == .SelectedBg } }
     // There is nothing to type here, and typing changes nothing.
     assert frame.cursor is .None
     let _ = keys_in(mut ui, "key")
@@ -404,4 +407,14 @@ test "the sign-in list explains the selected provider and keeps its place" {
     // On a low screen the empty rows go first, and the title stays.
     let low = std.text.join(plain(compose(mut ui, mut cache, 60, 14, 0).rows), "\n")
     assert low.contains("Select provider to configure:") && low.contains("Short.")
+}
+
+test "an edge is a whole row of its surface where half rows are not drawn" {
+    let shown = encode_row(builtin_theme(true), .Truecolor, top_edge(.UserMessageBg), 6)
+    assert shown.contains("48;2;33;15;19") && shown.contains(" ".repeat(6)) && !shown.contains("▄")
+    assert top_edge(.UserMessageBg).plain().is_empty()
+}
+
+test "the time spent is short" {
+    assert elapsed(900) == "0s" && elapsed(59_000) == "59s" && elapsed(125_000) == "2m 05s" && elapsed(3_840_000) == "1h 04m"
 }

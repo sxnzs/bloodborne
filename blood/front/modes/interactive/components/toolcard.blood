@@ -5,6 +5,8 @@ namespace front
 priv const BASH_ROWS: u64 = 5
 priv const WRITE_ROWS: u64 = 10
 priv const CLI_LINES: u64 = 12
+// As wide as the status glyph and the space after it.
+priv const GLYPH_ROOM: str = "  "
 
 /// How tool blocks are drawn.
 pub struct CardStyle {
@@ -43,9 +45,17 @@ pub fn tool_card(tool: ToolView, style: CardStyle) -> Vec<Line> {
     if head.len() == 1 { let _ = head[0].flush_right(line(card_note(tool, args, style), .Muted), inner) }
     let rows: Vec<Line> = []
     for row in head { rows.push(inset(row, bg, rail)) }
-    for row in result_rows(tool, args, style, inner) { rows.push(inset(row, bg, rail)) }
+    // What came back stands under the words of the header, not under its glyph.
+    let hang = cells(GLYPH_ROOM)
+    let room = inner.saturating_sub(hang)
+    let below = result_rows(tool, args, style, room)
     if tool.shell is .Some(end) {
-        for row in shell_end_rows(end, inner) { rows.push(inset(row, bg, rail)) }
+        for row in shell_end_rows(end, room) { below.push(row.clone()) }
+    }
+    for row in below {
+        let shifted = Line { spans: [Span { text: GLYPH_ROOM }] }
+        for span in row.spans { shifted.spans.push(span.clone()) }
+        rows.push(inset(shifted, bg, rail))
     }
     for i in 0..tool.pictures.len() {
         for row in picture_rows(tool.pictures[i], i, style, bg, rail) { rows.push(row.clone()) }
@@ -131,9 +141,10 @@ pub fn short_path(path: str, home: str) -> str {
     path.clone()
 }
 
+// What a call works on is plain text: color is for its state.
 priv fn header(tool: ToolView, args: std.json.Value, style: CardStyle) -> Line {
     // A long header goes on beside the status glyph, not under it.
-    let head = Line { cont: [Span { text: "  " }] }
+    let head = Line { cont: [Span { text: GLYPH_ROOM }] }
     match tool.state {
         .Pending | .Running => head.add("◇ ", .Accent),
         .Done => head.add("◆ ", .Dim),
@@ -150,7 +161,8 @@ priv fn header(tool: ToolView, args: std.json.Value, style: CardStyle) -> Line {
             // A command kept out of the context is dimmed.
             let hidden = if tool.shell is .Some(end) { end.hidden } else { false }
             let color: Tok = if hidden { .Dim } else { .ToolTitle }
-            head.add("$prompt ${shown.replace("\n", "; ")}", color, BOLD)
+            head.add("$prompt ", if hidden { .Dim } else { .Accent }, BOLD)
+            head.add(shown.replace("\n", "; "), color, BOLD)
             if number_arg(args, "timeout") is .Some(seconds) { head.add(" (timeout ${seconds}s)", .Muted) }
         }
         "read" => {
@@ -167,7 +179,7 @@ priv fn header(tool: ToolView, args: std.json.Value, style: CardStyle) -> Line {
         "bgrep" | "bfd" | "bdu" | "bjq" | "bawk" => cli_header(mut head, name, args),
         "blood_scout" => {
             head.add("blood_scout ", .ToolTitle, BOLD)
-            head.add(safe_one(text_arg(args, "symbol")), .Accent)
+            head.add(safe_one(text_arg(args, "symbol")), .Text)
             head.add(" in ${if path.is_empty() { "." } else { path }}", .ToolOutput)
         }
         "blood" => {
@@ -178,7 +190,7 @@ priv fn header(tool: ToolView, args: std.json.Value, style: CardStyle) -> Line {
         "task" => {
             head.add("task", .ToolTitle, BOLD)
             let agent = safe_one(text_arg(args, "agent"))
-            if !agent.is_empty() { head.add(" $agent", .Accent) }
+            if !agent.is_empty() { head.add(" $agent", .Text) }
             let detail = first_line(text_arg(args, "description"))
             if detail.is_empty() { detail = first_line(text_arg(args, "prompt")) }
             if !detail.is_empty() { head.add(" · ${clip(detail, 120)}", .ToolOutput) }
@@ -186,12 +198,12 @@ priv fn header(tool: ToolView, args: std.json.Value, style: CardStyle) -> Line {
         "webfetch" => {
             head.add("webfetch ", .ToolTitle, BOLD)
             let url = safe_one(text_arg(args, "url"))
-            head.add(if url.is_empty() { "…" } else { clip(url, 140) }, .Accent)
+            head.add(if url.is_empty() { "…" } else { clip(url, 140) }, .Text)
         }
         "websearch" => {
             head.add("websearch ", .ToolTitle, BOLD)
             let query = safe_one(text_arg(args, "query"))
-            head.add(if query.is_empty() { "…" } else { "\"${clip(query, 120)}\"" }, .Accent)
+            head.add(if query.is_empty() { "…" } else { "\"${clip(query, 120)}\"" }, .Text)
         }
         "todowrite" => {
             head.add("todowrite", .ToolTitle, BOLD)
@@ -207,7 +219,7 @@ priv fn header(tool: ToolView, args: std.json.Value, style: CardStyle) -> Line {
             let model = safe_one(text_arg(args, "model"))
             if !model.is_empty() { head.add(" ($model)", .Muted) }
             let task = first_line(text_arg(args, "task"))
-            if !task.is_empty() { head.add(" · ${clip(task, 120)}", .Accent) }
+            if !task.is_empty() { head.add(" · ${clip(task, 120)}", .Text) }
             if !text_arg(args, "conversation").is_empty() { head.add(" [continue]", .Muted) }
         }
         _ => {
@@ -250,7 +262,7 @@ priv fn cli_header(mut head: Line, name: str, args: std.json.Value) {
     head.add(name, .ToolTitle, BOLD)
     let shown: Vec<str> = []
     for arg in strings_arg(args, "args") { shown.push(quoted(arg)) }
-    if !shown.is_empty() { head.add(" ${safe_one(std.text.join(shown, " "))}", .Accent) }
+    if !shown.is_empty() { head.add(" ${safe_one(std.text.join(shown, " "))}", .Text) }
     let value = args.get("stdin") ?? std.json.Value.Null
     let stdin = value.as_str() ?? ""
     if !stdin.is_empty() { head.add(" [stdin ${format_size(stdin.len())}]", .Muted) }
@@ -270,7 +282,7 @@ priv fn title(mut head: Line, name: str, path: str) {
     if path.is_empty() {
         head.add("…", .ToolOutput)
     } else {
-        head.add(path, .Accent)
+        head.add(path, .Text)
     }
 }
 

@@ -106,11 +106,12 @@ pub fn Theme.color(theme: Theme, t: Tok) -> terminal.Color {
 }
 
 /// The names of the built-in themes.
-pub const BUILTIN_THEMES: [str; 5] = ["yharnam", "clocktower", "hunters-dream", "dark", "light"]
+pub const BUILTIN_THEMES: [str; 6] = ["blood", "yharnam", "clocktower", "hunters-dream", "dark", "light"]
 
 /// The built-in theme called `name`.
 pub fn builtin_named(name: str) -> Option<Theme> {
     let text: str = match name {
+        "blood" => BLOOD_THEME,
         "yharnam" => YHARNAM_THEME,
         "clocktower" => CLOCKTOWER_THEME,
         "hunters-dream" => HUNTERS_DREAM_THEME,
@@ -124,7 +125,7 @@ pub fn builtin_named(name: str) -> Option<Theme> {
 
 /// The default theme for a dark or light terminal.
 pub fn builtin_theme(dark: bool) -> Theme {
-    builtin_named(if dark { "yharnam" } else { "light" }) ?? plain_theme()
+    builtin_named(if dark { "blood" } else { "light" }) ?? plain_theme()
 }
 
 // Every role left to the terminal, so a broken built-in cannot stop the program.

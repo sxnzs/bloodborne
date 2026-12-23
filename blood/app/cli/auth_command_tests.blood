@@ -48,5 +48,5 @@ test "the account page puts what is connected first" {
         wire.ProviderInfo { id: "near", name: "Near", methods: ["device_code", "browser"], credential: .Account },
         wire.ProviderInfo { id: "else", name: "Else", methods: ["browser"], credential: .Foreign },
     ]
-    assert account_page(providers, Ink { on: false }) == "\n  Connected\n  ✓ near  signed in\n\n  Available\n    far   API key\n      Takes a key.\n    else  account (signed in with another program, not used here)\n"
+    assert account_page(providers, Ink { on: false }) == "\n  Connected\n  ✓ near  signed in\n\n  Available\n    far   API key\n      Takes a key.\n\n    else  account (signed in with another program, not used here)\n"
 }

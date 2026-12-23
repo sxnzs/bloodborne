@@ -89,7 +89,7 @@ test "ctrl+backspace deletes only with an empty search" {
 test "rename starts from the name, saves on enter and leaves on escape" {
     let ui = listed_ui([info("a", 2, "", "draft")])
     let _ = key(mut ui, 'r', terminal.MOD_CTRL)
-    assert shown(mut ui).contains("Rename Session") && shown(mut ui).contains("> draft")
+    assert shown(mut ui).contains("Rename Session") && shown(mut ui).contains("› draft")
     let _ = key(mut ui, terminal.KEY_ESCAPE)
     assert !shown(mut ui).contains("Rename Session")
     let _ = key(mut ui, 'r', terminal.MOD_CTRL)

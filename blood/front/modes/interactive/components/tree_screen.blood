@@ -139,33 +139,36 @@ pub fn TreeScreen.panel(s: TreeScreen, ui: Ui, width: u64, height: u64) -> Panel
     match s.mode.clone() {
         .Label { input, .. } => {
             let panel = Panel.titled(width, "Set Entry Label (empty to clear)")
-            panel.input(width, "> ", input)
-            panel.segments(width, [key_hint(ui.keys, "tui.select.confirm", "to save"), key_hint(ui.keys, "tui.select.cancel", "to cancel")], .Dim)
-            panel.close(width)
+            panel.input(width, "› ", input)
+            panel.keys(width, [(ui.keys.label("tui.select.confirm"), "save"), (ui.keys.label("tui.select.cancel"), "cancel")])
+            panel.close()
             return panel
         }
         .Summarize { input, .. } => {
             let panel = Panel.titled(width, "Navigate with Branch Summary")
             panel.note(width, "Optional instructions for summarizing the left branch:", .Muted)
-            panel.input(width, "> ", input)
-            panel.segments(width, [key_hint(ui.keys, "tui.select.confirm", "to navigate"), key_hint(ui.keys, "tui.select.cancel", "to cancel")], .Dim)
-            panel.close(width)
+            panel.input(width, "› ", input)
+            panel.keys(width, [(ui.keys.label("tui.select.confirm"), "navigate"), (ui.keys.label("tui.select.cancel"), "cancel")])
+            panel.close()
             return panel
         }
         .Browse => {}
     }
     let panel = Panel.titled(width, "Session Tree")
+    panel.space(roomy(height))
     panel.segments(width, ["Filter: ${filter_name(s.filter)}", "${s.rows.len()} entries"], .Muted)
-    panel.input(width, "> ", s.query)
+    panel.input(width, "› ", s.query)
+    panel.space(roomy(height))
     let foot = Panel {}
-    foot.segments(width, [
-        key_hint(ui.keys, "tui.select.confirm", "jump"),
-        "ctrl+s summarize",
-        "ctrl+l label",
-        key_hint(ui.keys, "tui.input.tab", "filter"),
-        key_hint(ui.keys, "tui.select.cancel", "close"),
-    ], .Dim)
-    foot.close(width)
+    foot.space(roomy(height))
+    foot.keys(width, [
+        (ui.keys.label("tui.select.confirm"), "jump"),
+        ("ctrl+s", "summarize"),
+        ("ctrl+l", "label"),
+        (ui.keys.label("tui.input.tab"), "filter"),
+        (ui.keys.label("tui.select.cancel"), "close"),
+    ])
+    foot.close()
     let room = list_room(height, panel.rows.len() + foot.rows.len() + 1, TREE_ROWS)
     if s.loading {
         panel.note(width, "Loading…", .Muted)
@@ -173,7 +176,7 @@ pub fn TreeScreen.panel(s: TreeScreen, ui: Ui, width: u64, height: u64) -> Panel
         panel.note(width, "No matching entries", .Muted)
     } else {
         let (first, visible) = list_window(s.rows.len(), s.selected, room)
-        for i in first..first + visible { panel.rows.push(s.row(ui, i, width)) }
+        for i in first..first + visible { panel.choice(s.row(ui, i, choice_width(width))) }
         if visible < s.rows.len() { panel.note(width, "${s.selected + 1} of ${s.rows.len()}", .Muted) }
     }
     for row in foot.rows { panel.rows.push(row.clone()) }

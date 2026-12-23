@@ -320,7 +320,7 @@ priv fn row_count(watch: Watch, needle: str) -> u64 {
 }
 
 // The page of the default dark theme as a background color.
-priv const YHARNAM_PAGE: str = "48;2;9;9;9"
+priv const DEFAULT_PAGE: str = "48;2;10;7;8"
 
 // What the interface library fills its canvas with, which no theme here uses.
 priv const CANVAS: str = "48;2;15;18;22"
@@ -336,10 +336,10 @@ priv fn rule_count(watch: Watch, width: u64) -> u64 {
 }
 
 priv fn session(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    expect(mut child, mut watch, "draws the header", "◈ BLOODBORNE")
+    expect(mut child, mut watch, "welcomes", "A coding agent")
     expect(mut child, mut watch, "draws the footer", "claude-sonnet-test · medium")
     expect(mut child, mut watch, "says what the empty editor takes", "▎ Ask anything…")
-    expect_raw(mut child, mut watch, "paints the page of the default theme", YHARNAM_PAGE)
+    expect_raw(mut child, mut watch, "paints the page of the default theme", DEFAULT_PAGE)
     check(mut watch, "uses the alternate screen with bracketed paste", watch.term.is_alt_screen() && watch.term.modes().bracketed_paste)
     check(mut watch, "puts the tty in raw mode", child.line_mode() == .RawNoEcho)
 
@@ -415,7 +415,7 @@ priv fn session(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os
 
 // The core traps while the terminal is raw; the guard shows what is left behind.
 priv fn trap(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    expect(mut child, mut watch, "draws", "BLOODBORNE")
+    expect(mut child, mut watch, "draws", "A coding agent")
     keys(mut child, mut watch, "panic\r")?
     expect_raw(mut child, mut watch, "the program fails", "guard: child ended with")
     check(mut watch, "it did not exit cleanly", !watch.raw.contains("child ended with code 0"))
@@ -424,7 +424,7 @@ priv fn trap(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Li
 }
 
 priv fn terminate(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    expect(mut child, mut watch, "draws", "BLOODBORNE")
+    expect(mut child, mut watch, "draws", "A coding agent")
     child.signal(.Terminate)?
     settle_for(mut child, mut watch, 3000)
     check(mut watch, "leaves the alternate screen when terminated", !watch.term.is_alt_screen() && watch.term.modes().cursor_visible)

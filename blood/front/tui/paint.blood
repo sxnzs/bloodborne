@@ -14,11 +14,27 @@ priv fn style_of(theme: Theme, color: Tok, row_bg: Tok, attr: u64) -> terminal.S
 }
 
 /// Draws the frame and places the cursor. The page background of the theme is painted only here:
-/// the regular mode writes into the terminal's own scrollback, which keeps its own.
-pub fn paint(mut grid: terminal.Grid, frame: Frame, theme: Theme) {
+/// the regular mode writes into the terminal's own scrollback, which keeps its own. `soft` draws the
+/// edges of surfaces as half rows, which needs a terminal that shows the theme's colors.
+pub fn paint(mut grid: terminal.Grid, frame: Frame, theme: Theme, soft: bool) {
     let width = grid.clip.w.to_u64()
     for row in 0..frame.rows.len() {
         let bg = frame.rows[row].bg
+        let half: str = match frame.rows[row].edge {
+            .None => "",
+            .Top { surface } => {
+                bg = surface
+                "▄"
+            }
+            .Bottom { surface } => {
+                bg = surface
+                "▀"
+            }
+        }
+        if soft && !half.is_empty() && theme.color(bg) != .Default {
+            let _ = terminal.put_str_clipped(mut grid, 0, row, width, half.repeat(width), style_of(theme, bg, .Plain, 0))
+            continue
+        }
         let column: u64 = 0
         for span in frame.rows[row].spans {
             if column >= width { break }

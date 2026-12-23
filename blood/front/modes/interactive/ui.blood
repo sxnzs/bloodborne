@@ -78,6 +78,8 @@ pub struct Ui {
     pub quit: bool = false
     /// Files under the working directory while an `@` completion is in use.
     priv files: Option<Vec<str>> = .None
+    /// When the work under way was first drawn.
+    pub busy_since: Option<u64> = .None
     priv cleared_ms: Option<u64> = .None
     priv escaped_ms: Option<u64> = .None
     /// The next typed character is a jump target; true jumps forward.

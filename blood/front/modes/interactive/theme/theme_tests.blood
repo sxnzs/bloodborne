@@ -33,13 +33,13 @@ test "every built-in theme loads by its name" {
     assert builtin_named("Yharnam") is .None && builtin_named("") is .None
 }
 
-test "yharnam is the default on a dark terminal and light on a light one" {
-    assert builtin_theme(true).name == "yharnam" && builtin_theme(false).name == "light"
+test "blood is the default on a dark terminal and light on a light one" {
+    assert builtin_theme(true).name == "blood" && builtin_theme(false).name == "light"
     provide { std.sys.MemFs } {
         let files: Map<str, str> = Map.new()
         for name in ["", "system"] {
             let (dark, dark_problem) = load_theme(files, name, false)
-            assert dark.name == "yharnam" && dark_problem is .None
+            assert dark.name == "blood" && dark_problem is .None
             let (light, light_problem) = load_theme(files, name, true)
             assert light.name == "light" && light_problem is .None
         }
@@ -48,14 +48,14 @@ test "yharnam is the default on a dark terminal and light on a light one" {
             let (theme, problem) = load_theme(files, name, true)
             assert theme.name == name && problem is .None
         }
-        assert list_themes(files) == ["clocktower", "dark", "hunters-dream", "light", "yharnam"]
+        assert list_themes(files) == ["blood", "clocktower", "dark", "hunters-dream", "light", "yharnam"]
     }
 }
 
-test "only the gothic themes paint the page, and their text stands out from it" {
-    assert page_hex("yharnam") == .Some("#090909") && page_hex("clocktower") == .Some("#0b0d12") && page_hex("hunters-dream") == .Some("#070709")
+test "only this program's own themes paint the page, and their text stands out from it" {
+    assert page_hex("blood") == .Some("#0a0708") && page_hex("yharnam") == .Some("#090909") && page_hex("clocktower") == .Some("#0b0d12") && page_hex("hunters-dream") == .Some("#070709")
     assert page_hex("dark") is .None && page_hex("light") is .None
-    for name in ["yharnam", "clocktower", "hunters-dream"] {
+    for name in ["blood", "yharnam", "clocktower", "hunters-dream"] {
         let .Some(theme) = builtin_named(name) else { continue }
         assert contrast(theme.color(.Text), theme.page) >= 15.0
         assert contrast(theme.color(.Muted), theme.page) >= 6.8
@@ -74,5 +74,15 @@ test "a theme file can name a page, also through a variable, and a bad one is re
 
 test "the page is left out of the rows written into scrollback" {
     let shown = encode_row(builtin_theme(true), .Truecolor, line("text", .Text), 10)
-    assert !shown.contains(";48;2;") && shown.contains(";38;2;235;231;224")
+    assert !shown.contains(";48;2;") && shown.contains(";38;2;243;235;231")
+}
+
+test "the default theme stays readable on its surfaces, and a failure is not its accent" {
+    let theme = builtin_theme(true)
+    for surface in [Tok.UserMessageBg, Tok.ToolPendingBg, Tok.ToolErrorBg, Tok.SelectedBg] {
+        assert contrast(theme.color(.Text), theme.color(surface)) >= 11.0
+        assert contrast(theme.color(.Muted), theme.color(surface)) >= 5.0
+        assert contrast(theme.color(.Accent), theme.color(surface)) >= 3.9
+    }
+    assert hex_of(theme.color(.Error)) != hex_of(theme.color(.Accent))
 }

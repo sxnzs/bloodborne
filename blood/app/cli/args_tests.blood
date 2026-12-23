@@ -106,11 +106,11 @@ test "attach needs a usable URL and refuses options the server decides" {
 }
 
 test "the model page keeps every id whole and lines up the names" {
-    assert model_page(["a/fox  Fox", "bb/owl  Snow Owl"], Ink { on: false }) == ["a/fox   Fox", "bb/owl  Snow Owl"]
+    assert model_page(["a/fox  Fox", "bb/owl  Snow Owl"], Ink { on: false }) == ["a/fox   Fox", "", "bb/owl  Snow Owl"]
 }
 
 test "the help page has the words of the plain one" {
     assert help_page(Ink { on: false }) == HELP
     let shown = help_page(Ink { on: true })
-    assert shown.replace("\x1b[1m", "").replace("\x1b[2m", "").replace("\x1b[0m", "") == HELP
+    assert shown.contains("\x1b[1;38;5;203mCommands:\x1b[0m") && shown.replace("\x1b[1;38;5;203m", "").replace("\x1b[2m", "").replace("\x1b[0m", "") == HELP
 }

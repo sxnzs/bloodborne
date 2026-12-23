@@ -110,10 +110,14 @@ priv fn rewrite(mut screen: Scrollback, mut out: str, rows: Vec<str>, from: u64)
 }
 
 /// One row as text and color sequences, no wider than the terminal. A rail takes the place of the
-/// row's first cell.
+/// row's first cell. Edges are whole rows here, so that text copied from the scrollback stays clean.
 pub fn encode_row(theme: Theme, depth: terminal.ColorDepth, row: Line, width: u64) -> str {
     let out: str = ""
-    let background = theme.color(row.bg)
+    let surface: Tok = match row.edge {
+        .None => row.bg,
+        .Top { surface } | .Bottom { surface } => surface,
+    }
+    let background = theme.color(surface)
     let used: u64 = if row.rail != .Plain && width > 0 { 1 } else { 0 }
     if used > 0 {
         out.push(sgr(depth, theme.color(row.rail), background, 0))
@@ -128,7 +132,7 @@ pub fn encode_row(theme: Theme, depth: terminal.ColorDepth, row: Line, width: u6
         used += cells(text)
         out.push(text)
     }
-    if row.bg != .Plain && used < width {
+    if surface != .Plain && used < width {
         out.push(sgr(depth, .Default, background, 0))
         out.push(" ".repeat(width - used))
     }

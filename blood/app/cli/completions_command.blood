@@ -100,7 +100,7 @@ _bloodborne() {
             return 0
             ;;
         --use-theme)
-            COMPREPLY=( $(compgen -W "yharnam clocktower hunters-dream dark light" -- "$cur") )
+            COMPREPLY=( $(compgen -W "blood yharnam clocktower hunters-dream dark light" -- "$cur") )
             return 0
             ;;
         --session|--export|--fork|--system-prompt|--append-system-prompt|--skill|--prompt-template|--theme)
@@ -192,7 +192,7 @@ _bloodborne() {
         '--prompt-template[Load prompt template]:path:_files' \
         '(-np --no-prompt-templates)'{-np,--no-prompt-templates}'[Disable prompt templates]' \
         '--theme[Load theme file or directory]:path:_files' \
-        '--use-theme[Use theme for this run]:theme:(yharnam clocktower hunters-dream dark light)' \
+        '--use-theme[Use theme for this run]:theme:(blood yharnam clocktower hunters-dream dark light)' \
         '--no-themes[Disable external themes]' \
         '--tui-mode[TUI rendering mode]:mode:(regular fullscreen)' \
         '--verbose[Verbose startup output]' \
@@ -258,7 +258,7 @@ complete -c bloodborne -l no-skills -d "Disable skills"
 complete -c bloodborne -l prompt-template -r -d "Load prompt template"
 complete -c bloodborne -l no-prompt-templates -d "Disable prompt templates"
 complete -c bloodborne -l theme -r -d "Load theme file or directory"
-complete -c bloodborne -l use-theme -x -a "yharnam clocktower hunters-dream dark light" -d "Use theme for this run"
+complete -c bloodborne -l use-theme -x -a "blood yharnam clocktower hunters-dream dark light" -d "Use theme for this run"
 complete -c bloodborne -l no-themes -d "Disable external themes"
 complete -c bloodborne -l tui-mode -x -a "regular fullscreen" -d "TUI mode"
 complete -c bloodborne -l verbose -d "Verbose startup output"

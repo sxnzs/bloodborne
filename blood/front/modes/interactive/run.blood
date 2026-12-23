@@ -379,7 +379,8 @@ priv fn draw(mut session: Session, mut rt: tui.Runtime<Msg>, mut host: terminal.
     }
     if !pictures.before.is_empty() && !host.write(std.bytes.of_str(pictures.before)) { return false }
     if pictures.repaint { terminal.redraw(mut rt.grid, mut rt.enc) }
-    let _ = rt.render_with_canvas(host.now(), { mut v => v.canvas("screen") }, { _, _, mut grid => paint(mut grid, frame, session.theme) })
+    let soft = rt.caps.color == .Truecolor || rt.caps.color == .C256
+    let _ = rt.render_with_canvas(host.now(), { mut v => v.canvas("screen") }, { _, _, mut grid => paint(mut grid, frame, session.theme, soft) })
     if !rt.flush(mut host) { return false }
     pictures.after.is_empty() || host.write(std.bytes.of_str(pictures.after))
 }

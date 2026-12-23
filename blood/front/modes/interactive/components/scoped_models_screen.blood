@@ -78,17 +78,20 @@ pub fn ScopedModelsScreen.event(mut s: ScopedModelsScreen, view: View, event: wi
 /// Renders the scoped-models panel.
 pub fn ScopedModelsScreen.panel(s: ScopedModelsScreen, ui: Ui, width: u64, height: u64) -> Panel {
     let panel = Panel.titled(width, "Scoped Models (${s.picked.len()} selected)")
+    panel.space(roomy(height))
     panel.note(width, "Empty selection cycles through all models.", .Muted)
-    panel.input(width, "> ", s.query)
+    panel.input(width, "› ", s.query)
+    panel.space(roomy(height))
     let foot = Panel {}
-    foot.segments(width, [
-        "space/tab toggle",
-        "ctrl+a all/none",
-        key_hint(ui.keys, "tui.select.confirm", "apply"),
-        "ctrl+s save",
-        key_hint(ui.keys, "tui.select.cancel", "cancel"),
-    ], .Dim)
-    foot.close(width)
+    foot.space(roomy(height))
+    foot.keys(width, [
+        ("space", "toggle"),
+        ("ctrl+a", "all or none"),
+        (ui.keys.label("tui.select.confirm"), "apply"),
+        ("ctrl+s", "save"),
+        (ui.keys.label("tui.select.cancel"), "cancel"),
+    ])
+    foot.close()
     let room = list_room(height, panel.rows.len() + foot.rows.len() + 1, SCOPED_ROWS)
     if s.loading {
         panel.note(width, "Loading…", .Muted)
@@ -103,9 +106,9 @@ pub fn ScopedModelsScreen.panel(s: ScopedModelsScreen, ui: Ui, width: u64, heigh
             let chosen = i == s.selected
             let row = Line { bg: if chosen { .SelectedBg } else { .Plain } }
             row.add(if chosen { "› " } else { "  " }, .Accent)
-            row.add(if on { "[x] " } else { "[ ] " }, if on { .Success } else { .Dim })
-            row.add(clip(full, width.saturating_sub(row.width())), .Text, if chosen { BOLD } else { 0 })
-            panel.rows.push(row)
+            row.add(if on { "◆ " } else { "◇ " }, if on { .Accent } else { .Dim })
+            row.add(clip(full, choice_width(width).saturating_sub(row.width())), .Text, if chosen { BOLD } else { 0 })
+            panel.choice(row)
         }
     }
     for row in foot.rows { panel.rows.push(row.clone()) }

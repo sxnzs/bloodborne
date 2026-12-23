@@ -123,6 +123,6 @@ test "the report has one marked line for each check" {
 
 test "the page for a person lines up what was found and says how it ended" {
     let checks: Vec<Check> = [Check { state: .Ok, text: "app 1" }, Check { state: .Ok, text: "gh: /bin/gh" }, Check { state: .Warn, text: "shell: /bin/sh: old" }]
-    assert report_page(checks, Ink { on: false }) == "\n  ✓ app 1\n  ✓ gh     /bin/gh\n  ! shell  /bin/sh: old\n\n  1 warning"
+    assert report_page(checks, Ink { on: false }) == "\n  ◈ BLOODBORNE  doctor\n\n  ✓ app 1\n  ✓ gh     /bin/gh\n  ! shell  /bin/sh: old\n\n  1 warning · 2 fine"
     assert report_page([Check { state: .Ok, text: "a: b" }], Ink { on: true }).contains("\x1b[2mb\x1b[0m")
 }

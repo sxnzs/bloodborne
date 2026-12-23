@@ -151,9 +151,9 @@ priv fn padded(lines: Vec<Line>, width: u64, bg: Tok, rail: Tok) -> Vec<Line> {
 priv fn user_rows(text: str, images: u64, layout: Layout) -> Vec<Line> {
     let lines = markdown(text, .UserMessageText)
     if images > 0 { lines.push(line("[$images image(s)]", .Muted)) }
-    let out: Vec<Line> = [Line { bg: .UserMessageBg, rail: .BorderAccent }]
+    let out: Vec<Line> = [top_edge(.UserMessageBg)]
     for row in padded(lines, layout.width, .UserMessageBg, .BorderAccent) { out.push(row.clone()) }
-    out.push(Line { bg: .UserMessageBg, rail: .BorderAccent })
+    out.push(bottom_edge(.UserMessageBg))
     out
 }
 
@@ -208,9 +208,9 @@ priv fn summary_rows(text: str, layout: Layout) -> Vec<Line> {
         let keys = layout.expand_keys.clone()
         lines.push(line("Earlier messages were summarized · $keys", .CustomMessageText))
     }
-    let out: Vec<Line> = [Line { bg: .CustomMessageBg }]
+    let out: Vec<Line> = [top_edge(.CustomMessageBg)]
     for row in padded(lines, layout.width, .CustomMessageBg, .Plain) { out.push(row.clone()) }
-    out.push(Line { bg: .CustomMessageBg })
+    out.push(bottom_edge(.CustomMessageBg))
     out
 }
 

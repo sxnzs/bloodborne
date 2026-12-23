@@ -1,0 +1,63 @@
+// What an empty session shows: the name dipped in the accent color, and where to begin.
+namespace front
+
+// Two pixels to a cell, one above the other.
+priv const WORDMARK: [str; 4] = [
+    "█▀▀▄ █    ▄▀▀▄ ▄▀▀▄ █▀▀▄ █▀▀▄ ▄▀▀▄ █▀▀▄ █▄  █ █▀▀▀",
+    "█▀▀▄ █    █  █ █  █ █  █ █▀▀▄ █  █ █▄▄▀ █ ▀▄█ █▀▀ ",
+    "█▄▄▀ █▄▄▄ ▀▄▄▀ ▀▄▄▀ █▄▄▀ █▄▄▀ ▀▄▄▀ █ ▀▄ █   █ █▄▄▄",
+    " █     ▀            ▀█             ▀    █       ▀ ",
+]
+// The rows from here on are below the surface.
+priv const DIPPED: u64 = 2
+priv const WORDMARK_WIDTH: u64 = 50
+priv const HINT_KEYS: u64 = 12
+
+/// Whether the welcome takes the place of the title: nobody has said anything yet, and there is room.
+pub fn welcomes(ui: Ui, transcript: Transcript, width: u64, page: u64) -> bool {
+    if !ui.show_header || width < WORDMARK_WIDTH + 4 { return false }
+    for item in ui.view.items {
+        match item.entry {
+            .Notice { .. } | .Warning { .. } => {},
+            _ => return false,
+        }
+    }
+    welcome_block(ui).len() + transcript.height() + 2 <= page
+}
+
+/// The welcome in the middle of a page, or at its top when there are notices to read below it.
+pub fn welcome_rows(ui: Ui, transcript: Transcript, width: u64, page: u64) -> Vec<Line> {
+    let block = welcome_block(ui)
+    let above = if transcript.height() > 0 { 1 } else { (page - block.len()) / 2 }
+    let rows: Vec<Line> = []
+    for _ in 0..above { rows.push(blank()) }
+    let lead = " ".repeat((width - WORDMARK_WIDTH) / 2)
+    for row in block {
+        let centered = Line {}
+        centered.add(lead, .Plain)
+        for span in row.spans { centered.spans.push(span.clone()) }
+        centered.clip_to(width)
+        rows.push(move centered)
+    }
+    rows
+}
+
+priv fn welcome_block(ui: Ui) -> Vec<Line> {
+    let rows: Vec<Line> = []
+    for i in 0..WORDMARK.len { rows.push(line(WORDMARK[i], if i < DIPPED { .Text } else { .BorderAccent })) }
+    rows.push(blank())
+    let about = line("A coding agent", .Muted)
+    let _ = about.flush_right(line(wire.VERSION, .Dim), WORDMARK_WIDTH)
+    rows.push(about)
+    rows.push(blank())
+    let first: (str, str) = if ui.view.status.model is .None { ("/login", "Connect a provider") } else { ("/model", "Choose a model") }
+    let mode = short_key(ui.keys.label("app.agent.cycle"))
+    for (keys, what) in [first, ("/resume", "Pick up an earlier session"), (mode, "Switch between Build and Plan"), ("/hotkeys", "See every key")] {
+        if keys.is_empty() { continue }
+        let row = line(keys, .Text)
+        row.add(" ".repeat(HINT_KEYS.saturating_sub(cells(keys))), .Plain)
+        row.add(what, .Dim)
+        rows.push(row)
+    }
+    rows
+}

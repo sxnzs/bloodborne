@@ -90,18 +90,19 @@ pub fn SettingsScreen.event(mut s: SettingsScreen, event: wire.Event) -> bool {
 
 /// Renders the settings panel.
 pub fn SettingsScreen.panel(s: SettingsScreen, ui: Ui, width: u64, height: u64) -> Panel {
-    let scope: str = if s.project { "Project" } else { "User" }
-    let panel = Panel.titled(width, "Settings ($scope)")
-    let scopes: str = if s.project { "○ User | ◉ Project" } else { "◉ User | ○ Project" }
-    panel.note(width, scopes, .Muted)
-    panel.input(width, "> ", s.query)
+    let panel = Panel.titled(width, "Settings")
+    panel.space(roomy(height))
+    panel.tabs(width, [("User", !s.project), ("Project", s.project)], "")
+    panel.input(width, "› ", s.query)
+    panel.space(roomy(height))
     let foot = Panel {}
-    foot.segments(width, [
-        key_hint(ui.keys, "tui.select.confirm", "toggle/cycle"),
-        key_hint(ui.keys, "tui.input.tab", "scope"),
-        key_hint(ui.keys, "tui.select.cancel", "close"),
-    ], .Dim)
-    foot.close(width)
+    foot.space(roomy(height))
+    foot.keys(width, [
+        (ui.keys.label("tui.select.confirm"), "change"),
+        (ui.keys.label("tui.input.tab"), "scope"),
+        (ui.keys.label("tui.select.cancel"), "close"),
+    ])
+    foot.close()
     let defs = setting_defs()
     let room = list_room(height, panel.rows.len() + foot.rows.len() + 1, SETTINGS_ROWS)
     if s.loading {
@@ -109,6 +110,7 @@ pub fn SettingsScreen.panel(s: SettingsScreen, ui: Ui, width: u64, height: u64) 
     } else if s.shown.is_empty() {
         panel.note(width, "No matching settings", .Muted)
     } else {
+        let inner = choice_width(width)
         let (first, visible) = list_window(s.shown.len(), s.selected, room)
         for i in first..first + visible {
             let def = defs[s.shown[i]].clone()
@@ -117,10 +119,10 @@ pub fn SettingsScreen.panel(s: SettingsScreen, ui: Ui, width: u64, height: u64) 
             let row = Line { bg: if chosen { .SelectedBg } else { .Plain } }
             row.add(if chosen { "› " } else { "  " }, .Accent)
             row.add(def.label, .Text, if chosen { BOLD } else { 0 })
-            let right = clip(val, width.saturating_sub(row.width() + 2))
-            row.add(" ".repeat(width.saturating_sub(row.width() + cells(right))), .Plain)
-            row.add(right, .Accent)
-            panel.rows.push(row)
+            let right = clip(val.replace("\"", ""), inner.saturating_sub(row.width() + 2))
+            row.add(" ".repeat(inner.saturating_sub(row.width() + cells(right))), .Plain)
+            row.add(right, if chosen { .Accent } else { .Muted })
+            panel.choice(row)
         }
     }
     for row in foot.rows { panel.rows.push(row.clone()) }

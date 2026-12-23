@@ -335,22 +335,22 @@ priv fn SessionScreen.rename_key(mut s: SessionScreen, keys: Keybindings, event:
 
 /// The list as rows for a screen of this size.
 pub fn SessionScreen.panel(s: SessionScreen, ui: Ui, width: u64, height: u64) -> Panel {
-    let scope: str = if s.all_dirs { "All" } else { "Current Folder" }
     if s.mode is .Rename { input, .. } {
         let panel = Panel.titled(width, "Rename Session")
-        panel.input(width, "> ", input)
-        panel.segments(width, [key_hint(ui.keys, "tui.select.confirm", "to save"), key_hint(ui.keys, "tui.select.cancel", "to cancel")], .Dim)
-        panel.close(width)
+        panel.input(width, "› ", input)
+        panel.keys(width, [(ui.keys.label("tui.select.confirm"), "save"), (ui.keys.label("tui.select.cancel"), "cancel")])
+        panel.close()
         return panel
     }
-    let panel = Panel.titled(width, "Resume Session ($scope)")
+    let panel = Panel.titled(width, "Resume Session")
+    panel.space(roomy(height))
     let names: str = if s.named_only { "Named" } else { "All" }
     let order: str = match s.sort { .Threaded => "Threaded", .Recent => "Recent", .Relevance => "Fuzzy" }
-    let scopes: str = if s.all_dirs { "○ Current Folder | ◉ All" } else { "◉ Current Folder | ○ All" }
-    panel.segments(width, [scopes, "Name: $names", "Sort: $order"], .Muted)
-    panel.input(width, "> ", s.query)
+    panel.tabs(width, [("Current Folder", !s.all_dirs), ("All", s.all_dirs)], "Name: $names · Sort: $order")
+    panel.input(width, "› ", s.query)
     if s.message is .Some((text, failed)) { panel.note(width, text, if failed { .Error } else { .Success }) }
-    let foot = s.footer(ui.keys, width)
+    panel.space(roomy(height))
+    let foot = s.footer(ui.keys, width, roomy(height))
     let room = list_room(height, panel.rows.len() + foot.rows.len() + 1, SESSION_ROWS)
     if s.loading {
         panel.note(width, "Loading…", .Muted)
@@ -358,29 +358,30 @@ pub fn SessionScreen.panel(s: SessionScreen, ui: Ui, width: u64, height: u64) ->
         panel.wrapped(width, s.empty_message(ui.keys), .Muted)
     } else {
         let (first, visible) = list_window(s.rows.len(), s.selected, room)
-        for i in first..first + visible { panel.rows.push(s.row(ui, i, width)) }
+        for i in first..first + visible { panel.choice(s.row(ui, i, choice_width(width))) }
         if visible < s.rows.len() { panel.note(width, "${s.selected + 1} of ${s.rows.len()}", .Muted) }
     }
     for row in foot.rows { panel.rows.push(row.clone()) }
     panel
 }
 
-priv fn SessionScreen.footer(s: SessionScreen, keys: Keybindings, width: u64) -> Panel {
+priv fn SessionScreen.footer(s: SessionScreen, keys: Keybindings, width: u64, airy: bool) -> Panel {
     let foot = Panel {}
+    foot.space(airy)
     if s.mode is .Confirm(_) {
-        let question: Vec<str> = ["Delete session?", key_hint(keys, "tui.select.confirm", "to confirm"), key_hint(keys, "tui.select.cancel", "to cancel")]
-        foot.segments(width, question, .Error)
+        foot.note(width, "Delete session?", .Error)
+        foot.keys(width, [(keys.label("tui.select.confirm"), "confirm"), (keys.label("tui.select.cancel"), "cancel")])
     } else {
         let paths: str = if s.show_path { "path (on)" } else { "path (off)" }
-        let hints: Vec<str> = [
-            key_hint(keys, "tui.input.tab", "scope"), key_hint(keys, "app.session.toggleSort", "sort"),
-            key_hint(keys, "app.session.toggleNamedFilter", "named"), key_hint(keys, "app.session.delete", "delete"),
-            key_hint(keys, "app.session.togglePath", paths), key_hint(keys, "app.session.rename", "rename"),
-            "re:<pattern> regex", "\"phrase\" exact",
+        let hints: Vec<(str, str)> = [
+            (keys.label("tui.input.tab"), "scope"), (keys.label("app.session.toggleSort"), "sort"),
+            (keys.label("app.session.toggleNamedFilter"), "named"), (keys.label("app.session.delete"), "delete"),
+            (keys.label("app.session.togglePath"), paths), (keys.label("app.session.rename"), "rename"),
+            ("re:<pattern>", "regex"), ("\"phrase\"", "exact"),
         ]
-        foot.segments(width, hints, .Dim)
+        foot.keys(width, hints)
     }
-    foot.close(width)
+    foot.close()
     foot
 }
 

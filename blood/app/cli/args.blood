@@ -417,23 +417,8 @@ Other:
 // Where the descriptions start in `HELP`.
 const HELP_COLUMN: u64 = 33
 
-/// The help text, with its headings heavier and its descriptions quieter than the options.
-pub fn help_page(ink: Ink) -> str {
-    if !ink.on { return HELP.clone() }
-    let out: Vec<str> = []
-    for l in std.text.split(HELP, "\n") {
-        if l.starts_with("Usage: ") {
-            out.push("${ink.bold("Usage:")}${l[6..].clone()}")
-        } else if !l.starts_with(" ") {
-            out.push(ink.bold(l))
-        } else if l.len() > HELP_COLUMN && l[HELP_COLUMN - 1..HELP_COLUMN] == " " {
-            out.push("${l[..HELP_COLUMN].clone()}${ink.dim(l[HELP_COLUMN..].clone())}")
-        } else {
-            out.push(l.clone())
-        }
-    }
-    std.text.join(out, "\n")
-}
+/// The help text for a stream.
+pub fn help_page(ink: Ink) -> str { ink.usage(HELP, HELP_COLUMN) }
 
 priv fn listed(names: [str], word: str) -> bool {
     for n in names { if n == word { return true } }

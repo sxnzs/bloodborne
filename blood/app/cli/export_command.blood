@@ -7,7 +7,7 @@ pub fn export_file(input: str, out: str, place: Place) -> u8 needs { std.sys.Env
     let written = try agent.export_file_html(input, out, place.cwd, place.home, theme)
     match written {
         .Ok(path) => {
-            say("Exported to: $path\n")
+            say("${ink_for(1).done("Exported to: $path")}\n")
             0
         }
         .Err(e) => {

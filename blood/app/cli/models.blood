@@ -12,14 +12,19 @@ pub fn model_lines(models: Vec<wire.Model>, search: str) -> Vec<str> {
     out
 }
 
-/// The same lines for a person: the names in a column of their own, quieter than what `--model` takes.
+/// The same lines for a person: a block for each provider, and the names in a column of their own,
+/// quieter than what `--model` takes.
 pub fn model_page(lines: Vec<str>, ink: Ink) -> Vec<str> {
     let widest: u64 = 0
     for l in lines { widest = std.num.max<u64>(widest, front.cells(split_name(l).0)) }
     let out: Vec<str> = []
+    let provider: str = ""
     for l in lines {
         let (id, name) = split_name(l)
         let slash = std.text.find(id, "/") catch { std.NotFound { .. } => 0 }
+        let from = id[..slash].clone()
+        if !out.is_empty() && from != provider { out.push("") }
+        provider = from
         let gap = " ".repeat(widest - front.cells(id) + 2)
         out.push("${ink.dim(id[..slash].clone())}${id[slash..].clone()}$gap${ink.dim(name)}")
     }

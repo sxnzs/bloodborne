@@ -45,6 +45,14 @@ pub struct ImageRow {
     pub columns: u64
 }
 
+/// The soft end of a surface: half a row of its color above or below it, where the terminal can show that.
+@derive(Copy, Eq)
+pub enum Edge {
+    None,
+    Top { surface: Tok },
+    Bottom { surface: Tok },
+}
+
 /// The bar a row with a rail has in column 0.
 pub const RAIL: str = "▎"
 
@@ -55,6 +63,8 @@ pub struct Line {
     /// The color of the bar drawn over column 0; `.Plain` draws none. It is not one of the spans,
     /// so nothing that reads the text of a row, like the transcript search, comes across it.
     pub rail: Tok = .Plain
+    /// Makes the row the end of a surface. Like the rail it is drawn, not text.
+    pub edge: Edge = .None
     /// Spans put in front of the rows a wrapped line continues on.
     pub cont: Vec<Span> = []
     pub image: Option<ImageRow> = .None
@@ -73,6 +83,12 @@ pub fn line(text: str, color: Tok) -> Line {
 
 /// An empty row.
 pub fn blank() -> Line { Line {} }
+
+/// The row above the first one of a surface.
+pub fn top_edge(surface: Tok) -> Line { Line { edge: .Top { surface } } }
+
+/// The row below the last one of a surface.
+pub fn bottom_edge(surface: Tok) -> Line { Line { edge: .Bottom { surface } } }
 
 /// The text of `source` from the content column on, on `bg` and beside `rail`.
 pub fn inset(source: Line, bg: Tok, rail: Tok) -> Line {
