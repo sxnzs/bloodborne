@@ -24,3 +24,7 @@ packages/agent/docs/**/*.diff -whitespace
 *.gz binary
 *.woff binary
 *.woff2 binary
+
+# GitHub language stats: leave out the upstream TypeScript fork (Linguist does not know Blood yet)
+packages/** linguist-vendored
+apps/** linguist-vendored
