@@ -1,0 +1,67 @@
+// `bloodborne claude-go [claude options]`: runs Anthropic's own Claude Code on the user's OpenCode Go plan. The program
+// runs unmodified. Its settings file is not changed, so a plain `claude` stays on the user's Claude plan.
+// OpenCode describes the variables: https://opencode.ai/docs/console/harnesses/claude-code/
+namespace app
+
+const GO_PROVIDER: str = "opencode-go"
+
+const NO_CLAUDE: str = "claude is not installed, or not on PATH. See https://code.claude.com/docs/en/setup"
+const NO_GO_KEY: str = "No OpenCode Go key. Save one with `bloodborne auth login opencode-go --api-key < key.txt`, or set OPENCODE_API_KEY."
+
+/// Runs `claude` with `args` on the caller's terminal until it ends. Returns its exit code.
+pub fn run_claude_go(args: Vec<str>, config: ai.ProviderConfig) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(program) = std.sys.which(tools.CLAUDE_PROGRAM, .BinaryOnly) else { return claude_go_err(NO_CLAUDE) }
+    let key = match ai.provider_key(config, GO_PROVIDER) {
+        .Ok(found) => found.clone(),
+        .Err(why) => return claude_go_err(why),
+    }
+    if key.is_empty() { return claude_go_err(NO_GO_KEY) }
+    let command = std.sys.command(program)
+    for arg in args { std.sys.arg(mut command, arg) }
+    command.env = .Some(claude_go_env(std.sys.Env.vars(), key))
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options) catch { std.sys.IoError { .. } => return claude_go_err("Could not start $program") }
+    let ended: Option<std.sys.Exit> = try child.close_exit()
+    match ended {
+        .Some(.Code { code }) => code,
+        // What a shell reports for a program that a signal ended.
+        .Some(.Signal { number }) => if number < 128 { 128 + number } else { 1 },
+        _ => 1,
+    }
+}
+
+// What Claude Code reads. `haiku` also does its background work, so it gets a model with a large allowance.
+const GO_VARIABLES: [(str, str); 7] = [
+    ("ANTHROPIC_BASE_URL", "https://opencode.ai/inference/go/anthropic"),
+    ("ANTHROPIC_MODEL", "glm-5.3"),
+    ("ANTHROPIC_DEFAULT_FABLE_MODEL", "glm-5.3"),
+    ("ANTHROPIC_DEFAULT_OPUS_MODEL", "glm-5.3"),
+    ("ANTHROPIC_DEFAULT_SONNET_MODEL", "kimi-k3.1-pro"),
+    ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "hy4-flash"),
+    // Settings files may name another address, which would then get the key.
+    ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1"),
+]
+
+/// The environment for `claude`, as `NAME=value`: the caller's, with OpenCode Go as the only provider.
+pub fn claude_go_env(inherited: Vec<(str, str)>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (name, value) in inherited { if !picks_provider(name) { out.push("$name=$value") } }
+    for (name, value) in GO_VARIABLES { out.push("$name=$value") }
+    out.push("ANTHROPIC_AUTH_TOKEN=$key")
+    out
+}
+
+// Whether a variable names a provider, a model or a credential of Claude Code. An Anthropic key would be sent to
+// OpenCode, and a cloud provider would be used instead of it.
+priv fn picks_provider(name: str) -> bool {
+    for start in ["ANTHROPIC_", "CLAUDE_CODE_USE_", "CLAUDE_CODE_OAUTH_", "CLAUDE_CODE_SUBAGENT_MODEL"] {
+        if name.starts_with(start) { return name != "CLAUDE_CODE_USE_POWERSHELL_TOOL" }
+    }
+    name == "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"
+}
+
+priv fn claude_go_err(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Error: $message")
+    1
+}

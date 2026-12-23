@@ -72,6 +72,7 @@ Sign in with `/login` in a session, or from a shell with `bloodborne auth login 
 | Kimi Code | `auth login kimi-coding`, or its API key |
 | Meta Muse | `auth login meta` |
 | OpenCode Go, Z.AI, Qwen, Xiaomi | The plan's API key: `opencode-go`, `zai`, `qwen-token-plan`, `xiaomi-token-plan-*` |
+| OpenCode Go in Claude Code | `bloodborne claude-go` starts the installed `claude` on this plan with the saved `opencode-go` key. Everything after it goes to `claude`, like `--model kimi-k3`. Only that run is on the plan: Claude Code's settings are not changed. |
 | Google AI (Pro / Ultra) | Install `agy` (`agy login`) for `antigravity`, or `gemini` (`gemini`) for `gemini`, and ask for it in Build mode. Both are agents that take whole tasks, not models for `/model`. |
 | Claude | Install `claude` and run `claude auth login`. Then pick a Claude model with `/model` or `--model anthropic/claude-opus-5-6`, or ask another model to hand Claude a task. If `ANTHROPIC_API_KEY` is set, Bloodborne calls the API with it instead. |
 | GitHub Copilot | Install `copilot`, run `copilot login`, and ask for Copilot in Build mode. It is an agent that takes whole tasks, not a model for `/model`. |

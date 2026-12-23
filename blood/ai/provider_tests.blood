@@ -191,6 +191,19 @@ test "a subscription token is refused before anything is sent" {
     }
 }
 
+test "a provider's key can be looked up without a request" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let config = ProviderConfig { catalog: Catalog {}, env: Map.new(), auth_path: "/auth.json" }
+        assert provider_key(config, "opencode-go") is .Ok(none) && none == ""
+        config.env.insert("OPENCODE_API_KEY", "from-env")
+        assert provider_key(config, "opencode-go") is .Ok(env) && env == "from-env"
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("{\"opencode-go\":{\"type\":\"api_key\",\"key\":\"saved\"}}"))?
+        assert provider_key(config, "opencode-go") is .Ok(saved) && saved == "saved"
+        std.sys.Fs.write("/auth.json", std.bytes.of_str("broken"))?
+        assert provider_key(config, "opencode-go").is_err()
+    }
+}
+
 priv fn listed(config: ProviderConfig) -> u64
     needs { Transport, wire.Abort, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     provide { ai.Provider.Live(config) } { wire.Provider.models().len() }

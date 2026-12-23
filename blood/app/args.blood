@@ -52,6 +52,8 @@ pub struct Args {
     pub mcp_args: Option<Vec<str>> = .None
     /// The words after `auth`.
     pub auth_args: Option<Vec<str>> = .None
+    /// The words after `claude-go`, all of them for `claude`.
+    pub claude_go_args: Option<Vec<str>> = .None
     /// Check what the program needs to run, and exit.
     pub doctor: bool = false
     /// Serve the agent over HTTP instead of talking to a person.
@@ -95,10 +97,14 @@ const ATTACH_OPTIONS: [str; 13] = [
 /// Parses the words after the program name.
 pub fn parse_args(words: Vec<str>) -> Args {
     let a = Args {}
-    if !words.is_empty() && (words[0] == "mcp" || words[0] == "auth") {
+    if !words.is_empty() && (words[0] == "mcp" || words[0] == "auth" || words[0] == "claude-go") {
         let rest: Vec<str> = []
         for w in words[1..words.len()] { rest.push(w.clone()) }
-        if words[0] == "mcp" { a.mcp_args = .Some(rest) } else { a.auth_args = .Some(rest) }
+        match words[0] {
+            "mcp" => { a.mcp_args = .Some(rest) }
+            "auth" => { a.auth_args = .Some(rest) }
+            _ => { a.claude_go_args = .Some(rest) }
+        }
         return a
     }
     if !words.is_empty() && listed(COMMANDS, words[0]) {
@@ -333,6 +339,7 @@ Usage: bloodborne [options] [--] [@files...] [messages...]
        bloodborne serve [--host <address>] [--port <n>] [--token <secret>] [options]
        bloodborne attach <url> [--token <secret>] [-p] [messages...]
        bloodborne auth <list|login|logout> [provider]
+       bloodborne claude-go [claude options]
        bloodborne doctor
 
   -p, --print                    Answer the prompts, print the last reply and exit
@@ -377,6 +384,8 @@ Usage: bloodborne [options] [--] [@files...] [messages...]
   --agent-dir <dir>              Use this directory instead of ~/.pi/agent
   mcp <list|add|remove>          Inspect or edit configured MCP servers
   auth <list|login|logout>       Sign in to a provider with a subscription or an API key
+  claude-go                      Run Claude Code on your OpenCode Go plan. Everything after it goes
+                                 to claude, like --model kimi-k3. Plain claude is not changed
   serve                          Serve the agent over HTTP, with a web page, on 127.0.0.1:4096.
                                  --port 0 picks a free port; --token (or BLOODBORNE_SERVER_TOKEN)
                                  is asked of every client

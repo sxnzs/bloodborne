@@ -23,7 +23,7 @@ pub fn main() -> u8 needs {
         return 1
     }
     let place = here(a)
-    if a.mcp_args is .Some(_) || a.auth_args is .Some(_) || a.doctor || a.attach_url is .Some(_) {
+    if a.mcp_args is .Some(_) || a.auth_args is .Some(_) || a.claude_go_args is .Some(_) || a.doctor || a.attach_url is .Some(_) {
         let env: Map<str, str> = Map.new()
         for (k, v) in std.sys.Env.vars() { env.insert(k.clone(), v.clone()) }
         if ai.wants_native_transport(env) {
@@ -116,11 +116,15 @@ priv fn run_beside(a: Args, place: Place) -> u8
         terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
     if a.doctor { return run_doctor(a, place) }
-    if a.auth_args is .Some(sub) {
+    if a.auth_args is .Some(_) || a.claude_go_args is .Some(_) {
         let notices: Vec<str> = []
         let configured = try provider_config(a, place, agent.settings_from("{}", "{}"), mut notices)
         return match configured {
-            .Ok(config) => provide { ai.Accounts.Live(config) } { run_auth_command(sub) },
+            .Ok(config) => if a.claude_go_args is .Some(words) {
+                run_claude_go(words, config)
+            } else {
+                provide { ai.Accounts.Live(config) } { run_auth_command(a.auth_args.clone() ?? []) }
+            },
             .Err(e) => {
                 std.sys.Stdio.eprintln("Error: ${e.reason}")
                 1

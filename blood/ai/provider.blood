@@ -52,6 +52,15 @@ pub layer ai.Provider.Live(config: ProviderConfig): wire.Provider
     }
 }
 
+/// The key that requests to `provider` carry, for a program the user starts with it. "" when there is none.
+pub fn provider_key(config: ProviderConfig, provider: str) -> std.Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let commands: CommandCache = CommandCache {}
+    defer CommandCache.close(move commands)
+    let stored = read_auth_file(config.auth_path)?
+    let found = resolve_auth(provider, setup_for(config, provider), credentials_of(config, provider, stored), commands)?
+    .Ok(if found is .Some(auth) { auth.api_key.clone() } else { "" })
+}
+
 priv fn credentials_of(config: ProviderConfig, provider: str, stored: std.json.Value) -> Credentials {
     let key: str = if provider == config.api_key_provider { config.api_key.clone() } else { "" }
     Credentials { env: config.env.clone(), stored: stored.clone(), override_key: key }

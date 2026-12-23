@@ -1,0 +1,31 @@
+// The `claude-go` subcommand. No test starts the real `claude`.
+namespace app
+
+test "claude-go hands every word after it to claude" {
+    let a = parse_args(["claude-go", "-p", "--model", "kimi-k3", "--help", "say hi"])
+    assert a.errors.is_empty() && !a.help && !a.print && a.model.is_none()
+    assert a.claude_go_args == .Some(["-p", "--model", "kimi-k3", "--help", "say hi"])
+    assert parse_args(["claude-go"]).claude_go_args == .Some([])
+    assert parse_args(["say", "claude-go"]).claude_go_args.is_none()
+}
+
+test "claude gets the plan's key and address, and keeps the rest of the environment" {
+    let env = claude_go_env([("HOME", "/home/me"), ("CLAUDE_CONFIG_DIR", "/c"), ("CLAUDE_CODE_USE_POWERSHELL_TOOL", "1")], "go-key")
+    for line in [
+        "HOME=/home/me", "CLAUDE_CONFIG_DIR=/c", "CLAUDE_CODE_USE_POWERSHELL_TOOL=1", "ANTHROPIC_AUTH_TOKEN=go-key",
+        "ANTHROPIC_BASE_URL=https://opencode.ai/inference/go/anthropic", "ANTHROPIC_DEFAULT_HAIKU_MODEL=hy4-flash",
+        "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1",
+    ] { assert env.contains(line) }
+}
+
+test "no other credential or provider reaches OpenCode" {
+    let env = claude_go_env([
+        ("ANTHROPIC_API_KEY", "secret"), ("ANTHROPIC_AUTH_TOKEN", "secret"), ("ANTHROPIC_CUSTOM_HEADERS", "x-key: secret"),
+        ("CLAUDE_CODE_OAUTH_TOKEN", "secret"), ("ANTHROPIC_BASE_URL", "https://secret.example"), ("CLAUDE_CODE_USE_BEDROCK", "1"),
+        ("CLAUDE_CODE_SUBAGENT_MODEL", "secret"),
+    ], "go-key")
+    for line in env { assert !line.contains("secret") && !line.contains("BEDROCK") }
+    let addresses: u64 = 0
+    for line in env { if line.starts_with("ANTHROPIC_BASE_URL=") { addresses += 1 } }
+    assert addresses == 1
+}
