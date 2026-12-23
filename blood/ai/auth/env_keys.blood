@@ -35,6 +35,12 @@ pub fn env_api_key(provider: str, env: Map<str, str>) -> str {
     ""
 }
 
+/// The variable `provider`'s key is read from first, or "" when it takes none.
+pub fn env_key_name(provider: str) -> str {
+    for (name, variable) in ENV_KEYS { if name == provider { return variable.clone() } }
+    ""
+}
+
 /// The variable's value, or "" when unset.
 pub fn env_value(env: Map<str, str>, name: str) -> str {
     let .Some(found) = env.get_view(name) else { return "" }

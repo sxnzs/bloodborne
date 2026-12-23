@@ -23,7 +23,7 @@ pub fn compose(mut ui: Ui, mut transcript: Transcript, width: u64, height: u64, 
     let panel = if ui.screen is .Some(open) {
         screen_panel(ui, open, width, height)
     } else if ui.overlay is .Some(overlay) {
-        overlay_panel(ui, overlay, width)
+        overlay_panel(ui, overlay, width, height)
     } else {
         editor_panel(ui, width, height)
     }
@@ -58,7 +58,7 @@ pub fn compose_scrollback(mut ui: Ui, mut transcript: Transcript, width: u64, he
     let panel = if ui.screen is .Some(open) {
         screen_panel(ui, open, width, height)
     } else if ui.overlay is .Some(overlay) {
-        overlay_panel(ui, overlay, width)
+        overlay_panel(ui, overlay, width, height)
     } else {
         editor_panel(ui, width, height)
     }
@@ -321,7 +321,7 @@ priv fn editor_panel(ui: Ui, width: u64, height: u64) -> Panel {
     panel
 }
 
-priv fn overlay_panel(ui: Ui, overlay: Overlay, width: u64) -> Panel {
+priv fn overlay_panel(ui: Ui, overlay: Overlay, width: u64, height: u64) -> Panel {
     let panel = Panel.titled(width, overlay.picker.title)
     let query = safe_one(overlay.picker.query)
     let column = cells(query) + 3
@@ -330,9 +330,31 @@ priv fn overlay_panel(ui: Ui, overlay: Overlay, width: u64) -> Panel {
     if overlay.loading {
         panel.rows.push(line("  Loading...", .Muted))
     } else {
-        for row in overlay.picker.rows(width, OVERLAY_ROWS) { panel.rows.push(row.clone()) }
+        let notes = note_rows(overlay.picker, width)
+        // The frame, title, query, position and key hints are the other rows.
+        let room = if notes.is_empty() { OVERLAY_ROWS } else { list_room(height, notes.len() + 6, OVERLAY_ROWS) }
+        for row in overlay.picker.rows(width, room) { panel.rows.push(row.clone()) }
+        for row in notes { panel.rows.push(row.clone()) }
     }
     panel.segments(width, [key_hint(ui.keys, "tui.select.confirm", "to select"), key_hint(ui.keys, "tui.select.cancel", "to cancel")], .Dim)
     panel.close(width)
     panel
+}
+
+// The selected choice's note, padded to the longest one so that the list stays where it is while moving.
+priv fn note_rows(picker: Picker, width: u64) -> Vec<Line> {
+    let most: u64 = 0
+    for item in picker.items {
+        let rows = wrapped_note(item.note, width).len()
+        if rows > most { most = rows }
+    }
+    let out = if picker.current() is .Some(item) { wrapped_note(item.note, width) } else { [] }
+    while out.len() < most { out.push(blank()) }
+    out
+}
+
+priv fn wrapped_note(note: str, width: u64) -> Vec<Line> {
+    let panel = Panel {}
+    if !note.is_empty() { panel.wrapped(width, note, .Muted) }
+    panel.rows
 }

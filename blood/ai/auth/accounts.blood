@@ -68,6 +68,7 @@ priv fn account_list(config: ProviderConfig) -> Vec<wire.ProviderInfo> needs { s
     for (id, _) in ENV_KEYS {
         if !ids.contains(id) && takes_api_key(config, id) { ids.push(id.clone()) }
     }
+    let models = config.catalog.models()
     let out: Vec<wire.ProviderInfo> = []
     for id in ids {
         let kind = word(child(stored, id), "type", "")
@@ -84,7 +85,7 @@ priv fn account_list(config: ProviderConfig) -> Vec<wire.ProviderInfo> needs { s
             ""
         }
         let methods = methods_of(id, takes_api_key(config, id))
-        out.push(wire.ProviderInfo { id: id.clone(), name: provider_name(id), methods, status })
+        out.push(wire.ProviderInfo { id: id.clone(), name: provider_name(id), methods, status, note: provider_note(id, models) })
     }
     out
 }

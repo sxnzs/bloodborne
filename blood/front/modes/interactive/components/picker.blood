@@ -6,6 +6,8 @@ pub struct PickItem {
     pub label: str
     pub detail: str = ""
     pub value: str
+    /// Shown below the list while this choice is selected.
+    pub note: str = ""
 }
 
 /// A list narrowed by what is typed, with one row selected.

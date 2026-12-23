@@ -1,0 +1,56 @@
+// What is good to know about a provider before signing in to it: shown by `/login` and `auth list`.
+namespace ai
+
+// Only what this program does or the provider documents. A provider with nothing unusual has no entry.
+const PROVIDER_NOTES: [(str, str); 32] = [
+    ("openai-codex", "Your ChatGPT plan, through Codex. Usage counts against the plan's Codex limits."),
+    ("openai", "Signing in uses a ChatGPT Go, Plus, Pro or Business plan. An API key is billed per use."),
+    ("openrouter", "One account for many providers' models. Signing in creates a lasting API key: /logout forgets it here, and you delete it at OpenRouter."),
+    ("xai", "Signing in uses SuperGrok or X Premium. An API key is billed per use."),
+    ("kimi-coding", "For a Kimi Code membership: sign in, or use the membership's key. Moonshot API keys go under moonshotai."),
+    ("meta", "Signing in uses your Muse plan. Meta's sign-in cannot be renewed: when it ends, sign in again."),
+    ("anthropic", "API key only: Claude plan sign-ins are refused. Without a key, Claude models run through the `claude` program. Opus 5.6 and Fable need 30-day data retention, so a zero-retention organization can be refused."),
+    ("azure", "Also needs AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME. If a deployment is not named like its model, map it in AZURE_OPENAI_DEPLOYMENT_NAME_MAP."),
+    ("google", "A Gemini API key. Google AI plans do not work here; the `antigravity` tool can use them."),
+    ("google-vertex", "An API key, or GOOGLE_CLOUD_ACCESS_TOKEN with GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION. gcloud's default login and service account files are not supported."),
+    ("nvidia", "The catalog has no prices for these models, so their cost shows as zero."),
+    ("deepseek", "Off-peak prices are not known here, so the cost shown can be too high."),
+    ("groq", "Groq runs other makers' open models. For Grok, use xai."),
+    ("vercel-ai-gateway", "One key for many providers' models."),
+    ("zai", "The GLM Coding Plan's key, not a pay-per-use key. Costs show the pay-per-use prices, not the plan's."),
+    ("zai-coding-cn", "The GLM Coding Plan's China service, with its own key. Costs show the pay-per-use prices, not the plan's."),
+    ("minimax", "The international service. For the one in China, use minimax-cn."),
+    ("minimax-cn", "The service in China. For the international one, use minimax."),
+    ("moonshotai", "The international service, billed per use. A Kimi Code membership goes under kimi-coding."),
+    ("moonshotai-cn", "The service in China. It reads the same variable as moonshotai, so save a key here if yours differ."),
+    ("opencode", "OpenCode Zen, billed per use. The Go plan is opencode-go, which reads the same variable."),
+    ("opencode-go", "The OpenCode Go plan's key. `bloodborne claude-go` runs Claude Code on the same plan."),
+    ("cloudflare-workers-ai", "Also needs CLOUDFLARE_ACCOUNT_ID."),
+    ("cloudflare-ai-gateway", "Also needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_GATEWAY_ID. The gateway pays the model's provider, through Cloudflare billing or a key stored in it."),
+    ("xiaomi", "Pay-per-use keys (sk-). A Token Plan key goes under xiaomi-token-plan for its region."),
+    ("xiaomi-token-plan-cn", "Token Plan keys (tp- or ttp-) for China. Pay-per-use keys do not work, and costs show as zero."),
+    ("xiaomi-token-plan-ams", "Token Plan keys (tp- or ttp-) for Europe. Pay-per-use keys do not work, and costs show as zero."),
+    ("xiaomi-token-plan-sgp", "Token Plan keys (tp- or ttp-) for Singapore. Pay-per-use keys do not work, and costs show as zero."),
+    ("qwen-token-plan", "The Team edition bought outside China. Only the plan's own key works, and costs show as zero."),
+    ("qwen-token-plan-cn", "The Team edition bought in China. Only the plan's own key works, and costs show as zero."),
+    ("qwen-token-plan-individual", "The Personal edition bought outside China. Only the plan's own key works, and costs show as zero."),
+    ("qwen-token-plan-individual-cn", "The Personal edition bought in China. Only the plan's own key works, and costs show as zero."),
+]
+
+/// The provider's note, then its number of models, the default one, and the variable its key is read from.
+pub fn provider_note(provider: str, models: Vec<wire.Model>) -> str {
+    let parts: Vec<str> = []
+    for (id, note) in PROVIDER_NOTES { if id == provider { parts.push(note.clone()) } }
+    let own = models.filter({ m => m.provider == provider })
+    if !own.is_empty() {
+        let count: str = if own.len() == 1 { "1 model" } else { "${own.len()} models" }
+        let start = ""
+        for (id, model) in DEFAULT_MODELS {
+            if id == provider && own.any({ m => m.id == model }) { start = ", default $model" }
+        }
+        parts.push("$count$start.")
+    }
+    let variable = env_key_name(provider)
+    if !variable.is_empty() { parts.push("Reads $variable.") }
+    std.text.join(parts, " ")
+}

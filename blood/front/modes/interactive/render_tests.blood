@@ -316,3 +316,28 @@ test "the footer names the session and its cost, and gives way without overflowi
         assert any.len() == 2 && any[0].width() <= width && any[1].width() <= width
     }
 }
+
+priv fn row_of(rows: Vec<str>, text: str) -> Option<u64> {
+    for i in 0..rows.len() { if rows[i].contains(text) { return .Some(i) } }
+    .None
+}
+
+test "the sign-in list explains the selected provider and keeps its place" {
+    let ui = ready_ui()
+    let cache = Transcript {}
+    let effects: Vec<Effect> = []
+    open_providers(mut ui, mut effects)
+    let _ = ui.event(.Providers([
+        wire.ProviderInfo { id: "one", name: "One", methods: ["api_key"], note: "Good to know. ${"word ".repeat(30)}end" },
+        wire.ProviderInfo { id: "two", name: "Two", methods: ["api_key"], note: "Short." },
+    ]))
+    let first = plain(compose(mut ui, mut cache, 60, 24, 0).rows)
+    assert std.text.join(first, "\n").contains("Good to know.") && !std.text.join(first, "\n").contains("Short.")
+    let _ = press(mut ui, code_key(terminal.KEY_DOWN, 0), 0)
+    let second = plain(compose(mut ui, mut cache, 60, 24, 0).rows)
+    assert std.text.join(second, "\n").contains("Short.") && !std.text.join(second, "\n").contains("Good to know.")
+    assert row_of(first, "two (Two)") is .Some(before) && row_of(second, "two (Two)") == .Some(before)
+    // On a low screen the list shrinks and the title stays.
+    let low = std.text.join(plain(compose(mut ui, mut cache, 60, 14, 0).rows), "\n")
+    assert low.contains("Sign in to provider") && low.contains("Short.")
+}

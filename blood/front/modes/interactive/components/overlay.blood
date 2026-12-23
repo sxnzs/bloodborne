@@ -101,7 +101,7 @@ priv fn provider_items(view: View) -> Vec<PickItem> {
     for p in view.providers.items {
         let state = if p.status.is_empty() { "not signed in" } else { p.status.clone() }
         let method = if p.methods.is_empty() { "" } else { p.methods[0].clone() }
-        items.push(PickItem { label: "${p.id} (${p.name})", detail: state, value: "${p.id}|$method" })
+        items.push(PickItem { label: "${p.id} (${p.name})", detail: state, value: "${p.id}|$method", note: p.note.clone() })
     }
     items
 }

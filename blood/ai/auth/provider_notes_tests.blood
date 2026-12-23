@@ -1,0 +1,33 @@
+// The notes about providers, against the catalog the program carries.
+namespace ai
+
+test "every note is about a provider that exists, and every sign-in has something to say" {
+    provide { std.sys.MemFs } {
+        let catalog = load_catalog(CatalogFiles {})?
+        let ids: Vec<str> = []
+        for info in account_list(ProviderConfig { catalog, env: Map.new(), auth_path: "/auth.json" }) {
+            assert !info.note.is_empty()
+            ids.push(info.id.clone())
+        }
+        for (id, _) in PROVIDER_NOTES { assert ids.contains(id) }
+    }
+}
+
+test "a note names the default model and the variable, and what Claude needs" {
+    let catalog = provide { std.sys.MemFs } { load_catalog(CatalogFiles {})? }
+    let claude = provider_note("anthropic", catalog.models())
+    assert claude.contains("Opus 5.6") && claude.contains("30-day data retention")
+    assert claude.contains(", default claude-opus-5-5.") && claude.ends_with("Reads ANTHROPIC_API_KEY.")
+    assert provider_note("cerebras", catalog.models()).ends_with("default gpt-oss-120b. Reads CEREBRAS_API_KEY.")
+    // A model the catalog lacks is not promised, and Codex takes no key.
+    assert provider_note("cerebras", []) == "Reads CEREBRAS_API_KEY."
+    assert !provider_note("openai-codex", catalog.models()).contains("Reads")
+}
+
+test "providers whose cost is said to show as zero have no prices" {
+    let catalog = provide { std.sys.MemFs } { load_catalog(CatalogFiles {})? }
+    for (id, note) in PROVIDER_NOTES {
+        if !note.contains("as zero") { continue }
+        for m in catalog.models() { assert m.provider != id || (m.price.input == 0.0 && m.price.output == 0.0) }
+    }
+}

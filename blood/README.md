@@ -99,6 +99,8 @@ It does not need Node, Rust or `bloodc`. `--tools +blood` uses the VM in this di
 
 Sign in with `/login` in a session, or from a shell with `bloodborne auth login <provider>`. The shell command shows a link and a code, so the browser can be on another device. `--browser` uses a link that returns to this machine, and `--api-key` reads a key from stdin. `bloodborne auth list` shows what is stored, and `bloodborne auth logout <provider>` removes it. Credentials are shared with Pi in `auth.json`.
 
+Each provider in `/login` and `auth list` comes with a note: which plan or key it takes, what else it needs, its default model and the variable its key is read from. The notes are in `ai/auth/provider_notes.blood`; keep them to what this program does or the provider documents. Amazon Bedrock is not in the list, because it has no sign-in here: it reads `AWS_BEARER_TOKEN_BEDROCK`, or access keys from the environment or an AWS profile. AWS SSO and assumed roles do not work.
+
 | Plan | How |
 | --- | --- |
 | ChatGPT | `auth login openai-codex`, or `auth login openai` (or install `codex` and run `codex login` for the `codex` CLI tool in Build mode) |
