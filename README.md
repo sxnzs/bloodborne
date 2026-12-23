@@ -4,15 +4,64 @@
   <img alt="Bloodborne" src="artifacts/mascot/bloodborne-banner.png" width="100%">
 </p>
 
-Bloodborne is a fork of [Pi](https://pi.dev) v1.9.1. It lets the agent combine several tool calls in one [Blood program](packages/agent/blood) and return just the result. For example, the agent can search a directory and count matching lines without sending every match back to the model. The [experimental compiler](compiler/README.md) and the agent that runs these programs live in this repository.
+Bloodborne is an MIT-licensed fork of [Pi](https://pi.dev) v1.9.1, ported to 100% native [Blood](https://blood-lang.org/). The port lives in [`blood/`](blood/README.md) and is the main Bloodborne deliverable: a coding agent that builds to one standalone 7.9 MB release binary and needs no Node at run time. It reads the same `~/.pi/agent` profile and v3 JSONL sessions as Pi.
 
-**Start Bloodborne.** Follow the [setup instructions](BLOOD.md#build-and-verify-without-a-pi-profile), then run `npm run build:bloodborne` and `npm run verify:bloodborne`. Launch with `./bloodborne`, or try `./bloodborne --hunt-file README.md --tools hunt` for read-only scripting on one public file.
+## Quickstart
 
-**Compare with Pi.** The [paired CLI pilot](artifacts/verify/agent-baseline/README.md) measures complete tasks with a live model. The [offline benchmarks](artifacts/DREAM.md) measure the scheduler, VM, and Hunt Mode without model latency.
+```bash
+git clone https://github.com/sxnzs/bloodborne.git
+cd bloodborne/blood
+blood test
+blood build app --release -o out/bloodborne
+./out/bloodborne
+```
 
-**Native Blood Port (`blood/`).** A native port of Pi to 100% [Blood](https://blood-lang.org/) lives under [`blood/`](blood/README.md) with zero Node dependency at runtime. Stage 2 (regular Pi parity) is complete: all 11 workspace packages (`wire`, `oauth`, `ai` with 9 wire APIs, `catalog`, `vm`, `tools`, `mcp`, `front`, `front/harness`, `agent`, `app`) pass `cd blood && blood test` (669/669) and build a single 7.8 MB release binary. It includes the MCP client (stdio and Streamable HTTP, `tool_search`, resources, `--no-mcp`, `bloodborne mcp <list|add|remove>`), interactive `/tree`, `/settings`, `/scoped-models`, `/login`, `/share` (via `gh gist`), `/trust`, and full RPC mode. It replaces `grep`/`find`/`ls` with the five native Blood CLI tools (`bgrep`, `bfd`, `bdu`, `bjq`, `bawk -safe`), `blood_scout`, and a pure-Blood bounded VM behind `--tools +blood`, routes HTTPS through `/usr/bin/curl` by default (secrets on stdin), and reads `~/.pi/agent` and v3 JSONL sessions. Static project site: [`site/`](site/README.md).
+You need the [Blood toolchain](https://blood-lang.org/) (built with v0.0.19). At run time the binary calls `/usr/bin/curl` for model requests, and it looks for `bgrep`, `bfd`, `bdu`, `bjq` and `bawk` in `~/.local/bin` or `BLOODBORNE_BIN_DIR`. [`blood/README.md`](blood/README.md#what-the-binary-needs-at-run-time) lists what stops working without each one.
 
-**Open Source & Credits.** Bloodborne is MIT-licensed and built directly on [Pi](https://pi.dev) (v1.9.1, Copyright (c) 2026 Earendil Inc.) and [Blood](https://blood-lang.org/) (Anomaly / OpenCode). The experimental `bloodc` compiler in `compiler/` is an independent subset compiler, not Anomaly's upstream compiler. Upstream Pi's Google AI Ultra OAuth client (`PI_GOOGLE_AI_ULTRA_CLIENT`) and `.github/` workflows have been removed.
+Inside a session, `/login` connects a provider. Other ways to start:
+
+```bash
+./out/bloodborne --plan                      # read-only Plan mode
+./out/bloodborne -p "Summarize this repo"    # print the reply and exit
+./out/bloodborne --mode json "List the TODOs"  # one JSON event per line
+./out/bloodborne mcp list                    # configured MCP servers
+```
+
+## What the native port includes
+
+- **Providers:** 9 wire APIs (Anthropic Messages, OpenAI Completions, OpenAI Responses, OpenAI Codex Responses, Google Gemini, Google Vertex, Azure OpenAI Responses, Bedrock Converse, Mistral Conversations), plus `models.json` endpoints.
+- **HTTPS:** requests go through `/usr/bin/curl` by default, with secrets on stdin and never in arguments. Blood documents its own TLS as unaudited, so it is opt-in with `BLOODBORNE_TRANSPORT=native`.
+- **Tools:** `read`, `write`, `edit` and `bash`. Five native Blood CLI tools (`bgrep`, `bfd`, `bdu`, `bjq`, `bawk -safe`) replace `grep`, `find` and `ls`. `blood_scout` samples where a symbol is defined, used and tested in one call. `--tools +blood` adds a bounded VM, written in Blood, that runs several tool calls in one program and returns only the result.
+- **MCP client:** stdio and Streamable HTTP servers, `tool_search`, resources, `--no-mcp`, and `bloodborne mcp <list|add|remove>`.
+- **Plan and Build modes:** Plan mode allows only read-only tools; Build mode allows all active tools. Start with `--plan` or `--agent <build|plan>`, and switch with `/plan`, `/build`, `/mode [build|plan]` or `Tab`.
+- **Subagents:** the `task` tool hands work to a subagent with its own context, for up to 15 turns. `explore` is read-only; `general` uses the tools of the current mode. Subagents cannot start other subagents. `--tools` and `--exclude-tools` apply to `task` too.
+- **Interfaces:** terminal UI, print, JSON and RPC modes. The terminal UI has `/tree`, `/fork`, `/clone`, `/resume`, `/settings`, `/scoped-models`, `/login`, `/logout`, `/trust` and `/share` (a secret gist through `gh`).
+- **Pi compatibility:** settings, credentials, skills, prompt templates and sessions come from `~/.pi/agent`. TypeScript extensions do not run in the port.
+
+The workspace has 11 packages (`wire`, `oauth`, `ai`, `catalog`, `vm`, `tools`, `mcp`, `front`, `front/harness`, `agent`, `app`), and `blood test` passes 683 tests across them.
+
+The port identifies itself as `bloodborne`, including for the Codex login. It leaves out Google AI Ultra OAuth and GitHub Copilot, and refuses Anthropic subscription tokens (`sk-ant-oat*`), because those would mean posing as another product.
+
+### Roadmap
+
+Not implemented yet:
+
+- **Stage 3B:** `webfetch` and `websearch` tools, and a session todo list.
+- **Stage 3C:** `bloodborne serve` and `bloodborne attach`, for several clients on one session over HTTP and SSE.
+
+## Experimental TypeScript + `bloodc` Fork
+
+The repository root still holds the earlier experiment: Pi's TypeScript agent with `bloodc`, a Rust compiler and VM for a subset of Blood. It needs Node and is separate from the native binary.
+
+- [`BLOOD.md`](BLOOD.md#build-and-verify-without-a-pi-profile): setup, then `npm run build:bloodborne`, `npm run verify:bloodborne` and `./bloodborne`.
+- [`compiler/README.md`](compiler/README.md): the `bloodc` compiler. The [Blood programs](packages/agent/blood) it builds for the agent are in `packages/agent/blood`.
+- Benchmarks: a [paired CLI pilot](artifacts/verify/agent-baseline/README.md) against Pi with a live model, and [offline benchmarks](artifacts/DREAM.md) of the scheduler, VM and Hunt Mode. They measure this fork, not the native binary.
+
+The static project site is in [`site/`](site/README.md).
+
+## Open Source & Credits
+
+Bloodborne is MIT-licensed and built directly on [Pi](https://pi.dev) (v1.9.1, Copyright (c) 2026 Earendil Inc.) and [Blood](https://blood-lang.org/) (Anomaly / OpenCode). The experimental `bloodc` compiler in `compiler/` is an independent subset compiler, not Anomaly's upstream compiler. Upstream Pi's Google AI Ultra OAuth client (`PI_GOOGLE_AI_ULTRA_CLIENT`) and `.github/` workflows have been removed.
 
 ## Upstream Pi
 

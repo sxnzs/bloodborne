@@ -3,14 +3,14 @@
 <head>
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width,initial-scale=1">
-	<title>Bloodborne — A local coding agent wired with Blood</title>
-	<meta name="description" content="Open-source MIT fork of Pi v1.9.1 with the five native Blood CLI tools, effect-checked Blood VM scripting, verified policy tables, native file I/O, and Hunt Mode.">
+	<title>Bloodborne — Pi v1.9.1, ported to 100% native Blood</title>
+	<meta name="description" content="100% native Blood port and MIT fork of Pi v1.9.1: one standalone binary, no Node at run time, Blood CLI tools, MCP, Plan/Build modes, and bounded subagents.">
 	<meta name="theme-color" content="#090909">
 	<meta property="og:type" content="website">
 	<meta property="og:site_name" content="Bloodborne">
 	<meta property="og:url" content="https://github.com/sxnzs/bloodborne">
-	<meta property="og:title" content="Bloodborne — A local coding agent wired with Blood">
-	<meta property="og:description" content="Open-source MIT fork of Pi v1.9.1 combining Pi's minimal agent harness with native Blood tools, checked policy tables, and Hunt Mode.">
+	<meta property="og:title" content="Bloodborne — Pi v1.9.1, ported to 100% native Blood">
+	<meta property="og:description" content="A local coding agent in one native Blood binary: 9 provider wire APIs, Blood CLI tools, MCP, Plan/Build modes, and bounded subagents. MIT fork of Pi v1.9.1.">
 	<meta property="og:image" content="./assets/og-card.png">
 	<meta property="og:image:width" content="1280">
 	<meta property="og:image:height" content="640">
@@ -58,21 +58,21 @@
 		<!-- HERO -->
 		<section id="top" class="bb-hero">
 			<div class="bb-hero-copy">
-				<p class="bb-eyebrow">MIT OPEN SOURCE &middot; PI v1.9.1 FORK &middot; BLOOD</p>
+				<p class="bb-eyebrow">MIT OPEN SOURCE &middot; NATIVE BLOOD &middot; PI v1.9.1 FORK</p>
 				<h1 class="bb-title">BLOODBORNE</h1>
-				<p class="bb-tagline">A local coding agent wired with <mark>Blood</mark>.</p>
+				<p class="bb-tagline">A local coding agent, 100% native <mark>Blood</mark>.</p>
 				<p class="bb-lead">
-					Bloodborne pairs <a href="https://pi.dev" target="_blank" rel="noopener noreferrer">Pi</a>'s minimal agent harness with the five native <a href="https://blood-lang.org/" target="_blank" rel="noopener noreferrer">Blood</a> CLI tools, effect-checked VM scripting, verified turn and agent policy tables, native file I/O, and read-only Hunt Mode. No telemetry, no hidden shell calls, reproducible offline checks.
+					Bloodborne ports <a href="https://pi.dev" target="_blank" rel="noopener noreferrer">Pi</a> v1.9.1 to <a href="https://blood-lang.org/" target="_blank" rel="noopener noreferrer">Blood</a>. It builds to one standalone binary and needs no Node at run time. It has 9 provider wire APIs, five native Blood CLI tools, an MCP client, Plan and Build modes, and bounded subagents, and it shares your <code>~/.pi/agent</code> profile and sessions with Pi.
 				</p>
 
-				<div class="bb-cmd" role="group" aria-label="Quick launch command">
-					<code><span class="tk-p">$</span> ./bloodborne --hunt-file README.md --tools hunt</code>
-					<button type="button" class="bb-copy" data-copy="./bloodborne --hunt-file README.md --tools hunt" aria-label="Copy command">copy</button>
+				<div class="bb-cmd" role="group" aria-label="Build and run command">
+					<code><span class="tk-p">$</span> cd blood &amp;&amp; blood build app --release -o out/bloodborne &amp;&amp; ./out/bloodborne</code>
+					<button type="button" class="bb-copy" data-copy="cd blood &amp;&amp; blood build app --release -o out/bloodborne &amp;&amp; ./out/bloodborne" aria-label="Copy command">copy</button>
 				</div>
 
 				<div class="bb-hero-actions">
 					<a class="bb-btn bb-btn-primary" href="https://github.com/sxnzs/bloodborne" target="_blank" rel="noopener noreferrer">GitHub <span aria-hidden="true">&#8599;</span></a>
-					<a class="bb-btn" href="https://github.com/sxnzs/bloodborne/blob/blood/BLOOD.md" target="_blank" rel="noopener noreferrer">Read BLOOD.md</a>
+					<a class="bb-btn" href="https://github.com/sxnzs/bloodborne/blob/blood/blood/README.md" target="_blank" rel="noopener noreferrer">Read blood/README.md</a>
 					<a class="bb-btn bb-btn-ghost" href="#credits">Credits</a>
 				</div>
 			</div>
@@ -88,7 +88,7 @@
 				</div>
 				<div class="bb-art-caption">
 					<span>LANTERN HUNTER // SXNZS</span>
-					<span>PI v1.9.1 + BLOODC</span>
+					<span>NATIVE BLOOD // ZERO NODE</span>
 				</div>
 			</div>
 		</section>
@@ -98,7 +98,7 @@
 			<div class="bb-rail">
 				<h2>tools</h2>
 				<p>Five native Blood CLI utilities replace <code>grep</code>, <code>find</code>, and <code>ls</code>, alongside parallel <code>blood_scout</code> and opt-in VM scripting.</p>
-				<p class="bb-rail-note">All five run via <code>execFile</code> with an empty environment &mdash; zero Bash starts.</p>
+				<p class="bb-rail-note">All five run directly with an empty environment &mdash; zero Bash starts. The JavaScript samples use Code Mode, which only the TypeScript fork has.</p>
 			</div>
 
 			<div class="bb-body" data-tabs="tools">
@@ -200,7 +200,7 @@
 		<section id="benchmarks" class="bb-band">
 			<div class="bb-rail">
 				<h2>benchmarks</h2>
-				<p>Measured against stock Pi &mdash; including where Bloodborne does not win.</p>
+				<p>The experimental TypeScript + <code>bloodc</code> fork against stock Pi &mdash; including where it does not win. The native binary is not benchmarked here.</p>
 				<p class="bb-rail-note">All figures come directly from <code>HANDOFF.md</code>, <code>verify-hunt.mjs</code>, and <code>artifacts/verify/agent-baseline/README.md</code>.</p>
 			</div>
 
@@ -316,7 +316,8 @@
 		<section id="architecture" class="bb-band">
 			<div class="bb-rail">
 				<h2>architecture</h2>
-				<p>Four execution surfaces, each explicitly bounded and verifiable offline.</p>
+				<p>Four execution surfaces of the TypeScript + <code>bloodc</code> fork, each explicitly bounded and verifiable offline.</p>
+				<p class="bb-rail-note">The native binary has its own <a href="#port">package layout</a> and a Blood VM written in Blood.</p>
 			</div>
 
 			<div class="bb-body" data-tabs="architecture">
@@ -415,8 +416,8 @@
 		<section id="port" class="bb-band">
 			<div class="bb-rail">
 				<h2>native port</h2>
-				<p>Port of Pi to 100% native Blood &mdash; one standalone 7.8 MB binary, zero Node.</p>
-				<p class="bb-rail-note"><span class="bb-status-dot" aria-hidden="true"></span> Pi parity complete &mdash; 669/669 workspace tests pass across 11 packages; MCP, TUI screens, and RPC wired.</p>
+				<p>Pi, ported to 100% native Blood &mdash; one standalone 7.9 MB binary, zero Node.</p>
+				<p class="bb-rail-note"><span class="bb-status-dot" aria-hidden="true"></span> Pi parity and Plan/Build modes complete &mdash; 683/683 workspace tests pass across 11 packages.</p>
 			</div>
 
 			<div class="bb-body">
@@ -428,21 +429,25 @@
 					<div class="bb-dag-row bb-dag-mid">
 						<div class="bb-dag-node"><strong>ai &middot; oauth &middot; catalog</strong><span>9 wire APIs, SSE &amp; logins</span></div>
 						<div class="bb-dag-node"><strong>tools &middot; vm &middot; mcp</strong><span>Blood CLI, bounded VM &amp; MCP</span></div>
-						<div class="bb-dag-node"><strong>agent</strong><span>loop, Accounts &amp; v3 sessions</span></div>
+						<div class="bb-dag-node"><strong>agent</strong><span>loop, modes, <code>task</code> &amp; v3 sessions</span></div>
 						<div class="bb-dag-node"><strong>front &middot; harness</strong><span>TUI, print, JSON &amp; RPC</span></div>
 					</div>
 					<div class="bb-dag-arrow" aria-hidden="true">&#8595;</div>
 					<div class="bb-dag-row">
-						<div class="bb-dag-node bb-dag-app"><strong>app</strong><span>single native binary (7.8 MB release build &middot; 669/669 tests pass)</span></div>
+						<div class="bb-dag-node bb-dag-app"><strong>app</strong><span>single native binary (7.9 MB release build &middot; 683/683 tests pass)</span></div>
 					</div>
 				</div>
 
 				<ul class="bb-commitments">
-					<li><strong>100% native Blood:</strong> No Node sidecar for TypeScript extensions; personal extensions migrate directly into Blood.</li>
-					<li><strong>Shared profile &amp; v3 sessions:</strong> Reads <code>~/.pi/agent</code> settings, credentials, skills (with <code>.gitignore</code>/<code>.ignore</code>/<code>.fdignore</code>), prompts, and v3 JSONL sessions byte-for-byte.</li>
-					<li><strong>Safe HTTPS default:</strong> Routes API requests through <code>/usr/bin/curl</code> with secrets on stdin (never argv); native Blood TLS stays opt-in.</li>
-					<li><strong>Compatible providers:</strong> Full catalog + <code>models.json</code> across 9 wire APIs (Anthropic Messages, OpenAI Completions/Responses/Codex, Google Gemini/Vertex, Azure OpenAI Responses, Bedrock Converse, Mistral Conversations). Google AI Ultra &amp; Copilot spoofing excluded.</li>
-					<li><strong>Built-in Blood tools:</strong> Drops <code>grep</code>/<code>find</code>/<code>ls</code> in favor of <code>bgrep</code>, <code>bfd</code>, <code>bdu</code>, <code>bjq</code>, <code>bawk -safe</code>, <code>blood_scout</code>, and pure-Blood opt-in <code>--tools +blood</code>.</li>
+					<li><strong>Plan and Build modes:</strong> Plan mode allows only read-only tools. Start with <code>--plan</code> or <code>--agent &lt;build|plan&gt;</code>; switch with <code>/plan</code>, <code>/build</code>, <code>/mode</code>, or <code>Tab</code>.</li>
+					<li><strong>Bounded subagents:</strong> The <code>task</code> tool runs an <code>explore</code> (read-only) or <code>general</code> subagent in its own context for up to 15 turns, with no nesting. <code>--tools</code> and <code>--exclude-tools</code> apply to <code>task</code> too.</li>
+					<li><strong>MCP client:</strong> stdio and Streamable HTTP, <code>tool_search</code>, resources, <code>--no-mcp</code>, and <code>bloodborne mcp &lt;list|add|remove&gt;</code>. Built-in tools and <code>task</code> run outside the MCP lock, so a slow server does not hold them up.</li>
+					<li><strong>Interactive, JSON, and RPC:</strong> <code>/tree</code>, <code>/fork</code>, <code>/clone</code>, <code>/resume</code>, <code>/settings</code>, <code>/scoped-models</code>, <code>/login</code>, <code>/logout</code>, <code>/trust</code>, and <code>/share</code> (via <code>gh gist</code>).</li>
+					<li><strong>Built-in Blood tools:</strong> <code>bgrep</code>, <code>bfd</code>, <code>bdu</code>, <code>bjq</code>, and <code>bawk -safe</code> replace <code>grep</code>/<code>find</code>/<code>ls</code>, with <code>blood_scout</code> and the opt-in pure-Blood VM behind <code>--tools +blood</code>.</li>
+					<li><strong>Safe HTTPS default:</strong> API requests go through <code>/usr/bin/curl</code> with secrets on stdin (never argv). Native Blood TLS is opt-in with <code>BLOODBORNE_TRANSPORT=native</code>.</li>
+					<li><strong>Providers:</strong> Full catalog + <code>models.json</code> across 9 wire APIs (Anthropic Messages, OpenAI Completions/Responses/Codex, Google Gemini/Vertex, Azure OpenAI Responses, Bedrock Converse, Mistral Conversations). Google AI Ultra OAuth, Copilot spoofing, and Anthropic subscription tokens are excluded.</li>
+					<li><strong>Shared profile &amp; v3 sessions:</strong> Reads <code>~/.pi/agent</code> settings, credentials, skills, prompts, and v3 JSONL sessions. TypeScript extensions do not run; extensions for the port are written in Blood.</li>
+					<li><strong>Roadmap (not implemented yet):</strong> Stage 3B adds <code>webfetch</code>/<code>websearch</code> and a session todo list. Stage 3C adds <code>bloodborne serve</code>/<code>attach</code> over HTTP + SSE.</li>
 				</ul>
 			</div>
 		</section>
@@ -451,28 +456,28 @@
 		<section id="quickstart" class="bb-band">
 			<div class="bb-rail">
 				<h2>quickstart</h2>
-				<p>Build and run the full verification suite offline without a live API key.</p>
+				<p>Test, build, and run the native Blood binary.</p>
 			</div>
 
 			<div class="bb-body">
-				<p class="bb-qs-note">Requires Bash, Node 22.19+ (26 recommended in <code>BLOOD.md</code>), npm, Python 3, a Rust 2024 toolchain, and the five external Blood CLI binaries (<code>bgrep</code>, <code>bfd</code>, <code>bdu</code>, <code>bjq</code>, <code>bawk</code>) in <code>~/.local/bin</code> or <code>BLOODBORNE_BIN_DIR</code>.</p>
+				<p class="bb-qs-note">Requires the <a href="https://blood-lang.org/" target="_blank" rel="noopener noreferrer">Blood toolchain</a> (built with v0.0.19), <code>/usr/bin/curl</code>, and the five Blood CLI binaries (<code>bgrep</code>, <code>bfd</code>, <code>bdu</code>, <code>bjq</code>, <code>bawk</code>) in <code>~/.local/bin</code> or <code>BLOODBORNE_BIN_DIR</code>.</p>
 				<div class="bb-cmd-block">
 					<button type="button" class="bb-copy bb-copy-corner" data-copy="git clone https://github.com/sxnzs/bloodborne.git
-cd bloodborne
-git checkout blood
-npm ci --ignore-scripts
-npm run build:bloodborne
-npm run verify:bloodborne
-./bloodborne" aria-label="Copy setup commands">copy</button>
+cd bloodborne/blood
+blood test
+blood build app --release -o out/bloodborne
+./out/bloodborne" aria-label="Copy setup commands">copy</button>
 					<pre class="bb-code"><code><span class="source-row"><span class="tk-p">$</span> git clone https://github.com/sxnzs/bloodborne.git</span>
-<span class="source-row"><span class="tk-p">$</span> cd bloodborne &amp;&amp; git checkout blood</span>
-<span class="source-row"><span class="tk-p">$</span> npm ci --ignore-scripts</span>
-<span class="source-row"><span class="tk-p">$</span> npm run build:bloodborne   <span class="source-note">builds bloodc, bread.node, turn/agent tables, Pi</span></span>
-<span class="source-row"><span class="tk-p">$</span> npm run verify:bloodborne  <span class="source-note">offline suite, zero live model calls</span></span>
-<span class="source-row"><span class="tk-p">$</span> ./bloodborne               <span class="source-note">shares ~/.pi/agent profile &amp; sessions</span></span></code></pre>
+<span class="source-row"><span class="tk-p">$</span> cd bloodborne/blood</span>
+<span class="source-row"><span class="tk-p">$</span> blood test                 <span class="source-note">683 tests, 11 packages</span></span>
+<span class="source-row"><span class="tk-p">$</span> blood build app --release -o out/bloodborne</span>
+<span class="source-row"><span class="tk-p">$</span> ./out/bloodborne           <span class="source-note">shares ~/.pi/agent profile &amp; sessions</span></span></code></pre>
 				</div>
 				<p class="bb-qs-sub">
-					Already using upstream Pi? Bundle just the Code Mode plugin (<code>blood</code>, <code>blood_scout</code>, <code>/blood-status</code>, and the five Blood CLI tools) with <code>node scripts/build-pi-blood.mjs "$HOME/.local/share/pi-blood"</code>.
+					Experimental TypeScript + <code>bloodc</code> fork: from the repo root, with Node 22.19+, Python 3, and a Rust 2024 toolchain, run <code>npm ci --ignore-scripts</code>, <code>npm run build:bloodborne</code>, then <code>npm run verify:bloodborne</code> (offline, no live model calls). See <a href="https://github.com/sxnzs/bloodborne/blob/blood/BLOOD.md" target="_blank" rel="noopener noreferrer">BLOOD.md</a>.
+				</p>
+				<p class="bb-qs-sub">
+					Already using upstream Pi? After that build, bundle just the Code Mode plugin (<code>blood</code>, <code>blood_scout</code>, <code>/blood-status</code>, and the five Blood CLI tools) with <code>node scripts/build-pi-blood.mjs "$HOME/.local/share/pi-blood"</code>.
 				</p>
 			</div>
 		</section>
@@ -518,7 +523,7 @@ npm run verify:bloodborne
 							<a href="https://github.com/sxnzs/bloodborne" target="_blank" rel="noopener noreferrer">sxnzs/bloodborne <span aria-hidden="true">&#8599;</span></a>
 						</div>
 						<h3>Bloodborne</h3>
-						<p>Fork, experimental <code>bloodc</code> runtime, policy tables, native file I/O adapters, Hunt Mode, Lantern Hunter artwork, and native Blood port maintained by Santiago Sainz (<code>@sxnzs</code>).</p>
+						<p>Native Blood port, experimental <code>bloodc</code> runtime, policy tables, native file I/O adapters, Hunt Mode, and Lantern Hunter artwork, maintained by Santiago Sainz (<code>@sxnzs</code>).</p>
 						<p class="bb-credit-caveat">Licensed under the MIT License. See <code>LICENSE</code> in the repository root.</p>
 						<div class="bb-credit-links">
 							<a href="https://x.com/sxnzs" target="_blank" rel="noopener noreferrer">X / @sxnzs <span aria-hidden="true">&#8599;</span></a>

@@ -22,7 +22,7 @@ npm run verify:bloodborne
 
 # Native Blood port (from blood/)
 cd blood && blood test
-cd blood && blood build app.main --release -o out/bloodborne
+cd blood && blood build app --release -o out/bloodborne
 ```
 
 If you change `packages/` or `compiler/`, `npm run check` and `npm run verify:bloodborne` must pass without live API keys. If you change `blood/`, `cd blood && blood test` must pass.
