@@ -1,7 +1,7 @@
 // The `write` tool: create or replace a whole file.
 namespace tools
 
-pub const WRITE_DESCRIPTION: str = "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories."
+pub const WRITE_DESCRIPTION: str = "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories. Use edit for a targeted change to an existing file."
 
 pub const WRITE_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"path\",\"content\"],\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to write (relative or absolute)\"},\"content\":{\"type\":\"string\",\"description\":\"Content to write to the file\"}}}"
 

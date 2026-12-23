@@ -2,14 +2,14 @@
 namespace tools
 
 priv fn run_read(dir: str, json: str) -> Result<wire.ToolOutcome, Refusal>
-    needs { std.sys.Fs, wire.Abort } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } {
     try {
         let args = decode_args("read", READ_SCHEMA, json)?
         read_tool(setup_in(dir), args)?
     }
 }
 
-priv fn read_text_of(dir: str, json: str) -> str needs { std.sys.Fs, wire.Abort } {
+priv fn read_text_of(dir: str, json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } {
     match run_read(dir, json) {
         .Ok(outcome) => said(outcome),
         .Err(refusal) => refusal.message.clone(),
@@ -26,7 +26,7 @@ priv fn numbered_lines(n: u64) -> str {
 }
 
 test "a file that fits is returned as it is" {
-    provide { std.sys.MemFs, wire.Abort.Never } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live, wire.Abort.Never } {
         put("/a.txt", "Hello, world!\nLine 2\nLine 3")?
         assert read_text_of("/", "{\"path\":\"a.txt\"}") == "Hello, world!\nLine 2\nLine 3"
         assert read_text_of("/", "{\"path\":\"missing\"}") == "ENOENT: no such file or directory, access '/missing'"
@@ -36,7 +36,7 @@ test "a file that fits is returned as it is" {
 }
 
 test "long files are cut with the offset to continue from" {
-    provide { std.sys.MemFs, wire.Abort.Never } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live, wire.Abort.Never } {
         put("/big.txt", numbered_lines(2500))?
         let all = read_text_of("/", "{\"path\":\"big.txt\"}")
         assert all.starts_with("Line 1\n")
@@ -51,7 +51,7 @@ test "long files are cut with the offset to continue from" {
 }
 
 test "offset and limit select lines" {
-    provide { std.sys.MemFs, wire.Abort.Never } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live, wire.Abort.Never } {
         put("/f.txt", numbered_lines(100))?
         let tail = read_text_of("/", "{\"path\":\"f.txt\",\"offset\":51}")
         assert tail.starts_with("Line 51\n") && tail.ends_with("Line 100")
@@ -69,7 +69,7 @@ test "offset and limit select lines" {
 }
 
 test "truncation details travel with the result" {
-    provide { std.sys.MemFs, wire.Abort.Never } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live, wire.Abort.Never } {
         put("/big.txt", numbered_lines(2500))?
         let outcome = match run_read("/", "{\"path\":\"big.txt\"}") {
             .Ok(outcome) => outcome,
@@ -82,9 +82,9 @@ test "truncation details travel with the result" {
 }
 
 test "a first line over the limit points at bash" {
-    provide { std.sys.MemFs, wire.Abort.Never } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live, wire.Abort.Never } {
         put("/one.txt", std.text.repeat("y", 60000))?
-        assert read_text_of("/", "{\"path\":\"one.txt\"}") == "[Line 1 is 58.6KB, exceeds 50.0KB limit. Use bash: sed -n '1p' one.txt | head -c 51200]"
+        assert read_text_of("/", "{\"path\":\"one.txt\"}") == "[Line 1 is 58.6KB, exceeds 50.0KB limit. Use bawk: bawk -safe 'NR==1{print substr($$0,1,51200)}' 'one.txt']"
     }
 }
 
@@ -101,7 +101,7 @@ priv fn pixels(w: u32, h: u32) -> image.Image {
     image.Image { w, h, pixels: data }
 }
 
-priv fn blocks(dir: str, json: str) -> Vec<wire.Block> needs { std.sys.Fs, wire.Abort } {
+priv fn blocks(dir: str, json: str) -> Vec<wire.Block> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } {
     match run_read(dir, json) {
         .Ok(outcome) => outcome.content.clone(),
         .Err(refusal) => [],
@@ -109,7 +109,7 @@ priv fn blocks(dir: str, json: str) -> Vec<wire.Block> needs { std.sys.Fs, wire.
 }
 
 test "images are recognised by content and attached" {
-    provide { std.sys.MemFs, wire.Abort.Never } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live, wire.Abort.Never } {
         let png = image.png_encode(pixels(4u32, 3u32))?
         std.sys.Fs.write("/shot.txt", png.clone())?
         let got = blocks("/", "{\"path\":\"shot.txt\"}")
@@ -128,7 +128,7 @@ test "images are recognised by content and attached" {
 }
 
 test "a BMP is sent as PNG and a large picture is shrunk" {
-    provide { std.sys.MemFs, wire.Abort.Never } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live, wire.Abort.Never } {
         std.sys.Fs.write("/a.bmp", image.bmp_encode(pixels(4u32, 3u32))?)?
         let bmp = blocks("/", "{\"path\":\"a.bmp\"}")
         assert bmp[0u64] is .Text { text: "Read image file [image/png]\n[Image converted from image/bmp to image/png.]", .. }
@@ -159,8 +159,56 @@ test "image sniffing refuses animated PNG and odd BMP" {
 }
 
 test "reading stops when asked to" {
-    provide { std.sys.MemFs, Stopped } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live, Stopped } {
         put("/a", "x")?
         assert read_text_of("/", "{\"path\":\"a\"}") == "Operation aborted"
+    }
+}
+
+// A stand-in Blood CLI binary for the read paths that consult one.
+priv fn fake_read_bin(dir: str, name: str, body: str) -> Setup
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let bin = "$dir/bin"
+    if !path_exists(bin) { std.sys.Fs.create_dir(bin)? }
+    put("$bin/$name", "#!/bin/sh\n$body\n")?
+    chmod("755", "$bin/$name")?
+    let setup = setup_in(dir)
+    setup.bin_dir = bin.clone()
+    setup
+}
+
+priv fn read_setup(setup: Setup, json: str) -> Result<wire.ToolOutcome, Refusal>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } {
+    try {
+        let args = decode_args("read", READ_SCHEMA, json)?
+        read_tool(setup, args)?
+    }
+}
+
+test "reading a directory lists its entries with bfd" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-read-dir")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        std.sys.Fs.create_dir("$dir/sub")?
+        let setup = fake_read_bin(dir, "bfd", "printf 'a.txt\\nsub/\\n'")?
+        let got = settled(read_setup(setup, "{\"path\":\"sub\"}"))
+        assert got == "accepted: sub is a directory. Entries:\na.txt\nsub/"
+        let empty = fake_read_bin(dir, "bfd", "true")?
+        assert settled(read_setup(empty, "{\"path\":\"sub\"}")) == "accepted: sub is an empty directory."
+    }
+}
+
+test "a missing file lists what bfd found with a similar name" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-read-similar")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let setup = fake_read_bin(dir, "bfd", "printf 'agents.ts\\nagent_test.ts\\n'")?
+        let json = "{\"path\":\"agent.ts\"}"
+        let got = settled(read_setup(setup, json))
+        assert got == "ENOENT: no such file or directory, access '$dir/agent.ts'\nSimilar files:\nagents.ts\nagent_test.ts"
+        // With no bfd installed the answer is the plain ENOENT message.
+        assert settled(read_setup(setup_in(dir), json)) == "ENOENT: no such file or directory, access '$dir/agent.ts'"
     }
 }

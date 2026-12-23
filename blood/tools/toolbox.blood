@@ -54,9 +54,10 @@ priv fn tool_spec(name: str) -> Option<wire.ToolSpec> {
     })
 }
 
-const EDIT_RULES: [str; 2] = [
+const EDIT_RULES: [str; 3] = [
     "Use edit for targeted changes. Batch changes to one file in a single call.",
     "Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
+    "When oldText is missing, edit answers with the lines bgrep found containing its longest line.",
 ]
 
 const NATIVE_RULE: str = "Use Blood CLI tools (bgrep, bfd, bdu, bjq, bawk) instead of shell grep, rg, find, ls, du, jq, or awk."
@@ -64,8 +65,8 @@ const NATIVE_RULE: str = "Use Blood CLI tools (bgrep, bfd, bdu, bjq, bawk) inste
 // The line and the rules a tool adds to the system prompt.
 priv fn prompt_text(name: str) -> (str, Vec<str>) {
     match name {
-        "read" => ("Read file contents", ["Use read to examine files instead of cat or sed."]),
-        "bash" => ("Execute bash commands (ls, grep, find, etc.)", ["You can inspect PI_* environment variables for current model and session details."]),
+        "read" => ("Read file contents", ["Use read to examine files instead of cat or sed.", "Reading a directory lists it with bfd."]),
+        "bash" => ("Run a shell command (builds, tests, git, pipelines)", ["Plain grep, find, ls, du, jq and awk commands run as bgrep, bfd, bdu, bjq and bawk; call those tools for flags the shell text does not carry.", "You can inspect PI_* environment variables for current model and session details."]),
         "edit" => ("Make precise file edits with exact text replacement, including multiple disjoint edits in one call", EDIT_RULES.to_vec()),
         "write" => ("Create or overwrite files", ["Use write only for new files or complete rewrites."]),
         "bgrep" => ("Search file contents (ripgrep syntax)", [NATIVE_RULE]),

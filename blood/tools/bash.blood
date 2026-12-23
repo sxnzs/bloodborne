@@ -2,7 +2,7 @@
 // group on timeout or abort.
 namespace tools
 
-pub const BASH_DESCRIPTION: str = "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds."
+pub const BASH_DESCRIPTION: str = "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds. A plain grep, find, ls, du, jq or awk command runs as bgrep, bfd, bdu, bjq or bawk when that Blood tool is installed."
 
 pub const BASH_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"command\"],\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute\"},\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds (optional, no default timeout)\"}}}"
 
@@ -28,8 +28,15 @@ pub fn bash_tool(setup: Setup, args: std.json.Value, on: str -> ()) -> wire.Tool
     let command = str_arg(args, "command")
     let prefix = setup.command_prefix
     let full = if prefix == "" { command.clone() } else { "$prefix\n$command" }
-    let shell = resolve_shell(setup)?
     check_cwd(setup.cwd)?
+    // A plain search or listing runs as its Blood CLI tool, without a shell.
+    if prefix == "" {
+        match native_route(setup, command, timeout, on) {
+            .Some(outcome) => return outcome,
+            .None => {}
+        }
+    }
+    let shell = resolve_shell(setup)?
     on("")
     let capture = new_capture(setup.tmp_dir, "pi-bash")
     let started = std.sys.Clock.now()
@@ -47,6 +54,48 @@ pub fn bash_tool(setup: Setup, args: std.json.Value, on: str -> ()) -> wire.Tool
     if cut.truncated() { save_full_output(mut capture) }
     on(cut.content)
     report(capture, cut, ending, started, timeout)?
+}
+
+// A plain shell command that a Blood CLI tool replaces runs as that tool: no shell, no PATH, and
+// the text the shell would have printed. `.None` leaves the command to the shell.
+priv fn native_route(setup: Setup, command: str, timeout: Option<f64>, on: str -> ())
+    -> Option<wire.ToolOutcome> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } {
+    let .Some(route) = route_command(command) else { return .None }
+    let seconds = match timeout {
+        .Some(wanted) => {
+            // run_blood_cli counts whole seconds from one to sixty.
+            if wanted < 1.0 || wanted > 60.0 { return .None }
+            wanted.to_u64()
+        }
+        .None => 60u64,
+    }
+    let .Some(result) = run_native(setup, route.tool, route.args, "", seconds) else { return .None }
+    // Exit 2 and up is the tool refusing the command line: the shell may still accept it.
+    if result.exit_code > 1 { return .None }
+    on("")
+    let text = if result.output == "" { "(no output)" } else { result.output.clone() }
+    on(text.clone())
+    let details = routed_details(route.tool, result)
+    if result.exit_code == 0 {
+        return .Some(wire.ToolOutcome { content: [.Text { text }], details, exit_code: .Some(0) })
+    }
+    let code = result.exit_code
+    .Some(wire.ToolOutcome {
+        content: [.Text { text: "$text\n\nCommand exited with code $code" }],
+        details,
+        is_error: true,
+        exit_code: .Some(result.exit_code.to_i64()),
+    })
+}
+
+priv fn routed_details(tool: str, result: CliResult) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("routedThrough", tool)
+        w.field_u64("exitCode", result.exit_code)
+        w.field_bool("truncated", result.truncated)
+    }
+    w.finish()
 }
 
 priv fn check_timeout(timeout: Option<f64>) fails { Refusal } {

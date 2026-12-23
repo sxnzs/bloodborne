@@ -9,14 +9,14 @@ priv const BOM: str = "\u{FEFF}"
 
 /// Applies `edits` to the file at `path`, one writer per file at a time.
 pub fn edit_tool(setup: Setup, turns: view std.sync.Mutex<Turns>, args: std.json.Value) -> wire.ToolOutcome
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, wire.Abort } fails { Refusal } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } fails { Refusal } {
     let shown = str_arg(args, "path")
     let pairs = edit_pairs(args)
     if pairs.len() == 0 {
         fail Refusal { message: "Edit tool input is invalid. edits must contain at least one replacement." }
     }
     let path = resolve_path(shown, setup.cwd, setup.home)
-    let done = in_turn(turns, queue_key(path), { => try edit_file(path, shown, pairs) })
+    let done = in_turn(turns, queue_key(path), { => try edit_file(setup, path, shown, pairs) })
     match done {
         .Ok(outcome) => outcome,
         .Err(refusal) => { fail refusal }
@@ -116,8 +116,8 @@ priv fn edit_pairs(args: std.json.Value) -> Vec<EditPair> {
     out
 }
 
-priv fn edit_file(path: str, shown: str, pairs: Vec<EditPair>) -> wire.ToolOutcome
-    needs { std.sys.Fs, std.sys.Random, wire.Abort } fails { Refusal } {
+priv fn edit_file(setup: Setup, path: str, shown: str, pairs: Vec<EditPair>) -> wire.ToolOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } fails { Refusal } {
     check_abort()?
     check_editable(path, shown)?
     let raw = read_utf8(path, shown)?
@@ -126,7 +126,11 @@ priv fn edit_file(path: str, shown: str, pairs: Vec<EditPair>) -> wire.ToolOutco
     let marked = raw.starts_with(BOM)
     let text = if marked { raw[BOM.len..raw.len].clone() } else { raw.clone() }
     let content = normalize_to_lf(text)
-    let found = match_edits(content, pairs, shown)?
+    let matched = try match_edits(content, pairs, shown)
+    let found = match matched {
+        .Ok(found) => found,
+        .Err(refusal) => { fail Refusal { message: with_near_matches(setup, path, pairs, refusal) } }
+    }
     let changed = apply_replacements(content, found, shown)?
     // Diff first, so nothing can fail between the write and the answer.
     let details = edit_details(shown, content, changed)
@@ -151,6 +155,35 @@ priv fn check_editable(path: str, shown: str) needs { std.sys.Fs } fails { Refus
         .Ok(fd) => std.sys.Fs.close_quiet(move fd),
         .Err(error) => { fail edit_refused(shown, error.kind) }
     }
+}
+
+// A missing oldText refusal, plus the lines `bgrep` found that hold its longest line. Narrowing to
+// one line is what a model can act on; the whole oldText cannot be found by a line searcher.
+priv fn with_near_matches(setup: Setup, path: str, pairs: Vec<EditPair>, refusal: Refusal) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } {
+    let message = refusal.message.clone()
+    if !message.starts_with("Could not find") { return message }
+    let .Some(needle) = near_needle(pairs) else { return message }
+    let args: Vec<str> = ["-n", "-F", "-m", "3", "--"]
+    args.push(needle.clone())
+    args.push(path.clone())
+    let .Some(hits) = native_text(setup, "bgrep", args, "", 10) else { return message }
+    let text = hits.trim_end()
+    if text == "" { return message }
+    "$message\n\nbgrep found lines containing \"$needle\":\n$text"
+}
+
+priv fn near_needle(pairs: Vec<EditPair>) -> Option<str> {
+    let best = ""
+    for pair in pairs {
+        for line in pair.old.split("\n") {
+            let trimmed = line.trim()
+            if trimmed.len > best.len { best = trimmed.clone() }
+        }
+    }
+    if best.len < 3 { return .None }
+    let limit = if best.len > 120 { best.floor_char_boundary(120) } else { best.len }
+    .Some(best[0u64..limit].clone())
 }
 
 priv fn edit_refused(shown: str, kind: std.sys.IoKind) -> Refusal {

@@ -7,7 +7,7 @@ pub const READ_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"path\"],\"pro
 
 /// Reads `path`. Text comes truncated with a note on how to continue.
 pub fn read_tool(setup: Setup, args: std.json.Value) -> wire.ToolOutcome
-    needs { std.sys.Fs, wire.Abort } fails { Refusal } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
     let (outcome, _range) = read_with_range(setup, args)?
     outcome
 }
@@ -15,11 +15,12 @@ pub fn read_tool(setup: Setup, args: std.json.Value) -> wire.ToolOutcome
 /// What `read_tool` answers and, when its text ends in a note about the lines a `limit` left out, the
 /// lines without the note.
 pub fn read_with_range(setup: Setup, args: std.json.Value) -> (wire.ToolOutcome, Option<str>)
-    needs { std.sys.Fs, wire.Abort } fails { Refusal } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
     let shown = str_arg(args, "path")
     check_abort()?
     let path = resolve_read_path(shown, setup.cwd, setup.home)
-    let bytes = read_bytes(path)?
+    if is_directory(path) { return (directory_outcome(setup, shown, path)?, .None) }
+    let bytes = read_bytes(setup, path)?
     check_abort()?
     if detect_image_type(bytes.view_of()) is .Some(mime) {
         let shown = image_outcome(bytes.view_of(), mime, setup.resize_images)
@@ -29,11 +30,33 @@ pub fn read_with_range(setup: Setup, args: std.json.Value) -> (wire.ToolOutcome,
     text_range(bytes.view_of(), shown, num_arg(args, "offset"), num_arg(args, "limit"))?
 }
 
-priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Refusal } {
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+// A directory path lists its entries through `bfd`, or refuses as other tools do when it is missing.
+priv fn directory_outcome(setup: Setup, shown: str, path: str) -> wire.ToolOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
+    let args: Vec<str> = ["-d", "1", "-I", "-H", "--", ""]
+    args.push(path.clone())
+    let .Some(listing) = native_text(setup, "bfd", args, "", 10) else {
+        fail Refusal { message: "EISDIR: illegal operation on a directory, read" }
+    }
+    let entries = listing.trim_end()
+    if entries == "" { return text_outcome("$shown is an empty directory.") }
+    text_outcome("$shown is a directory. Entries:\n$entries")
+}
+
+priv fn read_bytes(setup: Setup, path: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
     let found = try std.sys.Fs.stat(path)
     let kind = match found {
         .Ok(stat) => stat.kind,
-        .Err(error) => { fail Refusal { message: fs_message(error.kind, "access", path) } }
+        .Err(error) => {
+            let message = fs_message(error.kind, "access", path)
+            if error.kind is .NotFound { fail Refusal { message: with_similar(setup, path, message) } }
+            fail Refusal { message }
+        }
     }
     if kind is .Dir { fail Refusal { message: "EISDIR: illegal operation on a directory, read" } }
     // A pipe or device could block forever or never end.
@@ -42,6 +65,34 @@ priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Refusal } 
     match loaded {
         .Ok(bytes) => bytes,
         .Err(error) => { fail Refusal { message: fs_message(error.kind, "access", path) } }
+    }
+}
+
+// `ENOENT` plus the paths `bfd` found with a name close to the one asked for.
+priv fn with_similar(setup: Setup, path: str, message: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } {
+    let stem = stem_of(base_name(path))
+    if stem.len < 3 { return message.clone() }
+    let parent = parent_dir(path)
+    let root = if is_directory(parent) { parent.clone() } else { setup.cwd.clone() }
+    let args: Vec<str> = ["-d", "4", "-I", "-H", "-F", "-i", "--max-results", "5", "--"]
+    args.push(stem.clone())
+    args.push(root)
+    let .Some(found) = native_text(setup, "bfd", args, "", 10) else { return message.clone() }
+    let text = found.trim_end()
+    if text == "" { return message.clone() }
+    "$message\nSimilar files:\n$text"
+}
+
+// `name` without its extension: "agent.ts" is searched as "agent".
+priv fn stem_of(name: str) -> str {
+    let dot: Option<u64> = .None
+    for i in 0u64..name.len {
+        if name.byte(i) == '.' { dot = .Some(i) }
+    }
+    match dot {
+        .Some(at) => if at > 0 { name[0u64..at].clone() } else { name.clone() },
+        .None => name.clone(),
     }
 }
 
@@ -107,11 +158,11 @@ priv fn text_range(bytes: [u8], shown: str, offset: Option<f64>, limit: Option<f
         let line_from = starts[start.to_u64()]
         let line_to = if start + 1 < total { starts[(start + 1).to_u64()] - 1 } else { bytes.len() }
         let size = format_size(line_to - line_from)
-        let note = detailed_outcome(
-            "[Line $first is $size, exceeds $limit_text limit. Use bash: sed -n '${first}p' $shown | head -c $MAX_BYTES]",
+        let noted = detailed_outcome(
+            "[Line $first is $size, exceeds $limit_text limit. Use bawk: bawk -safe 'NR==$first{print substr($$0,1,$MAX_BYTES)}' '$shown']",
             truncation_details(cut),
         )
-        return (note, .None)
+        return (noted, .None)
     }
     if cut.truncated() {
         let last = first + cut.output_lines.to_i64() - 1

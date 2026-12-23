@@ -1,0 +1,110 @@
+// Routing shell commands to the Blood CLI tools: which commands, which flags, and which stay with
+// the shell.
+namespace tools
+
+priv fn route_of(command: str) -> str {
+    match route_command(command) {
+        .Some(route) => {
+            let joined = std.text.join(route.args, " ")
+            "${route.tool}: $joined"
+        }
+        .None => "shell",
+    }
+}
+
+test "plain searches become bgrep" {
+    assert route_of("grep -rn TODO src") == "bgrep: --no-ignore --hidden -n TODO src"
+    assert route_of("rg -n TODO src") == "bgrep: -n TODO src"
+    assert route_of("grep -F -i -l needle a.txt") == "bgrep: --no-ignore --hidden -F -i -l needle a.txt"
+    assert route_of("fgrep needle a.txt") == "bgrep: --no-ignore --hidden -F needle a.txt"
+    assert route_of("grep -A 2 -B 1 foo a.txt") == "bgrep: --no-ignore --hidden -A 2 -B 1 foo a.txt"
+    assert route_of("grep -rn -e one -e two .") == "bgrep: --no-ignore --hidden -n -e one -e two ."
+    assert route_of("grep --include='*.ts' foo src") == "bgrep: --no-ignore --hidden -g *.ts foo src"
+    assert route_of("rg --hidden -m 3 foo src") == "bgrep: --hidden -m 3 foo src"
+}
+
+test "searches the shell must do stay with the shell" {
+    // No path and no -r: grep would read standard input.
+    assert route_of("grep foo") == "shell"
+    assert route_of("grep -e foo") == "shell"
+    assert route_of("grep foo | wc -l") == "shell"
+    assert route_of("grep foo a.txt > out.txt") == "shell"
+    assert route_of("grep foo a.txt && echo ok") == "shell"
+    assert route_of("LC_ALL=C grep foo a.txt") == "shell"
+    assert route_of("grep foo $$FILE") == "shell"
+    // Flags whose meaning in bgrep is not the shell's.
+    assert route_of("grep -h foo a.txt") == "shell"
+    assert route_of("grep -s foo a.txt") == "shell"
+    assert route_of("grep -o foo a.txt") == "shell"
+    assert route_of("grep --color=always foo a.txt") == "shell"
+    assert route_of("/usr/bin/grep foo a.txt") == "shell"
+    assert route_of("rg -g '*.ts' -e foo src") == "bgrep: -g *.ts -e foo src"
+    // An unquoted glob is the shell's to expand.
+    assert route_of("grep --include=*.ts foo src") == "shell"
+}
+
+test "fd and simple find become bfd" {
+    assert route_of("fd -e props -t f src") == "bfd: -e props -t f src"
+    assert route_of("fd -H -d 2 main src") == "bfd: -H -d 2 main src"
+    assert route_of("fd src/main.blood") == "bfd: src/main.blood"
+    assert route_of("find . -type f -name '*.props'") == "bfd: -I -H -t file -g *.props ."
+    assert route_of("find src -maxdepth 2 -iname '*.Blood'") == "bfd: -I -H -d 2 -i -g *.Blood src"
+    assert route_of("find . -type d") == "bfd: -I -H -t dir ."
+    // Verbs and operators bfd has no equal for.
+    assert route_of("find . -name '*.ts' -delete") == "shell"
+    assert route_of("find . -name '*.ts' -o -name '*.tsx'") == "shell"
+    assert route_of("find -name '*.ts'") == "shell"
+    assert route_of("find . -maxdepth deep") == "shell"
+    assert route_of("fd -x rm src") == "shell"
+}
+
+test "ls of the working directory becomes bfd" {
+    assert route_of("ls") == "bfd: -d 1 -I"
+    assert route_of("ls -a") == "bfd: -d 1 -I -H"
+    assert route_of("ls -1") == "bfd: -d 1 -I"
+    assert route_of("ls --color=never") == "bfd: -d 1 -I"
+    // A named operand could be a file, and long format is ls's own.
+    assert route_of("ls src") == "shell"
+    assert route_of("ls -l") == "shell"
+    assert route_of("ls -la .") == "shell"
+    assert route_of("ls -lh src") == "shell"
+    assert route_of("ls | head") == "shell"
+}
+
+test "du, jq and awk are routed only as far as their flags carry over" {
+    assert route_of("du -sh src") == "bdu: -s -h src"
+    assert route_of("du -s .") == "bdu: -s ."
+    assert route_of("du src") == "shell"
+    assert route_of("du -a src") == "shell"
+    assert route_of("jq -r .name package.json") == "bjq: -r .name package.json"
+    assert route_of("jq -rn --arg x hi '$$x'") == "bjq: -r -n --arg x hi $$x"
+    assert route_of("jq -C . package.json") == "shell"
+    assert route_of("jq . | head") == "shell"
+    assert route_of("awk '{print $$1}' a.txt") == "bawk: {print $$1} a.txt"
+    assert route_of("awk -F, '{print $$2}' a.txt") == "bawk: -F , {print $$2} a.txt"
+    assert route_of("awk -v n=2 'NR==n' a.txt") == "bawk: -v n=2 NR==n a.txt"
+    assert route_of("awk -f prog.awk a.txt") == "bawk: -f prog.awk a.txt"
+    assert route_of("awk") == "shell"
+    assert route_of("awk -x '{print}' a.txt") == "shell"
+}
+
+test "words are split only when no shell syntax is present" {
+    assert split_words("grep 'two words' a.txt") == .Some(["grep", "two words", "a.txt"])
+    assert split_words("grep \"a b\" c") == .Some(["grep", "a b", "c"])
+    assert split_words("grep a\\ b c") == .Some(["grep", "a b", "c"])
+    assert split_words("  ls  ") == .Some(["ls"])
+    assert split_words("echo $(date)") == .None
+    assert split_words("echo `date`") == .None
+    assert split_words("echo \"$$HOME\"") == .None
+    assert split_words("ls *.blood") == .None
+    assert split_words("ls; true") == .None
+    assert split_words("ls\nls") == .None
+    assert split_words("ls 'unterminated") == .None
+}
+
+test "a quoted word keeps its spaces and quotes" {
+    let .Some(route) = route_command("grep 'a \"b\" c' dir") else { assert false }
+    assert route.tool == "bgrep"
+    assert route.args[route.args.len() - 2u64] == "a \"b\" c"
+    assert route.args[route.args.len() - 1u64] == "dir"
+}

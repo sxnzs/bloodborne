@@ -1,0 +1,549 @@
+// The five Blood CLI tools as the other tools use them: where the binaries are, which plain shell
+// commands one of them replaces, and the word splitting that decides.
+namespace tools
+
+/// One shell command a Blood CLI tool runs instead.
+pub struct Route {
+    /// `bgrep`, `bfd`, `bdu`, `bjq` or `bawk`.
+    pub tool: str
+    pub args: Vec<str> = []
+}
+
+/// The path of the Blood tool `name` when its binary is installed, else `.None`.
+pub fn cli_binary(setup: Setup, name: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_blood_cli(name) { return .None }
+    let tried = try tool_directory(setup)
+    match tried {
+        .Ok(dir) => {
+            let path = "$dir/$name"
+            if path_exists(path) { .Some(path) } else { .None }
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Runs `name` on `args` with no shell when its binary is installed. `.None` when it is missing or
+/// the run could not start, so the caller keeps its own way.
+pub fn run_native(setup: Setup, name: str, args: Vec<str>, stdin: str, seconds: u64) -> Option<CliResult>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } {
+    if cli_binary(setup, name).is_none() { return .None }
+    let tried = try run_blood_cli(setup, name, args, stdin, seconds)
+    match tried {
+        .Ok(result) => .Some(result),
+        .Err(_) => .None,
+    }
+}
+
+/// The output of `name` when it ran without failing, "" when it matched nothing. `.None` when the
+/// binary is missing or failed, so the caller falls back.
+pub fn native_text(setup: Setup, name: str, args: Vec<str>, stdin: str, seconds: u64) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } {
+    let .Some(result) = run_native(setup, name, args, stdin, seconds) else { return .None }
+    if result.is_error { return .None }
+    .Some(result.output.clone())
+}
+
+/// The Blood CLI tool and arguments for a plain shell command one of them replaces with the same
+/// meaning. `.None` for shell syntax, other programs, or flags whose meaning would differ.
+pub fn route_command(command: str) -> Option<Route> {
+    let .Some(words) = split_words(command) else { return .None }
+    if words.len() == 0 { return .None }
+    let program = words[0]
+    // A path to a program could be any build of it.
+    if program.contains("/") { return .None }
+    let rest = words.slice(1, words.len())
+    if program == "grep" || program == "egrep" || program == "fgrep" {
+        return grep_route(program, rest, false)
+    }
+    if program == "rg" { return grep_route(program, rest, true) }
+    if program == "fd" { return fd_route(rest) }
+    if program == "find" { return find_route(rest) }
+    if program == "ls" { return ls_route(rest) }
+    if program == "du" { return du_route(rest) }
+    if program == "jq" { return jq_route(rest) }
+    if program == "awk" || program == "gawk" || program == "mawk" || program == "nawk" {
+        return awk_route(rest)
+    }
+    .None
+}
+
+/// Splits a shell command into words when it uses no shell syntax: quotes and backslash escapes
+/// only. `.None` for pipes, redirections, expansions, globs, comments or newlines.
+pub fn split_words(command: str) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let word = ""
+    let started = false
+    let i: u64 = 0
+    while i < command.len {
+        let byte = command.byte(i)
+        if byte == ' ' || byte == '\t' {
+            if started {
+                words.push(word.clone())
+                word = ""
+                started = false
+            }
+            i += 1
+        } else if byte == '\'' {
+            let .Some(end) = find_byte(command, '\'', i + 1) else { return .None }
+            word.push(command[i + 1..end])
+            started = true
+            i = end + 1
+        } else if byte == '"' {
+            let .Some(quoted) = fold_double_quoted(command, i + 1) else { return .None }
+            word.push(quoted.text)
+            started = true
+            i = quoted.at
+        } else if byte == '\\' {
+            if i + 1 >= command.len { return .None }
+            word.push(command[i + 1..i + 2])
+            started = true
+            i += 2
+        } else if is_word_byte(byte) {
+            word.push(command[i..i + 1])
+            started = true
+            i += 1
+        } else {
+            return .None
+        }
+    }
+    if started { words.push(word.clone()) }
+    .Some(words)
+}
+
+/// grep, egrep, fgrep and rg as `bgrep`, keeping only flags whose meaning is the same.
+priv fn grep_route(program: str, rest: Vec<str>, ripgrep: bool) -> Option<Route> {
+    let flags: Vec<str> = []
+    let positionals: Vec<str> = []
+    let recursive = ripgrep
+    let has_pattern = false
+    let options = true
+    let i: u64 = 0
+    while i < rest.len() {
+        let word = rest[i].clone()
+        if options && word == "--" {
+            options = false
+        } else if options && word.starts_with("--") {
+            if word == "--hidden" || word == "--no-ignore" {
+                flags.push(word.clone())
+            } else if word == "--include" || word == "--glob" {
+                if i + 1 >= rest.len() { return .None }
+                i += 1
+                flags.push("-g")
+                flags.push(rest[i].clone())
+            } else if word.starts_with("--include=") {
+                flags.push("-g")
+                flags.push(word[10u64..word.len].clone())
+            } else {
+                return .None
+            }
+        } else if options && word.len > 1 && word.starts_with("-") {
+            let j: u64 = 1
+            while j < word.len {
+                let flag = word.byte(j)
+                if flag == 'r' || flag == 'R' {
+                    recursive = true
+                } else if flag == 'E' {
+                    // Extended patterns are what bgrep matches.
+                } else if flag == 'i' || flag == 'v' || flag == 'w' || flag == 'x'
+                    || flag == 'n' || flag == 'c' || flag == 'l' || flag == 'F' || flag == 'H' {
+                    flags.push(one_flag(word, j))
+                } else if flag == 'e' || flag == 'm' || flag == 'A' || flag == 'B' || flag == 'C'
+                    || flag == 'g' {
+                    flags.push(one_flag(word, j))
+                    if flag == 'e' { has_pattern = true }
+                    if j + 1 < word.len {
+                        flags.push(word[j + 1..word.len].clone())
+                    } else {
+                        if i + 1 >= rest.len() { return .None }
+                        i += 1
+                        flags.push(rest[i].clone())
+                    }
+                    j = word.len
+                } else {
+                    return .None
+                }
+                j += 1
+            }
+        } else {
+            positionals.push(word.clone())
+        }
+        i += 1
+    }
+    // A grep over standard input or the working directory is not what bgrep would read.
+    let paths = if has_pattern {
+        positionals.clone()
+    } else if positionals.len() > 0 {
+        positionals.slice(1, positionals.len())
+    } else {
+        []
+    }
+    if paths.len() == 0 && !recursive { return .None }
+    let args: Vec<str> = []
+    if !ripgrep {
+        // Plain grep reads ignored and hidden files, and bgrep skips both by default.
+        args.push("--no-ignore")
+        args.push("--hidden")
+    }
+    if program == "fgrep" { args.push("-F") }
+    for flag in flags { args.push(flag.clone()) }
+    for word in positionals { args.push(word.clone()) }
+    .Some(Route { tool: "bgrep", args })
+}
+
+/// fd as `bfd`, whose flags follow fd's for everything listed here.
+priv fn fd_route(rest: Vec<str>) -> Option<Route> {
+    let args: Vec<str> = []
+    let options = true
+    let i: u64 = 0
+    while i < rest.len() {
+        let word = rest[i].clone()
+        if options && word == "--" {
+            options = false
+            args.push("--")
+        } else if options && word.starts_with("--") {
+            if word == "--hidden" || word == "--no-ignore" || word == "--unrestricted"
+                || word == "--follow" || word == "--no-follow" || word == "--fixed-strings"
+                || word == "--glob" || word == "--full-path" || word == "--absolute-path"
+                || word == "--print0" || word == "--quiet" || word == "--has-results"
+                || word == "--ignore-case" || word == "--case-sensitive" || word == "--prune"
+                || word == "--one-file-system" || word == "--tracked" {
+                args.push(word.clone())
+            } else if word == "--extension" || word == "--type" || word == "--max-depth"
+                || word == "--min-depth" || word == "--exact-depth" || word == "--exclude"
+                || word == "--size" || word == "--max-results" || word == "--threads"
+                || word == "--changed-within" || word == "--changed-before"
+                || word == "--base-directory" {
+                if i + 1 >= rest.len() { return .None }
+                args.push(word.clone())
+                i += 1
+                args.push(rest[i].clone())
+            } else if word.starts_with("--strip-cwd-prefix") {
+                args.push(word.clone())
+            } else {
+                return .None
+            }
+        } else if options && word.len > 1 && word.starts_with("-") {
+            let j: u64 = 1
+            while j < word.len {
+                let flag = word.byte(j)
+                if flag == 'H' || flag == 'I' || flag == 'u' || flag == 'L' || flag == 'F'
+                    || flag == 'g' || flag == 'p' || flag == 'a' || flag == '0' || flag == '1'
+                    || flag == 'q' || flag == 'i' || flag == 's' {
+                    args.push(one_flag(word, j))
+                } else if flag == 'e' || flag == 't' || flag == 'd' || flag == 'E' || flag == 'S'
+                    || flag == 'j' {
+                    args.push(one_flag(word, j))
+                    if j + 1 < word.len {
+                        args.push(word[j + 1..word.len].clone())
+                    } else {
+                        if i + 1 >= rest.len() { return .None }
+                        i += 1
+                        args.push(rest[i].clone())
+                    }
+                    j = word.len
+                } else {
+                    return .None
+                }
+                j += 1
+            }
+        } else {
+            args.push(word.clone())
+        }
+        i += 1
+    }
+    .Some(Route { tool: "bfd", args })
+}
+
+/// The simple find forms as `bfd`: starting paths and one of -name, -iname, -type, -maxdepth,
+/// -mindepth. Anything else in the expression stays with the shell.
+priv fn find_route(rest: Vec<str>) -> Option<Route> {
+    let args: Vec<str> = ["-I", "-H"]
+    let paths: Vec<str> = []
+    let i: u64 = 0
+    while i < rest.len() && !rest[i].starts_with("-") {
+        paths.push(rest[i].clone())
+        i += 1
+    }
+    // find needs a starting path; with none the shell's own error is the answer.
+    if paths.len() == 0 { return .None }
+    while i < rest.len() {
+        let word = rest[i].clone()
+        if word == "-maxdepth" || word == "-mindepth" || word == "-name" || word == "-iname"
+            || word == "-type" {
+            if i + 1 >= rest.len() { return .None }
+            let value = rest[i + 1].clone()
+            if word == "-maxdepth" {
+                if !all_digits(value) { return .None }
+                args.push("-d")
+                args.push(value)
+            } else if word == "-mindepth" {
+                if !all_digits(value) { return .None }
+                args.push("--min-depth")
+                args.push(value)
+            } else if word == "-name" {
+                args.push("-g")
+                args.push(value)
+            } else if word == "-iname" {
+                args.push("-i")
+                args.push("-g")
+                args.push(value)
+            } else if value == "f" {
+                args.push("-t")
+                args.push("file")
+            } else if value == "d" {
+                args.push("-t")
+                args.push("dir")
+            } else {
+                return .None
+            }
+            i += 2
+        } else {
+            return .None
+        }
+    }
+    for path in paths { args.push(path.clone()) }
+    .Some(Route { tool: "bfd", args })
+}
+
+/// `ls` of the working directory as `bfd`. Any other operand could be a file, and `ls FILE` and
+/// `ls DIR` print different things.
+priv fn ls_route(rest: Vec<str>) -> Option<Route> {
+    let hidden = false
+    let paths: Vec<str> = []
+    let options = true
+    for word in rest {
+        if options && word == "--" {
+            options = false
+        } else if options && (word == "--all" || word == "--almost-all") {
+            hidden = true
+        } else if options && word.starts_with("--color") {
+            // Captured output is plain either way.
+        } else if options && word.starts_with("--") {
+            return .None
+        } else if options && word.len > 1 && word.starts_with("-") {
+            for j in 1u64..word.len {
+                let flag = word.byte(j)
+                if flag == 'a' || flag == 'A' {
+                    hidden = true
+                } else if !(flag == '1') {
+                    return .None
+                }
+            }
+        } else {
+            paths.push(word.clone())
+        }
+    }
+    for path in paths {
+        if path != "." { return .None }
+    }
+    let args: Vec<str> = ["-d", "1", "-I"]
+    if hidden { args.push("-H") }
+    .Some(Route { tool: "bfd", args })
+}
+
+/// `du -s` as `bdu -s`. Only the summarized form, which is what bdu prints by default.
+priv fn du_route(rest: Vec<str>) -> Option<Route> {
+    let summarize = false
+    let human = false
+    let paths: Vec<str> = []
+    let options = true
+    for word in rest {
+        if options && word == "--" {
+            options = false
+        } else if options && word == "--summarize" {
+            summarize = true
+        } else if options && word == "--human-readable" {
+            human = true
+        } else if options && word.starts_with("--") {
+            return .None
+        } else if options && word.len > 1 && word.starts_with("-") {
+            for j in 1u64..word.len {
+                let flag = word.byte(j)
+                if flag == 's' {
+                    summarize = true
+                } else if flag == 'h' {
+                    human = true
+                } else {
+                    return .None
+                }
+            }
+        } else {
+            paths.push(word.clone())
+        }
+    }
+    if !summarize { return .None }
+    let args: Vec<str> = ["-s"]
+    if human { args.push("-h") }
+    if paths.len() == 0 { args.push(".") }
+    for path in paths { args.push(path.clone()) }
+    .Some(Route { tool: "bdu", args })
+}
+
+/// jq as `bjq`, keeping only the flags bjq has. Unknown flags stay with jq.
+priv fn jq_route(rest: Vec<str>) -> Option<Route> {
+    let args: Vec<str> = []
+    let options = true
+    let i: u64 = 0
+    while i < rest.len() {
+        let word = rest[i].clone()
+        if options && word == "--" {
+            options = false
+            args.push("--")
+        } else if options && word.starts_with("--") {
+            if word == "--compact-output" || word == "--raw-output" || word == "--raw-output0"
+                || word == "--join-output" || word == "--sort-keys" || word == "--slurp"
+                || word == "--raw-input" || word == "--null-input" || word == "--exit-status"
+                || word == "--monochrome-output" || word == "--unbuffered" || word == "--args"
+                || word == "--jsonargs" {
+                args.push(word.clone())
+            } else if word == "--from-file" {
+                if i + 1 >= rest.len() { return .None }
+                args.push(word.clone())
+                i += 1
+                args.push(rest[i].clone())
+            } else if word == "--arg" || word == "--argjson" || word == "--slurpfile"
+                || word == "--rawfile" {
+                if i + 2 >= rest.len() { return .None }
+                args.push(word.clone())
+                args.push(rest[i + 1].clone())
+                args.push(rest[i + 2].clone())
+                i += 2
+            } else {
+                return .None
+            }
+        } else if options && word.len > 1 && word.starts_with("-") {
+            let j: u64 = 1
+            while j < word.len {
+                let flag = word.byte(j)
+                if flag == 'c' || flag == 'r' || flag == 'j' || flag == 'S' || flag == 's'
+                    || flag == 'R' || flag == 'n' || flag == 'e' || flag == 'M' {
+                    args.push(one_flag(word, j))
+                } else if flag == 'f' {
+                    args.push(one_flag(word, j))
+                    if j + 1 < word.len {
+                        args.push(word[j + 1..word.len].clone())
+                    } else {
+                        if i + 1 >= rest.len() { return .None }
+                        i += 1
+                        args.push(rest[i].clone())
+                    }
+                    j = word.len
+                } else {
+                    return .None
+                }
+                j += 1
+            }
+        } else {
+            args.push(word.clone())
+        }
+        i += 1
+    }
+    .Some(Route { tool: "bjq", args })
+}
+
+/// awk as `bawk`, which runs with `-safe`: only its input operands and standard input are read.
+priv fn awk_route(rest: Vec<str>) -> Option<Route> {
+    let args: Vec<str> = []
+    let file_program = false
+    let options = true
+    let i: u64 = 0
+    while i < rest.len() {
+        let word = rest[i].clone()
+        if options && word == "--" {
+            options = false
+            args.push("--")
+        } else if options && (word == "-F" || word == "-v" || word == "-f") {
+            if i + 1 >= rest.len() { return .None }
+            if word == "-f" { file_program = true }
+            args.push(word.clone())
+            i += 1
+            args.push(rest[i].clone())
+        } else if options && word.len > 2 && word.starts_with("-F") {
+            args.push("-F")
+            args.push(word[2u64..word.len].clone())
+        } else if options && word.len > 2 && word.starts_with("-v") {
+            args.push("-v")
+            args.push(word[2u64..word.len].clone())
+        } else if options && word == "--posix" {
+            args.push(word.clone())
+        } else if options && word.len > 1 && word.starts_with("-") {
+            return .None
+        } else {
+            args.push(word.clone())
+        }
+        i += 1
+    }
+    // With no program and no -f program file, awk reads nothing the shell would not reject.
+    let has_program = file_program
+    for a in args {
+        if !a.starts_with("-") { has_program = true }
+    }
+    if !has_program { return .None }
+    .Some(Route { tool: "bawk", args })
+}
+
+/// "-i" for the flag letter at byte `at` of `word`, as its own argument.
+priv fn one_flag(word: str, at: u64) -> str {
+    let out = "-"
+    out.push(word[at..at + 1])
+    out
+}
+
+priv fn all_digits(text: str) -> bool {
+    if text.len == 0 { return false }
+    for i in 0u64..text.len {
+        let byte = text.byte(i)
+        if byte < '0' || byte > '9' { return false }
+    }
+    true
+}
+
+priv fn find_byte(text: str, wanted: u8, from: u64) -> Option<u64> {
+    for i in from..text.len {
+        if text.byte(i) == wanted { return .Some(i) }
+    }
+    .None
+}
+
+/// Bytes a word can hold outside quotes: everything but shell syntax, expansions and globs.
+priv fn is_word_byte(byte: u8) -> bool {
+    if byte >= 0x80u8 { return true }
+    if byte >= 'a' && byte <= 'z' { return true }
+    if byte >= 'A' && byte <= 'Z' { return true }
+    if byte >= '0' && byte <= '9' { return true }
+    if byte == '_' || byte == '-' || byte == '.' || byte == '/' || byte == '=' || byte == ':' { return true }
+    if byte == ',' || byte == '@' || byte == '%' || byte == '+' || byte == '^' { return true }
+    false
+}
+
+priv struct Quoted {
+    pub text: str = ""
+    pub at: u64 = 0
+}
+
+// Reads a double-quoted word starting after its opening quote. A dollar or backtick stays with
+// the shell, which alone expands it.
+priv fn fold_double_quoted(command: str, from: u64) -> Option<Quoted> {
+    let text = ""
+    let i = from
+    while i < command.len {
+        let byte = command.byte(i)
+        if byte == '"' { return .Some(Quoted { text, at: i + 1 }) }
+        if byte == '$' || byte == '`' { return .None }
+        if byte == '\\' {
+            if i + 1 >= command.len { return .None }
+            let next = command.byte(i + 1)
+            if next == '"' || next == '\\' || next == '$' || next == '`' {
+                text.push(command[i + 1..i + 2])
+                i += 2
+            } else {
+                text.push("\\")
+                i += 1
+            }
+        } else {
+            text.push(command[i..i + 1])
+            i += 1
+        }
+    }
+    .None
+}

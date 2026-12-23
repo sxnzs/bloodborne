@@ -188,3 +188,94 @@ test "an abort during a run keeps what was printed and kills the group" {
         assert contents("${setup.cwd}/child") == "<missing>"
     }
 }
+
+// A stand-in Blood CLI binary: a shell script at `dir/name`.
+priv fn fake_cli(dir: str, name: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    put("$dir/$name", "#!/bin/sh\n$body\n")?
+    chmod("755", "$dir/$name")?
+}
+
+// A session working in `dir` whose Blood CLI tools are fakes in `dir/bin`.
+priv fn native_bin_setup(dir: str, name: str, body: str) -> Setup
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let bin = "$dir/bin"
+    if !path_exists(bin) { std.sys.Fs.create_dir(bin)? }
+    fake_cli(bin, name, body)?
+    let setup = setup_in(dir)
+    setup.bin_dir = bin.clone()
+    setup
+}
+
+priv fn runoff(setup: Setup, command: str) -> Result<wire.ToolOutcome, Refusal>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } {
+    let w = std.json.Writer.new()
+    w.object() { mut w => w.field_str("command", command) }
+    run_bash(setup, w.finish(), { _ => {} })
+}
+
+test "a plain search or listing runs as its Blood CLI tool, not the shell" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-routed")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let setup = native_bin_setup(dir, "bgrep", "printf 'src/a.ts:3:TODO\\n'")?
+        let got = settled(runoff(setup, "grep -rn TODO src"))
+        assert got == "accepted: src/a.ts:3:TODO\n"
+        let outcome = match runoff(setup, "grep -rn TODO src") {
+            .Ok(outcome) => outcome,
+            .Err(_) => wire.ToolOutcome {},
+        }
+        assert str_arg(details_of(outcome), "routedThrough") == "bgrep"
+        assert outcome.exit_code == .Some(0)
+        let listing = native_bin_setup(dir, "bfd", "printf 'a.txt\\nsrc/\\n'")?
+        assert settled(runoff(listing, "ls -a")) == "accepted: a.txt\nsrc/\n"
+        let failed = native_bin_setup(dir, "bgrep", "exit 1")?
+        assert settled(runoff(failed, "grep -rn TODO src")) == "accepted: (no output)\n\nCommand exited with code 1"
+    }
+}
+
+test "shell syntax, a refused command line and a missing binary stay with the shell" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-shell")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put("$dir/needle.txt", "needle\n")?
+        std.sys.Fs.create_dir("$dir/src")?
+        put("$dir/src/a.ts", "x\n")?
+        // A pipe is shell syntax: the shell lists the directory.
+        assert settled(runoff(setup_in(dir), "ls src | cat")) == "accepted: a.ts\n"
+        // Exit 2 is the CLI tool refusing the command line: grep answers instead.
+        let refused = native_bin_setup(dir, "bgrep", "echo bad flag >&2; exit 2")?
+        let got = runoff(refused, "grep needle needle.txt")?
+        assert said(got) == "needle\n" && !got.is_error
+        assert str_arg(details_of(got), "routedThrough") == ""
+        // Without the binary, ls is the shell's.
+        assert settled(runoff(setup_in(dir), "ls src")) == "accepted: a.ts\n"
+    }
+}
+
+test "the installed Blood CLI tools answer routed shell commands" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let .Some(bin) = installed_tools() else { return }
+        let temp = std.test.TempDir.with_prefix("tools-routed-real")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put("$dir/a.txt", "one\nneedle\ntwo\n")?
+        put("$dir/data.json", "{\"name\":\"x\"}\n")?
+        std.sys.Fs.create_dir("$dir/sub")?
+        put("$dir/sub/b.txt", "needle\n")?
+        let setup = setup_in(dir)
+        setup.bin_dir = bin.clone()
+        let grep = bash_says(setup, "grep -n needle a.txt")
+        assert grep == "2:needle\n"
+        let search = bash_says(setup, "rg -n needle .")
+        assert search.contains("a.txt:2:needle") && search.contains("sub/b.txt:1:needle")
+        let listing = bash_says(setup, "ls -a")
+        assert listing.contains("a.txt\n") && listing.contains("data.json\n") && listing.contains("sub/\n")
+        assert bash_says(setup, "jq -r .name data.json") == "x\n"
+        assert bash_says(setup, "awk '{print $$1}' a.txt") == "one\nneedle\ntwo\n"
+        assert bash_says(setup, "du -s a.txt").ends_with("\ta.txt\n")
+        let found = bash_says(setup, "find . -type f -name '*.txt'")
+        assert found.contains("a.txt\n") && found.contains("sub/b.txt\n")
+    }
+}

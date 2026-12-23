@@ -125,7 +125,7 @@ priv fn answer_call(setup: Setup, callable: Vec<str>, move request: vm.ToolReque
 
 /// `read` for a program: the text alone, whole. A cut or non-text result is a failure.
 priv fn program_read(setup: Setup, callable: Vec<str>, arguments: Vec<str>) -> str
-    needs { std.sys.Fs, wire.Abort } fails { Refusal } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
     check_abort()?
     if arguments.len() < 1 || arguments.len() > 3 || arguments[0] == "" {
         fail Refusal { message: "Invalid Blood read request" }

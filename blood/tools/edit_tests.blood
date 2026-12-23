@@ -2,7 +2,7 @@
 namespace tools
 
 priv fn run_edit_raw(dir: str, raw: str) -> Result<wire.ToolOutcome, Refusal>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, wire.Abort } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } {
     let turns = std.sync.Mutex.new(Turns {})
     let result = try {
         let args = decode_args("edit", EDIT_SCHEMA, prepare_edit_args(raw))?
@@ -37,7 +37,7 @@ priv struct Edited {
 }
 
 priv fn edited(before: str, edits: Vec<(str, str)>) -> Edited
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, wire.Abort }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, wire.Abort }
     fails { std.sys.IoError } {
     let temp = std.test.TempDir.with_prefix("tools-edit")?
     defer std.test.TempDir.close_quiet(move temp)
@@ -219,4 +219,29 @@ test "legacy and stringified edit arguments are folded into edits" {
     assert prepare_edit_args("{\"path\":\"f\",\"edits\":\"[{\\\"oldText\\\":\\\"a\\\",\\\"newText\\\":\\\"b\\\"}]\"}") == "{\"path\":\"f\",\"edits\":[{\"oldText\":\"a\",\"newText\":\"b\"}]}"
     assert prepare_edit_args("garbage") == "garbage"
     assert prepare_edit_args("{\"path\":\"f\",\"edits\":[]}") == "{\"path\":\"f\",\"edits\":[]}"
+}
+
+test "a missing oldText lists the lines bgrep found with its longest line" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-edit-hint")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put("$dir/f.txt", "alpha\nbeta gamma\n")?
+        let bin = "$dir/bin"
+        std.sys.Fs.create_dir(bin)?
+        put("$bin/bgrep", "#!/bin/sh\nprintf '2:beta gamma\\n'\n")?
+        chmod("755", "$bin/bgrep")?
+        let setup = setup_in(dir)
+        setup.bin_dir = bin.clone()
+        let turns = std.sync.Mutex.new(Turns {})
+        let raw = edit_json("f.txt", [("beta  gamma", "x")])
+        let result = try {
+            let args = decode_args("edit", EDIT_SCHEMA, prepare_edit_args(raw))?
+            edit_tool(setup, turns, args)?
+        }
+        let _ = std.sync.Mutex.into_inner(move turns)
+        let got = settled(result)
+        assert got == "Could not find the exact text in f.txt. The old text must match exactly including all whitespace and newlines.\n\nbgrep found lines containing \"beta  gamma\":\n2:beta gamma"
+        assert contents("$dir/f.txt") == "alpha\nbeta gamma\n"
+    }
 }
