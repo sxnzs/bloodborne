@@ -44,10 +44,23 @@ test "provider errors read as each client words them" {
     let responses = test_model("openai-responses", "openai", "m")
     assert http_error(responses, 401, r#"{"error":{"message":"bad key"}}"#) == r#"OpenAI API error (401): {"message":"bad key"}"#
     assert http_error(responses, 503, "down") == "OpenAI API error (503): 503 down"
+    let grok = test_model("openai-responses", "xai", "m")
+    assert http_error(grok, 402, r#"{"code":"x","error":"You need a Grok subscription."}"#) == "xai API error (402): 402 You need a Grok subscription."
 
     let google = test_model("google-generative-ai", "google", "m")
     assert http_error(google, 429, "slow down") == r#"{"error":{"message":"slow down","code":429,"status":""}}"#
 
     let pad = std.text.repeat("x", 4100)
     assert clipped(pad).ends_with("... [truncated 100 chars]")
+}
+
+test "a used-up ChatGPT plan says when it resets" {
+    let codex = test_model("openai-codex-responses", "openai-codex", "m")
+    let full = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_in_seconds":323884}}"#
+    assert http_error(codex, 429, full)
+        == "You have hit your ChatGPT usage limit (plus plan). It resets in about 4 days. Pick another model with /model or --model until then."
+    assert http_error(codex, 429, r#"{"error":{"type":"usage_limit_reached"}}"#).starts_with("$PLAN_USED_UP. Try again later.")
+    // Other limits pass, and keep the provider's own words.
+    assert http_error(codex, 429, r#"{"error":{"type":"rate_limit_exceeded"}}"#).starts_with("429: {")
+    assert rough_wait(1) == "1 minute" && rough_wait(3600) == "60 minutes" && rough_wait(7201) == "3 hours" && rough_wait(172_800) == "2 days"
 }

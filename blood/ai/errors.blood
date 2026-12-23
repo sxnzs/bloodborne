@@ -4,6 +4,9 @@ namespace ai
 /// Longest error body kept in a message.
 pub const MAX_ERROR_BODY: u64 = 4000
 
+/// How the message for a used-up ChatGPT plan starts. Trying again does not help before the plan resets.
+pub const PLAN_USED_UP: str = "You have hit your ChatGPT usage limit"
+
 /// The message for a refused request, worded as each API's client words it.
 pub fn http_error(model: wire.Model, status: u16, body: str) -> str {
     let text = std.text.trim(body)
@@ -11,8 +14,13 @@ pub fn http_error(model: wire.Model, status: u16, body: str) -> str {
     if model.api == "anthropic-messages" { return anthropic_error(status, text, value) }
     if model.api == "google-generative-ai" || model.api == "google-vertex" { return google_error(status, text, value) }
     let inner = child(value, "error")
+    if model.api == "openai-codex-responses" && plan_limit(inner) is .Some(said) { return said }
+    // xAI gives the reason as plain text instead of an object.
+    let reason = word(value, "error", "")
     let told = if inner.is_object() { clipped(inner.encode()) } else { "" }
-    let plain = if value.is_null() && !text.is_empty() {
+    let plain = if !reason.is_empty() {
+        "$status ${clipped(reason)}"
+    } else if value.is_null() && !text.is_empty() {
         "$status ${clipped(text)}"
     } else {
         "$status status code (no body)"
@@ -34,6 +42,26 @@ pub fn http_error(model: wire.Model, status: u16, body: str) -> str {
     let raw = word(child(inner, "metadata"), "raw", "")
     if !raw.is_empty() && !out.contains(raw) { out = "$out\n$raw" }
     out
+}
+
+// What to say when a ChatGPT plan is used up. The agent retries what it reads as a passing fault, so the text must not
+// look like one: no status code and no "rate limit".
+priv fn plan_limit(error: std.json.Value) -> Option<str> {
+    if word(error, "type", word(error, "code", "")) != "usage_limit_reached" { return .None }
+    let plan = word(error, "plan_type", "")
+    let whose = if plan.is_empty() { "" } else { " ($plan plan)" }
+    let when = match seconds_in(error, "resets_in_seconds") {
+        .Some(seconds) => "It resets in about ${rough_wait(seconds.to_u64())}.",
+        .None => "Try again later.",
+    }
+    .Some("$PLAN_USED_UP$whose. $when Pick another model with /model or --model until then.")
+}
+
+/// `seconds` in the largest unit that fits, rounded up.
+pub fn rough_wait(seconds: u64) -> str {
+    let (size, unit) = if seconds >= 172_800 { (86_400u64, "day") } else if seconds >= 7_200 { (3_600u64, "hour") } else { (60u64, "minute") }
+    let count = std.num.max(1u64, (seconds + size - 1) / size)
+    if count == 1 { "1 $unit" } else { "$count ${unit}s" }
 }
 
 priv fn anthropic_error(status: u16, text: str, value: std.json.Value) -> str {

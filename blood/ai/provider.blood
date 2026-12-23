@@ -302,7 +302,7 @@ priv fn send_with_retries(config: ProviderConfig, ready: Prepared, began: u64, o
         match attempt(ready, began, on) {
             .Done { message } => return message.clone(),
             .Refused { status, headers, problem } => {
-                if tried >= config.max_retries || !retryable(status, headers) {
+                if tried >= config.max_retries || !retryable(status, headers) || problem.starts_with(PLAN_USED_UP) {
                     return failed_message(ready.model, began, problem)
                 }
                 let wait = retry_delay(headers, tried, wall_ms().to_i64(), jitter())

@@ -49,7 +49,8 @@ test "usage alone can show an overflow" {
 test "retryable texts" {
     let yes: Vec<str> = ["overloaded_error", "HTTP 503", "read ECONNRESET", "fetch failed", "429 slow down", "Connection closed."]
     for t in yes { assert is_retryable(failed(t)) }
-    let no: Vec<str> = ["429 insufficient_quota", "id a503b", "Invalid API key", "{\"code\":\"1308\"} 429", ""]
+    let no: Vec<str> = ["429 insufficient_quota", "id a503b", "Invalid API key", "{\"code\":\"1308\"} 429", "",
+        "You have hit your ChatGPT usage limit (plus plan). It resets in about 4 days. Pick another model with /model or --model until then."]
     for t in no { assert !is_retryable(failed(t)) }
 }
 
