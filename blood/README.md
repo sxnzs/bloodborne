@@ -1,6 +1,6 @@
 # Bloodborne in Blood
 
-A native port of Bloodborne to [Blood](https://blood-lang.org/) (toolchain v0.0.19). It builds one executable and needs no Node. The TypeScript packages remain the reference implementation until the port replaces them.
+A native port of [Pi](https://pi.dev) v1.9.1 ([`earendil-works/pi`](https://github.com/earendil-works/pi)) to [Blood](https://blood-lang.org/) ([`anomalyco/blood`](https://github.com/anomalyco/blood), toolchain v0.0.19). It builds one executable and needs no Node. The TypeScript packages remain the reference implementation until the port replaces them.
 
 ## Packages
 
@@ -10,9 +10,9 @@ A native port of Bloodborne to [Blood](https://blood-lang.org/) (toolchain v0.0.
 | `oauth` | Shared OAuth helpers: PKCE, device code, callback validation, redirect handling | `packages/ai/src/utils/oauth` |
 | `ai` | HTTP transport, SSE, provider adapters, model catalog, credentials, retry | `packages/ai/src` |
 | `mcp` | MCP client (stdio and Streamable HTTP), config loader, exposure rules, `tool_search`, resources, `wire.Toolbox` layer | `packages/coding-agent/src/core/mcp` |
-| `tools` | `read`, `write`, `edit`, `bash`, the five Blood CLI tools, Scout, the opt-in Blood VM tool | `packages/coding-agent/src/core/tools`, `src/extensions/codemode/blood-*.ts` |
+| `tools` | `read`, `write`, `edit`, `bash`, the five Blood CLI tools, Scout, and the opt-in Hunt Mode VM tool | `packages/coding-agent/src/core/tools`, `src/extensions/codemode/blood-*.ts` |
 | `agent` | Agent loop, turn policy, sessions, compaction, settings, prompts, skills | `packages/agent/src`, `packages/coding-agent/src/core` |
-| `vm` | The bounded VM behind the `blood` tool: lexer, checker, bytecode, interpreter | `compiler/src` |
+| `vm` | The bounded VM behind Hunt Mode (`--tools +blood`): lexer, checker, bytecode, interpreter | `compiler/src` |
 | `front` | Terminal UI and the print, JSON and RPC modes | `packages/tui/src`, `packages/coding-agent/src/modes` |
 | `catalog` | The build step that packs the model data into `ai/catalog_data.blood` | `packages/ai/scripts` |
 | `app` | `main`: argument parsing and wiring | `packages/coding-agent/src/main.ts`, `src/cli` |
@@ -58,7 +58,7 @@ It does not need Node, Rust or `bloodc`. `--tools +blood` uses the VM in this di
 1. **Core.** Done: one native binary (`blood build app --release -o out/bloodborne`), `cd blood && blood test` passing for every package, and end-to-end turns verified.
 2. **Parity with regular Pi**, all in Blood (done):
    - Providers: 9 wire APIs (`anthropic-messages`, `openai-completions`, `openai-responses`, `openai-codex-responses`, `google-generative-ai`, `google-vertex`, `azure-openai-responses`, `bedrock-converse-stream`, `mistral-conversations`), `models.json` endpoints, and logins.
-   - Tools: `read`, `write`, `edit`, `bash`, the five Blood CLI tools (`bgrep`, `bfd`, `bdu`, `bjq`, `bawk -safe`), `blood_scout`, and the opt-in pure-Blood VM behind `--tools +blood`.
+   - Tools: `read`, `write`, `edit`, `bash`, the five Blood CLI tools (`bgrep`, `bfd`, `bdu`, `bjq`, `bawk -safe`), `blood_scout`, and opt-in **Hunt Mode** (the pure-Blood VM behind `--tools +blood`).
    - MCP: stdio and Streamable HTTP client, user and trusted project `mcp.json`, exposure rules, `tool_search`, MCP resources, `--no-mcp`, and `bloodborne mcp <list|add|remove>`.
    - Interface: `/tree` session tree, `/fork`, `/clone`, `/resume`, `/share` (via `gh gist`), `/trust`, `/login` (interactive prompt screen), `/logout`, `/model`, `/scoped-models`, `/thinking`, `/settings`, `/theme`, `/reload`, `/changelog`, `/bug`, keybindings, print, JSON, and full RPC mode.
    - Skills, prompt templates, compaction and recovery.
@@ -68,6 +68,6 @@ It does not need Node, Rust or `bloodc`. `--tools +blood` uses the VM in this di
 
 ## Not ported
 
-- TypeScript extensions, custom TypeScript tools and Code Mode's JavaScript. Extensions for the port are written in Blood.
+- TypeScript extensions, custom TypeScript tools, and legacy JavaScript Hunt/Code Mode. Extensions for the port are written in Blood.
 - `apps/`, `packages/chord`, `packages/durable`, `packages/env` and `packages/evals`.
 - The Rust `bloodc` native, JavaScript and table back ends. The bounded VM behind the `blood` tool is ported, in `vm`.

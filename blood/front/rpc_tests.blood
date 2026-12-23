@@ -272,3 +272,21 @@ test "set_agent_mode validates mode and reflects in get_state" {
     assert kinds(ok.send) == ["mode plan"]
     assert string_at(one(rpc.line("{\"type\":\"get_state\"}"))?, "data.agentMode") == "plan"
 }
+
+test "rpc_serve buffers early lines until the initial Status event arrives" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let commands: std.sync.Channel<wire.Command> = std.sync.Channel.new(8)
+        let inbox: std.sync.Channel<RpcInput> = std.sync.Channel.unbounded()
+        let _ = inbox.send(.Line("{\"id\":\"1\",\"type\":\"get_state\"}"))
+        let _ = inbox.send(.End { problem: .None })
+        let _ = inbox.send(.Event(.Status(wire.Status { cwd: "/w", agent_mode: .Plan, session_id: "s-plan" })))
+        let _ = inbox.send(.Event(.Closed))
+        let code = rpc_serve(commands, inbox)
+        std.sync.Channel.release(move commands)
+        std.sync.Channel.release(move inbox)
+        assert code == 0
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("\"agentMode\":\"plan\"")
+        assert out.contains("\"sessionId\":\"s-plan\"")
+    }
+}

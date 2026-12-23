@@ -173,7 +173,7 @@ priv fn invoke(mut cc: Compiler, t: Token, id: u64, depth: u64) -> Ty fails { Re
 
 /// `pi.name(..)` or `pi.pipe_name(..)`, after `pi`.
 pub fn tool_call(mut cc: Compiler, t: Token, depth: u64) -> Ty fails { Rejected } {
-    if !cc.tools { fail refuse_at(t, "call requires needs { Tools } in Pi Code Mode") }
+    if !cc.tools { fail refuse_at(t, "call requires needs { Tools } in Bloodborne Hunt Mode") }
     cc.c.want(".")?
     let method_name = cc.c.take()?
     let piped = method_name.text.starts_with("pipe_")

@@ -63,8 +63,9 @@ test "Toolbox.Mcp exposes tool_search, loads deferred tools, and dispatches call
             }],
         }
         let mgr = Manager.start(cfg, .None, [], "0.1.0", "/tmp", [])
+        let specs_cache = mgr.spec_snapshot()
         let shared = std.sync.Shared.new_mutex(move mgr)
-        provide { Toolbox.Mcp(shared) } {
+        provide { Toolbox.Mcp(shared, specs_cache) } {
             let first = wire.Toolbox.specs()
             assert has_spec(first, "read") && has_spec(first, "tool_search")
             assert !has_spec(first, "mcp__math__add")
@@ -92,17 +93,24 @@ test "Toolbox.Mcp exposes tool_search, loads deferred tools, and dispatches call
             )
             assert base.content[0] is .Text { text: "base:read" }
         }
+        std.sync.Shared.release_mutex(move specs_cache)
         std.sync.Shared.release_mutex_with(move shared) { move m => m.close() }
     }
 }
 
-test "a built-in tool runs without the MCP manager's lock" {
+test "a built-in tool runs and specs() reads without the MCP manager's lock" {
     let http = std.sync.Shared.new_mutex(BoxHttp {})
     defer std.sync.Shared.release_mutex(move http)
     provide { BoxTransport(http), BoxNoAbort, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess } {
-        let shared = std.sync.Shared.new_mutex(Manager {})
+        let mgr = Manager {}
+        let specs_cache = mgr.spec_snapshot()
+        let shared = std.sync.Shared.new_mutex(move mgr)
         provide { LockProbe(shared) } {
-            provide { Toolbox.Mcp(shared) } {
+            provide { Toolbox.Mcp(shared, specs_cache) } {
+                let held_ok = std.sync.Shared.with_mutex(shared) { mut _mgr =>
+                    wire.Toolbox.specs().is_empty()
+                }
+                assert held_ok
                 for name in ["read", "task"] {
                     let ran = wire.Toolbox.run(wire.ToolCall { id: "c1", name: name.clone(), args: "{}" }, wire.ToolContext {}, |_s| {})
                     assert ran.content[0] is .Text { text: "free" }
@@ -112,6 +120,7 @@ test "a built-in tool runs without the MCP manager's lock" {
                 assert missing.is_error && missing.content[0] is .Text { text: "MCP tool mcp__a__b not found" }
             }
         }
+        std.sync.Shared.release_mutex(move specs_cache)
         std.sync.Shared.release_mutex_with(move shared) { move m => m.close() }
     }
 }

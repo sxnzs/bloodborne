@@ -166,3 +166,14 @@ test "session timestamps have millisecond precision" {
     assert milliseconds("2026-12-22T22:21:33.5Z") == "2026-12-22T22:21:33.500Z"
     assert milliseconds("2026-12-22T22:21:33Z") == "2026-12-22T22:21:33.000Z"
 }
+
+test "error notices are suppressed in print mode unless verbose is set" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let quiet = Run {}
+        take(mut quiet, .Notice { text: "skipped extension", is_error: true }, PrintOptions { format: .Text, verbose: false })
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
+        let loud = Run {}
+        take(mut loud, .Notice { text: "skipped extension", is_error: true }, PrintOptions { format: .Text, verbose: true })
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == "skipped extension\n"
+    }
+}

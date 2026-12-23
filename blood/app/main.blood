@@ -124,10 +124,12 @@ priv fn run_with_mcp(
     let mgr = mcp.Manager.start(loaded, mcp_allow, mcp_exclude, VERSION, mcp_tmp, inherited_env)
     for n in mgr.notices() { run.prepared.notices.push(n.clone()) }
     let summary = mgr.prompt_summary()
+    let specs_cache = mgr.spec_snapshot()
     let shared = std.sync.Shared.new_mutex(move mgr)
-    let code = provide { mcp.Toolbox.Mcp(shared) } {
+    let code = provide { mcp.Toolbox.Mcp(shared, specs_cache) } {
         talk_or_say(a, place, run, all, summary, desk, commands, events)
     }
+    std.sync.Shared.release_mutex(move specs_cache)
     std.sync.Shared.release_mutex_with(move shared) { move m => m.close() }
     code
 }
@@ -222,7 +224,7 @@ priv fn talk(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, mcp_summar
         let engine = fork { agent.serve(commands, desk, setup.clone(), session.clone()) }
         code = if single {
             let format: front.PrintFormat = if a.mode == .Json { .Json } else { .Text }
-            front.run_print(commands, events, front.PrintOptions { format, prompts, header: .Some(header) })
+            front.run_print(commands, events, front.PrintOptions { format, prompts, header: .Some(header), verbose: a.verbose })
         } else if a.mode == .Rpc {
             front.run_rpc(commands, events)
         } else {

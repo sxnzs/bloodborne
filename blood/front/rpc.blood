@@ -60,38 +60,72 @@ priv fn rpc_forward(events: std.sync.Channel<wire.Event>, inbox: std.sync.Channe
 // Ends once input has ended and the core has closed.
 priv fn rpc_serve(commands: std.sync.Channel<wire.Command>, inbox: std.sync.Channel<RpcInput>) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     let rpc = RpcSession {}
+    let ready = false
+    let pending_lines: Vec<str> = []
+    let pending_end: Option<Option<str>> = .None
     let ended = false
     let code: u8 = 0
     let writable = true
     while !(ended && rpc.closed) {
         let input: RpcInput = inbox.recv() catch { std.sync.ChannelClosed => return 1 }
-        let step = match input {
-            .Line(line) => rpc.line(line),
+        match input {
+            .Line(line) => {
+                if !ready {
+                    pending_lines.push(line)
+                    continue
+                }
+                apply_step(rpc.line(line), commands, mut writable, mut code)
+            }
             .End { problem } => {
+                if !ready {
+                    pending_end = .Some(problem)
+                    continue
+                }
                 ended = true
                 if problem is .Some(text) {
                     std.sys.Stdio.eprintln(text)
                     code = 1
                 }
-                rpc.end()
+                apply_step(rpc.end(), commands, mut writable, mut code)
             }
             .Event(event) => {
+                let becomes_ready = !ready && (event is .Status(_) || event is .Closed)
                 // The core is only expected to close after `Quit`, which follows the end of input.
                 if event is .Closed && !ended { code = 1 }
-                rpc.event(event, std.sys.Clock.now() / 1_000_000)
-            }
-        }
-        for command in step.send { let _ = commands.send(command.clone()) }
-        for record in step.out {
-            if !writable { break }
-            let framed = record.clone()
-            framed.push("\n")
-            let open = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(framed)) catch { std.sys.IoError { .. } => false }
-            if !open {
-                writable = false
-                code = 1
+                apply_step(rpc.event(event, std.sys.Clock.now() / 1_000_000), commands, mut writable, mut code)
+                if becomes_ready {
+                    ready = true
+                    for line in pending_lines {
+                        apply_step(rpc.line(line), commands, mut writable, mut code)
+                    }
+                    pending_lines = []
+                    let deferred_end = pending_end.clone()
+                    pending_end = .None
+                    if deferred_end is .Some(problem) {
+                        ended = true
+                        if problem is .Some(text) {
+                            std.sys.Stdio.eprintln(text)
+                            code = 1
+                        }
+                        apply_step(rpc.end(), commands, mut writable, mut code)
+                    }
+                }
             }
         }
     }
     code
+}
+
+priv fn apply_step(step: RpcStep, commands: std.sync.Channel<wire.Command>, mut writable: bool, mut code: u8) needs { std.sys.Stdio } {
+    for command in step.send { let _ = commands.send(command.clone()) }
+    for record in step.out {
+        if !writable { break }
+        let framed = record.clone()
+        framed.push("\n")
+        let open = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(framed)) catch { std.sys.IoError { .. } => false }
+        if !open {
+            writable = false
+            code = 1
+        }
+    }
 }

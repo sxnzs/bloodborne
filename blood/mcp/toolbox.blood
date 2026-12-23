@@ -147,12 +147,20 @@ pub fn Manager.close(move mgr: Manager) needs { ai.Transport, std.sys.Process } 
     }
 }
 
+/// Builds the cached list of declared MCP specs so `specs()` never waits on the manager lock.
+pub fn Manager.spec_snapshot(mgr: Manager) -> std.sync.Shared<std.sync.Mutex<Vec<wire.ToolSpec>>> {
+    std.sync.Shared.new_mutex(declared_mcp_specs(mgr))
+}
+
 /// Wraps an inner `wire.Toolbox` to add MCP tools, `tool_search` and MCP resource tools.
-pub layer Toolbox.Mcp(manager: std.sync.Shared<std.sync.Mutex<Manager>>): wire.Toolbox
+pub layer Toolbox.Mcp(
+    manager: std.sync.Shared<std.sync.Mutex<Manager>>,
+    specs_cache: std.sync.Shared<std.sync.Mutex<Vec<wire.ToolSpec>>>,
+): wire.Toolbox
     needs { wire.Toolbox, ai.Transport, std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } {
     fn specs() -> Vec<wire.ToolSpec> {
         let out = wire.Toolbox.specs()
-        let extra = std.sync.Shared.with_mutex(manager) { mut mgr => declared_mcp_specs(mgr) }
+        let extra = std.sync.Shared.with_mutex(specs_cache) { cache => cache.clone() }
         for spec in extra { out.push(spec.clone()) }
         out
     }
@@ -162,7 +170,10 @@ pub layer Toolbox.Mcp(manager: std.sync.Shared<std.sync.Mutex<Manager>>): wire.T
         if !is_mcp_call(call.name) { return wire.Toolbox.run(call, context, on) }
         std.sync.Shared.with_mutex(manager) { mut mgr =>
             if call.name == TOOL_SEARCH_NAME {
-                return run_tool_search(deferred_tools(mgr), mut mgr.loaded, call.args)
+                let outcome = run_tool_search(deferred_tools(mgr), mut mgr.loaded, call.args)
+                let updated = declared_mcp_specs(mgr)
+                std.sync.Shared.with_mutex(specs_cache) { mut cache => cache = updated }
+                return outcome
             }
             if call.name == LIST_RESOURCES_TOOL { return run_list_resources(mut mgr, call.args) }
             if call.name == LIST_RESOURCE_TEMPLATES_TOOL { return run_list_templates(mut mgr, call.args) }

@@ -17,6 +17,8 @@ pub struct PrintOptions {
     pub prompts: Vec<Prompt> = []
     /// The session header line for JSON mode. Without one it is built from the last status.
     pub header: Option<str> = .None
+    /// Show non-fatal startup and error notices on stderr.
+    pub verbose: bool = false
 }
 
 /// What text mode prints after the last prompt.
@@ -125,7 +127,7 @@ priv fn take(mut run: Run, move event: wire.Event, options: PrintOptions) needs 
         run.last = messages.get_cloned(messages.len() - 1)
     }
     if event is .Status(status) { run.status = .Some(status.clone()) }
-    if event is .Notice { text, is_error } && is_error { std.sys.Stdio.eprintln(safe(text)) }
+    if event is .Notice { text, is_error } && is_error && options.verbose { std.sys.Stdio.eprintln(safe(text)) }
     if options.format == .Json {
         let lines = run.records.encode(event, std.sys.Clock.now() / 1_000_000)
         if !lines.is_empty() { send_header(mut run, options) }
