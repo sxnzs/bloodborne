@@ -68,3 +68,21 @@ test "definitions, references and test paths are sampled" {
         assert fallback.contains("fallback-only.ts")
     }
 }
+
+test "Blood's methods count as definitions and its test files as tests" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let .Some(bin) = installed_tools() else { return }
+        let temp = std.test.TempDir.with_prefix("tools-scout-blood")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put("$dir/access.blood", "pub fn Access.may_run(a: Access) -> bool { true }\n")?
+        put("$dir/access_tests.blood", "test \"x\" { assert a.may_run() }\n")?
+        let setup = setup_in(dir)
+        setup.bin_dir = bin.clone()
+        let report = run_scout(setup, "{\"symbol\":\"may_run\",\"path\":\".\"}", ["bgrep", "bfd"])
+        assert report.contains("Possible definitions:\n./access.blood:1:pub fn Access.may_run")
+        let parts = report.split("Test paths:\n")
+        assert parts.len() == 2
+        assert !parts[0].contains("access_tests.blood") && parts[1].contains("access_tests.blood:1:")
+    }
+}

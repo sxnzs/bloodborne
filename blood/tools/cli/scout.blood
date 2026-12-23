@@ -7,9 +7,9 @@ pub const SCOUT_DESCRIPTION: str = "Trace an identifier in a directory using bgr
 pub const SCOUT_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"symbol\",\"path\"],\"properties\":{\"symbol\":{\"type\":\"string\",\"pattern\":\"^[A-Za-z_][A-Za-z0-9_]*$$\",\"maxLength\":128},\"path\":{\"type\":\"string\",\"description\":\"Directory, e.g. .\",\"minLength\":1,\"maxLength\":4096,\"pattern\":\"^[^\\\\x00-\\\\x1f]+$$\"}}}"
 
 priv const SKIP_TEST_DIRS: str = "!**/{test,tests,__tests__}/**"
-priv const SKIP_TEST_FILES: str = "!*{.test.,.spec.,_test.,test_}*"
+priv const SKIP_TEST_FILES: str = "!*{.test.,.spec.,_test.,_tests.,test_}*"
 priv const ONLY_TEST_DIRS: str = "**/{test,tests,__tests__}/**"
-priv const ONLY_TEST_FILES: str = "*{.test.,.spec.,_test.,test_}*"
+priv const ONLY_TEST_FILES: str = "*{.test.,.spec.,_test.,_tests.,test_}*"
 pub const NESTED_SECONDS: u64 = 30
 
 /// Whether `blood_scout` can run: it needs both `bgrep` and `bfd` to be callable.
@@ -38,7 +38,8 @@ pub fn scout_tool(setup: Setup, args: std.json.Value, callable: Vec<str>) -> wir
     }
     let report = "Sample: up to 2 hits/file, 240 columns.\n"
     if code != "" {
-        let declaration = "\\b(fn|func|function|class|def|type|interface|struct|enum|const|let|var|trait)\\s+$symbol\\b"
+        // A method is declared with its type in front: `fn Type.method` in Blood, `function M.method` in Lua.
+        let declaration = "\\b(fn|func|function|class|def|type|interface|struct|enum|const|let|var|trait)\\s+([A-Za-z_][A-Za-z0-9_]*\\.)?$symbol\\b"
         let flags: Vec<str> = ["-A", "2", "-g", SKIP_TEST_DIRS, "-g", SKIP_TEST_FILES]
         let definitions = search(setup, callable, flags, declaration, path)?
         report.push(sample_section("Possible definitions:", definitions, 9, 1400))
