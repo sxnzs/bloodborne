@@ -22,12 +22,27 @@ cd "$ROOT/blood"
 # A machine that has not built the port before lacks the locked packages, and the other commands do not fetch them.
 blood pkg fetch
 blood check
+
+# The build has a store of its own, so it can run beside the tests. Its output is held back to keep the two apart.
+tmp="$(mktemp -d)"
+build=""
+cleanup() {
+	[[ -z "$build" ]] || kill "$build" 2>/dev/null || true
+	rm -rf "$tmp"
+}
+trap cleanup EXIT
+blood --db .blood/store-release build app --release -o out/bloodborne >"$tmp/build.log" 2>&1 &
+build=$!
 blood test
-blood build app --release -o out/bloodborne
+built=0
+wait "$build" || built=$?
+build=""
+cat "$tmp/build.log"
+[[ "$built" == 0 ]] || die "the release build failed"
 
 # The smoke run gets an empty home, so it neither reads nor writes the profile of whoever runs it.
-home="$(mktemp -d)"
-trap 'rm -rf "$home"' EXIT
+home="$tmp/home"
+mkdir "$home"
 version="$(env -i HOME="$home" PATH=/usr/bin:/bin ./out/bloodborne --version)"
 grep -qxF "    version: \"$version\"" app/package.blood || die "the binary reports version '$version', which is not the one in blood/app/package.blood"
 help="$(env -i HOME="$home" PATH=/usr/bin:/bin ./out/bloodborne --help)"
