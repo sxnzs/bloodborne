@@ -91,6 +91,19 @@ priv fn ask_program(setup: Setup, program: str, req: wire.Request, known: Option
     reply
 }
 
+priv const BLOOD_ALLOWED_TOOLS: str = "Bash(bgrep *),Bash(bfd *),Bash(bdu *),Bash(bjq *),Bash(bawk -safe *)"
+priv const BLOOD_APPEND_PROMPT: str = "Running inside Bloodborne. For code search, file discovery, disk usage, JSON queries, and log summaries in Bash, prefer single commands with the native Blood CLI tools (`bgrep`, `bfd`, `bdu --json`, `bjq`, `bawk -safe`) instead of `grep`/`rg`/`find`/`jq`/`awk` or compound `&&`/`;` chains."
+
+priv fn has_blood_cli_tools(specs: Vec<wire.ToolSpec>) -> bool {
+    for spec in specs {
+        match spec.name {
+            "bgrep" | "bfd" | "bdu" | "bjq" | "bawk" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 priv fn chat_args(req: wire.Request, known: Option<Turn>) -> Vec<str> {
     let args: Vec<str> = [
         "--print", "--verbose", "--output-format=stream-json", "--include-partial-messages", "--model=${req.model.id}",
@@ -104,6 +117,10 @@ priv fn chat_args(req: wire.Request, known: Option<Turn>) -> Vec<str> {
     if req.tools.any(|t| !t.read_only) {
         // It may edit files. Nobody can answer its questions, so it refuses what its settings would ask about.
         args.push("--permission-mode=acceptEdits")
+        if has_blood_cli_tools(req.tools) {
+            args.push("--allowed-tools=$BLOOD_ALLOWED_TOOLS")
+            if known is .None { args.push("--append-system-prompt=$BLOOD_APPEND_PROMPT") }
+        }
     } else {
         // Plan mode: the tools that could change something do not exist.
         args.append_move(["--tools=Read,Grep,Glob", "--strict-mcp-config"])

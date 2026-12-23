@@ -94,6 +94,17 @@ test "the next message continues a copy of the conversation, with only what clau
     }
 }
 
+test "build mode with Blood CLI tools allowlists them and guides turn 1" {
+    let req = chat_request([user_says("x")])
+    req.tools.push(spec_of("bgrep", true))
+    let first = chat_args(req.clone(), .None)
+    assert first.contains("--allowed-tools=$BLOOD_ALLOWED_TOOLS")
+    assert first.contains("--append-system-prompt=$BLOOD_APPEND_PROMPT")
+    let next = chat_args(req, .Some(Turn { at: 0, conversation: "s-1" }))
+    assert next.contains("--allowed-tools=$BLOOD_ALLOWED_TOOLS")
+    assert !next.contains("--append-system-prompt=$BLOOD_APPEND_PROMPT")
+}
+
 test "plan mode gives claude only tools that read, and a summary none" {
     let req = chat_request([user_says("x")])
     req.tools = [spec_of("read", true)]
