@@ -99,3 +99,10 @@ test "an encoded row carries no escape of its own and fits the width" {
     assert term.title() != "HIJACKED"
     assert term.row_text(1).trim_end() == ""
 }
+
+test "a rail takes the first cell of an encoded row and moves nothing" {
+    let term = vt.Terminal.new(4, 10)
+    let row = front.Line { spans: [front.Span { text: "  rail and more" }], rail: .BorderAccent }
+    term.feed_str(front.encode_row(front.builtin_theme(true), .Truecolor, row, 10))
+    assert term.row_text(0).trim_end() == "▎ rail and" && term.row_text(1).trim_end() == ""
+}

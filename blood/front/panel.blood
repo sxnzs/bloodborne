@@ -10,8 +10,8 @@ pub struct Panel {
 /// A panel that starts with a border and its title.
 pub fn Panel.titled(width: u64, title: str) -> Panel {
     let panel = Panel {}
-    panel.rows.push(border(width, .BorderAccent, ""))
-    panel.wrapped(width, title, .Accent)
+    panel.rows.push(border(width, .BorderMuted, ""))
+    panel.wrapped(width, title, .Accent, BOLD)
     panel
 }
 
@@ -21,9 +21,11 @@ pub fn Panel.note(mut panel: Panel, width: u64, text: str, color: Tok) {
 }
 
 /// `text` over as many rows as it needs.
-pub fn Panel.wrapped(mut panel: Panel, width: u64, text: str, color: Tok) {
+pub fn Panel.wrapped(mut panel: Panel, width: u64, text: str, color: Tok, attr: u64 = 0) {
     let room = width.saturating_sub(1)
-    for row in wrap(line(safe_one(text), color), if room > 0 { room } else { 1 }) {
+    let source = Line {}
+    source.add(safe_one(text), color, attr)
+    for row in wrap(source, if room > 0 { room } else { 1 }) {
         let indented = Line {}
         indented.add(" ", color)
         for span in row.spans { indented.add(span.text, span.color, span.attr) }
@@ -81,7 +83,7 @@ priv fn count_graphemes(text: str) -> u64 {
 
 /// The closing border.
 pub fn Panel.close(mut panel: Panel, width: u64) {
-    panel.rows.push(border(width, .BorderAccent, ""))
+    panel.rows.push(border(width, .BorderMuted, ""))
 }
 
 /// A horizontal rule with an optional label in it.

@@ -65,6 +65,18 @@ test "marking cuts spans at columns and keeps wide characters whole or blank" {
     assert text == "ab  cd" && marked == "b "
 }
 
+test "a row is ended at the right where there is room, and cut where there is not" {
+    let row = line("left", .Text)
+    assert !row.flush_right(line("right", .Dim), 10) && row.plain() == "left"
+    assert row.flush_right(line("right", .Dim), 12) && row.plain() == "left   right"
+    row.clip_to(12)
+    assert row.plain() == "left   right"
+    row.clip_to(6)
+    assert row.plain() == "left …" && row.width() == 6
+    row.clip_to(0)
+    assert row.width() == 0
+}
+
 test "a box is laid over a row, padding a short one" {
     let row = line("ab", .Text)
     row.overlay(4, 3, [Span { text: "[x" }])

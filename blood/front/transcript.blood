@@ -117,24 +117,19 @@ pub fn entry_rows(entry: Entry, layout: Layout) -> Vec<Line> {
     out
 }
 
-// Rows indented by one column on each side of the screen.
-priv fn padded(lines: Vec<Line>, width: u64, bg: Tok) -> Vec<Line> {
+// Rows wrapped to the content width and moved to the content column.
+priv fn padded(lines: Vec<Line>, width: u64, bg: Tok, rail: Tok) -> Vec<Line> {
     let out: Vec<Line> = []
-    for row in wrap_all(lines, width.saturating_sub(2)) {
-        let next = Line { bg }
-        next.spans.push(Span { text: " " })
-        for span in row.spans { next.spans.push(span.clone()) }
-        out.push(move next)
-    }
+    for row in wrap_all(lines, content_width(width)) { out.push(inset(row, bg, rail)) }
     out
 }
 
 priv fn user_rows(text: str, images: u64, layout: Layout) -> Vec<Line> {
     let lines = markdown(text, .UserMessageText)
     if images > 0 { lines.push(line("[$images image(s)]", .Muted)) }
-    let out: Vec<Line> = [Line { bg: .UserMessageBg }]
-    for row in padded(lines, layout.width, .UserMessageBg) { out.push(row.clone()) }
-    out.push(Line { bg: .UserMessageBg })
+    let out: Vec<Line> = [Line { bg: .UserMessageBg, rail: .BorderAccent }]
+    for row in padded(lines, layout.width, .UserMessageBg, .BorderAccent) { out.push(row.clone()) }
+    out.push(Line { bg: .UserMessageBg, rail: .BorderAccent })
     out
 }
 
@@ -162,7 +157,7 @@ priv fn reply_rows(reply: Reply, layout: Layout) -> Vec<Line> {
         }
         if block.is_empty() { continue }
         if !out.is_empty() { out.push(blank()) }
-        for row in padded(block, layout.width, .Plain) { out.push(row.clone()) }
+        for row in padded(block, layout.width, .Plain, .Plain) { out.push(row.clone()) }
     }
     // Calls of a failed reply carry the reason themselves.
     let note: str = ""
@@ -175,7 +170,7 @@ priv fn reply_rows(reply: Reply, layout: Layout) -> Vec<Line> {
     }
     if !note.is_empty() {
         if !out.is_empty() { out.push(blank()) }
-        for row in padded([line(note, .Error)], layout.width, .Plain) { out.push(row.clone()) }
+        for row in padded([line(note, .Error)], layout.width, .Plain, .Plain) { out.push(row.clone()) }
     }
     out
 }
@@ -190,7 +185,7 @@ priv fn summary_rows(text: str, layout: Layout) -> Vec<Line> {
         lines.push(line("The conversation was compacted ($keys to expand)", .CustomMessageText))
     }
     let out: Vec<Line> = [Line { bg: .CustomMessageBg }]
-    for row in padded(lines, layout.width, .CustomMessageBg) { out.push(row.clone()) }
+    for row in padded(lines, layout.width, .CustomMessageBg, .Plain) { out.push(row.clone()) }
     out.push(Line { bg: .CustomMessageBg })
     out
 }
@@ -198,5 +193,5 @@ priv fn summary_rows(text: str, layout: Layout) -> Vec<Line> {
 priv fn notice_rows(text: str, color: Tok, layout: Layout) -> Vec<Line> {
     let lines: Vec<Line> = []
     for row in std.text.split(safe(text), "\n") { lines.push(line(row, color)) }
-    padded(lines, layout.width, .Plain)
+    padded(lines, layout.width, .Plain, .Plain)
 }

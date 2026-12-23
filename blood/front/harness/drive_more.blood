@@ -7,7 +7,7 @@ priv const WHEEL_DOWN: str = "\x1b[<65;10;5M"
 priv const LIGHT_BACKGROUND: str = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\"
 
 priv fn run_turn(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    expect(mut child, mut watch, "draws", "escape to interrupt")
+    expect(mut child, mut watch, "draws", "BLOODBORNE")
     keys(mut child, mut watch, "hello\r")?
     expect(mut child, mut watch, "finishes a turn", "Finished blink end.")
 }
@@ -21,11 +21,11 @@ priv fn leave(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.L
 priv fn lists(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     run_turn(mut child, mut watch)?
     keys(mut child, mut watch, SHIFT_TAB)?
-    expect(mut child, mut watch, "shift+tab cycles the thinking level", "claude-sonnet-test • high")
+    expect(mut child, mut watch, "shift+tab cycles the thinking level", "claude-sonnet-test · high")
     keys(mut child, mut watch, "/thinking\r")?
     expect(mut child, mut watch, "/thinking lists the levels", "minimal")
     keys(mut child, mut watch, "low\r")?
-    expect(mut child, mut watch, "a chosen level reaches the footer", "claude-sonnet-test • low")
+    expect(mut child, mut watch, "a chosen level reaches the footer", "claude-sonnet-test · low")
     keys(mut child, mut watch, "/resume\r")?
     expect(mut child, mut watch, "/resume lists the sessions", "parser work")
     expect(mut child, mut watch, "shows a session by its first prompt", "fix the tests")
@@ -84,7 +84,7 @@ priv fn colors(raw: str) -> Vec<str> {
 }
 
 priv fn desktop(mut child: pty.Pty, mut watch: Watch, root: str) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    expect(mut child, mut watch, "draws", "escape to interrupt")
+    expect(mut child, mut watch, "draws", "BLOODBORNE")
     keys(mut child, mut watch, "draft")?
     keys(mut child, mut watch, "\x07")?
     expect(mut child, mut watch, "ctrl+g starts the editor", "editor waiting")
@@ -120,7 +120,7 @@ priv fn desktop(mut child: pty.Pty, mut watch: Watch, root: str) needs { pty.Pty
 }
 
 priv fn suspend(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    expect(mut child, mut watch, "draws", "escape to interrupt")
+    expect(mut child, mut watch, "draws", "BLOODBORNE")
     keys(mut child, mut watch, "kept")?
     keys(mut child, mut watch, "\x1a")?
     expect(mut child, mut watch, "ctrl+z stops the job", "SHELL: job stopped")
@@ -142,11 +142,11 @@ priv fn search(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.
     run_turn(mut child, mut watch)?
     keys(mut child, mut watch, CTRL_SHIFT_F)?
     expect(mut child, mut watch, "ctrl+shift+f opens the search box", "Find in transcript")
-    keys(mut child, mut watch, "escape to")?
+    keys(mut child, mut watch, "bloodborne")?
     expect(mut child, mut watch, "scrolls to a match above and counts it", "1/1")
-    expect(mut child, mut watch, "shows the matching row", "escape to interrupt")
+    expect(mut child, mut watch, "shows the matching row", "◈ BLOODBORNE")
     check(mut watch, "marks it in the search colors", watch.raw.contains(";1;7") || watch.raw.contains(";7m") || watch.raw.contains("\x1b[7m"))
-    keys(mut child, mut watch, "\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f")?
+    keys(mut child, mut watch, "\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f")?
     keys(mut child, mut watch, "output")?
     expect(mut child, mut watch, "finds several", "1/5")
     keys(mut child, mut watch, "\r")?
@@ -163,7 +163,7 @@ priv fn search(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.
 
 // The session stays on the main screen, where the terminal scrolls it.
 priv fn regular(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    expect(mut child, mut watch, "draws", "escape to interrupt")
+    expect(mut child, mut watch, "draws", "BLOODBORNE")
     check(mut watch, "stays on the main screen without mouse reports", !watch.term.is_alt_screen() && !watch.raw.contains("\x1b[?1003h") && child.line_mode() == .RawNoEcho)
     keys(mut child, mut watch, "hello\r")?
     expect(mut child, mut watch, "finishes a turn", "Finished blink end.")
@@ -171,6 +171,7 @@ priv fn regular(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os
     settle_for(mut child, mut watch, 300)
     check(mut watch, "keeps one footer on screen", row_count(watch, "claude-sonnet-test") == 1)
     check(mut watch, "and one editor", row_count(watch, "─".repeat(100)) == 2)
+    check(mut watch, "with the rails, on the terminal's own background", row_count(watch, "▎ ◆ $ printf evil") == 1 && !watch.raw.contains(YHARNAM_PAGE))
     keys(mut child, mut watch, "typed here")?
     expect(mut child, mut watch, "rewrites the editor row in place", "typed here")
     child.resize(pty.WinSize.new(30, 70))?
@@ -193,7 +194,7 @@ priv fn regular(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os
 }
 
 priv fn kitty_pictures(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    expect(mut child, mut watch, "draws", "escape to interrupt")
+    expect(mut child, mut watch, "draws", "BLOODBORNE")
     keys(mut child, mut watch, "picture\r")?
     expect(mut child, mut watch, "finishes a turn with a picture", "Finished blink end.")
     settle_for(mut child, mut watch, 400)
@@ -221,7 +222,7 @@ priv fn occurrences(text: str, needle: str) -> u64 {
 }
 
 priv fn iterm_pictures(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    expect(mut child, mut watch, "draws", "escape to interrupt")
+    expect(mut child, mut watch, "draws", "BLOODBORNE")
     keys(mut child, mut watch, "picture\r")?
     expect(mut child, mut watch, "finishes a turn with a picture", "Finished blink end.")
     settle_for(mut child, mut watch, 400)
@@ -230,7 +231,7 @@ priv fn iterm_pictures(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys,
 }
 
 priv fn queueing(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    expect(mut child, mut watch, "shows the branch in the footer", "(demo-branch)")
+    expect(mut child, mut watch, "shows the branch in the footer", "⎇ demo-branch")
     keys(mut child, mut watch, "!make fail\r")?
     expect(mut child, mut watch, "a failed command says its exit code", "(exit 3)")
     keys(mut child, mut watch, "slow\r")?

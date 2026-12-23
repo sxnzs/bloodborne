@@ -1,0 +1,78 @@
+// The built-in themes: that each is whole, which one is the default, the page and its contrast.
+namespace front
+
+// Relative luminance and contrast as WCAG 2 defines them.
+priv fn luminance(color: terminal.Color) -> f64 {
+    match color {
+        .Rgb { r, g, b } => 0.2126 * linear_channel(r) + 0.7152 * linear_channel(g) + 0.0722 * linear_channel(b),
+        _ => 0.0,
+    }
+}
+
+priv fn linear_channel(value: u8) -> f64 {
+    let s = value.to_u64().to_f64() / 255.0
+    if s <= 0.03928 { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+priv fn contrast(a: terminal.Color, b: terminal.Color) -> f64 {
+    let first = luminance(a) + 0.05
+    let second = luminance(b) + 0.05
+    if first > second { first / second } else { second / first }
+}
+
+priv fn page_hex(name: str) -> Option<str> {
+    let .Some(theme) = builtin_named(name) else { return .None }
+    hex_of(theme.page)
+}
+
+test "every built-in theme loads by its name" {
+    for name in BUILTIN_THEMES {
+        // A document that does not parse would come back as the plain theme.
+        assert builtin_named(name) is .Some(theme) && theme.name == name && theme.dark == (name != "light")
+    }
+    assert builtin_named("Yharnam") is .None && builtin_named("") is .None
+}
+
+test "yharnam is the default on a dark terminal and light on a light one" {
+    assert builtin_theme(true).name == "yharnam" && builtin_theme(false).name == "light"
+    provide { std.sys.MemFs } {
+        let files: Map<str, str> = Map.new()
+        for name in ["", "system"] {
+            let (dark, dark_problem) = load_theme(files, name, false)
+            assert dark.name == "yharnam" && dark_problem is .None
+            let (light, light_problem) = load_theme(files, name, true)
+            assert light.name == "light" && light_problem is .None
+        }
+        // A theme asked for by name is used whatever the background is.
+        for name in BUILTIN_THEMES {
+            let (theme, problem) = load_theme(files, name, true)
+            assert theme.name == name && problem is .None
+        }
+        assert list_themes(files) == ["clocktower", "dark", "hunters-dream", "light", "yharnam"]
+    }
+}
+
+test "only the gothic themes paint the page, and their text stands out from it" {
+    assert page_hex("yharnam") == .Some("#090909") && page_hex("clocktower") == .Some("#0b0d12") && page_hex("hunters-dream") == .Some("#070709")
+    assert page_hex("dark") is .None && page_hex("light") is .None
+    for name in ["yharnam", "clocktower", "hunters-dream"] {
+        let .Some(theme) = builtin_named(name) else { continue }
+        assert contrast(theme.color(.Text), theme.page) >= 15.0
+        assert contrast(theme.color(.Muted), theme.page) >= 6.8
+        assert contrast(theme.color(.Dim), theme.page) >= 5.0
+        let html = export_theme(theme)
+        assert html.page_bg == page_hex(name) && html.card_bg is .Some(_) && html.info_bg is .Some(_)
+    }
+}
+
+test "a theme file can name a page, also through a variable, and a bad one is refused" {
+    let paged = theme_from_json(DARK_THEME.replace("\"colors\": {", "\"colors\": { \"pageBg\": \"blueBg\","))?
+    assert hex_of(paged.page) == hex_of(paged.color(.UserMessageBg)) && hex_of(paged.page) is .Some(_)
+    let refused = try theme_from_json(DARK_THEME.replace("\"colors\": {", "\"colors\": { \"pageBg\": \"nowhere\","))
+    assert refused is .Err(problem) && problem.text == "pageBg: unknown color or variable \"nowhere\""
+}
+
+test "the page is left out of the rows written into scrollback" {
+    let shown = encode_row(builtin_theme(true), .Truecolor, line("text", .Text), 10)
+    assert !shown.contains(";48;2;") && shown.contains(";38;2;235;231;224")
+}

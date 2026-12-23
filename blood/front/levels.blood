@@ -31,7 +31,7 @@ priv fn optional(map: std.json.Value, name: str) -> Option<std.json.Value> {
     .Some(found.clone())
 }
 
-/// The theme color of a level, for the editor border and the footer.
+/// The theme color of a level, for the editor's rail and the footer.
 pub fn level_color(level: wire.Thinking) -> Tok {
     match level {
         .Off => .ThinkingOff,

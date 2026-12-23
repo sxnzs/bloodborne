@@ -279,14 +279,16 @@ test "theme files are listed and loaded, with a built-in fallback" {
         let _ = try std.sys.Fs.create_dir("/agent/themes")
         let _ = try std.sys.Fs.write("/agent/themes/dusk.json", std.bytes.of_str("{\"name\":\"dusk\",\"colors\":{}}"))
         let _ = try std.sys.Fs.write("/agent/themes/notes.txt", std.bytes.of_str(""))
-        assert list_themes(themes_in("/agent")) == ["dark", "dusk", "light"]
+        assert list_themes(themes_in("/agent")) == ["clocktower", "dark", "dusk", "hunters-dream", "light", "yharnam"]
         let files = themes_in("/agent")
         let (_, incomplete) = load_theme(files, "dusk", false)
         assert incomplete == .Some("Theme dusk: muted: not a color")
         let (missing, problem) = load_theme(files, "nothing", false)
-        assert problem is .Some && missing.name == "dark"
+        assert problem is .Some && missing.name == "yharnam"
         let (paired, _) = load_theme(files, "light/dark", true)
         assert paired.name == "light"
+        let (other_side, _) = load_theme(files, "light/clocktower", false)
+        assert other_side.name == "clocktower"
         let (_, escaped) = load_theme(files, "../x", false)
         assert escaped is .Some
     }
@@ -306,8 +308,52 @@ test "a frame fills the screen with transcript, editor and footer" {
     assert frame.rows.len() == 24
     let screen = joined(frame.rows)
     assert screen.contains("question") && screen.contains("draft")
-    assert screen.contains("~/p") && screen.contains("alpha • medium")
+    assert screen.contains("~/p") && screen.contains("alpha · medium")
     assert frame.cursor is .Some
+}
+
+test "the masthead is one row over a rule, with the hints that fit" {
+    let ui = ready_ui()
+    let cache = Transcript {}
+    let rows = compose(mut ui, mut cache, 80, 24, 0).rows
+    let title = rows[0].plain()
+    assert title.starts_with(" ◈ BLOODBORNE  ") && title.ends_with("  / commands · ! shell · @ files · ctrl+o expand ") && rows[0].width() == 80
+    assert rows[0].spans[0].color == .BorderAccent && rows[0].spans[1].color == .Text && rows[0].spans[1].attr == BOLD
+    assert rows[1].plain() == "─".repeat(80) && rows[1].spans[0].color == .BorderMuted
+    let narrow = compose(mut ui, mut cache, 40, 24, 0).rows
+    assert narrow[0].plain().ends_with("  / commands · ! shell ") && narrow[0].width() == 40
+    let tiny = compose(mut ui, mut cache, 10, 24, 0).rows
+    assert tiny[0].plain() == " ◈ BLOODB…"
+    ui.show_header = false
+    assert !joined(compose(mut ui, mut cache, 80, 24, 0).rows).contains("BLOODBORNE")
+}
+
+test "the editor is a raised surface with a rail, and its placeholder leaves the cursor alone" {
+    let ui = ready_ui()
+    let cache = Transcript {}
+    let empty = compose(mut ui, mut cache, 80, 24, 0)
+    assert empty.cursor == .Some((2, 20)) && empty.room.editor == 77
+    assert empty.rows[19].plain() == "─".repeat(80) && empty.rows[19].spans[0].color == .BorderMuted
+    assert empty.rows[20].plain() == "  Ask anything… (/ commands, @ files, ! shell)" && empty.rows[20].spans[1].color == .Dim
+    assert empty.rows[20].bg == .ToolPendingBg && empty.rows[20].rail == .ThinkingMedium
+    assert empty.rows[21].plain() == "─".repeat(80)
+    let _ = keys_in(mut ui, "!ls")
+    let shell = compose(mut ui, mut cache, 80, 24, 0)
+    assert shell.rows[20].plain() == "  !ls" && shell.rows[20].rail == .BashMode && shell.cursor == .Some((5, 20))
+    // A selector takes the editor's place, placeholder and all.
+    ui.editor.clear()
+    open_themes(mut ui)
+    let list = compose(mut ui, mut cache, 80, 24, 0)
+    assert !joined(list.rows).contains("Ask anything")
+}
+
+test "a long draft says in the rules how much is out of sight" {
+    let ui = ready_ui()
+    let cache = Transcript {}
+    ui.editor.set_text("one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten")
+    let frame = compose(mut ui, mut cache, 80, 20, 0)
+    // Six of the ten rows are shown, and the cursor is on the last.
+    assert joined(frame.rows).contains("── ↑ 4 more ─") && !joined(frame.rows).contains("↓")
 }
 
 /// The rows of a frame that belong to the todo strip.
@@ -315,7 +361,9 @@ priv fn todo_strip(mut ui: Ui, width: u64, height: u64) -> Vec<str> {
     let cache = Transcript {}
     let out: Vec<str> = []
     for text in plain(compose(mut ui, mut cache, width, height, 0).rows) {
-        if text.starts_with(" Todos ") || text.starts_with(" [") { out.push(text.trim_end()) }
+        for start in ["  ◆ Todos ", "  ■ ", "  ◈ ", "  ◇ ", "  ✕ "] {
+            if text.starts_with(start) { out.push(text.trim_end()) }
+        }
     }
     out
 }
@@ -331,18 +379,18 @@ test "the todo strip sits on the editor and takes no rows without a list" {
         wire.TodoItem { id: "3", content: "skip", status: "cancelled" },
         wire.TodoItem { id: "4", content: "test" },
     ]))
-    assert todo_strip(mut ui, 80, 24) == [" Todos 1/4", " [x] read", " [*] fix it", " [-] skip", " [ ] test"]
+    assert todo_strip(mut ui, 80, 24) == ["  ◆ Todos 1/4", "  ■ read", "  ◈ fix it", "  ✕ skip", "  ◇ test"]
     let frame = compose(mut ui, mut cache, 80, 24, 0)
     let rows = plain(frame.rows)
     let last = rows.len()
-    for i in 0..rows.len() { if rows[i].starts_with(" [ ] test") { last = i } }
+    for i in 0..rows.len() { if rows[i].starts_with("  ◇ test") { last = i } }
     // The next row is the editor's border and the one after it holds the cursor, where it was before.
     assert rows[last + 1].starts_with("─") && frame.cursor is .Some((_, row)) && row == last + 2
     assert frame.cursor == empty.cursor && !hazard(frame.rows)
     let scrolled = plain(compose_scrollback(mut ui, mut cache, 80, 24, 0).rows)
-    assert std.text.join(scrolled, "\n").contains("[ ] test")
+    assert std.text.join(scrolled, "\n").contains("  ◇ test")
     // A low screen keeps the count, and a selector gets the whole room.
-    assert todo_strip(mut ui, 80, 12) == [" Todos 1/4"]
+    assert todo_strip(mut ui, 80, 12) == ["  ◆ Todos 1/4"]
     let _ = keys_in(mut ui, "/model")
     let _ = press(mut ui, enter(), 0)
     assert ui.overlay is .Some(_) && todo_strip(mut ui, 80, 24).is_empty()
@@ -354,11 +402,11 @@ test "a long todo list shows what is being done, what comes next and what ended 
     for i in 0..9u64 { items.push(wire.TodoItem { id: "$i", content: "t$i", status: if i < 5 { "completed" } else { "pending" } }) }
     items[8].status = "in_progress"
     let _ = ui.event(.Todos(items.clone()))
-    assert todo_strip(mut ui, 80, 24) == [" Todos 5/9", " [ ] t5", " [ ] t6", " [ ] t7", " [*] t8"]
+    assert todo_strip(mut ui, 80, 24) == ["  ◆ Todos 5/9", "  ◇ t5", "  ◇ t6", "  ◇ t7", "  ◈ t8"]
     for i in 5..9u64 { items[i].status = "completed" }
     items[6].status = "in_progress"
     let _ = ui.event(.Todos(items))
-    assert todo_strip(mut ui, 80, 24) == [" Todos 8/9", " [x] t5", " [*] t6", " [x] t7", " [x] t8"]
+    assert todo_strip(mut ui, 80, 24) == ["  ◆ Todos 8/9", "  ■ t5", "  ◈ t6", "  ■ t7", "  ■ t8"]
 }
 
 test "an open selector replaces the editor, and file names cannot escape it" {
@@ -475,15 +523,13 @@ test "plan, build, mode and tab switch agent mode without breaking completion" {
     assert sent(press(mut ui, enter(), 0)) == ["mode plan"]
     let _ = ui.event(.Status(wire.Status { cwd: "/home/u/p", model: .Some(model_of("alpha", true)), thinking: .Medium, agent_mode: .Plan }))
     let plan_rows = footer_rows(ui.view, .None, "/home/u", 80)
-    let plan_text = ""
-    for row in plan_rows { plan_text.push("${row.plain()}\n") }
-    assert plan_text.contains("[PLAN]")
+    assert plan_rows[0].plain().starts_with(" ◈ PLAN │ alpha · medium ")
+    assert plan_rows[0].spans[0].color == .Warning && plan_rows[0].spans[0].attr == BOLD
     assert sent(press(mut ui, code_key(terminal.KEY_TAB, 0), 0)) == ["mode build"]
     let _ = ui.event(.Status(wire.Status { cwd: "/home/u/p", model: .Some(model_of("alpha", true)), thinking: .Medium, agent_mode: .Build }))
     let build_rows = footer_rows(ui.view, .None, "/home/u", 80)
-    let build_text = ""
-    for row in build_rows { build_text.push("${row.plain()}\n") }
-    assert !build_text.contains("[PLAN]")
+    assert build_rows[0].plain().starts_with(" ◈ BUILD │ alpha · medium ") && !joined(build_rows).contains("PLAN")
+    assert build_rows[0].spans[0].color == .Accent && build_rows[0].spans[0].attr == BOLD
     let _ = keys_in(mut ui, "/mode plan")
     assert sent(press(mut ui, enter(), 0)) == ["mode plan"]
     let _ = keys_in(mut ui, "/build")

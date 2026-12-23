@@ -18,7 +18,7 @@ priv fn gone(mut child: pty.Pty, mut watch: Watch, label: str, needle: str) need
 }
 
 priv fn resume_screen(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    expect(mut child, mut watch, "draws", "escape to interrupt")
+    expect(mut child, mut watch, "draws", "BLOODBORNE")
     keys(mut child, mut watch, "/resume\r")?
     expect(mut child, mut watch, "/resume opens the session list", "Resume Session (Current Folder)")
     expect(mut child, mut watch, "shows a fork under its parent", "└─ fix the tests")

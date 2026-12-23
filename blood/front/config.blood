@@ -11,8 +11,8 @@ pub fn load_keybindings(agent_dir: str) -> (Keybindings, Vec<str>) needs { std.s
     (keys, problems)
 }
 
-/// The theme called `name`: `dark`, `light`, or one of `files`, which maps names to paths. Any other value,
-/// and a file that cannot be used, gives the built-in theme that suits the background.
+/// The theme called `name`: a built-in one, or one of `files`, which maps names to paths. Any other value,
+/// and a file that cannot be used, gives the default theme for the background.
 pub fn load_theme(files: Map<str, str>, name: str, light_background: bool) -> (Theme, Option<str>) needs { std.sys.Fs } {
     // A "light/dark" pair names one theme per background.
     let parts = std.text.split(name, "/")
@@ -20,8 +20,7 @@ pub fn load_theme(files: Map<str, str>, name: str, light_background: bool) -> (T
     let chosen: str = if parts.len() == 2 { parts[side].clone() } else { name.clone() }
     let fallback = builtin_theme(!light_background)
     if chosen.is_empty() || chosen == "system" { return (fallback, .None) }
-    if chosen == "dark" { return (builtin_theme(true), .None) }
-    if chosen == "light" { return (builtin_theme(false), .None) }
+    if builtin_named(chosen) is .Some(theme) { return (theme.clone(), .None) }
     let .Some(path) = files.lookup(chosen) else { return (fallback, .Some("Theme not found: $chosen")) }
     let found: Option<str> = try std.sys.Fs.read_text(path)
     if found is .Some(text) {
@@ -37,9 +36,10 @@ pub fn load_theme(files: Map<str, str>, name: str, light_background: bool) -> (T
     (fallback, .Some("Theme not found: $chosen"))
 }
 
-/// The names `/theme` offers: the built-in pair and those of `files`.
+/// The names `/theme` offers: the built-in ones and those of `files`.
 pub fn list_themes(files: Map<str, str>) -> Vec<str> {
-    let names: Vec<str> = ["dark", "light"]
+    let names: Vec<str> = []
+    for name in BUILTIN_THEMES { names.push(name.clone()) }
     for name in files.keys() { if !names.contains(name) { names.push(name.clone()) } }
     names.sort()
     names

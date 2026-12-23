@@ -17,7 +17,7 @@ pub fn wrap(source: Line, width: u64) -> Vec<Line> {
         // A grapheme wider than the room still has to move on.
         let next = if cut.next > start { cut.next } else { plain.len() }
         let end = if cut.end > start { cut.end } else { next }
-        let row = Line { bg: source.bg }
+        let row = Line { bg: source.bg, rail: source.rail }
         if !rows.is_empty() && hang > 0 {
             for span in source.cont { row.spans.push(span.clone()) }
         }
@@ -25,7 +25,7 @@ pub fn wrap(source: Line, width: u64) -> Vec<Line> {
         rows.push(move row)
         start = next
     }
-    if rows.is_empty() { rows.push(Line { bg: source.bg }) }
+    if rows.is_empty() { rows.push(Line { bg: source.bg, rail: source.rail }) }
     rows
 }
 

@@ -109,12 +109,18 @@ priv fn rewrite(mut screen: Scrollback, mut out: str, rows: Vec<str>, from: u64)
     screen.top = std.num.max<u64>(screen.top, rows.len().saturating_sub(screen.height))
 }
 
-/// One row as text and color sequences, no wider than the terminal.
+/// One row as text and color sequences, no wider than the terminal. A rail takes the place of the
+/// row's first cell.
 pub fn encode_row(theme: Theme, depth: terminal.ColorDepth, row: Line, width: u64) -> str {
     let out: str = ""
     let background = theme.color(row.bg)
-    let (spans, _) = split_at(row.spans, width)
-    let used: u64 = 0
+    let used: u64 = if row.rail != .Plain && width > 0 { 1 } else { 0 }
+    if used > 0 {
+        out.push(sgr(depth, theme.color(row.rail), background, 0))
+        out.push(RAIL)
+    }
+    let (visible, _) = split_at(row.spans, width)
+    let (_, spans) = split_at(visible, used)
     for span in spans {
         out.push(sgr(depth, theme.color(span.color), background, span.attr))
         // Nothing with a control or escape byte reaches the terminal, whatever built the row.

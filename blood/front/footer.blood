@@ -1,4 +1,5 @@
-// The two status rows under the editor: where the session is, and its use, cost and model.
+// The two rows under the editor: a status bar with the mode, model and context, then a quieter row
+// with where the session is and what it has used.
 namespace front
 
 /// Token counts in the reference's short form: 950, 1.2k, 12k, 1.5M.
@@ -35,74 +36,107 @@ priv fn provider_count(models: Vec<wire.Model>) -> u64 {
 
 /// The footer rows for a screen `width` cells wide.
 pub fn footer_rows(view: View, branch: Option<str>, home: str, width: u64) -> Vec<Line> {
+    [status_bar(view, width), session_row(view, branch, home, width)]
+}
+
+/// Cells of the context gauge.
+priv const GAUGE_CELLS: u64 = 8
+
+// On a narrow screen the provider goes first, then the bar of the gauge, then all of the context.
+priv fn status_bar(view: View, width: u64) -> Line {
     let status = view.status.clone()
-    let place = short_path(safe_one(status.cwd), home)
-    let checked_out: Option<str> = if status.git_branch is .Some(name) { .Some(name.clone()) } else { branch.clone() }
-    if checked_out is .Some(name) {
-        let shown = safe_one(name)
-        place.push(" ($shown)")
-    }
-    if status.session_name is .Some(name) {
-        let shown = safe_one(name)
-        place.push(" • $shown")
-    }
-    let top = Line {}
-    top.add(clip(place, width), .Dim)
-    let usage = status.usage
-    let parts: Vec<str> = []
-    if usage.input > 0 { parts.push("↑${format_tokens(usage.input)}") }
-    if usage.output > 0 { parts.push("↓${format_tokens(usage.output)}") }
-    if usage.cache_read > 0 { parts.push("R${format_tokens(usage.cache_read)}") }
-    if usage.cache_write > 0 { parts.push("W${format_tokens(usage.cache_write)}") }
-    if (usage.cache_read > 0 || usage.cache_write > 0) && view.cache_hit is .Some(tenths) {
-        parts.push("CH${tenths / 10}.${tenths % 10}%")
-    }
-    if usage.cost.total > 0.0 || status.subscription {
-        let plan: str = if status.subscription { " (sub)" } else { "" }
-        let amount = fixed3(usage.cost.total)
-        parts.push("$$${amount}$plan")
-    }
-    let left = std.text.join(parts, " ")
-    let context: str = ""
-    let color: Tok = .Dim
-    let window = if status.model is .Some(model) { model.context_window } else { 0 }
-    if window > 0 {
-        let tenths = status.context_tokens.saturating_mul(1000) / window
-        let auto: str = if status.auto_compaction { " (auto)" } else { "" }
-        context = "${tenths / 10}.${tenths % 10}%/${format_tokens(window)}$auto"
-        if tenths > 900 { color = .Error } else if tenths > 700 { color = .Warning }
-    }
-    let right: str = "no-model"
-    if status.model is .Some(model) {
-        right = safe_one(model.id)
-        if model.reasoning {
-            let level = status.thinking.name()
-            let label: str = if status.thinking == .Off { "thinking off" } else { level }
-            right.push(" • $label")
-        }
-    }
-    let bottom = Line {}
-    if status.agent_mode == .Plan {
-        bottom.add("[PLAN]", .Warning)
-        if bottom.width() < width { bottom.add(" ", .Plain) }
-    }
-    bottom.add(clip(left, width.saturating_sub(bottom.width())), .Dim)
-    if !context.is_empty() {
-        if !left.is_empty() && bottom.width() < width { bottom.add(" ", .Dim) }
-        bottom.add(clip(context, width.saturating_sub(bottom.width())), color)
-    }
-    let used = bottom.width()
+    let gauge = context_gauge(status, GAUGE_CELLS)
     if status.model is .Some(model) && provider_count(view.models.items) > 1 {
-        let full = "(${safe_one(model.provider)}) $right"
-        if used + 2 + cells(full) <= width { right = full }
+        let provider = safe_one(model.provider)
+        let named = mode_and_model(status, "$provider/")
+        if named.flush_right(gauge, width) { return named }
     }
-    let need = cells(right)
-    if used + 2 + need <= width {
-        bottom.add(" ".repeat(width - used - need), .Plain)
-        bottom.add(right, .Dim)
-    } else if width > used + 6 {
-        bottom.add("  ", .Plain)
-        bottom.add(clip(right, width - used - 2), .Dim)
+    let bar = mode_and_model(status, "")
+    if bar.flush_right(gauge, width) { return bar }
+    if bar.flush_right(context_gauge(status, 0), width) { return bar }
+    bar.clip_to(width)
+    bar
+}
+
+// `prefix` is put in front of the model's name.
+priv fn mode_and_model(status: wire.Status, prefix: str) -> Line {
+    let row = Line { bg: .ToolPendingBg }
+    if status.agent_mode == .Plan {
+        row.add(" ◈ PLAN", .Warning, BOLD)
+    } else {
+        row.add(" ◈ BUILD", .Accent, BOLD)
     }
-    [top, bottom]
+    row.add(" │ ", .BorderMuted)
+    let .Some(model) = status.model else {
+        row.add("no-model", .Dim)
+        return row
+    }
+    row.add(prefix, .Dim)
+    row.add(safe_one(model.id), .Text, BOLD)
+    if model.reasoning {
+        row.add(" · ", .BorderMuted)
+        row.add(status.thinking.name(), level_color(status.thinking))
+    }
+    row
+}
+
+// How full the context window is: a bar of `size` cells, the share and the size of the window.
+// Empty while the window is not known.
+priv fn context_gauge(status: wire.Status, size: u64) -> Line {
+    let out = Line {}
+    let window = if status.model is .Some(model) { model.context_window } else { 0 }
+    if window == 0 { return out }
+    let tenths = status.context_tokens.saturating_mul(1000) / window
+    let level: Tok = if tenths > 900 { .Error } else if tenths > 700 { .Warning } else { .Accent }
+    let filled = (std.num.min<u64>(tenths, 1000) * size + 500) / 1000
+    out.add("━".repeat(filled), level)
+    out.add("─".repeat(size - filled), .BorderMuted)
+    out.add(" ${tenths / 10}.${tenths % 10}%", if level == .Accent { .Text } else { level })
+    out.add("/${format_tokens(window)}", .Dim)
+    if status.auto_compaction { out.add(" auto", .Dim) }
+    out.add(" ", .Dim)
+    out
+}
+
+priv fn session_row(view: View, branch: Option<str>, home: str, width: u64) -> Line {
+    let status = view.status.clone()
+    let row = Line {}
+    let path = short_path(safe_one(status.cwd), home)
+    row.add("  $path", .Muted)
+    let checked_out: Option<str> = if status.git_branch is .Some(name) { .Some(name.clone()) } else { branch.clone() }
+    if checked_out is .Some(name) { row.add("  ⎇ ${safe_one(name)}", .Accent) }
+    if status.session_name is .Some(name) { row.add("  ·  ${safe_one(name)}", .Dim) }
+    let parts = usage_parts(view)
+    // The cost, which is last, stays the longest.
+    for skipped in 0..parts.len() {
+        let kept: Vec<str> = []
+        for i in skipped..parts.len() { kept.push(parts[i].clone()) }
+        if row.flush_right(line("${std.text.join(kept, " · ")} ", .Dim), width) { return row }
+    }
+    row.clip_to(width)
+    row
+}
+
+// Tokens, cache and cost, each left out while there is nothing to say.
+priv fn usage_parts(view: View) -> Vec<str> {
+    let usage = view.status.usage
+    let parts: Vec<str> = []
+    let tokens: Vec<str> = []
+    if usage.input > 0 { tokens.push("↑${format_tokens(usage.input)}") }
+    if usage.output > 0 { tokens.push("↓${format_tokens(usage.output)}") }
+    if !tokens.is_empty() { parts.push(std.text.join(tokens, " ")) }
+    let cache: Vec<str> = []
+    if usage.cache_read > 0 { cache.push("R${format_tokens(usage.cache_read)}") }
+    if usage.cache_write > 0 { cache.push("W${format_tokens(usage.cache_write)}") }
+    if !cache.is_empty() {
+        if view.cache_hit is .Some(tenths) { cache.push("${tenths / 10}.${tenths % 10}%") }
+        parts.push(std.text.join(cache, " "))
+    }
+    // A subscription is not billed by use, so an amount would mislead.
+    if view.status.subscription {
+        parts.push("(sub)")
+    } else if usage.cost.total > 0.0 {
+        parts.push("$$${fixed3(usage.cost.total)}")
+    }
+    parts
 }

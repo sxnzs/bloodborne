@@ -319,9 +319,14 @@ priv fn row_count(watch: Watch, needle: str) -> u64 {
     found
 }
 
+// The page of the default dark theme as a background color.
+priv const YHARNAM_PAGE: str = "48;2;9;9;9"
+
 priv fn session(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    expect(mut child, mut watch, "draws the header", "escape to interrupt")
-    expect(mut child, mut watch, "draws the footer", "claude-sonnet-test • medium")
+    expect(mut child, mut watch, "draws the header", "◈ BLOODBORNE")
+    expect(mut child, mut watch, "draws the footer", "claude-sonnet-test · medium")
+    expect(mut child, mut watch, "says what the empty editor takes", "▎ Ask anything…")
+    expect_raw(mut child, mut watch, "paints the page of the default theme", YHARNAM_PAGE)
     check(mut watch, "uses the alternate screen with bracketed paste", watch.term.is_alt_screen() && watch.term.modes().bracketed_paste)
     check(mut watch, "puts the tty in raw mode", child.line_mode() == .RawNoEcho)
 
@@ -333,6 +338,8 @@ priv fn session(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os
     expect(mut child, mut watch, "renders the highlighted code block", "fn main() { let x = 1; } // comment")
     expect(mut child, mut watch, "keeps the last tool output rows", "line 7 of output red")
     expect(mut child, mut watch, "draws the edit diff", "let x = 2;")
+    expect(mut child, mut watch, "draws the rail and state of a tool card", "▎ ◆ $ printf evil")
+    expect(mut child, mut watch, "counts the edited lines", "+1 -1")
     keys(mut child, mut watch, "\x1b[5~")?
     expect(mut child, mut watch, "page up scrolls to the markdown heading", "Result")
     expect(mut child, mut watch, "says how much is below", "more rows")
@@ -394,7 +401,7 @@ priv fn session(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os
 
 // The core traps while the terminal is raw; the guard shows what is left behind.
 priv fn trap(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    expect(mut child, mut watch, "draws", "escape to interrupt")
+    expect(mut child, mut watch, "draws", "BLOODBORNE")
     keys(mut child, mut watch, "panic\r")?
     expect_raw(mut child, mut watch, "the program fails", "guard: child ended with")
     check(mut watch, "it did not exit cleanly", !watch.raw.contains("child ended with code 0"))
@@ -403,7 +410,7 @@ priv fn trap(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Li
 }
 
 priv fn terminate(mut child: pty.Pty, mut watch: Watch) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    expect(mut child, mut watch, "draws", "escape to interrupt")
+    expect(mut child, mut watch, "draws", "BLOODBORNE")
     child.signal(.Terminate)?
     settle_for(mut child, mut watch, 3000)
     check(mut watch, "leaves the alternate screen when terminated", !watch.term.is_alt_screen() && watch.term.modes().cursor_visible)

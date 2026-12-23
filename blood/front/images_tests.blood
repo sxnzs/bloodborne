@@ -84,14 +84,25 @@ priv fn says(rows: Vec<Line>, needle: str) -> bool {
 }
 
 test "a tool picture takes rows, or one line where it cannot be drawn" {
-    // 28 columns of 9 pixels for 40x10: 252x63 pixels, four rows of 18.
-    assert picture_row_count(card(PNG_40_10, "image/png", .Some(.Kitty))) == 4
+    // 27 columns of 9 pixels for 40x10: 243x61 pixels, nearest to three rows of 18.
+    let drawn = card(PNG_40_10, "image/png", .Some(.Kitty))
+    assert picture_row_count(drawn) == 3
+    // The rail of the card goes on beside the picture.
+    assert drawn[drawn.len() - 1].image.is_some() && drawn[drawn.len() - 1].rail == .BorderMuted
     let none = card(PNG_40_10, "image/png", .None)
     assert picture_row_count(none) == 0
     assert says(none, "[Image: [image/png] 40x10]")
     // Kitty takes PNG only.
     assert says(card("R0lGODlhLAFkAA==", "image/gif", .Some(.Kitty)), "[Image: [image/gif] 300x100]")
     assert picture_row_count(card("R0lGODlhLAFkAA==", "image/gif", .Some(.Iterm2))) > 0
+}
+
+test "a picture is written into scrollback from the content column on" {
+    let view = View.new("/w")
+    view.apply(.ToolStart(wire.ToolCall { id: "p", name: "read", args: "{}" }))
+    view.apply(.ToolEnd(wire.ToolResult { call_id: "p", tool: "read", content: [.Image { data: PNG_40_10, mime: "image/png" }] }))
+    let first = ImageRow { item: 0, picture: 0, row: 0, rows: 3, columns: 27 }
+    assert inline_picture(.Kitty, view, first).starts_with("\x1b7\r\x1b[2C\x1b_G")
 }
 
 test "data that could end an escape sequence is never drawn" {

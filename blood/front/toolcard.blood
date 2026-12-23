@@ -28,31 +28,63 @@ pub fn tool_card(tool: ToolView, style: CardStyle) -> Vec<Line> {
         .Done => .ToolSuccessBg,
         .Pending | .Running => .ToolPendingBg,
     }
-    let body: Vec<Line> = []
-    let inner = style.width.saturating_sub(2)
+    let rail: Tok = match tool.state {
+        .Failed => .Error,
+        .Done => .BorderMuted,
+        .Pending | .Running => .Accent,
+    }
+    let inner = content_width(style.width)
     // Arguments still streaming are not JSON yet.
     let args = std.json.Value.parse(tool.args) catch { std.json.Bad { .. } => std.json.Value.Null }
-    for row in wrap(header(tool, args, style), inner) { body.push(row.clone()) }
-    for row in result_rows(tool, args, style, inner) { body.push(row.clone()) }
+    let head = wrap(header(tool, args, style), inner)
+    // On a header of several rows the note would come between words that belong together, and a
+    // search for them would fail.
+    if head.len() == 1 { let _ = head[0].flush_right(line(card_note(tool, args, style), .Muted), inner) }
+    let rows: Vec<Line> = []
+    for row in head { rows.push(inset(row, bg, rail)) }
+    for row in result_rows(tool, args, style, inner) { rows.push(inset(row, bg, rail)) }
     if tool.shell is .Some(end) {
-        for row in shell_end_rows(end, inner) { body.push(row.clone()) }
-    }
-    let rows: Vec<Line> = [Line { bg }]
-    for source in body {
-        let row = Line { bg }
-        row.spans.push(Span { text: " " })
-        for span in source.spans { row.spans.push(span.clone()) }
-        rows.push(move row)
+        for row in shell_end_rows(end, inner) { rows.push(inset(row, bg, rail)) }
     }
     for i in 0..tool.pictures.len() {
-        for row in picture_rows(tool.pictures[i], i, style, bg) { rows.push(row.clone()) }
+        for row in picture_rows(tool.pictures[i], i, style, bg, rail) { rows.push(row.clone()) }
     }
-    rows.push(Line { bg })
     rows
 }
 
+// What the right end of the header says: where the call is, what an edit changed or how much came back.
+priv fn card_note(tool: ToolView, args: std.json.Value, style: CardStyle) -> str {
+    match tool.state {
+        .Pending => return "pending",
+        .Running => return "running",
+        .Failed => return "failed",
+        .Done => {},
+    }
+    if tool.name == "edit" { return change_counts(tool.details) }
+    let text: str = if tool.name == "write" { text_arg(args, "content").trim_end() } else { safe(tool.output).trim() }
+    if text.is_empty() { return "" }
+    let count = std.text.split(text, "\n").len()
+    let lines: str = if count == 1 { "1 line" } else { "$count lines" }
+    // Only a read hides all of its output; the other tools name the keys below what they show.
+    if tool.name != "read" || style.expanded || style.expand_keys.is_empty() { return lines }
+    let keys = style.expand_keys.clone()
+    "$lines · $keys"
+}
+
+// The added and removed lines of an edit: "+3 -1".
+priv fn change_counts(details: str) -> str {
+    let parsed = std.json.Value.parse(details) catch { std.json.Bad { .. } => return "" }
+    let added: u64 = 0
+    let removed: u64 = 0
+    for row in std.text.split(text_arg(parsed, "diff"), "\n") {
+        if row.starts_with("+") { added += 1 }
+        if row.starts_with("-") { removed += 1 }
+    }
+    if added + removed == 0 { "" } else { "+$added -$removed" }
+}
+
 // The rows a picture takes, or one line naming it where it cannot be drawn.
-priv fn picture_rows(picture: ToolImage, index: u64, style: CardStyle, bg: Tok) -> Vec<Line> {
+priv fn picture_rows(picture: ToolImage, index: u64, style: CardStyle, bg: Tok, rail: Tok) -> Vec<Line> {
     let bytes: Vec<u8> = []
     if is_base64(picture.data) {
         bytes = std.enc.base64_decode_vec(std.bytes.of_str(picture.data), .Standard) catch { std.Malformed { .. } => [] }
@@ -61,19 +93,18 @@ priv fn picture_rows(picture: ToolImage, index: u64, style: CardStyle, bg: Tok) 
     let rows: Vec<Line> = []
     // Kitty takes PNG only.
     if style.images is .Some(protocol) && size is .Some(pixels) && (protocol == .Iterm2 || picture.mime == "image/png") {
-        let room = style.width.saturating_sub(2)
-        let most = std.num.max<u64>(std.num.min<u64>(room, style.image_width), 1)
+        let most = std.num.max<u64>(std.num.min<u64>(content_width(style.width), style.image_width), 1)
         let (columns, high) = image_cells(pixels, most, style.cell, protocol == .Kitty)
         for r in 0..high {
-            rows.push(Line { bg, image: .Some(ImageRow { picture: index, row: r, rows: high, columns }) })
+            rows.push(Line { bg, rail, image: .Some(ImageRow { picture: index, row: r, rows: high, columns }) })
         }
         return rows
     }
     let mime = safe_one(picture.mime)
-    let shown: str = " [Image: [$mime]"
+    let shown: str = "[Image: [$mime]"
     if size is .Some((width, height)) { shown.push(" ${width}x$height") }
     shown.push("]")
-    rows.push(Line { spans: [Span { text: clip(shown, style.width), color: .ToolOutput }], bg })
+    rows.push(inset(line(clip(shown, style.width.saturating_sub(CONTENT_COLUMN)), .ToolOutput), bg, rail))
     rows
 }
 
@@ -100,7 +131,13 @@ pub fn short_path(path: str, home: str) -> str {
 }
 
 priv fn header(tool: ToolView, args: std.json.Value, style: CardStyle) -> Line {
-    let head = Line {}
+    // A long header goes on beside the status glyph, not under it.
+    let head = Line { cont: [Span { text: "  " }] }
+    match tool.state {
+        .Pending | .Running => head.add("◇ ", .Accent),
+        .Done => head.add("◆ ", .Success),
+        .Failed => head.add("✕ ", .Error),
+    }
     let name = safe_one(tool.name)
     let raw_path = if text_arg(args, "path").is_empty() { text_arg(args, "file_path") } else { text_arg(args, "path") }
     let path = short_path(raw_path.replace("\n", " "), style.home)

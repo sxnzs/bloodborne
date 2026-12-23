@@ -14,8 +14,6 @@ pub struct Placement {
     pub columns: u64
 }
 
-/// The column pictures start in: inside the margin of a tool block.
-priv const IMAGE_COLUMN: u64 = 1
 /// Kitty image ids from here on are ours: stored ones first, then those written into scrollback.
 priv const FIRST_ID: u64 = 7_100_000
 priv const FIRST_INLINE_ID: u64 = 7_600_000
@@ -81,7 +79,7 @@ pub fn Pictures.update(mut pictures: Pictures, protocol: ImageProtocol, view: Vi
         // iTerm2 pictures go away only when something is written over them.
         for old in pictures.shown {
             for r in old.row..old.row + old.visible {
-                update.before.push(at_cell(r, IMAGE_COLUMN, " ".repeat(old.columns)))
+                update.before.push(at_cell(r, CONTENT_COLUMN, " ".repeat(old.columns)))
                 update.repaint = true
             }
         }
@@ -89,7 +87,7 @@ pub fn Pictures.update(mut pictures: Pictures, protocol: ImageProtocol, view: Vi
             // It cannot be cut, so a partly scrolled picture waits until all of it is on screen.
             if place.visible != place.rows { continue }
             let .Some(picture) = picture_of(view, place.item, place.picture) else { continue }
-            update.after.push(at_cell(place.row, IMAGE_COLUMN, iterm2_show(picture.data, place.columns)))
+            update.after.push(at_cell(place.row, CONTENT_COLUMN, iterm2_show(picture.data, place.columns)))
         }
     }
     pictures.shown = now.clone()
@@ -112,7 +110,7 @@ priv fn place_kitty(mut pictures: Pictures, view: View, place: Placement) -> str
     let bytes = std.enc.base64_decode_vec(std.bytes.of_str(picture.data), .Standard) catch { std.Malformed { .. } => return out }
     let .Some((_, height)) = image_size(bytes.view_of(), picture.mime) else { return out }
     let (y, h) = source_strip(height, place)
-    out.push(at_cell(place.row, IMAGE_COLUMN, kitty_place(FIRST_ID + at, place.columns, place.visible, y, h)))
+    out.push(at_cell(place.row, CONTENT_COLUMN, kitty_place(FIRST_ID + at, place.columns, place.visible, y, h)))
     out
 }
 
@@ -130,10 +128,10 @@ pub fn inline_picture(protocol: ImageProtocol, view: View, image: ImageRow) -> s
     if protocol == .Kitty {
         if image.row != 0 { return "" }
         let id = FIRST_INLINE_ID + image.item * 100 + image.picture
-        return "\x1b7\r\x1b[${IMAGE_COLUMN}C${kitty_show(id, picture.data, image.columns, image.rows)}\x1b8"
+        return "\x1b7\r\x1b[${CONTENT_COLUMN}C${kitty_show(id, picture.data, image.columns, image.rows)}\x1b8"
     }
     // iTerm2 moves the cursor below what it draws, so it is drawn from the last row, upwards.
     if image.row + 1 != image.rows { return "" }
     let up: str = if image.rows > 1 { "\x1b[${image.rows - 1}A" } else { "" }
-    "\x1b7$up\r\x1b[${IMAGE_COLUMN}C${iterm2_show(picture.data, image.columns)}\x1b8"
+    "\x1b7$up\r\x1b[${CONTENT_COLUMN}C${iterm2_show(picture.data, image.columns)}\x1b8"
 }

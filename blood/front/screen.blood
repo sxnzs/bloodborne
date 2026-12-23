@@ -8,6 +8,7 @@ priv const OVERLAY_ROWS: u64 = 10
 priv const TODO_ROWS: u64 = 4
 /// On a lower screen the todo strip is only its count.
 priv const TODO_MIN_HEIGHT: u64 = 16
+priv const PLACEHOLDER: str = "Ask anything… (/ commands, @ files, ! shell)"
 
 /// The rows of a frame, the cursor cell and the room the next input works with.
 pub struct Frame {
@@ -30,7 +31,7 @@ pub fn compose(mut ui: Ui, mut transcript: Transcript, width: u64, height: u64, 
     // The editor keeps its place; the status and footer give way first on tiny screens.
     let fixed = above.len() + panel.rows.len() + footer.len()
     let page = if height > fixed + 1 { height - fixed } else { 1 }
-    let frame = Frame { room: Room { editor: width.saturating_sub(2), transcript: page } }
+    let frame = Frame { room: Room { editor: content_width(width), transcript: page } }
     for row in transcript_rows(mut ui, mut transcript, width, page) { frame.rows.push(row.clone()) }
     for row in above { frame.rows.push(row.clone()) }
     let panel_top = frame.rows.len()
@@ -61,7 +62,7 @@ pub fn compose_scrollback(mut ui: Ui, mut transcript: Transcript, width: u64, he
     } else {
         editor_panel(ui, width, height)
     }
-    let frame = Frame { room: Room { editor: width.saturating_sub(2), transcript: height } }
+    let frame = Frame { room: Room { editor: content_width(width), transcript: height } }
     for row in header_rows(ui, width) { frame.rows.push(row.clone()) }
     for row in transcript.window(0, transcript.height()) { frame.rows.push(row.clone()) }
     for row in status_rows(ui, width, height, now_ms) { frame.rows.push(row.clone()) }
@@ -86,18 +87,24 @@ priv fn card_layout(ui: Ui, width: u64) -> Layout {
     }
 }
 
+// The name with a few hints at the other end, over a rule.
 priv fn header_rows(ui: Ui, width: u64) -> Vec<Line> {
     if !ui.show_header { return [] }
     let title = Line {}
-    title.add(" bloodborne", .Accent, BOLD)
-    let interrupt = ui.keys.label("app.interrupt")
-    let clear = ui.keys.label("app.clear")
-    let exit = ui.keys.label("app.exit")
-    let expand = ui.keys.label("app.tools.expand")
-    let hints = " $interrupt to interrupt, $clear to clear (twice to exit), $exit to exit\n / for commands, ! to run a shell command, @ to name a file, $expand to expand tools"
-    let rows: Vec<Line> = [title]
-    for text in std.text.split(hints, "\n") { rows.push(line(clip(text, width), .Dim)) }
-    rows
+    title.add(" ◈ ", .BorderAccent, BOLD)
+    title.add("BLOODBORNE", .Text, BOLD)
+    // Hints that do not fit are left out from the end, so that none is cut.
+    let all: Vec<str> = ["/ commands", "! shell", "@ files", key_hint(ui.keys, "app.tools.expand", "expand")]
+    let hints: str = ""
+    for text in all {
+        if text.is_empty() { continue }
+        let more: str = if hints.is_empty() { text.clone() } else { "$hints · $text" }
+        if title.width() + 2 + cells(more) + 1 > width { break }
+        hints = more
+    }
+    if !hints.is_empty() { let _ = title.flush_right(line("$hints ", .Dim), width) }
+    title.clip_to(width)
+    [title, border(width, .BorderMuted, "")]
 }
 
 priv fn transcript_rows(mut ui: Ui, mut transcript: Transcript, width: u64, page: u64) -> Vec<Line> {
@@ -122,7 +129,7 @@ priv fn transcript_rows(mut ui: Ui, mut transcript: Transcript, width: u64, page
     mark_matches(ui, mut rows, first)
     if ui.scroll > 0 {
         let below = ui.scroll
-        rows[rows.len() - 1] = line(" ↓ $below more rows", .Accent)
+        rows[rows.len() - 1] = line(clip("  ↓ $below more rows", width), .Accent)
     }
     rows
 }
@@ -193,7 +200,9 @@ priv fn search_box(mut frame: Frame, ui: Ui, width: u64, page: u64) {
     let buttons: str = " ↑ ${first_key(previous)} · ↓ ${first_key(next)} "
     if cells(buttons) + 2 > inner { buttons = " ↑ ↓ " }
     let rule = inner.saturating_sub(cells(buttons) + 1)
-    let bottom: Vec<Span> = [Span { text: "└${"─".repeat(rule)}$buttons─┘", color: .Border }]
+    let bottom: Vec<Span> = [
+        Span { text: "└${"─".repeat(rule)}", color: .Border }, Span { text: buttons, color: .Dim }, Span { text: "─┘", color: .Border },
+    ]
     frame.rows[0].overlay(column, size, top)
     frame.rows[1].overlay(column, size, middle)
     frame.rows[2].overlay(column, size, bottom)
@@ -218,22 +227,22 @@ priv fn status_rows(ui: Ui, width: u64, height: u64, now_ms: u64) -> Vec<Line> {
         rows.push(blank())
         let row = Line {}
         let frame = SPINNER[now_ms / SPINNER_MS % SPINNER.len()]
-        row.add(" $frame ", .Accent)
-        row.add(clip(message, width.saturating_sub(3)), .Muted)
+        row.add("  $frame ", .Accent)
+        row.add(clip(message, width.saturating_sub(4)), .Muted)
         rows.push(move row)
         if ui.view.activity is .Retrying { error, .. } {
             let reason = safe_one(error)
-            rows.push(line(clip("   $reason", width), .Warning))
+            rows.push(line(clip("    $reason", width), .Warning))
         }
     }
     for queued in ui.queued {
         let label: str = if queued.follow_up { "Follow-up" } else { "Steering" }
         let text = safe_one(queued.text)
-        rows.push(line(clip(" $label: $text", width), .Dim))
+        rows.push(line(clip("  $label: $text", width), .Dim))
     }
     if !ui.queued.is_empty() {
         let dequeue = ui.keys.label("app.message.dequeue")
-        rows.push(line(clip(" ↳ $dequeue to edit all queued messages", width), .Dim))
+        rows.push(line(clip("  ↳ $dequeue to edit all queued messages", width), .Dim))
     }
     // Selectors and screens take the editor's place and need the room.
     if ui.overlay is .None && ui.screen is .None {
@@ -247,19 +256,25 @@ priv fn todo_rows(todos: Vec<wire.TodoItem>, width: u64, height: u64) -> Vec<Lin
     if todos.is_empty() { return [] }
     let done: u64 = 0
     for item in todos { if item.status == "completed" { done += 1 } }
-    let rows: Vec<Line> = [line(clip(" Todos $done/${todos.len()}", width), .Muted)]
+    let rows: Vec<Line> = [line(clip("  ◆ Todos $done/${todos.len()}", width), .Muted)]
     if height < TODO_MIN_HEIGHT { return rows }
     let picked = picked_todos(todos)
     for i in 0..todos.len() {
         if !picked.contains(i) { continue }
-        let color: Tok = match todos[i].status {
-            "in_progress" => .Accent,
-            "pending" => .Text,
-            _ => .Dim,
-        }
-        rows.push(line(clip(" ${todos[i].marker()} ${safe_one(todos[i].content)}", width), color))
+        let (glyph, color) = todo_look(todos[i].status)
+        rows.push(line(clip("  $glyph ${safe_one(todos[i].content)}", width), color))
     }
     rows
+}
+
+// The strip's own glyph for a status. `TodoItem.marker` stays the one for text the model reads.
+priv fn todo_look(status: str) -> (str, Tok) {
+    match status {
+        "completed" => ("■", .Dim),
+        "in_progress" => ("◈", .Accent),
+        "cancelled" => ("✕", .Dim),
+        _ => ("◇", .Text),
+    }
 }
 
 // The items worth a row: the ones being worked on, then the next ones, then the ones that ended last.
@@ -278,7 +293,7 @@ priv fn picked_todos(todos: Vec<wire.TodoItem>) -> Vec<u64> {
 
 priv fn editor_panel(ui: Ui, width: u64, height: u64) -> Panel {
     let color: Tok = if ui.editor.text.starts_with("!") { .BashMode } else { level_color(ui.view.status.thinking) }
-    let room = width.saturating_sub(2)
+    let room = content_width(width)
     let text = ui.editor.text.clone()
     let rows = layout_rows(text, room)
     let (at, column) = cursor_at(text, rows, ui.editor.cursor)
@@ -287,16 +302,18 @@ priv fn editor_panel(ui: Ui, width: u64, height: u64) -> Panel {
     let first = if at + 1 > visible { at + 1 - visible } else { 0 }
     let panel = Panel {}
     let above = if first > 0 { "↑ $first more" } else { "" }
-    panel.rows.push(border(width, color, above))
+    panel.rows.push(border(width, .BorderMuted, above))
     for i in first..first + visible {
         let row = rows[i]
-        let shown = safe_one(text[row.start..row.end].clone())
-        panel.rows.push(line(" $shown", .Text))
+        // The placeholder is drawn behind the cursor, which stays where typing starts.
+        let shown = if text.is_empty() { line(clip(PLACEHOLDER, room), .Dim) } else { line(safe_one(text[row.start..row.end].clone()), .Text) }
+        panel.rows.push(inset(shown, .ToolPendingBg, color))
     }
     let left = rows.len() - first - visible
     let below = if left > 0 { "↓ $left more" } else { "" }
-    panel.rows.push(border(width, color, below))
-    let column_at = if column + 1 < width { column + 1 } else { width.saturating_sub(1) }
+    panel.rows.push(border(width, .BorderMuted, below))
+    let wanted = CONTENT_COLUMN + column
+    let column_at = if wanted < width { wanted } else { width.saturating_sub(1) }
     panel.cursor = .Some((column_at, at - first + 1))
     if ui.completion is .Some(completion) {
         for row in completion.picker.rows(width, POPUP_ROWS) { panel.rows.push(row.clone()) }
@@ -305,21 +322,17 @@ priv fn editor_panel(ui: Ui, width: u64, height: u64) -> Panel {
 }
 
 priv fn overlay_panel(ui: Ui, overlay: Overlay, width: u64) -> Panel {
-    let panel = Panel {}
-    panel.rows.push(border(width, .BorderAccent, ""))
-    panel.rows.push(line(" ${overlay.picker.title}", .Accent))
+    let panel = Panel.titled(width, overlay.picker.title)
     let query = safe_one(overlay.picker.query)
-    panel.rows.push(line(clip(" > $query", width), .Text))
     let column = cells(query) + 3
-    panel.cursor = .Some((if column < width { column } else { width.saturating_sub(1) }, 2))
+    panel.cursor = .Some((if column < width { column } else { width.saturating_sub(1) }, panel.rows.len()))
+    panel.rows.push(line(clip(" > $query", width), .Text))
     if overlay.loading {
         panel.rows.push(line("  Loading...", .Muted))
     } else {
         for row in overlay.picker.rows(width, OVERLAY_ROWS) { panel.rows.push(row.clone()) }
     }
-    let confirm = ui.keys.label("tui.select.confirm")
-    let cancel = ui.keys.label("tui.select.cancel")
-    panel.rows.push(line(clip(" $confirm to select, $cancel to cancel", width), .Dim))
-    panel.rows.push(border(width, .BorderAccent, ""))
+    panel.segments(width, [key_hint(ui.keys, "tui.select.confirm", "to select"), key_hint(ui.keys, "tui.select.cancel", "to cancel")], .Dim)
+    panel.close(width)
     panel
 }

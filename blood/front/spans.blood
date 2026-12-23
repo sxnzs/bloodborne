@@ -1,4 +1,5 @@
-// Cutting the spans of a screen row at display columns, to mark a part or lay something over it.
+// Cutting the spans of a screen row at display columns, to mark a part, lay something over it or
+// make it fit.
 namespace front
 
 // The spans before and from a column. A wide character that straddles it becomes spaces.
@@ -71,4 +72,24 @@ pub fn Line.overlay(mut l: Line, column: u64, width: u64, over: Vec<Span>) {
     l.spans = spans
     // A picture would be drawn over what is laid here.
     l.image = .None
+}
+
+/// Ends a row of `width` cells with `tail`, at least two cells after what the row holds. False,
+/// with the row unchanged, when there is no room for that.
+pub fn Line.flush_right(mut l: Line, tail: Line, width: u64) -> bool {
+    let used = l.width()
+    let size = tail.width()
+    if size == 0 { return used <= width }
+    if used + 2 + size > width { return false }
+    l.spans.push(Span { text: " ".repeat(width - used - size) })
+    for span in tail.spans { l.spans.push(span.clone()) }
+    true
+}
+
+/// Cuts a row to `width` cells, ending in an ellipsis when something was cut.
+pub fn Line.clip_to(mut l: Line, width: u64) {
+    if l.width() <= width { return }
+    let (kept, _) = split_at(l.spans, width.saturating_sub(1))
+    l.spans = kept.clone()
+    if width > 0 { l.add("…", .Dim) }
 }

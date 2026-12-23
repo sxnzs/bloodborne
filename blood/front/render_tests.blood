@@ -71,9 +71,39 @@ test "shell output keeps its last rows until expanded" {
     let tool = done_tool("bash", "{\"command\":\"ls\",\"timeout\":5}", "1\n2\n3\n4\n5\n6\n7", "null")
     let short = joined(tool_card(tool, style(false)))
     assert short.contains("$ ls (timeout 5s)")
-    assert short.contains("(2 earlier lines, ctrl+o to expand)") && !short.contains("\n 2\n") && short.contains("\n 7")
+    assert short.contains("(2 earlier lines, ctrl+o to expand)") && !short.contains("\n  2\n") && short.contains("\n  7")
     let long = joined(tool_card(tool, style(true)))
-    assert long.contains("\n 1\n") && !long.contains("to expand")
+    assert long.contains("\n  1\n") && !long.contains("to expand")
+}
+
+test "a tool card shows its state in the rail, the glyph and the note at its right end" {
+    let read = tool_card(done_tool("read", "{\"path\":\"/home/u/p/a.rs\"}", "a\nb\nc", "null"), style(false))
+    assert read.len() == 1 && read[0].rail == .BorderMuted && read[0].bg == .ToolSuccessBg
+    let text = read[0].plain()
+    // One column stays free on the right of the 60.
+    assert text.starts_with("  ◆ read ~/p/a.rs ") && text.ends_with(" 3 lines · ctrl+o") && read[0].width() == 59
+    let edit = tool_card(done_tool("edit", "{\"path\":\"a.rs\"}", "ok", "{\"diff\":\"-1 a\\n+1 b\\n+2 c\\n 3 d\"}"), style(false))
+    assert edit[0].plain().ends_with(" +2 -1")
+    let write = tool_card(done_tool("write", "{\"path\":\"a.txt\",\"content\":\"one\\n\"}", "ok", "null"), style(false))
+    assert write[0].plain().ends_with(" 1 line")
+    let call = ToolView { call_id: "c", name: "bash", args: "{\"command\":\"ls\"}", state: .Running }
+    let running = tool_card(call, style(false))
+    assert running[0].rail == .Accent && running[0].plain().starts_with("  ◇ $ ls ") && running[0].plain().ends_with(" running")
+    call.state = .Failed
+    let failed = tool_card(call, style(false))
+    assert failed[0].rail == .Error && failed[0].plain().starts_with("  ✕ $ ls ") && failed[0].plain().ends_with(" failed")
+}
+
+test "a tool card without room for the note leaves it out" {
+    let tool = done_tool("read", "{\"path\":\"/home/u/p/a.rs\"}", "a\nb\nc", "null")
+    let narrow = CardStyle { width: 24, expanded: false, expand_keys: "ctrl+o", home: "/home/u", cwd: "/home/u/p" }
+    let rows = tool_card(tool, narrow)
+    assert plain(rows) == ["  ◆ read ~/p/a.rs"]
+    // A header of several rows has none either, so that a search finds words across the break.
+    let long = done_tool("bash", "{\"command\":\"echo alpha beta gamma\"}", "x", "null")
+    let wrapped = tool_card(long, narrow)
+    assert !joined(wrapped).contains("1 line") && wrapped[1].plain().starts_with("    ") && wrapped[1].rail == .BorderMuted
+    assert find(corpus_of(plain(wrapped)), "echo alpha beta gamma").len() == 1
 }
 
 test "read shows only its header until expanded" {
@@ -145,7 +175,7 @@ test "the transcript rebuilds only what changed and windows its rows" {
     let transcript = Transcript {}
     transcript.update(view, layout_of(20))
     assert transcript.height() == 4
-    assert plain(transcript.window(1, 2)) == [" one", ""]
+    assert plain(transcript.window(1, 2)) == ["  one", ""]
     view.apply(.ToolStart(wire.ToolCall { id: "c", name: "bash", args: "{}" }))
     transcript.update(view, layout_of(20))
     let before = transcript.height()
@@ -153,6 +183,38 @@ test "the transcript rebuilds only what changed and windows its rows" {
     transcript.update(view, layout_of(20))
     assert transcript.height() == before + 2
     assert joined(transcript.window(0, 100)).contains("hello")
+}
+
+test "a rail is drawn over column 0 without being part of the text" {
+    let row = inset(line("hello", .Text), .UserMessageBg, .BorderAccent)
+    assert row.plain() == "  hello" && row.width() == 7
+    let theme = builtin_theme(true)
+    let shown = encode_row(theme, .Truecolor, row, 10)
+    // Crimson on the background of the row, then the text.
+    assert shown.starts_with("\x1b[0;38;2;220;38;38;48;2;24;16;18m$RAIL") && shown.contains("hello")
+    assert std.text.split(shown, RAIL).len() == 2
+    assert !encode_row(theme, .Truecolor, line("hello", .Text), 10).contains(RAIL)
+    // Wrapped rows keep it.
+    let long = line("alpha beta", .Text)
+    long.rail = .Accent
+    let rows = wrap(long, 6)
+    assert rows.len() == 2 && rows[1].rail == .Accent
+}
+
+test "the transcript search does not see rails, and a phrase matches across wrapped rows" {
+    let view = View.new("/w")
+    view.apply(.MessageStart(.User { content: [.Text { text: "alpha beta gamma delta" }], at_ms: 0 }))
+    let transcript = Transcript {}
+    transcript.update(view, layout_of(16))
+    let rows = transcript.window(0, 100)
+    // The empty row above, then the block with its padding, all of it beside the rail.
+    assert plain(rows) == ["", "", "  alpha beta", "  gamma delta", ""]
+    assert rows[0].rail == .Plain
+    for i in 1..5 { assert rows[i].rail == .BorderAccent && rows[i].bg == .UserMessageBg }
+    let corpus = corpus_of(plain(rows))
+    assert find(corpus, RAIL).is_empty()
+    let hits = find(corpus, "beta gamma")
+    assert hits.len() == 1 && hits[0].segments.len() == 2 && hits[0].segments[0].start == 8 && hits[0].segments[1].start == 2
 }
 
 test "a typed command says how it ended" {
@@ -181,8 +243,47 @@ test "the footer shows branch, cache share, plan and the provider among several"
         wire.Model { id: "n", name: "n", api: "a", provider: "two", base_url: "" },
     ]))
     view.cache_hit = .Some(750)
-    let shown = joined(footer_rows(view, .Some("main"), "/home/u", 90))
-    assert shown.contains("~/p (main)")
-    assert shown.contains("R30 CH75.0% $$0.500 (sub) 0.5%/200k (auto)")
-    assert shown.contains("(one) m")
+    let rows = footer_rows(view, .Some("main"), "/home/u", 90)
+    assert rows.len() == 2 && rows[0].width() == 90 && rows[1].width() == 90
+    assert rows[0].bg == .ToolPendingBg && rows[1].bg == .Plain
+    assert rows[0].plain().starts_with(" ◈ BUILD │ one/m ") && rows[0].plain().ends_with(" ──────── 0.5%/200k auto ")
+    assert rows[1].plain().starts_with("  ~/p  ⎇ main ") && rows[1].plain().ends_with(" ↑10 · R30 75.0% · (sub) ")
+}
+
+priv fn footer_view(context_tokens: u64) -> View {
+    let view = View.new("/home/u/p")
+    let model = wire.Model { id: "claude-opus", name: "m", api: "a", provider: "one", base_url: "", reasoning: true, context_window: 200000 }
+    let cost = wire.Cost { total: 0.412 }
+    view.apply(.Status(wire.Status {
+        cwd: "/home/u/p", model: .Some(model), thinking: .High, session_name: .Some("work"), context_tokens,
+        usage: wire.Usage { input: 48000, output: 3200, cost },
+    }))
+    view
+}
+
+test "the context gauge fills and changes color as the window does" {
+    let calm = context_gauge(footer_view(24800).status, 8)
+    assert calm.plain() == "━─────── 12.4%/200k auto " && calm.spans[0].color == .Accent && calm.spans[2].color == .Text
+    let high = context_gauge(footer_view(150000).status, 8)
+    assert high.plain().starts_with("━━━━━━── 75.0%") && high.spans[0].color == .Warning && high.spans[2].color == .Warning
+    let full = context_gauge(footer_view(190000).status, 8)
+    assert full.plain().starts_with("━━━━━━━━ 95.0%") && full.spans[0].color == .Error && full.spans[1].color == .Error
+    // More than fits, which a smaller model after a switch can have, does not overflow the bar.
+    assert context_gauge(footer_view(500000).status, 8).plain().starts_with("━━━━━━━━ 250.0%")
+}
+
+test "the footer names the session and its cost, and gives way without overflowing" {
+    let view = footer_view(24800)
+    let rows = footer_rows(view, .Some("main"), "/home/u", 100)
+    assert rows[0].plain().starts_with(" ◈ BUILD │ claude-opus · high ")
+    assert rows[1].plain().starts_with("  ~/p  ⎇ main  ·  work ") && rows[1].plain().ends_with(" ↑48k ↓3.2k · $$0.412 ")
+    // The bar of the gauge goes before the share, and the tokens before the cost.
+    let narrow = footer_rows(view, .Some("main"), "/home/u", 48)
+    assert !narrow[0].plain().contains("─") && narrow[0].plain().ends_with(" 12.4%/200k auto ")
+    let tight = footer_rows(view, .Some("main"), "/home/u", 36)
+    assert !tight[1].plain().contains("48k") && tight[1].plain().ends_with(" $$0.412 ")
+    for width in 1..120u64 {
+        let any = footer_rows(view, .Some("main"), "/home/u", width)
+        assert any.len() == 2 && any[0].width() <= width && any[1].width() <= width
+    }
 }
