@@ -32,7 +32,7 @@ test "a wrapping toolbox adds tools, and a tool found during a run is declared b
             let kinds: Vec<str> = []
             for e in core.session.entries { kinds.push(if e.kind is .System { "system" } else if e.is_assistant() { "reply" } else { "other" }) }
             assert std.text.join(kinds, " ") == "system other reply other other system reply"
-            assert core.session.entries[5].line.contains("\"toolsAdded\":[{\"name\":\"found\"")
+            assert core.session.line(5).contains("\"toolsAdded\":[{\"name\":\"found\"")
         }
     }
     let after = std.sync.Shared.with_mutex(shared) { mut s => s.clone() }

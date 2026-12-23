@@ -26,7 +26,7 @@ const FAREWELL_NS: u64 = 1_000_000_000
 /// Runs the engine behind a server until a client sends `quit`. The address goes to stdout, for a script to read.
 pub fn run_serve(
     a: Args, desk: std.sync.Shared<std.sync.Mutex<agent.Desk>>, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>,
-    setup: agent.Setup, session: agent.Session,
+    move setup: agent.Setup, move session: agent.Session,
 )
     needs {
         agent.Host, agent.Pause, agent.Trash, agent.Sharer, wire.Abort, wire.Provider, wire.Accounts, wire.Toolbox, std.tasks.Tasks,
@@ -40,8 +40,10 @@ pub fn run_serve(
         std.sys.Stdio.eprintln("Warning: anyone who can reach ${server.url()} can run commands on this machine. Set a token with --token or $TOKEN_VARIABLE.")
     }
     let _ = try std.sys.Stdio.write_out("${server.url()}\n")
+    let handed = agent.hand_over_session(move setup, move session)
+    defer std.sync.Channel.release(move handed)
     scope {
-        let engine = fork { agent.serve(commands, desk, setup.clone(), session.clone()) }
+        let engine = fork { agent.serve_handed(commands, desk, handed) }
         server.run(commands, events, token)
         std.tasks.Task.join_ok(move engine)
     }
@@ -224,25 +226,33 @@ priv fn Hub.new() -> Hub { Hub { stream: front.RecordStream.new() } }
 // Takes what the engine reported, waiting up to `wait_ns` for the first event, and returns it as SSE frames.
 priv fn Hub.catch_up(mut hub: Hub, events: std.sync.Channel<wire.Event>, wait_ns: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Stdio } {
     let frames = std.bytes.Bytes.new()
-    let next = events.recv_timeout(wait_ns)
-    loop {
-        let event: wire.Event = match next {
-            .Ok(e) => e,
-            .Err(.Timeout) => return frames,
-            .Err(.Closed) => .Closed,
+    let wait = wait_ns
+    while !hub.closed {
+        let next = events.recv_timeout(wait)
+        wait = 0
+        if next is .Err(.Timeout) { break }
+        let .Ok(event) = next else {
+            hub.take(mut frames, .Closed)
+            break
         }
-        hub.note(event)
-        for r in event_records(mut hub.stream, event, std.sys.Clock.now() / 1_000_000) { put_frame(mut frames, r) }
-        // Whoever started the server only sees this terminal.
-        if event is .Notice { text, is_error } && is_error { std.sys.Stdio.eprintln(text) }
-        if hub.closed { return frames }
-        next = events.recv_timeout(0)
+        hub.take(mut frames, move event)
     }
     frames
 }
 
-priv fn Hub.note(mut hub: Hub, event: wire.Event) {
-    match event {
+priv fn Hub.take(mut hub: Hub, mut frames: std.bytes.Bytes, move event: wire.Event) needs { std.sys.Clock, std.sys.Stdio } {
+    for r in event_records(mut hub.stream, event, std.sys.Clock.now() / 1_000_000) { put_frame(mut frames, r) }
+    // Whoever started the server only sees this terminal.
+    if event is .Notice { text, is_error } && is_error { std.sys.Stdio.eprintln(text) }
+    hub.note(move event)
+}
+
+priv fn Hub.note(mut hub: Hub, move event: wire.Event) {
+    if event is .MessageStart(.Assistant(_)) {
+        hub.partial = [move event]
+        return
+    }
+    match move event {
         .Status(status) => {
             hub.status = status.clone()
             hub.ready = true
@@ -254,7 +264,7 @@ priv fn Hub.note(mut hub: Hub, event: wire.Event) {
             hub.follow_up = follow_up.clone()
         }
         .Reset { messages } => {
-            hub.messages = messages.clone()
+            hub.messages = messages
             hub.partial = []
             hub.tools = []
         }
@@ -263,11 +273,10 @@ priv fn Hub.note(mut hub: Hub, event: wire.Event) {
             hub.running = false
             hub.tools = []
         }
-        .MessageStart(message) => if message is .Assistant(_) { hub.partial = [event.clone()] },
         .MessageDelta(delta) => add_delta(mut hub.partial, delta),
         .MessageEnd(message) => {
-            hub.messages.push(message.clone())
             if message is .Assistant(_) { hub.partial = [] }
+            hub.messages.push(message)
         }
         .ShellResult(run) => {
             hub.messages.push(.Shell(run.clone()))
@@ -285,18 +294,37 @@ priv fn Hub.note(mut hub: Hub, event: wire.Event) {
 priv fn add_delta(mut partial: Vec<wire.Event>, delta: wire.Delta) {
     if !partial.is_empty() {
         let last = partial.len() - 1
-        let joined: Option<wire.Delta> = match (partial[last], delta) {
-            (.MessageDelta(.Text { index, text }), .Text { index: at, text: more }) if index == at => .Some(.Text { index, text: "$text$more" }),
-            (.MessageDelta(.Thinking { index, text }), .Thinking { index: at, text: more }) if index == at => .Some(.Thinking { index, text: "$text$more" }),
-            (.MessageDelta(.CallArgs { index, json }), .CallArgs { index: at, json: more }) if index == at => .Some(.CallArgs { index, json: "$json$more" }),
-            _ => .None,
-        }
-        if joined is .Some(sum) {
-            partial[last] = .MessageDelta(sum.clone())
-            return
-        }
+        let held = std.mem.replace(mut partial[last], .TurnStart)
+        let (kept, joined) = extended(move held, delta)
+        partial[last] = kept
+        if joined { return }
     }
     partial.push(.MessageDelta(delta.clone()))
+}
+
+// The event with the text of `delta` at its end, and whether they belong to the same block.
+priv fn extended(move held: wire.Event, delta: wire.Delta) -> (wire.Event, bool) {
+    match move held {
+        .MessageDelta(.Text { index, text }) => {
+            let all = move text
+            let same = delta is .Text { index: at, text: more } && at == index
+            if delta is .Text { index: at, text: more } && at == index { all.push(more) }
+            (.MessageDelta(.Text { index, text: all }), same)
+        }
+        .MessageDelta(.Thinking { index, text }) => {
+            let all = move text
+            let same = delta is .Thinking { index: at, text: more } && at == index
+            if delta is .Thinking { index: at, text: more } && at == index { all.push(more) }
+            (.MessageDelta(.Thinking { index, text: all }), same)
+        }
+        .MessageDelta(.CallArgs { index, json }) => {
+            let all = move json
+            let same = delta is .CallArgs { index: at, json: more } && at == index
+            if delta is .CallArgs { index: at, json: more } && at == index { all.push(more) }
+            (.MessageDelta(.CallArgs { index, json: all }), same)
+        }
+        other => (move other, false),
+    }
 }
 
 // The frames that bring a new client up to date.

@@ -2,16 +2,16 @@
 namespace app
 
 /// The options for the interactive mode.
-pub fn screen_options(a: Args, place: Place, ready: Ready, prompts: Vec<front.Prompt>) -> front.InteractiveOptions {
-    let options = display_options(a, place, ready.settings, prompts)
-    options.cwd = ready.setup.cwd.clone()
-    options.theme_files = theme_files(ready.setup.resources)
+pub fn screen_options(a: Args, place: Place, setup: agent.Setup, settings: agent.Settings, prompts: Vec<front.Prompt>) -> front.InteractiveOptions {
+    let options = display_options(a, place, settings, prompts)
+    options.cwd = setup.cwd.clone()
+    options.theme_files = theme_files(setup.resources)
     // `quietStartup` is true, false or "header", which keeps the header and hides the details.
-    let c = std.json.Cursor.new(ready.settings.raw)
+    let c = std.json.Cursor.new(settings.raw)
     let quiet = c.bool_or("quietStartup", false) ?? false
     let header_only = (c.str_or("quietStartup", "") ?? "") == "header"
     options.show_header = a.verbose || !quiet
-    if a.verbose || (!quiet && !header_only) { options.details = startup_details(ready.setup) }
+    if a.verbose || (!quiet && !header_only) { options.details = startup_details(setup) }
     options
 }
 

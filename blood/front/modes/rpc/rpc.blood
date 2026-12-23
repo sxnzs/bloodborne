@@ -68,7 +68,7 @@ priv fn rpc_serve(commands: std.sync.Channel<wire.Command>, inbox: std.sync.Chan
     let writable = true
     while !(ended && rpc.closed) {
         let input: RpcInput = inbox.recv() catch { std.sync.ChannelClosed => return 1 }
-        match input {
+        match move input {
             .Line(line) => {
                 if !ready {
                     pending_lines.push(line)
@@ -92,7 +92,7 @@ priv fn rpc_serve(commands: std.sync.Channel<wire.Command>, inbox: std.sync.Chan
                 let becomes_ready = !ready && (event is .Status(_) || event is .Closed)
                 // The core is only expected to close after `Quit`, which follows the end of input.
                 if event is .Closed && !ended { code = 1 }
-                apply_step(rpc.event(event, std.sys.Clock.now() / 1_000_000), commands, mut writable, mut code)
+                apply_step(rpc.event(move event, std.sys.Clock.now() / 1_000_000), commands, mut writable, mut code)
                 if becomes_ready {
                     ready = true
                     for line in pending_lines {

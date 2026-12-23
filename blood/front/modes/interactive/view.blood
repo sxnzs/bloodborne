@@ -95,6 +95,10 @@ pub struct View {
     pub commands: Vec<wire.SlashCommand> = []
     /// The session's todo list, in the model's order.
     pub todos: Vec<wire.TodoItem> = []
+    /// Where the last entry of each call id is.
+    priv tools: Map<str, u64> = Map.new()
+    /// No tool before this position is pending or running.
+    priv settled_to: u64 = 0
     /// Counts transcript replacements, so renderers drop their caches.
     pub generation: u64 = 0
     pub closed: bool = false

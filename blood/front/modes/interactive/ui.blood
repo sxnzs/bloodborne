@@ -124,14 +124,18 @@ pub fn Ui.event(mut ui: Ui, move event: wire.Event) -> Vec<Effect> {
     let models = ui.view.models.count
     let providers = ui.view.providers.count
     let trees = ui.view.tree.count
-    let seen = event.clone()
+    // The view takes the event, so an open screen gets a copy of the few kinds it listens to.
+    let seen: Option<wire.Event> = match event {
+        .Sessions(_) | .Tree { .. } | .Settings { .. } | .Models(_) | .Notice { .. } | .LoginDone { .. } => .Some(event.clone()),
+        _ => .None,
+    }
     ui.view.apply(move event)
     if ui.view.models.count != models { models_arrived(mut ui, mut effects) }
     if ui.view.providers.count != providers && ui.overlay is .Some(o) && (o.kind == .AccountLogins || o.kind == .KeyLogins) {
         refresh_overlay(mut ui)
     }
     if ui.view.tree.count != trees && ui.overlay is .Some(o) && o.kind == .Fork { refresh_overlay(mut ui) }
-    ui.screen_event(seen, mut effects)
+    if seen is .Some(kept) { ui.screen_event(kept, mut effects) }
     effects
 }
 

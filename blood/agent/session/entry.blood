@@ -33,13 +33,20 @@ pub struct CompactionInfo {
     pub modified_files: Vec<str> = []
 }
 
-/// One session entry. `line` is the exact text of the file and the only thing ever written back.
+/// Where the exact text of an entry is.
+pub enum EntryText {
+    Own(str)
+    /// A range of the text the session was loaded from, which is kept once and not cut into copies.
+    Loaded { from: u64, to: u64 }
+}
+
+/// One session entry. `text` is the exact text of the file and the only thing ever written back; `Session.line` reads it.
 pub struct Entry {
     pub id: str
     pub parent: Option<str>
     pub at_ms: u64
     pub kind: EntryKind
-    pub line: str
+    pub text: EntryText
 }
 
 const COMPACTION_PREFIX: str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
@@ -49,13 +56,16 @@ const BRANCH_SUFFIX: str = "</summary>"
 
 /// Reads one entry line. It fails only when the line is not an object with a string `id`.
 /// A known kind with a broken body becomes `Other`, so the line still survives.
-pub fn entry_from_line(line: str) -> Entry fails { std.json.Bad } {
+pub fn entry_from_line(line: str) -> Entry fails { std.json.Bad } { entry_from(line, .Own(line.clone()))? }
+
+/// `entry_from_line` for a line that is kept as `text`.
+pub fn entry_from(line: str, move text: EntryText) -> Entry fails { std.json.Bad } {
     let c = std.json.Cursor.new(line)
     let id = c.field("id")?.as_str()?
     let parent = c.opt_str("parentId") ?? .None
     let at_ms = iso_to_ms(c.str_or("timestamp", "") ?? "") ?? 0
     let kind = kind_from(c) ?? .Other
-    Entry { id, parent, at_ms, kind, line: line.clone() }
+    Entry { id, parent, at_ms, kind, text }
 }
 
 priv fn kind_from(c: std.json.Cursor) -> EntryKind fails { std.json.Bad } {
@@ -182,6 +192,16 @@ pub fn Entry.message(e: Entry) -> Option<wire.Message> {
         }
         .Compaction(c) => .Some(user_text("$COMPACTION_PREFIX${c.summary}$COMPACTION_SUFFIX", e.at_ms)),
         _ => .None,
+    }
+}
+
+/// Whether `message` gives one.
+pub fn Entry.adds_message(e: Entry) -> bool {
+    match e.kind {
+        .Chat(_) | .Custom { .. } | .Compaction(_) => true,
+        .Shell { hidden, .. } => !hidden,
+        .BranchSummary { summary, .. } => !summary.is_empty(),
+        _ => false,
     }
 }
 

@@ -71,6 +71,7 @@ pub fn main() -> u8 needs {
         }
     }
     let all = config.catalog.models()
+    let active = run.active.clone()
     let use_mcp = !a.no_mcp && !a.no_tools && !a.list_models
     let inherited_env = std.sys.Env.vars()
     let mcp_env = config.env.clone()
@@ -93,19 +94,19 @@ pub fn main() -> u8 needs {
         if native {
             provide {
                 NativeByAddress, ai.Provider.Live(config), tools.Provider.Claude(setup, claude_program), ai.Accounts.Live(config),
-                tools.Toolbox.Live(setup, run.active),
+                tools.Toolbox.Live(setup, active),
                 ai.Toolbox.Web(web_fetch_enabled(a), web_search_enabled(a)),
                 tools.Toolbox.HandOff(setup, hand_off.clone()),
                 agent.Pause.Live, agent.Trash.Live, agent.Sharer.Live, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
-            } { run_with_mcp(use_mcp, a, place, mut run, all, desk, commands, events, mcp_cwd, mcp_trusted, mcp_env, mcp_allow, mcp_exclude, mcp_tmp, inherited_env) }
+            } { run_with_mcp(use_mcp, a, place, move run, all, desk, commands, events, mcp_cwd, mcp_trusted, mcp_env, mcp_allow, mcp_exclude, mcp_tmp, inherited_env) }
         } else {
             provide {
                 ai.Transport.Curl, ai.Provider.Live(config), tools.Provider.Claude(setup, claude_program), ai.Accounts.Live(config),
-                tools.Toolbox.Live(setup, run.active),
+                tools.Toolbox.Live(setup, active),
                 ai.Toolbox.Web(web_fetch_enabled(a), web_search_enabled(a)),
                 tools.Toolbox.HandOff(setup, hand_off),
                 agent.Pause.Live, agent.Trash.Live, agent.Sharer.Live, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
-            } { run_with_mcp(use_mcp, a, place, mut run, all, desk, commands, events, mcp_cwd, mcp_trusted, mcp_env, mcp_allow, mcp_exclude, mcp_tmp, inherited_env) }
+            } { run_with_mcp(use_mcp, a, place, move run, all, desk, commands, events, mcp_cwd, mcp_trusted, mcp_env, mcp_allow, mcp_exclude, mcp_tmp, inherited_env) }
         }
     }
 }
@@ -161,7 +162,7 @@ priv fn allow_mcp_patterns(tools: Option<Vec<str>>) -> Option<Vec<str>> {
 }
 
 priv fn run_with_mcp(
-    use_mcp: bool, a: Args, place: Place, mut run: Begun, all: Vec<wire.Model>,
+    use_mcp: bool, a: Args, place: Place, move run: Begun, all: Vec<wire.Model>,
     desk: std.sync.Shared<std.sync.Mutex<agent.Desk>>, commands: std.sync.Channel<wire.Command>,
     events: std.sync.Channel<wire.Event>, mcp_cwd: str, mcp_trusted: bool, mcp_env: Map<str, str>,
     mcp_allow: Option<Vec<str>>, mcp_exclude: Vec<str>, mcp_tmp: str, inherited_env: Vec<(str, str)>,
@@ -172,7 +173,7 @@ priv fn run_with_mcp(
         terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
     if !use_mcp {
-        return talk_or_say(a, place, run, all, "", desk, commands, events)
+        return talk_or_say(a, place, move run, all, "", desk, commands, events)
     }
     let loaded = mcp.load_mcp_config(place.agent_dir, mcp_cwd, place.home, mcp_trusted, mcp_env)
     let mgr = mcp.Manager.start(loaded, mcp_allow, mcp_exclude, VERSION, mcp_tmp, inherited_env)
@@ -181,7 +182,7 @@ priv fn run_with_mcp(
     let specs_cache = mgr.spec_snapshot()
     let shared = std.sync.Shared.new_mutex(move mgr)
     let code = provide { mcp.Toolbox.Mcp(shared, specs_cache) } {
-        talk_or_say(a, place, run, all, summary, desk, commands, events)
+        talk_or_say(a, place, move run, all, summary, desk, commands, events)
     }
     std.sync.Shared.release_mutex(move specs_cache)
     std.sync.Shared.release_mutex_with(move shared) { move m => m.close() }
@@ -239,13 +240,13 @@ priv fn first_prompts(a: Args, place: Place, single: bool) -> Vec<front.Prompt> 
     prompts
 }
 
-priv fn talk_or_say(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, mcp_summary: str, desk: std.sync.Shared<std.sync.Mutex<agent.Desk>>, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>) -> u8
+priv fn talk_or_say(a: Args, place: Place, move run: Begun, all: Vec<wire.Model>, mcp_summary: str, desk: std.sync.Shared<std.sync.Mutex<agent.Desk>>, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>) -> u8
     needs {
         agent.Host, agent.Pause, agent.Trash, agent.Sharer, wire.Abort, wire.Provider, wire.Accounts, wire.Toolbox, std.tasks.Tasks,
         std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Net,
         terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
-    let code = try talk(a, place, run, all, mcp_summary, desk, commands, events)
+    let code = try talk(a, place, move run, all, mcp_summary, desk, commands, events)
     match code {
         .Ok(c) => c,
         .Err(e) => {
@@ -255,7 +256,7 @@ priv fn talk_or_say(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, mcp
     }
 }
 
-priv fn talk(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, mcp_summary: str, desk: std.sync.Shared<std.sync.Mutex<agent.Desk>>, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>) -> u8
+priv fn talk(a: Args, place: Place, move run: Begun, all: Vec<wire.Model>, mcp_summary: str, desk: std.sync.Shared<std.sync.Mutex<agent.Desk>>, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>) -> u8
     needs {
         agent.Host, agent.Pause, agent.Trash, agent.Sharer, wire.Abort, wire.Provider, wire.Accounts, wire.Toolbox, std.tasks.Tasks,
         std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random, std.sys.Net,
@@ -269,8 +270,8 @@ priv fn talk(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, mcp_summar
         }
         return 0
     }
-    let single = run.single
-    let ready = start(a, place, run.prepared.clone(), all)?
+    let Begun { prepared, prompts, single, .. } = move run
+    let ready = start(a, place, move prepared, all)?
     if !mcp_summary.is_empty() {
         if ready.setup.prompt.append.is_empty() {
             ready.setup.prompt.append = mcp_summary.clone()
@@ -280,22 +281,25 @@ priv fn talk(a: Args, place: Place, run: Begun, all: Vec<wire.Model>, mcp_summar
     }
     if single && ready.setup.model is .None { fail Refused { reason: NO_MODELS } }
     let header = ready.session.header_text()
-    let setup = ready.setup.clone()
-    let session = ready.session.clone()
+    let Ready { setup, session, settings } = move ready
     if a.serve {
-        run_serve(a, desk, commands, events, setup, session)?
+        run_serve(a, desk, commands, events, move setup, move session)?
         return 0
     }
+    // Only the interactive mode reads its options, but the engine takes the setup they come from.
+    let screen = screen_options(a, place, setup, settings, prompts)
+    let handed = agent.hand_over_session(move setup, move session)
+    defer std.sync.Channel.release(move handed)
     let code: u8 = 0
     scope {
-        let engine = fork { agent.serve(commands, desk, setup.clone(), session.clone()) }
+        let engine = fork { agent.serve_handed(commands, desk, handed) }
         code = if single {
             let format: front.PrintFormat = if a.mode == .Json { .Json } else { .Text }
-            front.run_print(commands, events, front.PrintOptions { format, prompts: run.prompts.clone(), header: .Some(header), verbose: a.verbose })
+            front.run_print(commands, events, front.PrintOptions { format, prompts, header: .Some(header), verbose: a.verbose })
         } else if a.mode == .Rpc {
             front.run_rpc(commands, events)
         } else {
-            front.run_interactive(commands, events, screen_options(a, place, ready, run.prompts))
+            front.run_interactive(commands, events, screen)
         }
         std.tasks.Task.join_ok(move engine)
     }

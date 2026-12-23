@@ -97,7 +97,10 @@ pub fn fork_file(source: str, cwd: str, dir: str, id: str) -> Session needs { st
         },
     }
     let out = Session.start(cwd, .Some(dir.clone()), id, .Some(source.clone()))
-    for e in from.entries { remember(mut out, e.clone()) }
+    let Session { entries, loaded, .. } = move from
+    for e in move entries { remember(mut out, move e) }
+    out.loaded = loaded
+    out.settle_path()
     let .Some(path) = out.path else { return out }
     write_new(path, out.whole_text())?
     out.flushed = true

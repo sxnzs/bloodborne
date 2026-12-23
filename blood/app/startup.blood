@@ -82,8 +82,10 @@ pub fn start(a: Args, place: Place, move p: Prepared, all: Vec<wire.Model>) -> R
     let settings = p.settings.clone()
     let from = sources_of(a, place)
     let trusted = p.trust is .Yes
-    let session = p.session.clone()
+    let trust = p.trust
+    let session_dir = p.session_dir.clone()
     let notices = p.notices.clone()
+    let session = move p.session
     let cwd = session.header.cwd.clone()
     let scope = ai.resolve_scope(a.models.clone() ?? settings.scope.clone(), wire.Provider.models())
     for w in scope.warnings { notices.push(w.clone()) }
@@ -93,14 +95,14 @@ pub fn start(a: Args, place: Place, move p: Prepared, all: Vec<wire.Model>) -> R
         sources: from,
         scoped: scoped_ids(scope),
         trusted,
-        ask_trust: p.trust is .Ask,
+        ask_trust: trust is .Ask,
         resources: found.list.clone(),
         cwd: cwd.clone(),
         agent_dir: place.agent_dir.clone(),
         settings: settings.clone(),
         prompt: found.prompt.clone(),
         templates: found.templates.clone(),
-        session_dir: p.session_dir.clone(),
+        session_dir,
         model: choice.model.clone(),
         thinking: choice.thinking,
         agent_mode: a.agent_mode,

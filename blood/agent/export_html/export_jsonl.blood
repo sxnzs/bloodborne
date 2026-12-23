@@ -7,7 +7,7 @@ pub fn branch_jsonl(s: Session, at_ms: u64) -> str {
     let out = "${header.to_line()}\n"
     let parent: str = "null"
     for i in s.branch() {
-        out.push(rewritten(s.entries[i].line, [Change { key: "parentId", value: .Some(parent.clone()) }]))
+        out.push(rewritten(s.line(i).to_owned(), [Change { key: "parentId", value: .Some(parent.clone()) }]))
         out.push("\n")
         parent = quoted(s.entries[i].id)
     }

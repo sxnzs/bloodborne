@@ -102,7 +102,7 @@ priv layer FakeTools(stage: std.sync.Shared<std.sync.Mutex<Stage>>): wire.Toolbo
 }
 
 priv layer FakeHost(stage: std.sync.Shared<std.sync.Mutex<Stage>>): Host, wire.Abort, Pause {
-    fn emit(e: wire.Event) {
+    fn emit(move e: wire.Event) {
         std.sync.Shared.with_mutex(stage) { mut s => s.log.push(event_name(e)) }
     }
     fn take_steering() -> Vec<Queued> {

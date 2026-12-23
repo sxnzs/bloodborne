@@ -33,7 +33,7 @@ pub fn Session.plan(s: Session, policy: CompactionPolicy) -> Option<Plan> {
     if !branch.is_empty() && s.entries[branch[branch.len() - 1]].kind is .Compaction(_) { return .None }
     let all = s.project()
     if all.is_empty() { return .None }
-    let plan = Plan { first_kept: "", tokens_before: s.estimate(all).tokens }
+    let plan = Plan { first_kept: "", tokens_before: s.estimate_of(all).tokens }
     let start: u64 = 0
     if s.entries[all[0].index].kind is .Compaction(c) {
         start = 1
@@ -59,7 +59,7 @@ priv fn Session.messages_between(s: Session, all: Vec<Projected>, from: u64, to:
     let out: Vec<wire.Message> = []
     for i in from..to {
         if s.entries[all[i].index].kind is .Compaction(_) { continue }
-        if all[i].message is .Some(m) { out.push(m.clone()) }
+        if s.message_at(all[i]) is .Some(m) { out.push(m) }
     }
     out
 }
@@ -97,7 +97,7 @@ pub fn Session.find_cut(s: Session, all: Vec<Projected>, start: u64, keep_recent
         break
     }
     // Entries that add nothing stay with the message after them.
-    while cut > start && all[cut - 1].message is .None && !(s.entries[all[cut - 1].index].kind is .Compaction(_)) { cut -= 1 }
+    while cut > start && !all[cut - 1].adds && !(s.entries[all[cut - 1].index].kind is .Compaction(_)) { cut -= 1 }
     if s.opens_turn(all[cut]) { return Cut { first_kept: cut } }
     let t = cut
     while t > start {
@@ -109,12 +109,11 @@ pub fn Session.find_cut(s: Session, all: Vec<Projected>, start: u64, keep_recent
 
 priv fn Session.can_cut_at(s: Session, p: Projected) -> bool {
     if s.entries[p.index].kind is .Compaction(_) { return false }
-    let .Some(m) = p.message else { return false }
-    !(m is .ToolResult(_))
+    p.adds && !(s.entries[p.index].kind is .Chat(.ToolResult(_)))
 }
 
 priv fn Session.opens_turn(s: Session, p: Projected) -> bool {
-    p.message is .Some(_) && s.entries[p.index].starts_turn()
+    p.adds && s.entries[p.index].starts_turn()
 }
 
 // After a retry, the last input is followed only by attempts that were edited out. The cut may then
@@ -123,12 +122,12 @@ priv fn Session.only_failed_attempts_after(s: Session, all: Vec<Projected>, cut:
     let omitted: Vec<str> = []
     let failed_reply = false
     for i in cut + 1..all.len() {
-        let e = s.entries[all[i].index].clone()
-        if e.kind is .Compaction(_) { return false }
-        if e.message() is .None { continue }
-        if all[i].message is .Some(_) { return false }
-        omitted.push(e.id.clone())
-        if e.is_assistant() { failed_reply = true }
+        let at = all[i].index
+        if s.entries[at].kind is .Compaction(_) { return false }
+        if !s.entries[at].adds_message() { continue }
+        if all[i].adds { return false }
+        omitted.push(s.entries[at].id.clone())
+        if s.entries[at].is_assistant() { failed_reply = true }
     }
     for i in cut + 1..all.len() {
         if s.entries[all[i].index].kind is .ContextEdit { target, content: .Some(_) } {
@@ -140,21 +139,23 @@ priv fn Session.only_failed_attempts_after(s: Session, all: Vec<Projected>, cut:
 
 // Lists the files the summarised calls read and changed. A changed file is not listed as read.
 priv fn note_files(mut plan: Plan) {
-    for list in [plan.history.clone(), plan.turn_start.clone()] {
-        for m in list {
-            let .Assistant(a) = m else { continue }
-            for c in calls_of(a) {
-                let path = std.json.Cursor.new(c.args).str_or("path", "") ?? ""
-                if path.is_empty() { continue }
-                if c.name == "read" { plan.read_files.push(path.clone()) }
-                if c.name == "write" || c.name == "edit" { plan.modified_files.push(path.clone()) }
-            }
-        }
-    }
+    for m in plan.history { note_calls(m, mut plan.read_files, mut plan.modified_files) }
+    for m in plan.turn_start { note_calls(m, mut plan.read_files, mut plan.modified_files) }
     plan.modified_files = sorted_unique(plan.modified_files)
     let modified = plan.modified_files.clone()
     plan.read_files.retain { f => !modified.contains(f) }
     plan.read_files = sorted_unique(plan.read_files)
+}
+
+priv fn note_calls(m: wire.Message, mut read: Vec<str>, mut modified: Vec<str>) {
+    let .Assistant(a) = m else { return }
+    for b in a.content {
+        let .Call(c) = b else { continue }
+        let path = std.json.Cursor.new(c.args).str_or("path", "") ?? ""
+        if path.is_empty() { continue }
+        if c.name == "read" { read.push(path.clone()) }
+        if c.name == "write" || c.name == "edit" { modified.push(path.clone()) }
+    }
 }
 
 priv fn sorted_unique(list: Vec<str>) -> Vec<str> {

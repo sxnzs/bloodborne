@@ -39,7 +39,7 @@ test "session text travels as data and never as markup" {
         let doc = std.json.Value.parse(data)?
         let leaf: str = s.leaf.clone() ?? ""
         assert doc.is_object() && data.contains("\"leafId\":\"$leaf\",\"systemPrompt\":")
-        assert data.contains(s.entries[0].line) && data.contains("\"systemPrompt\":") && data.contains("\"parameters\":{\"type\":\"object\"}")
+        assert data.contains(s.line(0)) && data.contains("\"systemPrompt\":") && data.contains("\"parameters\":{\"type\":\"object\"}")
         assert !data.contains("renderedTools")
     }
 }

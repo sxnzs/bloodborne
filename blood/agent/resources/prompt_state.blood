@@ -19,14 +19,14 @@ pub fn Session.prompt_state(s: Session) -> PromptState {
     let out = PromptState {}
     let entries = s.context_entries(s.branch())
     for at in 0..entries.len() {
-        let e = s.entries[entries[at]].clone()
-        let key = match e.kind {
+        let i = entries[at]
+        let key = match s.entries[i].kind {
             .System => "message",
             .Compaction(c) => if at == 0 && c.has_system { "systemMessage" } else { continue },
             _ => continue,
         }
         // A broken system message adds what was read before the fault.
-        let _ = try replay_entry(mut out, e.line, key)
+        let _ = try replay_entry(mut out, s.line(i).to_owned(), key)
     }
     out
 }

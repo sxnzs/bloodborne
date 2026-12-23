@@ -20,7 +20,18 @@ pub struct Session {
     pub entries: Vec<Entry> = []
     pub leaf: Option<str> = .None
     priv header_line: str
+    /// What was read from the file. The entries that were in it point into this.
+    priv loaded: str = ""
     priv by_id: Map<str, u64> = Map.new<str, u64>()
+    /// The positions from the root to the last entry that extended it. Only good while it ends at `leaf`;
+    /// see `on_path`.
+    priv path_kept: Vec<u64> = []
+    /// Whether an edit came before the entry it names. Only a damaged file has one.
+    priv early_edit: bool = false
+    /// What all entries used, on every branch, added up in file order.
+    pub usage: wire.Usage = wire.Usage {}
+    /// The latest name set, or `.None` once it was cleared.
+    priv last_name: Option<str> = .None
     /// Whether the file holds everything in `entries`. A new session has no file until it has a conversation.
     priv flushed: bool = false
 }
@@ -95,9 +106,19 @@ pub fn Session.load(path: str) -> Session needs { std.sys.Fs } fails { SessionEr
         replace_file(path, text)?
         return s
     }
-    let bytes = std.sys.Fs.read(path) ?? []
-    if bytes.len() > 0 && bytes[bytes.len() - 1] != 10 { append_text(path, "\n")? }
+    if !ends_line(path) { append_text(path, "\n")? }
     s
+}
+
+// Whether the file is empty or its last byte ends a line.
+priv fn ends_line(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(stat) = (try std.sys.Fs.stat(path)).ok() else { return true }
+    if stat.len == 0 { return true }
+    let .Some(fd) = (try std.sys.Fs.open(path, .Read)).ok() else { return true }
+    defer std.sys.Fs.close_quiet(move fd)
+    let last = std.bytes.Bytes.new()
+    let got = std.sys.Fs.read_at(fd, stat.len - 1, 1, mut last) ?? 0
+    got == 0 || last.view_of()[0] == '\n'
 }
 
 /// Reads a session file without touching it. Lines that are not JSON are skipped.
@@ -109,28 +130,47 @@ pub fn Session.read(path: str) -> Session needs { std.sys.Fs } fails { SessionEr
 // The session, and for a file of an older version the text it should become.
 priv fn read_session(path: str) -> (Session, Option<str>) needs { std.sys.Fs } fails { SessionError } {
     let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), reason: kind.message() } }
-    let text = std.text.from_utf8_lossy(bytes)
-    let lines = text.split("\n")
-    let first: u64 = 0
-    while first < lines.len() && !is_json(lines[first].trim()) { first += 1 }
-    if first == lines.len() { fail .NotASession { path: path.clone() } }
-    let version = header_from(lines[first].trim(), path)?.version
-    let upgraded: Option<str> = .None
-    if version < FORMAT_VERSION {
-        lines = migrate_lines(lines, version)
-        let whole = std.text.join(lines, "\n")
-        if !whole.ends_with("\n") { whole.push("\n") }
-        upgraded = .Some(whole)
+    let text = std.bytes.Bytes.from_vec(bytes).into_str_lossy()
+    let version = header_from(header_line_of(text, path)?, path)?.version
+    if version >= FORMAT_VERSION { return (session_from(move text, path)?, .None) }
+    let whole = std.text.join(migrate_lines(text.split("\n"), version), "\n")
+    if !whole.ends_with("\n") { whole.push("\n") }
+    (session_from(whole.clone(), path)?, .Some(whole))
+}
+
+// The first line that is JSON.
+priv fn header_line_of(text: str, path: str) -> str fails { SessionError } {
+    for line in std.text.split_views(text, "\n") {
+        let found: view str = std.text.trim_view(line)
+        if is_json(found) { return found.to_owned() }
     }
-    let header_line = lines[first].trim()
+    fail .NotASession { path: path.clone() }
+}
+
+// Every line is read once, and none is copied.
+priv fn session_from(move text: str, path: str) -> Session fails { SessionError } {
+    let header_line = header_line_of(text, path)?
     let header = header_from(header_line, path)?
     let s = Session { header, path: .Some(path.clone()), header_line, flushed: true }
-    for i in first + 1..lines.len() {
-        let line = lines[i].trim()
+    let lines = std.text.split_views(text, "\n")
+    s.entries.reserve(lines.len())
+    let seen_header = false
+    let next: u64 = 0
+    for i in 0..lines.len() {
+        let from = next
+        let to = from + lines[i].len()
+        next = to + 1
+        let line: view str = std.text.trim_view(lines[i])
         if line.is_empty() || !is_json(line) { continue }
-        if (try entry_from_line(line)).ok() is .Some(e) { remember(mut s, e.clone()) }
+        if !seen_header {
+            seen_header = true
+            continue
+        }
+        remember_line(mut s, line, .Loaded { from, to })
     }
-    (s, upgraded)
+    s.loaded = move text
+    s.settle_path()
+    s
 }
 
 priv fn discard_file(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
@@ -155,7 +195,11 @@ priv fn replace_file(path: str, text: str) needs { std.sys.Fs } fails { SessionE
     } catch { std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), reason: kind.message() } }
 }
 
-priv fn is_json(line: str) -> bool { (try std.json.Value.parse(line)).is_ok() }
+// Checks the whole line without building anything from it.
+priv fn is_json(line: str) -> bool {
+    let c = std.json.Cursor.new(line)
+    (try c.skip_value()).is_ok() && c.at_end()
+}
 
 /// The session's first line, as it is stored.
 pub fn Session.header_text(s: Session) -> str { s.header_line.clone() }
@@ -177,45 +221,76 @@ pub fn header_from(line: str, path: str) -> Header fails { SessionError } {
 
 /// Adds an entry in memory only and makes it the leaf.
 priv fn remember(mut s: Session, move e: Entry) {
+    let at = s.entries.len()
+    if s.on_path() && e.parent == s.leaf && !s.by_id.contains(e.id) { s.path_kept.push(at) } else { s.path_kept.clear() }
+    if e.kind is .Chat(.Assistant(a)) { s.usage = add_usage(s.usage, a.usage) }
+    if e.kind is .ContextEdit { target, .. } && !s.by_id.contains(target) { s.early_edit = true }
+    if e.kind is .Name { name } { s.last_name = name.clone() }
     s.leaf = .Some(e.id.clone())
-    s.by_id.insert(e.id.clone(), s.entries.len())
+    s.by_id.insert(e.id.clone(), at)
     s.entries.push(e)
+}
+
+// A line without an id is not an entry.
+priv fn remember_line(mut s: Session, line: str, move text: EntryText) {
+    let read = try entry_from(line, move text)
+    match move read {
+        .Ok(e) => remember(mut s, move e),
+        .Err(_) => {},
+    }
+}
+
+/// Whether `path_kept` is the path to the leaf. The leaf can be moved at any time, so this looks at both.
+pub fn Session.on_path(s: Session) -> bool {
+    let n = s.path_kept.len()
+    if n == 0 { return s.leaf is .None }
+    s.leaf is .Some(id) && s.entries[s.path_kept[n - 1]].id == id
+}
+
+/// Finds the path to the leaf again if it is not the one that is kept, so that appends can extend it.
+pub fn Session.settle_path(mut s: Session) {
+    if !s.on_path() { s.path_kept = s.branch() }
 }
 
 /// The entry called `id`.
 pub fn Session.entry(s: Session, id: str) -> Option<view Entry> {
-    let .Some(i) = s.by_id.lookup(id) else { return .None }
+    let .Some(i) = s.position(id) else { return .None }
     s.entries.get_view(i)
+}
+
+/// The exact text of the entry at position `i`, as its file holds it.
+pub fn Session.line(s: Session, i: u64) -> view str from { s } {
+    match s.entries[i].text {
+        .Own(line) => line,
+        .Loaded { from, to } => std.text.trim_view(s.loaded[from..to]),
+    }
+}
+
+priv fn Session.position(s: Session, id: str) -> Option<u64> {
+    if s.by_id.get_view(id) is .Some(i) { .Some(i.to_owned()) } else { .None }
 }
 
 /// Positions in `entries` from the root to the leaf.
 pub fn Session.branch(s: Session) -> Vec<u64> {
     let .Some(leaf) = s.leaf else { return [] }
-    s.path_to(leaf)
+    if s.on_path() { s.path_kept.clone() } else { s.path_to(leaf) }
 }
 
 /// Positions in `entries` from the root to `id`.
 pub fn Session.path_to(s: Session, id: str) -> Vec<u64> {
     let out: Vec<u64> = []
-    let next = s.by_id.lookup(id)
+    let next = s.position(id)
     // A damaged file can hold a parent loop, so the walk is bounded by the entry count.
     while next is .Some(i) && out.len() < s.entries.len() {
         out.push(i)
-        next = if s.entries[i].parent is .Some(p) { s.by_id.lookup(p) } else { .None }
+        next = if s.entries[i].parent is .Some(p) { s.position(p) } else { .None }
     }
     out.reverse()
     out
 }
 
 /// The session's display name: the latest one set, unless it was cleared.
-pub fn Session.name(s: Session) -> Option<str> {
-    let i = s.entries.len()
-    while i > 0 {
-        i -= 1
-        if s.entries[i].kind is .Name { name } { return name.clone() }
-    }
-    .None
-}
+pub fn Session.name(s: Session) -> Option<str> { s.last_name.clone() }
 
 /// Whether the session has a user or assistant message, which is when it is worth a file.
 pub fn Session.has_conversation(s: Session) -> bool {
@@ -240,12 +315,18 @@ pub fn Session.append(mut s: Session, kind: str, body: (mut std.json.Writer) -> 
     let line = w.finish()
     let entry = try { entry_from_line(line)? } catch { std.json.Bad { .. } => fail .NoEntry { id: id.clone() } }
     let before = s.leaf.clone()
+    let usage = s.usage
+    let name = s.last_name.clone()
+    s.settle_path()
     remember(mut s, entry)
     let written = try s.persist(line)
     if written is .Err(e) {
         s.entries.truncate(s.entries.len() - 1)
         let _ = s.by_id.remove(id)
         s.leaf = before
+        s.usage = usage
+        s.last_name = name
+        s.path_kept.clear()
         fail e.clone()
     }
     id
@@ -271,8 +352,8 @@ pub fn Session.save_if_conversation(mut s: Session) needs { std.sys.Fs } fails {
 /// The session as its file holds it: the header line, then every entry line.
 pub fn Session.whole_text(s: Session) -> str {
     let out = "${s.header_line}\n"
-    for e in s.entries {
-        out.push(e.line)
+    for i in 0..s.entries.len() {
+        out.push(s.line(i))
         out.push("\n")
     }
     out

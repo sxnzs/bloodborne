@@ -44,7 +44,7 @@ test "the branch that is left is summarised where the user goes" {
     let last = core.session.entries[4].clone()
     assert last.parent == .Some(core.session.entries[1].id.clone())
     assert last.kind is .BranchSummary { summary, from_id } && from_id == core.session.entries[3].id
-    let c = std.json.Cursor.new(last.line)
+    let c = std.json.Cursor.new(core.session.line(4))
     let text = c.field("summary")?.as_str()?
     assert text.starts_with("The user explored a different conversation branch") && text.contains("SUM") && text.contains("<read-files>\n/f\n</read-files>")
     assert strings_of(c.field("details")?, "readFiles")? == ["/f"]

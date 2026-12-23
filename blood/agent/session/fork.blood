@@ -9,13 +9,13 @@ pub fn Session.fork_at(s: Session, leaf: str, dir: Option<str>, id: str) -> Sess
     let out = Session.start(s.header.cwd, dir, id, s.path)
     let moved = label_successors(s, branch)
     for i in branch {
-        let e = s.entries[i].clone()
-        if e.kind is .Label { .. } { continue }
+        if s.entries[i].kind is .Label { .. } { continue }
         let kept: Option<str> = .None
-        if e.kind is .Compaction(c) { kept = moved.lookup(c.first_kept) }
-        let line = rechained(e, out.leaf, kept)
-        if (try entry_from_line(line)).ok() is .Some(copy) { remember(mut out, copy.clone()) }
+        if s.entries[i].kind is .Compaction(c) { kept = moved.lookup(c.first_kept) }
+        let line = rechained(s, i, out.leaf, kept)
+        remember_line(mut out, line, .Own(line.clone()))
     }
+    out.settle_path()
     out.save_if_conversation()?
     for l in s.live_labels() {
         if out.entry(l.target) is .None { continue }
@@ -49,22 +49,23 @@ priv fn label_successors(s: Session, branch: Vec<u64>) -> Map<str, str> {
     let out = Map.new<str, str>()
     let waiting: Vec<str> = []
     for i in branch {
-        let e = s.entries[i].clone()
-        if e.kind is .Label { .. } {
-            waiting.push(e.id.clone())
+        let id = s.entries[i].id.clone()
+        if s.entries[i].kind is .Label { .. } {
+            waiting.push(id)
             continue
         }
-        for w in waiting { out.insert(w.clone(), e.id.clone()) }
+        for w in waiting { out.insert(w.clone(), id.clone()) }
         waiting.clear()
     }
     out
 }
 
 // Rewrites only the links that changed. An entry whose links are right keeps its exact text.
-priv fn rechained(e: Entry, parent: Option<str>, kept: Option<str>) -> str {
-    if e.parent == parent && kept is .None { return e.line.clone() }
+priv fn rechained(s: Session, i: u64, parent: Option<str>, kept: Option<str>) -> str {
+    let line = s.line(i).to_owned()
+    if s.entries[i].parent == parent && kept is .None { return line }
     let w = std.json.Writer.new()
-    let ok = try { copy_with_links(mut w, e.line, parent, kept)? } catch { std.json.Bad { .. } => return e.line.clone() }
+    let ok = try { copy_with_links(mut w, line, parent, kept)? } catch { std.json.Bad { .. } => return line.clone() }
     let _ = ok
     w.finish()
 }

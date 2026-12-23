@@ -1,0 +1,117 @@
+// What a session keeps while it grows (its path, usage, name and context size) against the same worked out from nothing.
+namespace agent
+
+// Which kept value is not what a fresh look at all entries gives, or "".
+priv fn wrong_total(s: Session) -> str {
+    let usage = wire.Usage {}
+    let name: Option<str> = .None
+    for e in s.entries {
+        if e.kind is .Chat(.Assistant(a)) { usage = add_usage(usage, a.usage) }
+        if e.kind is .Name { name: said } { name = said.clone() }
+    }
+    let (kept, fresh) = (s.usage.cost, usage.cost)
+    if s.usage.input != usage.input || s.usage.output != usage.output || s.usage.cache_read != usage.cache_read { return "tokens" }
+    if s.usage.cache_write != usage.cache_write || s.usage.total != usage.total { return "tokens" }
+    if kept.input != fresh.input || kept.output != fresh.output || kept.total != fresh.total { return "cost" }
+    if kept.cache_read != fresh.cache_read || kept.cache_write != fresh.cache_write { return "cost" }
+    if s.name() != name { return "name" }
+    let path: Vec<u64> = if s.leaf is .Some(id) { s.path_to(id) } else { [] }
+    if s.branch() != path { return "path" }
+    let whole = s.estimate_of(s.project())
+    let quick = s.estimate()
+    if quick != whole { return "context size ${quick.tokens}, not ${whole.tokens}" }
+    ""
+}
+
+priv fn say(mut s: Session, message: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
+    s.append("message") { mut w => w.field_raw("message", message) ?? w.null() }?
+}
+
+priv fn answer_json(text: str, tokens: u64) -> str {
+    "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"$text\"}],\"api\":\"x\",\"provider\":\"p\",\"model\":\"m\",\"stopReason\":\"stop\",\"usage\":{\"input\":$tokens,\"output\":3,\"cacheRead\":5,\"cacheWrite\":7,\"totalTokens\":${tokens + 15},\"cost\":{\"input\":0.1,\"output\":0.2,\"cacheRead\":0.3,\"cacheWrite\":0.4,\"total\":1.0}}}"
+}
+
+priv layer NoOpen: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.IoError { path: path.clone(), kind: .Denied } }
+    ..
+}
+
+test "what a session keeps agrees with a full look after every kind of change" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.write_text("/s.jsonl", "$HEAD\n$USER\n$ANSWER\n$FUTURE\n$SIDE\n")?
+        let s = Session.load("/s.jsonl")?
+        assert wrong_total(s) == "" // load
+        let first = say(mut s, answer_json("one", 100))?
+        assert wrong_total(s) == "" // counted answer
+        let asked = say(mut s, user_text("and then?", 7).to_json())?
+        assert wrong_total(s) == "" // text after it
+        let _ = s.append("session_info") { mut w => w.field_str("name", "kept") }?
+        assert wrong_total(s) == "" // name
+
+        let entries = s.entries.len()
+        provide { NoOpen } {
+            assert (try say(mut s, answer_json("lost", 900))) is .Err(.Io { .. })
+            assert (try s.append("session_info") { mut w => w.field_str("name", "lost") }) is .Err(.Io { .. })
+        }
+        assert s.entries.len() == entries && s.name() == .Some("kept")
+        assert wrong_total(s) == "" // failed append
+        let _ = say(mut s, answer_json("two", 200))?
+        assert wrong_total(s) == "" // append after a failed one
+
+        let _ = s.append("context_edit") { mut w =>
+            w.field_str("targetId", asked)
+            w.field_null("replacement")
+        }?
+        assert wrong_total(s) == "" // context edit
+        let _ = say(mut s, answer_json("three", 300))?
+        assert wrong_total(s) == "" // answer after an edit
+        let _ = s.append("compaction") { mut w =>
+            w.field_str("summary", "short")
+            w.field_str("firstKeptEntryId", asked)
+        }?
+        assert wrong_total(s) == "" // compaction
+        let _ = say(mut s, user_text("go on", 8).to_json())?
+        assert wrong_total(s) == "" // text after a compaction
+        let last = say(mut s, answer_json("four", 400))?
+        assert wrong_total(s) == "" // answer after a compaction
+
+        // Back, to another branch, and forward again.
+        for leaf in [first.clone(), "c1", last.clone()] {
+            s.leaf = .Some(leaf.clone())
+            assert wrong_total(s) == ""
+        }
+        s.leaf = .Some(first)
+        let _ = say(mut s, user_text("another way", 9).to_json())?
+        assert wrong_total(s) == "" // append on a new branch
+        let fork = s.fork_at(last, .Some("/forks"), "f")?
+        assert wrong_total(fork) == "" // fork
+        assert wrong_total(fork_file("/s.jsonl", "/w", "/copies", "g")?) == "" // copied file
+        assert wrong_total(Session.load("/s.jsonl")?) == "" // load again
+        s.leaf = .None
+        assert wrong_total(s) == "" // before the first entry
+    }
+}
+
+test "an edit that comes before the entry it names still counts" {
+    provide { std.sys.Clock.Fixed } {
+        let s = session_of([
+            r#"{"type":"context_edit","id":"e","targetId":"b","replacement":null}"#,
+            user_line("a", "e", "one"),
+            "{\"type\":\"message\",\"id\":\"b\",\"parentId\":\"a\",\"message\":${answer_json("two", 100)}}",
+            user_line("c", "b", "three"),
+        ])
+        assert wrong_total(s) == "" // early edit
+        assert s.estimate().counted_at is .None
+    }
+}
+
+test "the lines of a loaded file are kept byte for byte, wherever they came from" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.write_text("/s.jsonl", "\n$HEAD\r\n  $USER  \n\nnot json\n$FUTURE\r\n$ANSWER")?
+        let s = Session.load("/s.jsonl")?
+        assert s.line(0) == USER && s.line(1) == FUTURE && s.line(2) == ANSWER
+        assert s.whole_text() == "$HEAD\n$USER\n$FUTURE\n$ANSWER\n"
+        let copy = fork_file("/s.jsonl", "/w", "/copies", "g")?
+        assert copy.line(0) == USER && copy.line(1) == FUTURE && copy.line(2) == ANSWER
+    }
+}

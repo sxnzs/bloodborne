@@ -254,7 +254,7 @@ priv fn take_events(mut session: Session, commands: std.sync.Channel<wire.Comman
         session.ui.now_unix_ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
         // A run may have switched branches.
         if event is .Settled { .. } { session.ui.branch = git_branch(session.ui.view.status.cwd) }
-        let effects = session.ui.event(event.clone())
+        let effects = session.ui.event(move event)
         perform(mut session, commands, effects)
         session.dirty = true
     }
