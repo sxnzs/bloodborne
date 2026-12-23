@@ -1,0 +1,16 @@
+// What a start pays for the model catalog.
+namespace ai
+
+pub fn bench_catalog_unpack(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    while b.step() { if (try unpack_catalog(PACKED_CATALOG)).ok() is .Some(data) { n += data.files.len() } }
+    n
+}
+
+pub fn bench_catalog_load(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    provide { std.sys.MemFs } {
+        while b.step() { if (try load_catalog(CatalogFiles {})).ok() is .Some(catalog) { n += catalog.entries.len() } }
+    }
+    n
+}

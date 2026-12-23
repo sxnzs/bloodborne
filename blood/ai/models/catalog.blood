@@ -41,20 +41,66 @@ pub struct CatalogFiles {
 
 /// Loads the model data, then applies models.json. A broken models.json is reported in `error` and ignored.
 pub fn load_catalog(files: CatalogFiles) -> Catalog needs { std.sys.Fs } fails { BadData } {
-    let data = if files.data_dir is .Some(dir) { data_from(dir)? } else { unpack_catalog(PACKED_CATALOG)? }
-    let models: Vec<std.json.Value> = []
-    for f in data.files { add_data_file(mut models, f.json) }
+    let data = if files.data_dir is .Some(dir) { canonical(data_from(dir)?) } else { unpack_catalog(PACKED_CATALOG)? }
     let config = read_models_json(files.models_json)
     let error = config.error.clone()
     if error.is_empty() {
-        match apply_models_json(models, config.providers) {
-            .Ok(merged) => return catalog_of(merged.clone(), config.providers),
-            .Err(problem) => error = problem.clone(),
+        let merged = catalog_with(data, config.providers)
+        match move merged {
+            .Ok(catalog) => return catalog,
+            .Err(problem) => error = problem,
         }
     }
-    let out = catalog_of(models, .Null)
+    let out = catalog_with(data, .Null).ok() ?? Catalog {}
     out.error = error
     out
+}
+
+// The same data written the way `pack_catalog` writes it, so that a part of the text is also what encoding that part
+// gives. A file that is not JSON has no models.
+priv fn canonical(data: ModelData) -> ModelData {
+    let out = ModelData { generated_ms: data.generated_ms }
+    for f in data.files { out.files.push(ModelFile { provider: f.provider.clone(), json: settings(f.json).encode() }) }
+    out
+}
+
+// Takes canonical data. The models of `data` in their order, changed by `providers`, then the ones that `providers` adds. Only the models of
+// a provider that is named there are read into values, since nothing else can change.
+priv fn catalog_with(data: ModelData, providers: std.json.Value) -> std.Result<Catalog, str> {
+    let out = Catalog {}
+    for (name, config) in members(providers) { out.setups.insert(name.clone(), setup_of(config)) }
+    // `.None` keeps the place of a model that can change.
+    let read: Vec<Option<Entry>> = []
+    let changing: Vec<std.json.Value> = []
+    for f in data.files {
+        let added = try add_data_file(mut read, mut changing, std.json.Cursor.new(f.json), providers)
+        if added.is_err() { return .Err("${f.provider}: the model data is damaged") }
+    }
+    let changed = apply_models_json(changing, providers)?
+    let next: u64 = 0
+    for held in move read {
+        if (move held) is .Some(entry) {
+            out.keep(entry)
+        } else {
+            out.keep(configured_entry(changed[next], providers))
+            next += 1
+        }
+    }
+    while next < changed.len() {
+        out.keep(configured_entry(changed[next], providers))
+        next += 1
+    }
+    .Ok(out)
+}
+
+priv fn Catalog.keep(mut c: Catalog, move entry: Entry) {
+    if !skipped_provider(entry.model.provider) { c.entries.push(entry) }
+}
+
+priv fn configured_entry(raw: std.json.Value, providers: std.json.Value) -> Entry {
+    let entry = entry_of(raw)
+    entry.configured = model_headers(providers, entry.model.provider, entry.model.id)
+    entry
 }
 
 priv fn data_from(dir: str) -> ModelData needs { std.sys.Fs } fails { BadData } {
@@ -69,26 +115,23 @@ priv fn skipped_provider(name: str) -> bool {
 }
 
 // A data file is `{ api: { "chat:<id>": model } }`.
-priv fn add_data_file(mut out: Vec<std.json.Value>, text: str) {
-    for (_, group) in members(settings(text)) {
-        for (key, model) in members(group) {
-            if key.starts_with("chat:") { out.push(model.clone()) }
+priv fn add_data_file(mut read: Vec<Option<Entry>>, mut changing: Vec<std.json.Value>, file: std.json.Cursor, providers: std.json.Value) fails { std.json.Bad } {
+    if !(file.kind()? is .Object) { return }
+    let groups = file
+    while groups.next_field()? is .Some(group) {
+        let models = group.value
+        if !(models.kind()? is .Object) { continue }
+        while models.next_field()? is .Some(f) {
+            if !f.key_str()?.starts_with("chat:") { continue }
+            let entry = read_entry(f.value)?
+            if providers.get_view(entry.model.provider) is .Some(_) {
+                changing.push(value_of(f.value)?)
+                read.push(.None)
+            } else {
+                read.push(.Some(entry))
+            }
         }
     }
-}
-
-priv fn catalog_of(models: Vec<std.json.Value>, providers: std.json.Value) -> Catalog {
-    let out = Catalog {}
-    for (name, config) in members(providers) {
-        out.setups.insert(name.clone(), setup_of(config))
-    }
-    for raw in models {
-        let entry = entry_of(raw)
-        if skipped_provider(entry.model.provider) { continue }
-        entry.configured = model_headers(providers, entry.model.provider, entry.model.id)
-        out.entries.push(entry)
-    }
-    out
 }
 
 priv fn setup_of(config: std.json.Value) -> ProviderSetup {
@@ -110,11 +153,6 @@ pub fn headers_of(value: std.json.Value) -> Vec<Header> {
 
 priv fn entry_of(raw: std.json.Value) -> Entry {
     let cost = child(raw, "cost")
-    let input = child(raw, "input")
-    let images = false
-    for i in 0..input.len() {
-        if input.at_view(i) is .Some(kind) && kind.to_owned().as_str() is .Some(s) && s == "image" { images = true }
-    }
     let map = child(raw, "thinkingLevelMap")
     let compat = child(raw, "compat")
     let sampling = child(raw, "samplingParams")
@@ -127,7 +165,7 @@ priv fn entry_of(raw: std.json.Value) -> Entry {
             provider: word(raw, "provider", ""),
             base_url: word(raw, "baseUrl", ""),
             reasoning: flag(raw, "reasoning", false),
-            images,
+            images: names_images(child(raw, "input")),
             context_window: number(raw, "contextWindow", 0.0).to_u64(),
             max_tokens: number(raw, "maxTokens", 0.0).to_u64(),
             price: price_from(cost),
@@ -139,6 +177,69 @@ priv fn entry_of(raw: std.json.Value) -> Entry {
         sampling: object_or_empty(sampling),
         sampling_by_level: object_or_empty(by_level),
     }
+}
+
+// `entry_of` for a model that is still text. One pass over its members, since looking each one up reads the model again.
+priv fn read_entry(raw: std.json.Cursor) -> Entry fails { std.json.Bad } {
+    let out = Entry { model: wire.Model { id: "", name: "", api: "", provider: "", base_url: "" } }
+    if !(raw.kind()? is .Object) { return out }
+    let fields = raw
+    while fields.next_field()? is .Some(f) {
+        let v = f.value
+        match f.key_str()? {
+            "id" => out.model.id = text_or_empty(v),
+            "name" => out.model.name = text_or_empty(v),
+            "api" => out.model.api = text_or_empty(v),
+            "provider" => out.model.provider = text_or_empty(v),
+            "baseUrl" => out.model.base_url = text_or_empty(v),
+            "reasoning" => out.model.reasoning = v.as_bool() ?? false,
+            "input" => out.model.images = takes_images(v)?,
+            "contextWindow" => out.model.context_window = (v.as_f64() ?? 0.0).to_u64(),
+            "maxTokens" => out.model.max_tokens = (v.as_f64() ?? 0.0).to_u64(),
+            "cost" => {
+                out.model.price = price_at(v)
+                if v.kind()? is .Object && v.opt_field("tiers")? is .Some(tiers) { out.tiers = tiers_of(value_of(tiers)?) }
+            }
+            "thinkingLevelMap" => out.model.thinking_map = raw_object(v)?,
+            "compat" => out.model.compat = raw_object(v)?,
+            "headers" => out.headers = headers_of(value_of(v)?),
+            "samplingParams" => out.sampling = raw_object(v)?,
+            "samplingParamsByThinkingLevel" => out.sampling_by_level = raw_object(v)?,
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn text_or_empty(c: std.json.Cursor) -> str { c.as_str() ?? "" }
+
+priv fn value_of(c: std.json.Cursor) -> std.json.Value fails { std.json.Bad } { settings(std.text.from_utf8_lossy(c.raw()?)) }
+
+priv fn raw_object(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.kind()? is .Object { std.text.from_utf8_lossy(c.raw()?) } else { "{}" }
+}
+
+priv fn price_at(c: std.json.Cursor) -> wire.Price {
+    wire.Price {
+        input: c.f64_or("input", 0.0) ?? 0.0, output: c.f64_or("output", 0.0) ?? 0.0,
+        cache_read: c.f64_or("cacheRead", 0.0) ?? 0.0, cache_write: c.f64_or("cacheWrite", 0.0) ?? 0.0,
+    }
+}
+
+priv fn takes_images(input: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if !(input.kind()? is .Array) { return false }
+    let items = input
+    while items.next_elem()? is .Some(kind) {
+        if kind.kind()? is .Str && kind.as_str()? == "image" { return true }
+    }
+    false
+}
+
+priv fn names_images(input: std.json.Value) -> bool {
+    for i in 0..input.len() {
+        if input.at_view(i) is .Some(kind) && kind.to_owned().as_str() is .Some(s) && s == "image" { return true }
+    }
+    false
 }
 
 priv fn object_or_empty(value: std.json.Value) -> str {

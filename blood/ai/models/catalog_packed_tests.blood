@@ -53,3 +53,46 @@ test "a folder wins over the built-in data, and a missing one is reported" {
         assert (try load_catalog(CatalogFiles { data_dir: .Some("/none") })).is_err()
     }
 }
+
+// Every value of an entry as text.
+priv fn entry_text(e: Entry) -> str {
+    let m = e.model
+    let p = m.price
+    let out = "${m.provider}|${m.id}|${m.name}|${m.api}|${m.base_url}|${m.reasoning}|${m.images}|${m.context_window}|${m.max_tokens}"
+    out.push("|${p.input} ${p.output} ${p.cache_read} ${p.cache_write}|${m.thinking_map}|${m.compat}|${e.sampling}|${e.sampling_by_level}")
+    for h in e.headers { out.push("|${h.name}=${h.value}") }
+    for h in e.configured { out.push("|c ${h.name}=${h.value}") }
+    for t in e.tiers { out.push("|t ${t.above} ${t.price.input} ${t.price.output} ${t.price.cache_read} ${t.price.cache_write}") }
+    out
+}
+
+test "a model read from text is the one read from values, for all built-in models and for odd ones" {
+    let data = unpack_catalog(PACKED_CATALOG)?
+    data.files.push(ModelFile { provider: "odd", json: r#" { "api" : [1], "other": {"chat:a": {"id": 5, "provider": "odd", "input": ["text", 3, "image"], "cost": 7, "maxTokens": "x", "contextWindow": 12.9, "compat": { "b" : [ 1, 2.50 ], "a": {} }, "reasoning": null}, "image:b": {"id": "b"}, "chat:c": 3, "chat:d": {"name": "caf\u00e9 \"q\"", "thinkingLevelMap": [], "headers": {"x": "1", "y": 2}, "cost": {"input": 1.5, "output": "x", "tiers": [{"inputTokensAbove": 5, "input": 2}]}}}} "# })
+    data.files.push(ModelFile { provider: "cut", json: r#"{"api": {"chat:a": {"id": "a"}}, "#  })
+    let quick = catalog_with(canonical(data), .Null).ok() ?? Catalog {}
+    let slow: Vec<Entry> = []
+    for f in data.files {
+        for (_, group) in members(settings(f.json)) {
+            for (key, model) in members(group) { if key.starts_with("chat:") { slow.push(entry_of(model)) } }
+        }
+    }
+    assert quick.entries.len() == slow.len() && slow.len() > 100
+    for i in 0..slow.len() { assert entry_text(quick.entries[i]) == entry_text(slow[i]) }
+}
+
+test "models.json changes a provider in place and leaves the models of the others where they were" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.write_text("/a/models.json", r#"{"providers": {"anthropic": {"baseUrl": "http://here", "models": [{"id": "mine", "api": "anthropic-messages"}]}}}"#)?
+        let plain = load_catalog(CatalogFiles {})?
+        let changed = load_catalog(CatalogFiles { models_json: "/a/models.json" })?
+        assert changed.error.is_empty() && changed.entries.len() == plain.entries.len() + 1
+        for i in 0..plain.entries.len() {
+            let (was, now) = (plain.entries[i].clone(), changed.entries[i].clone())
+            if was.model.provider == "anthropic" { was.model.base_url = "http://here" }
+            assert entry_text(was) == entry_text(now)
+        }
+        assert changed.entries[plain.entries.len()].model.id == "mine"
+    }
+}
