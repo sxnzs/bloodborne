@@ -1,6 +1,6 @@
 # Bloodborne in Blood
 
-A native port of [Pi](https://pi.dev) v1.9.1 ([`earendil-works/pi`](https://github.com/earendil-works/pi)) to [Blood](https://blood-lang.org/) ([`anomalyco/blood`](https://github.com/anomalyco/blood), toolchain v0.0.19). It builds one executable and needs no Node. The TypeScript packages remain the reference implementation until the port replaces them.
+A native port of [Pi](https://pi.dev) v1.9.1 ([`earendil-works/pi`](https://github.com/earendil-works/pi)) written in the [Blood](https://blood-lang.org/) programming language ([`anomalyco/blood`](https://github.com/anomalyco/blood), toolchain v0.0.19). It builds to one standalone executable with no Node at run time. The TypeScript packages at the repository root remain the reference implementation while the port stands alongside them.
 
 ## Packages
 
@@ -116,19 +116,19 @@ Each provider in `/login` and `auth list` comes with a note: which plan or key i
 
 ## Order of work
 
-1. **Core.** Done: one native binary (`blood build app --release -o out/bloodborne`), `cd blood && blood test` passing for every package, and end-to-end turns verified.
-2. **Parity with regular Pi**, all in Blood (done):
+1. **Core.** Complete. One native binary (`blood build app --release -o out/bloodborne`), `cd blood && blood test` passing for every package, and end-to-end turns verified.
+2. **Parity with regular Pi**, all in Blood. Complete:
    - Providers: 9 wire APIs (`anthropic-messages`, `openai-completions`, `openai-responses`, `openai-codex-responses`, `google-generative-ai`, `google-vertex`, `azure-openai-responses`, `bedrock-converse-stream`, `mistral-conversations`), `models.json` endpoints, and logins.
    - Tools: `read`, `write`, `edit`, `bash`, the five Blood CLI tools (`bgrep`, `bfd`, `bdu`, `bjq`, `bawk -safe`), `blood_scout`, and opt-in **Hunt Mode** (the pure-Blood VM behind `--tools +blood`).
    - MCP: stdio and Streamable HTTP client, user and trusted project `mcp.json`, exposure rules, `tool_search`, MCP resources, `--no-mcp`, and `bloodborne mcp <list|add|remove>`.
    - Interface: `/tree` session tree, `/fork`, `/clone`, `/resume`, `/share` (via `gh gist`), `/trust`, `/login` (interactive prompt screen), `/logout`, `/model`, `/scoped-models`, `/thinking`, `/settings`, `/theme`, `/reload`, `/changelog`, `/bug`, keybindings, print, JSON, and full RPC mode.
    - Skills, prompt templates, compaction and recovery.
-3. **OpenCode features** (lean, pure Blood):
-   - Slice 3A (done): Plan/Build agent modes (`--plan`, `--agent`, `/plan`, `/build`, `/mode`, `Tab`, `[PLAN]` badge, RPC `set_agent_mode`) and bounded `task` subagent tool (`explore` read-only / `general`, parallel-safe, 15-turn cap, no recursion).
-   - Slice 3B (done): a todo list per session and web tools. All four tools only read, so Plan mode keeps them, and `--tools` and `--exclude-tools` switch each one.
+3. **Additional native features**, written in pure Blood:
+   - **Plan and Build modes, and subagents:** `--plan`, `--agent`, `/plan`, `/build`, `/mode`, `Tab`, `[PLAN]` badge, RPC `set_agent_mode`, and the bounded `task` subagent tool (`explore` read-only and `general`, parallel-safe, 15-turn cap, no recursion).
+   - **Session todos and web tools:** All four tools only read, so Plan mode keeps them, and `--tools` and `--exclude-tools` switch each one.
      - `todowrite` and `todoread`: the list shows above the editor, as `todos_updated` in JSON and RPC mode, and as `todos` in `get_state`. It is saved after each prompt as a `custom` session entry with `customType` `todos`, which other versions of Pi keep and skip. Subagents have no access to it.
      - `webfetch`: one http(s) page as plain text, up to 64 KiB. Redirects are reported, not followed. `websearch`: DuckDuckGo's HTML page, which sometimes answers with a bot check instead of results. `--offline` takes both away.
-   - Slice 3C (done): `bloodborne serve`, `bloodborne attach`, and `bloodborne doctor`.
+   - **Server, attach, doctor, and completions:**
      - `serve [--host 127.0.0.1] [--port 4096] [--token <secret>]`: serves the live engine over HTTP + SSE (`/health`, `/state`, `/events`, `/command`) with a self-contained Yharnam web UI at `/` (model/thinking selectors, context gauge, colorized edit diffs). Uses `BLOODBORNE_SERVER_TOKEN` when `--token` is omitted, enforces same-site `Host`/`Origin` checks without a token, and prints the bound URL to stdout (`--port 0` picks a free port).
      - `attach <url> [--token <secret>]`: connects interactive TUI, print, JSON, or RPC clients to a running `serve` without owning or stopping the server on local quit.
      - `doctor`: checks version, HTTPS transport, the five Blood CLI tools, shell, `gh`, agent directory, settings, available models, optional hand-off CLIs, `claude-go` readiness, and configured MCP servers without starting an engine.

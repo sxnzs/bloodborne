@@ -1,6 +1,6 @@
 # Bloodborne Site
 
-Static zero-build website for Bloodborne (`sxnzs/bloodborne`), designed in the dark ink-press broadsheet style of [blood-lang.org](https://blood-lang.org/) with Lantern Hunter artwork and credits to [Pi](https://pi.dev) and [Blood](https://blood-lang.org/).
+A static website for Bloodborne (`sxnzs/bloodborne`), no build step required. Styled after [blood-lang.org](https://blood-lang.org/), with Lantern Hunter artwork and credits to [Pi](https://pi.dev) and [Blood](https://blood-lang.org/).
 
 ## Preview locally
 

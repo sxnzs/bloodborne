@@ -4,7 +4,9 @@
   <img alt="Bloodborne Lantern Hunter mascot" src="art/mascot/lantern-hunter.png" width="200">
 </p>
 
-After [setup](#build-and-verify-without-a-pi-profile), run `./bloodborne` from the checkout or `bloodborne` from your project if the launcher is on your `PATH`. The launcher loads checked tables for turn scheduling, replaces `grep`/`find`/`ls` with the five native Blood CLI tools, uses atomic writes for `write` and `edit`, enables `blood_scout` and `codemode` (legacy JS scripting), and registers the experimental **Hunt Mode** VM tool opt-in (`--tools +blood`, supporting the five CLI tools plus `read_file`/`read_lines`) in this fork of Pi v1.9.1.
+This guide covers the earlier TypeScript and `bloodc` fork at the repository root. If you are looking for the standalone native binary, see [`blood/README.md`](blood/README.md).
+
+After [setup](#build-and-verify-without-a-pi-profile), run `./bloodborne` from the checkout or `bloodborne` from your project if the launcher is on your `PATH`. This launcher loads checked tables for turn scheduling, replaces `grep`, `find`, and `ls` with the five native Blood CLI tools, and uses atomic writes for `write` and `edit`. It also enables `blood_scout`, legacy JavaScript `codemode`, and the opt-in **Hunt Mode** VM tool (`--tools +blood`, covering the five CLI tools plus `read_file` and `read_lines`).
 
 Bloodborne shares your Pi profile, sessions, skills, theme settings, and extensions. Run `/blood-status` inside a session to inspect tool overrides, binary availability, and Blood VM state. Use `pi` to start the managed upstream installation.
 

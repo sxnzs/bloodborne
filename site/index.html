@@ -3,14 +3,14 @@
 <head>
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width,initial-scale=1">
-	<title>Bloodborne — Pi v1.9.1, ported to 100% native Blood</title>
-	<meta name="description" content="100% native Blood port and MIT fork of Pi v1.9.1: one standalone binary, no Node at run time, Blood CLI tools, MCP, Plan/Build modes, and bounded subagents.">
+	<title>Bloodborne: A monstrously fast fork of Pi, written in Blood</title>
+	<meta name="description" content="A monstrously fast fork of Pi, written in the Blood programming language. On this night of the hunt, let us rewrite the web in Blood.">
 	<meta name="theme-color" content="#090909">
 	<meta property="og:type" content="website">
 	<meta property="og:site_name" content="Bloodborne">
 	<meta property="og:url" content="https://github.com/sxnzs/bloodborne">
-	<meta property="og:title" content="Bloodborne — Pi v1.9.1, ported to 100% native Blood">
-	<meta property="og:description" content="A local coding agent in one native Blood binary: 9 provider wire APIs, Blood CLI tools, MCP, Plan/Build modes, and bounded subagents. MIT fork of Pi v1.9.1.">
+	<meta property="og:title" content="Bloodborne: A monstrously fast fork of Pi, written in Blood">
+	<meta property="og:description" content="A monstrously fast fork of Pi, written in the Blood programming language. One standalone binary, no Node, Blood CLI tools, MCP, and shared ~/.pi/agent sessions.">
 	<meta property="og:image" content="./assets/og-card.png">
 	<meta property="og:image:width" content="1280">
 	<meta property="og:image:height" content="640">
@@ -60,9 +60,9 @@
 			<div class="bb-hero-copy">
 				<p class="bb-eyebrow">MIT OPEN SOURCE &middot; NATIVE BLOOD &middot; PI v1.9.1 FORK</p>
 				<h1 class="bb-title">BLOODBORNE</h1>
-				<p class="bb-tagline">A local coding agent, 100% native <mark>Blood</mark>.</p>
+				<p class="bb-tagline">A monstrously fast fork of Pi, written in <mark>Blood</mark>.</p>
 				<p class="bb-lead">
-					Bloodborne ports <a href="https://pi.dev" target="_blank" rel="noopener noreferrer">Pi</a> v1.9.1 to <a href="https://blood-lang.org/" target="_blank" rel="noopener noreferrer">Blood</a>. It builds to one standalone binary and needs no Node at run time. It has 9 provider wire APIs, five native Blood CLI tools, an MCP client, Plan and Build modes, and bounded subagents, and it shares your <code>~/.pi/agent</code> profile and sessions with Pi.
+					On this night of the hunt, let us rewrite the web in Blood. Bloodborne ports <a href="https://pi.dev" target="_blank" rel="noopener noreferrer">Pi</a> v1.9.1 to the <a href="https://blood-lang.org/" target="_blank" rel="noopener noreferrer">Blood</a> programming language. It builds to one standalone binary with no Node at run time, brings 9 provider wire APIs, five native Blood CLI tools, an MCP client, Plan and Build modes, and bounded subagents, and shares your <code>~/.pi/agent</code> profile and sessions with Pi.
 				</p>
 
 				<div class="bb-cmd" role="group" aria-label="Build and run command">
@@ -98,7 +98,7 @@
 			<div class="bb-rail">
 				<h2>tools</h2>
 				<p>Five native Blood CLI utilities replace <code>grep</code>, <code>find</code>, and <code>ls</code>, alongside parallel <code>blood_scout</code> and opt-in VM scripting.</p>
-				<p class="bb-rail-note">All five run directly with an empty environment &mdash; zero Bash starts. The JavaScript samples use upstream Pi's <code>codemode</code>, which only the TypeScript fork has.</p>
+				<p class="bb-rail-note">All five run directly with an empty environment and zero Bash starts. The JavaScript samples use upstream Pi's <code>codemode</code>, which only the TypeScript fork has.</p>
 			</div>
 
 			<div class="bb-body" data-tabs="tools">
@@ -201,7 +201,7 @@
 			<div class="bb-rail">
 				<h2>benchmarks</h2>
 				<p>Cold startup of the native Blood binary against stock Pi, plus earlier measurements of the TypeScript + <code>bloodc</code> fork (including where it did not win).</p>
-				<p class="bb-rail-note"><strong>Native port cold startup</strong> (Apple M5 Linux ARM64, 10 runs, offline empty profile, <a href="https://github.com/sxnzs/bloodborne/blob/blood/artifacts/verify/native-blood-benchmark.md" target="_blank" rel="noopener noreferrer">full report</a>): <code>--version</code> <strong>0.61 ms</strong> vs 122.26 ms (200.4x), <code>--help</code> <strong>0.64 ms</strong> vs 145.45 ms (227.3x), <code>--list-models</code> <strong>21.90 ms</strong> vs 147.29 ms (6.7x). Startup only &mdash; not model latency or tool speed. Tabs below cover the earlier TS + <code>bloodc</code> fork.</p>
+				<p class="bb-rail-note"><strong>Native port cold startup</strong> (Apple M5 Linux ARM64, 10 runs, offline empty profile, <a href="https://github.com/sxnzs/bloodborne/blob/blood/artifacts/verify/native-blood-benchmark.md" target="_blank" rel="noopener noreferrer">full report</a>): <code>--version</code> <strong>0.61 ms</strong> vs 122.26 ms (200.4x), <code>--help</code> <strong>0.64 ms</strong> vs 145.45 ms (227.3x), <code>--list-models</code> <strong>21.90 ms</strong> vs 147.29 ms (6.7x). Startup only, not model latency or tool speed. The tabs below cover the earlier TS + <code>bloodc</code> fork.</p>
 			</div>
 
 			<div class="bb-body" data-tabs="benchmarks">
@@ -300,7 +300,7 @@
 						</table>
 
 						<p class="bb-bench-note">
-							Opt-in <code>BLOODBORNE_COMPACT=1</code> with a runnable count example flipped first-prompt size to <strong>&minus;207 tokens</strong> in all 3 pairs, but scored 2/3 vs Pi's 3/3 on exact trace format &mdash; so compact mode remains opt-in. Two repeats cannot establish a general speed or cost advantage.
+							Opt-in <code>BLOODBORNE_COMPACT=1</code> with a runnable count example flipped first-prompt size to <strong>&minus;207 tokens</strong> in all 3 pairs, but scored 2/3 vs Pi's 3/3 on exact trace format, so compact mode remains opt-in. Two repeats cannot establish a general speed or cost advantage.
 						</p>
 					</div>
 				</div>
@@ -416,8 +416,8 @@
 		<section id="port" class="bb-band">
 			<div class="bb-rail">
 				<h2>native port</h2>
-				<p>Pi, ported to 100% native Blood &mdash; one standalone 8.5 MB binary, zero Node.</p>
-				<p class="bb-rail-note"><span class="bb-status-dot" aria-hidden="true"></span> Pi parity, gothic TUI themes, Plan/Build, web tools, todos, <code>serve</code>/<code>attach</code>, <code>claude-go</code>, shell completions, and coding-plan CLI delegation complete &mdash; 803/803 workspace tests plus 14 live PTY scenarios pass across 11 packages.</p>
+				<p>Pi, ported to 100% native Blood: one standalone 8.5 MB binary, zero Node.</p>
+				<p class="bb-rail-note"><span class="bb-status-dot" aria-hidden="true"></span> Pi parity, built-in TUI themes, Plan/Build, web tools, todos, <code>serve</code>/<code>attach</code>, <code>claude-go</code>, shell completions, and coding-plan CLI delegation are complete. All 803/803 workspace tests plus 14 live PTY scenarios pass across 11 packages.</p>
 			</div>
 
 			<div class="bb-body">
@@ -444,7 +444,7 @@
 					<li><strong>Web tools &amp; session todos:</strong> Read-only <code>webfetch</code> (up to 64 KiB, redirects reported rather than followed) and <code>websearch</code> (disabled with <code>--offline</code>), plus <code>todowrite</code>/<code>todoread</code> rendered above the editor and saved as Pi-compatible <code>custom</code> entries.</li>
 					<li><strong>Multi-client server, completions &amp; doctor:</strong> <code>bloodborne serve</code> exposes a live session over HTTP + SSE with a built-in Yharnam web UI at <code>/</code> (model/thinking selectors, context gauge, colorized edit diffs), bearer token support, and same-site origin checks. <code>bloodborne attach &lt;url&gt;</code> attaches a terminal, print, JSON, or RPC client; <code>bloodborne completions &lt;bash|zsh|fish&gt;</code> prints shell completions; <code>bloodborne doctor</code> checks runtime prerequisites and <code>claude-go</code> readiness.</li>
 					<li><strong>MCP client:</strong> stdio and Streamable HTTP, <code>tool_search</code>, resources, <code>--no-mcp</code>, and <code>bloodborne mcp &lt;list|add|remove&gt;</code>. Built-in tools and <code>task</code> run outside the MCP lock, so a slow server does not hold them up.</li>
-					<li><strong>Interactive, JSON, and RPC:</strong> Gothic Yharnam Broadsheet TUI with left-railed prompts &amp; formatted tool cards, elevated editor with full-width half-cell context bar, 2-row status dock, dynamic terminal title, live-preview &amp; persisted <code>/theme</code>, and built-in <code>yharnam</code>, <code>clocktower</code>, <code>hunters-dream</code>, <code>dark</code>, and <code>light</code> themes, plus <code>/tree</code>, <code>/fork</code>, <code>/clone</code>, <code>/resume</code>, <code>/settings</code>, <code>/scoped-models</code>, <code>/login</code>, <code>/logout</code>, <code>/trust</code>, and <code>/share</code> (via <code>gh gist</code>).</li>
+					<li><strong>Interactive, JSON, and RPC:</strong> Terminal UI with a welcome screen for empty sessions, prompts, panels, and the editor on soft-edged surfaces, tool cards beside a rail, a full-width half-cell context bar, a working row showing elapsed time, and a 2-row status dock. It keeps color for what runs, fails, or needs attention, adds a dynamic terminal title, live-preview and persisted <code>/theme</code>, and includes built-in <code>blood</code> (default on dark terminals), <code>yharnam</code>, <code>clocktower</code>, <code>hunters-dream</code>, <code>dark</code>, and <code>light</code> themes, plus <code>/tree</code>, <code>/fork</code>, <code>/clone</code>, <code>/resume</code>, <code>/settings</code>, <code>/scoped-models</code>, <code>/login</code>, <code>/logout</code>, <code>/trust</code>, and <code>/share</code> (via <code>gh gist</code>).</li>
 					<li><strong>Built-in Blood tools:</strong> <code>bgrep</code>, <code>bfd</code>, <code>bdu</code>, <code>bjq</code>, and <code>bawk -safe</code> replace <code>grep</code>/<code>find</code>/<code>ls</code>, with <code>blood_scout</code> and opt-in <strong>Hunt Mode</strong> (the pure-Blood VM behind <code>--tools +blood</code>).</li>
 					<li><strong>Safe HTTPS default:</strong> API requests go through <code>/usr/bin/curl</code> with secrets on stdin (never argv). Native Blood TLS is opt-in with <code>BLOODBORNE_TRANSPORT=native</code>.</li>
 					<li><strong>Providers &amp; subscriptions:</strong> Full catalog + <code>models.json</code> across 9 wire APIs, native OAuth (<code>openai-codex</code>, <code>openai</code>, <code>xai</code>, <code>kimi-coding</code>, <code>meta</code>, <code>openrouter</code>), <code>bloodborne claude-go</code> for Claude Code on OpenCode Go, direct Claude chat via unmodified <code>claude</code>, and delegated coding-plan tools (<code>antigravity</code>, <code>claude</code>, <code>copilot</code>, <code>gemini</code>, <code>codex</code>).</li>
@@ -512,7 +512,7 @@ blood build app --release -o out/bloodborne
 						</div>
 						<h3>Blood</h3>
 						<p>Built on the <strong>Blood</strong> programming language and its five native CLI utilities (<code>bgrep</code>, <code>bfd</code>, <code>bdu</code>, <code>bjq</code>, <code>bawk</code>) created by Anomaly / OpenCode and the Blood language team.</p>
-						<p class="bb-credit-caveat">The <code>bloodc</code> compiler included in this repo is an independent experimental subset compiler reconstructed from public sources &mdash; not Anomaly's upstream compiler.</p>
+						<p class="bb-credit-caveat">The <code>bloodc</code> compiler included in this repo is an independent experimental subset compiler reconstructed from public sources, not Anomaly's upstream compiler.</p>
 						<div class="bb-credit-links">
 							<a href="https://github.com/anomalyco/blood" target="_blank" rel="noopener noreferrer">anomalyco/blood <span aria-hidden="true">&#8599;</span></a>
 						</div>

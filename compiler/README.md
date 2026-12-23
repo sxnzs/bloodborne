@@ -1,8 +1,8 @@
 # bloodc
 
-`bloodc` is an independent experimental compiler for a subset of [Blood](https://blood-lang.org/) reconstructed from public examples, application sources and release metadata. [Bloodborne](../BLOOD.md) uses it to run programs in a bounded VM and build trusted native tools.
+`bloodc` is an independent experimental compiler for a subset of [Blood](https://blood-lang.org/), reconstructed from public examples, application sources, and release metadata. The earlier TypeScript fork described in [BLOOD.md](../BLOOD.md) uses it to run programs in a bounded VM and build trusted native tools.
 
-Anomaly's compiler, standard library source and conformance suite were unavailable for comparison. The [bpack, Thorn and Casket investigation](RECONSTRUCTION.md) records the source revisions, binary observations and runnable checks.
+Anomaly's upstream compiler, standard library source, and conformance suite were not available for comparison. The [bpack, Thorn, and Casket investigation](RECONSTRUCTION.md) records the source revisions, binary observations, and runnable checks.
 
 ## Try it
 
