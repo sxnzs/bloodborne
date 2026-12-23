@@ -1,6 +1,6 @@
 # Bloodborne Art & Brand Kit
 
-Mascot artwork, icon sizes, and social/brand assets for Bloodborne. All files in this directory are licensed under the repository [MIT License](../LICENSE).
+Hand-painted dark-fantasy ink-and-cel mascot artwork, icon sizes, and social/brand assets for Bloodborne. All files in this directory are licensed under the repository [MIT License](../LICENSE).
 
 <p align="center">
   <img alt="Bloodborne banner" src="mascot/bloodborne-banner.png" width="100%">

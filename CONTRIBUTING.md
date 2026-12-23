@@ -1,6 +1,6 @@
 # Contributing to Bloodborne
 
-Bloodborne is an MIT-licensed fork of [Pi](https://pi.dev) v1.9.1 built with [Blood](https://blood-lang.org/). Contributions are welcome.
+Bloodborne is an MIT-licensed fork of [Pi](https://pi.dev) v1.9.1 ([`earendil-works/pi`](https://github.com/earendil-works/pi)) built with [Blood](https://blood-lang.org/) ([`anomalyco/blood`](https://github.com/anomalyco/blood)). Contributions are welcome.
 
 ## Ground Rules
 
@@ -29,4 +29,4 @@ If you change `packages/` or `compiler/`, `npm run check` and `npm run verify:bl
 
 ## License and Credits
 
-Licensed under the MIT License (see [`LICENSE`](LICENSE)). Bloodborne builds on [Pi](https://pi.dev) (`Copyright (c) 2026 Earendil Inc.`) and [Blood](https://blood-lang.org/) (Anomaly / OpenCode). The experimental `bloodc` compiler in `compiler/` is an independent subset compiler, not Anomaly's upstream compiler.
+Licensed under the MIT License (see [`LICENSE`](LICENSE)). Bloodborne builds on [Pi](https://pi.dev) ([`github.com/earendil-works/pi`](https://github.com/earendil-works/pi), `Copyright (c) 2026 Earendil Inc.`) and [Blood](https://blood-lang.org/) ([`github.com/anomalyco/blood`](https://github.com/anomalyco/blood), Anomaly / OpenCode). The experimental `bloodc` compiler in `compiler/` is an independent subset compiler, not Anomaly's upstream compiler.

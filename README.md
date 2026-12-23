@@ -4,7 +4,7 @@
   <img alt="Bloodborne" src="art/mascot/bloodborne-banner.png" width="100%">
 </p>
 
-Bloodborne is an MIT-licensed fork of [Pi](https://pi.dev) v1.9.1, ported to 100% native [Blood](https://blood-lang.org/). The port in [`blood/`](blood/README.md) builds to one standalone 7.9 MB release binary, requires no Node at run time, passes 683 workspace tests across 11 packages, and reads the same `~/.pi/agent` profile and v3 JSONL sessions as Pi.
+Bloodborne is an MIT-licensed fork of [Pi](https://pi.dev) v1.9.1, ported to 100% native [Blood](https://blood-lang.org/). The port in [`blood/`](blood/README.md) builds to one standalone 7.9 MB release binary, requires no Node at run time, passes 685 workspace tests across 11 packages, and reads the same `~/.pi/agent` profile and v3 JSONL sessions as Pi.
 
 ## Quickstart
 
@@ -31,7 +31,7 @@ Inside a session, `/login` connects a provider. Common invocations:
 
 - **Providers:** 9 wire APIs (Anthropic Messages, OpenAI Completions, OpenAI Responses, OpenAI Codex Responses, Google Gemini, Google Vertex, Azure OpenAI Responses, Bedrock Converse, Mistral Conversations), plus `models.json` endpoints.
 - **HTTPS:** `/usr/bin/curl` by default, with secrets on stdin and never in argv. Blood documents its own TLS as unaudited, so native TLS is opt-in via `BLOODBORNE_TRANSPORT=native`.
-- **Tools:** `read`, `write`, `edit`, and `bash`, plus the five native Blood CLI tools (`bgrep`, `bfd`, `bdu`, `bjq`, `bawk -safe`) replacing `grep`, `find`, and `ls`. `blood_scout` samples definitions, references, and tests in one call. `--tools +blood` enables a bounded pure-Blood VM that runs multiple tool calls in one program and returns only the result.
+- **Tools:** `read`, `write`, `edit`, and `bash`, plus the five native Blood CLI tools (`bgrep`, `bfd`, `bdu`, `bjq`, `bawk -safe`) replacing `grep`, `find`, and `ls`. `blood_scout` samples definitions, references, and tests in one call. `--tools +blood` enables **Hunt Mode**, a bounded pure-Blood VM that runs multiple tool calls in one program and returns only the result.
 - **MCP client:** stdio and Streamable HTTP servers, `tool_search`, resources, `--no-mcp`, and `bloodborne mcp <list|add|remove>`.
 - **Plan and Build modes:** Plan mode restricts calls to read-only tools; Build mode exposes all active tools. Start with `--plan` or `--agent <build|plan>`, and switch with `/plan`, `/build`, `/mode [build|plan]`, or `Tab`.
 - **Subagents:** the `task` tool delegates work to a bounded subagent (up to 15 turns, no recursion). `explore` is read-only; `general` inherits the current mode's tool permissions. `--tools` and `--exclude-tools` apply to `task`.
@@ -79,7 +79,7 @@ The repository root still contains the earlier experiment: Pi's TypeScript harne
 
 Licensed under the [MIT License](LICENSE). Bloodborne builds directly on:
 
-- **[Pi](https://pi.dev)** (`v1.9.1`, `Copyright (c) 2026 Earendil Inc.`) — [`earendil-works/pi`](https://github.com/earendil-works/pi). Upstream Pi's Google AI Ultra OAuth client (`PI_GOOGLE_AI_ULTRA_CLIENT`) and `.github/` workflows were removed from this fork.
-- **[Blood](https://blood-lang.org/)** — Anomaly / OpenCode and the Blood language team. The `bloodc` compiler in `compiler/` is an independent experimental subset compiler, not Anomaly's upstream compiler.
+- **[Pi](https://pi.dev)** (`v1.9.1`, `Copyright (c) 2026 Earendil Inc.`) — [`github.com/earendil-works/pi`](https://github.com/earendil-works/pi). Upstream Pi's Google AI Ultra OAuth client (`PI_GOOGLE_AI_ULTRA_CLIENT`) and `.github/` workflows were removed from this fork.
+- **[Blood](https://blood-lang.org/)** — Anomaly / OpenCode and the Blood language team — [`github.com/anomalyco/blood`](https://github.com/anomalyco/blood). The `bloodc` compiler in `compiler/` is an independent experimental subset compiler, not Anomaly's upstream compiler.
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`SECURITY.md`](SECURITY.md) for guidelines and verification commands.
