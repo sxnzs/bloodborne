@@ -1,7 +1,7 @@
 # Bloodborne
 
 <p align="center">
-  <img alt="Bloodborne Lantern Hunter mascot" src="artifacts/mascot/lantern-hunter.png" width="200">
+  <img alt="Bloodborne Lantern Hunter mascot" src="art/mascot/lantern-hunter.png" width="200">
 </p>
 
 After [setup](#build-and-verify-without-a-pi-profile), run `./bloodborne` from the checkout or `bloodborne` from your project if the launcher is on your `PATH`. The launcher loads checked tables for turn scheduling, replaces `grep`/`find`/`ls` with the five native Blood CLI tools, uses atomic writes for `write` and `edit`, enables `blood_scout` and `codemode` (`Code Mode`), and registers the experimental `blood` VM tool opt-in (`--tools +blood`, supporting the five CLI tools plus `read_file`/`read_lines`) in this fork of Pi v1.9.1.
