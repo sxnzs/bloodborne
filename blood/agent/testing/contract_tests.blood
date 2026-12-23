@@ -55,7 +55,7 @@ test "a queued message keeps its images" {
 }
 
 test "one sequential tool makes its whole batch sequential" {
-    let slow = wire.ToolSpec { name: "b", description: "", schema: "{}", mode: .Sequential }
+    let slow = wire.ToolSpec { name: "b", description: "", schema: "{}", access: .Read, mode: .Sequential }
     let s = play(Stage { replies: [calling(["a", "b"])], specs: [slow] }, false)?
     assert line(s).contains("run a,update a,ran a,result,result.,run b")
     let together = play(Stage { replies: [calling(["a", "b"])] }, false)?

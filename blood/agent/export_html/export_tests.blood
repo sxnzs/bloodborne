@@ -31,7 +31,7 @@ test "session text travels as data and never as markup" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let s = Session.start("/w/$HOSTILE", .Some("/d"), "id", .None)
         talked(mut s)
-        let state = ExportState { system: HOSTILE, tools: [wire.ToolSpec { name: HOSTILE, description: HOSTILE, schema: "{\"type\":\"object\"}" }] }
+        let state = ExportState { system: HOSTILE, tools: [wire.ToolSpec { name: HOSTILE, description: HOSTILE, schema: "{\"type\":\"object\"}", access: .Read }] }
         let page = session_page(s, state, wire.ExportTheme {})
         assert !page.contains("onerror=alert(1)")
         assert page.starts_with("<!DOCTYPE html>") && !page.contains("{{SESSION_DATA}}") && !page.contains("{{CSS}}")

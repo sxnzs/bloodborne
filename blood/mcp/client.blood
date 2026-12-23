@@ -12,7 +12,8 @@ pub struct DiscoveredTool {
     pub description: str,
     pub schema: str,
     pub declarable: bool,
-    pub read_only: bool,
+    /// What the server says about itself.
+    pub read_only_hint: bool,
     pub exposure: Exposure,
 }
 
@@ -377,14 +378,14 @@ priv fn list_tools(move client: McpClient) -> (McpClient, std.Result<Vec<Discove
         let raw_name = raw_names[i].clone()
         let schema_val = cli_member(item, "inputSchema")
         let schema = normalize_input_schema(if schema_val.is_null() { "{}" } else { schema_val.encode() })
-        let read_only = cli_member(cli_member(item, "annotations"), "readOnlyHint").as_bool() ?? false
+        let read_only_hint = cli_member(cli_member(item, "annotations"), "readOnlyHint").as_bool() ?? false
         out.push(DiscoveredTool {
             raw_name: raw_name.clone(),
             full_name: full_names[i].clone(),
             description: cli_member(item, "description").as_str() ?? "",
             schema: schema.clone(),
             declarable: is_declarable_schema(schema),
-            read_only,
+            read_only_hint,
             exposure: client.config.exposures.of(raw_name),
         })
     }

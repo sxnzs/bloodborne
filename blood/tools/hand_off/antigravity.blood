@@ -14,7 +14,7 @@ priv fn antigravity_spec() -> wire.ToolSpec {
         name: ANTIGRAVITY_TOOL_NAME,
         description: "Hand a whole task to Google's Antigravity agent, which runs on the user's own Google plan. It works in the current directory with its own tools, may edit files and run commands, and returns its final answer. It can take minutes.",
         schema: ANTIGRAVITY_SCHEMA,
-        read_only: false,
+        access: .Delegate,
         // Two agents editing one directory at once would undo each other's work.
         mode: .Sequential,
         snippet: "Hand a task to Google's Antigravity agent",

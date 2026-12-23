@@ -2,7 +2,7 @@
 namespace mcp
 
 priv fn deferred_tool(name: str, description: str, schema: str) -> DeferredTool {
-    DeferredTool { spec: wire.ToolSpec { name: name.clone(), description: description.clone(), schema: schema.clone() } }
+    DeferredTool { spec: wire.ToolSpec { name: name.clone(), description: description.clone(), schema: schema.clone(), access: .Read } }
 }
 
 priv fn catalog() -> Vec<DeferredTool> {

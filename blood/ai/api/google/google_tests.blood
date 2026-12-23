@@ -44,7 +44,7 @@ test "older models take budgets, off disables thinking and const becomes enum" {
         name: "t",
         description: "d",
         schema: r#"{"type":"object","properties":{"const":{"const":"x"},"n":{"anyOf":[{"const":1}]}}}"#,
-        read_only: true,
+        access: .Read,
     }
     let on = wire.Request { model: model.clone(), system: "", messages: [user("a")], tools: [spec], thinking: .Low }
     let body = settings(google_request(on, model, Options {}).body)

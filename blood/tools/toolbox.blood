@@ -34,23 +34,23 @@ pub fn offered_specs(active: Vec<str>, compact: bool) -> Vec<wire.ToolSpec> {
 }
 
 priv fn tool_spec(name: str) -> Option<wire.ToolSpec> {
-    let (description, schema, read_only) = match name {
-        "read" => (READ_DESCRIPTION, READ_SCHEMA, true),
-        "bash" => (BASH_DESCRIPTION, BASH_SCHEMA, false),
-        "edit" => (EDIT_DESCRIPTION, EDIT_SCHEMA, false),
-        "write" => (WRITE_DESCRIPTION, WRITE_SCHEMA, false),
-        "bgrep" => (cli_description(name), CLI_SCHEMA, true),
-        "bfd" => (cli_description(name), CLI_SCHEMA, true),
-        "bdu" => (cli_description(name), CLI_SCHEMA, true),
-        "bjq" => (cli_description(name), CLI_SCHEMA, true),
-        "bawk" => (cli_description(name), CLI_SCHEMA, true),
-        "blood_scout" => (SCOUT_DESCRIPTION, SCOUT_SCHEMA, true),
-        "blood" => (BLOOD_DESCRIPTION, BLOOD_SCHEMA, true),
+    let (description, schema, access) = match name {
+        "read" => (READ_DESCRIPTION, READ_SCHEMA, wire.Access.Read),
+        "bash" => (BASH_DESCRIPTION, BASH_SCHEMA, wire.Access.Execute),
+        "edit" => (EDIT_DESCRIPTION, EDIT_SCHEMA, wire.Access.Edit),
+        "write" => (WRITE_DESCRIPTION, WRITE_SCHEMA, wire.Access.Edit),
+        "bgrep" => (cli_description(name), CLI_SCHEMA, wire.Access.Read),
+        "bfd" => (cli_description(name), CLI_SCHEMA, wire.Access.Read),
+        "bdu" => (cli_description(name), CLI_SCHEMA, wire.Access.Read),
+        "bjq" => (cli_description(name), CLI_SCHEMA, wire.Access.Read),
+        "bawk" => (cli_description(name), CLI_SCHEMA, wire.Access.Read),
+        "blood_scout" => (SCOUT_DESCRIPTION, SCOUT_SCHEMA, wire.Access.Read),
+        "blood" => (BLOOD_DESCRIPTION, BLOOD_SCHEMA, wire.Access.Read),
         _ => { return .None }
     }
     let (snippet, guidelines) = prompt_text(name)
     .Some(wire.ToolSpec {
-        name: name.clone(), description: description.clone(), schema: schema.clone(), read_only, snippet, guidelines,
+        name: name.clone(), description: description.clone(), schema: schema.clone(), access, snippet, guidelines,
     })
 }
 

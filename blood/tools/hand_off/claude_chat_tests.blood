@@ -26,10 +26,10 @@ priv fn chat_model() -> wire.Model { claude_model("claude-opus-5-6", "Claude Opu
 
 priv fn user_says(text: str) -> wire.Message { .User { content: [.Text { text: text.clone() }], at_ms: 0 } }
 
-priv fn spec_of(name: str, read_only: bool) -> wire.ToolSpec { wire.ToolSpec { name: name.clone(), description: "", schema: "{}", read_only } }
+priv fn spec_of(name: str, access: wire.Access) -> wire.ToolSpec { wire.ToolSpec { name: name.clone(), description: "", schema: "{}", access } }
 
 priv fn chat_request(messages: Vec<wire.Message>) -> wire.Request {
-    wire.Request { model: chat_model(), system: "be brief", messages: messages.clone(), tools: [spec_of("read", true), spec_of("edit", false)], thinking: .High }
+    wire.Request { model: chat_model(), system: "be brief", messages: messages.clone(), tools: [spec_of("read", .Read), spec_of("edit", .Edit)], thinking: .High }
 }
 
 // Asks the script in `dir`, and writes down the deltas.
@@ -96,7 +96,7 @@ test "the next message continues a copy of the conversation, with only what clau
 
 test "build mode with Blood CLI tools allowlists them and guides turn 1" {
     let req = chat_request([user_says("x")])
-    req.tools.push(spec_of("bgrep", true))
+    req.tools.push(spec_of("bgrep", .Read))
     let first = chat_args(req.clone(), .None)
     assert first.contains("--allowed-tools=$BLOOD_ALLOWED_TOOLS")
     assert first.contains("--append-system-prompt=$BLOOD_APPEND_PROMPT")
@@ -107,12 +107,27 @@ test "build mode with Blood CLI tools allowlists them and guides turn 1" {
 
 test "plan mode gives claude only tools that read, and a summary none" {
     let req = chat_request([user_says("x")])
-    req.tools = [spec_of("read", true)]
+    req.tools = [spec_of("read", .Read)]
     let plan = std.text.join(chat_args(req, .None), " ")
     assert plan.ends_with("--tools=Read,Grep,Glob --strict-mcp-config") && !plan.contains("acceptEdits")
     req.tools = []
     let summary = std.text.join(chat_args(req, .Some(Turn { at: 0, conversation: "s-1" })), " ")
     assert summary.ends_with("--tools= --strict-mcp-config --no-session-persistence --system-prompt=be brief")
+}
+
+test "claude edits files only when the session offers a tool that does" {
+    let req = chat_request([user_says("x")])
+    // `--exclude-tools edit,write,bash` leaves `task`, which is no leave to edit.
+    req.tools = [spec_of("read", .Read), spec_of("task", .Delegate), spec_of("mcp__a__b", .Unverified)]
+    let none = std.text.join(chat_args(req, .None), " ")
+    assert none.ends_with("--tools=Read,Grep,Glob --strict-mcp-config") && !none.contains("acceptEdits")
+    // `--exclude-tools edit,write` keeps commands and refuses edits.
+    req.tools.push(spec_of("bash", .Execute))
+    let commands = std.text.join(chat_args(req, .None), " ")
+    assert commands.contains("--disallowed-tools=Edit,Write,NotebookEdit") && !commands.contains("acceptEdits") && !commands.contains("--tools=")
+    req.tools.push(spec_of("write", .Edit))
+    let edits = std.text.join(chat_args(req, .None), " ")
+    assert edits.contains("--permission-mode=acceptEdits") && !edits.contains("--disallowed-tools")
 }
 
 test "a failed or stopped answer says so, and the next message does not continue it" {

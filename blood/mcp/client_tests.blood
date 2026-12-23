@@ -44,7 +44,7 @@ test "connect initializes, lists tools and calls a tool" {
         assert client.connected && client.has_resources
         assert client.tools.len() == 1
         assert client.tools[0].full_name == "mcp__demo__ping"
-        assert client.tools[0].read_only
+        assert client.tools[0].read_only_hint
         let (c2, out) = client.call_tool("ping", "{\"msg\":\"hi\"}", "/tmp")
         assert !out.is_error
         assert out.content[0] is .Text { text: "pong" }

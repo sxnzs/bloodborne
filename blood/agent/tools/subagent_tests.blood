@@ -3,10 +3,10 @@ namespace agent
 
 priv fn mixed_specs() -> Vec<wire.ToolSpec> {
     [
-        wire.ToolSpec { name: "read", description: "Read", schema: "{}", read_only: true },
-        wire.ToolSpec { name: "bgrep", description: "Search", schema: "{}", read_only: true },
-        wire.ToolSpec { name: "write", description: "Write", schema: "{}", read_only: false },
-        wire.ToolSpec { name: "bash", description: "Bash", schema: "{}", read_only: false },
+        wire.ToolSpec { name: "read", description: "Read", schema: "{}", access: .Read },
+        wire.ToolSpec { name: "bgrep", description: "Search", schema: "{}", access: .Read },
+        wire.ToolSpec { name: "write", description: "Write", schema: "{}", access: .Edit },
+        wire.ToolSpec { name: "bash", description: "Bash", schema: "{}", access: .Execute },
     ]
 }
 

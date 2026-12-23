@@ -149,7 +149,7 @@ test "templates load and expand" {
 }
 
 priv fn tool(name: str, line: str, rules: Vec<str>) -> wire.ToolSpec {
-    wire.ToolSpec { name: name.clone(), description: "", schema: "{}", snippet: line.clone(), guidelines: rules.clone() }
+    wire.ToolSpec { name: name.clone(), description: "", schema: "{}", access: .Read, snippet: line.clone(), guidelines: rules.clone() }
 }
 
 test "the prompt has its sections in order and records only changes" {

@@ -3,7 +3,7 @@ namespace mcp
 
 priv layer BaseTools: wire.Toolbox {
     fn specs() -> Vec<wire.ToolSpec> {
-        [wire.ToolSpec { name: "read", description: "read a file", schema: "{}" }]
+        [wire.ToolSpec { name: "read", description: "read a file", schema: "{}", access: .Read }]
     }
     fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome {
         wire.ToolOutcome { content: [.Text { text: "base:${call.name}" }] }
@@ -122,5 +122,44 @@ test "a built-in tool runs and specs() reads without the MCP manager's lock" {
         }
         std.sync.Shared.release_mutex(move specs_cache)
         std.sync.Shared.release_mutex_with(move shared) { move m => m.close() }
+    }
+}
+
+// What each declared tool of one server may do, after a search if `search`. Its tool `look` claims to only read and `add`
+// claims nothing.
+priv fn declared_access(trust_read_only: bool, exposure: Exposure, search: bool) -> str needs { std.sys.Clock, std.sys.Process } {
+    let replies: Vec<str> = [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}"#,
+        "",
+        r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"look","description":"Looks","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"add","description":"Adds","inputSchema":{"type":"object"}}]}}"#,
+    ]
+    let http = std.sync.Shared.new_mutex(BoxHttp { replies })
+    defer std.sync.Shared.release_mutex(move http)
+    let out: Vec<str> = []
+    provide { BoxTransport(http), BoxNoAbort } {
+        let server = ServerConfig {
+            name: "s",
+            exposures: Exposures { server: exposure },
+            trust_read_only,
+            transport: .Http { url: "https://s.example/mcp", headers: [], auth_provider: .None },
+        }
+        let mgr = Manager.start(LoadedConfig { servers: [server] }, .None, [], "0.1.0", "/tmp", [])
+        if search { mgr.loaded = ["mcp__s__look"] }
+        for spec in declared_mcp_specs(mgr) {
+            out.push("${spec.name}:${if spec.access.allowed_in(.Plan) { "plan" } else { "build" }}")
+        }
+        mgr.close()
+    }
+    std.text.join(out, " ")
+}
+
+test "a server's own word that a tool only reads counts only when the user trusts it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        assert declared_access(false, .Direct, false) == "mcp__s__look:build mcp__s__add:build"
+        assert declared_access(true, .Direct, false) == "mcp__s__look:plan mcp__s__add:build"
+        // Plan mode offers the search only while it can find a tool that Plan mode keeps.
+        assert declared_access(false, .Deferred, false) == "tool_search:build"
+        assert declared_access(true, .Deferred, false) == "tool_search:plan"
+        assert declared_access(true, .Deferred, true) == "mcp__s__look:plan tool_search:build"
     }
 }

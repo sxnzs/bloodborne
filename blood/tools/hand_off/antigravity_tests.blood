@@ -96,7 +96,7 @@ test "the tool is offered only with a program, and never as read-only" {
             assert offered() == "read" && said(ask("antigravity", r#"{"task":"x"}"#)) == "Tool antigravity not found"
         }
         provide { Toolbox.Live(setup_in("/tmp"), ["read"]), Toolbox.HandOff(setup_in("/tmp"), HandOffPrograms { antigravity: .Some("/nowhere/agy") }) } {
-            assert offered() == "read antigravity" && !wire.Toolbox.specs()[1].read_only
+            assert offered() == "read antigravity" && wire.Toolbox.specs()[1].access == .Delegate
             assert ask("antigravity", r#"{"task":"x"}"#).is_error
         }
     }

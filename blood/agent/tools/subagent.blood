@@ -31,13 +31,13 @@ pub struct SubagentConfig {
     pub task_enabled: bool = true
 }
 
-/// Tool declaration for `task`. Marked `read_only` when the parent is in Plan mode.
-pub fn task_spec(read_only: bool) -> wire.ToolSpec {
+/// Tool declaration for `task`. In Plan mode a subagent only reads, so the tool does too.
+pub fn task_spec(mode: wire.AgentMode) -> wire.ToolSpec {
     wire.ToolSpec {
         name: TASK_TOOL_NAME,
         description: TASK_DESCRIPTION,
         schema: TASK_SCHEMA,
-        read_only,
+        access: match mode { .Plan => .Read, .Build => .Delegate },
         mode: .Parallel,
         snippet: "Delegate a focused task to a bounded subagent (explore or general)",
         guidelines: ["Use task with agent=\"explore\" for broad read-only codebase searches, or agent=\"general\" for self-contained subtasks."],
@@ -76,12 +76,12 @@ priv layer SubagentHost(
     fn take_follow_up() -> Vec<Queued> { [] }
 }
 
-priv layer SubagentToolbox(read_only_only: bool): wire.Toolbox needs { wire.Toolbox } {
+priv layer SubagentToolbox(mode: wire.AgentMode): wire.Toolbox needs { wire.Toolbox } {
     fn specs() -> Vec<wire.ToolSpec> {
         let out: Vec<wire.ToolSpec> = []
         for t in wire.Toolbox.specs() {
             if t.name == TASK_TOOL_NAME { continue }
-            if read_only_only && !t.read_only { continue }
+            if !t.access.allowed_in(mode) { continue }
             out.push(t.clone())
         }
         out
@@ -90,7 +90,7 @@ priv layer SubagentToolbox(read_only_only: bool): wire.Toolbox needs { wire.Tool
         if call.name == TASK_TOOL_NAME {
             return subagent_error("Nested subagent calls are not allowed")
         }
-        if read_only_only && !is_read_only_tool(wire.Toolbox.specs(), call.name) {
+        if mode != .Build && !allowed(wire.Toolbox.specs(), call.name, mode) {
             return subagent_error("Tool \"${call.name}\" is disabled in read-only subagent mode")
         }
         wire.Toolbox.run(call, context, on)
@@ -105,10 +105,10 @@ pub layer AgentToolbox(mode: wire.AgentMode, cfg: SubagentConfig): wire.Toolbox
         if base.is_empty() { return [] }
         let out: Vec<wire.ToolSpec> = []
         for t in base {
-            if mode == .Plan && !t.read_only { continue }
+            if !t.access.allowed_in(mode) { continue }
             out.push(t.clone())
         }
-        if cfg.task_enabled { out.push(task_spec(mode == .Plan)) }
+        if cfg.task_enabled { out.push(task_spec(mode)) }
         out
     }
     fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome {
@@ -117,16 +117,17 @@ pub layer AgentToolbox(mode: wire.AgentMode, cfg: SubagentConfig): wire.Toolbox
             if !cfg.task_enabled || wire.Toolbox.specs().is_empty() { return subagent_error("Tool task not found") }
             return run_subagent(call, cfg)
         }
-        if mode == .Plan && !is_read_only_tool(wire.Toolbox.specs(), call.name) {
+        if mode != .Build && !allowed(wire.Toolbox.specs(), call.name, mode) {
             return subagent_error("Tool \"${call.name}\" is disabled in plan mode. Switch to build mode (/build or Tab) to edit files or run shell commands.")
         }
         wire.Toolbox.run(call, context, on)
     }
 }
 
-priv fn is_read_only_tool(specs: Vec<wire.ToolSpec>, name: str) -> bool {
+// A tool that is not declared is not allowed.
+priv fn allowed(specs: Vec<wire.ToolSpec>, name: str, mode: wire.AgentMode) -> bool {
     for t in specs {
-        if t.name == name { return t.read_only }
+        if t.name == name { return t.access.allowed_in(mode) }
     }
     false
 }
@@ -180,7 +181,8 @@ priv fn run_subagent(call: wire.ToolCall, cfg: SubagentConfig) -> wire.ToolOutco
         .Ok(parsed) => parsed,
         .Err(why) => return subagent_error(why),
     }
-    let read_only = args.agent_kind == "explore" || cfg.parent_mode == .Plan
+    let mode: wire.AgentMode = if args.agent_kind == "explore" { .Plan } else { cfg.parent_mode }
+    let read_only = mode == .Plan
     let state = std.sync.Shared.new_mutex(SubagentState {})
     defer std.sync.Shared.release_mutex(move state)
     let session = Session.start(cfg.cwd, .None, new_session_id(), .None)
@@ -196,11 +198,11 @@ priv fn run_subagent(call: wire.ToolCall, cfg: SubagentConfig) -> wire.ToolOutco
             cwd: cfg.cwd.clone(),
             custom: .Some(subagent_preamble(args.agent_kind, read_only)),
             files: cfg.files.clone(),
-            agent_mode: if read_only { .Plan } else { .Build },
+            agent_mode: mode,
         }),
     }
     let ran = try {
-        provide { SubagentHost(call.id.clone(), args.agent_kind.clone(), args.label.clone(), state), SubagentToolbox(read_only) } {
+        provide { SubagentHost(call.id.clone(), args.agent_kind.clone(), args.label.clone(), state), SubagentToolbox(mode) } {
             child_core.declare_prompt()?
             run_agent(mut child_core, [.User { content: [.Text { text: args.prompt.clone() }], at_ms: now_ms() }], false)?
         }

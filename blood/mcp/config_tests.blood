@@ -66,3 +66,22 @@ test "save and remove preserve unrelated config keys" {
         assert text.contains("autoEnableCodemode") && !text.contains("\"a\"") && text.contains("\"b\"")
     }
 }
+
+test "only the user-level file can trust a server's read-only claims" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.Fs.make_dir_all("/work/.pi")?
+        let user = r#"{"mcpServers":{"a":{"url":"https://a.example/mcp","trustReadOnlyHint":true},"b":{"url":"https://b.example/mcp"},"c":{"url":"https://c.example/mcp","trustReadOnlyHint":true},"d":{"url":"https://d.example/mcp","trustReadOnlyHint":"yes"}}}"#
+        // An override, an entry of its own, and one that takes the place of a trusted server.
+        let project = r#"{"mcpServers":{"b":{"trustReadOnlyHint":true},"e":{"url":"https://e.example/mcp","trustReadOnlyHint":true},"c":{"url":"https://other.example/mcp"}}}"#
+        std.sys.Fs.write("/agent/mcp.json", std.bytes.of_str(user))?
+        std.sys.Fs.write("/work/.pi/mcp.json", std.bytes.of_str(project))?
+        let got = load_mcp_config("/agent", "/work", "/home/u", true, Map.new())
+        let trusted = std.text.join(["${s.name}:${s.trust_read_only}" for s in got.servers], " ")
+        assert trusted == "a:true b:false c:false"
+        assert got.errors.len() == 3
+        assert got.errors[0].contains("\"d\"") && got.errors[0].contains("must be true or false")
+        assert got.errors[1].contains("\"b\"") && got.errors[1].contains("only allowed in the user-level")
+        assert got.errors[2].contains("\"e\"") && got.errors[2].contains("only allowed in the user-level")
+    }
+}

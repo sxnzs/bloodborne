@@ -34,7 +34,7 @@ priv layer ScriptedSite(site: std.sync.Shared<std.sync.Mutex<Site>>): Transport 
 
 /// The toolbox below the web tools.
 priv layer OnlyRead: wire.Toolbox {
-    fn specs() -> Vec<wire.ToolSpec> { [wire.ToolSpec { name: "read", description: "Read", schema: "{}", read_only: true }] }
+    fn specs() -> Vec<wire.ToolSpec> { [wire.ToolSpec { name: "read", description: "Read", schema: "{}", access: .Read }] }
     fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome {
         wire.ToolOutcome { content: [.Text { text: "below: ${call.name}" }] }
     }
@@ -67,7 +67,7 @@ priv fn offered(fetch: bool, search: bool) -> str {
     let names: Vec<str> = []
     provide { wire.Abort.Never, NoReach, OnlyRead, Toolbox.Web(fetch, search) } {
         for spec in wire.Toolbox.specs() {
-            assert spec.read_only && spec.mode == .Parallel && (try std.json.Value.parse(spec.schema)).is_ok()
+            assert spec.access == .Read && spec.mode == .Parallel && (try std.json.Value.parse(spec.schema)).is_ok()
             names.push(spec.name.clone())
         }
     }

@@ -14,7 +14,7 @@ priv fn codex_spec() -> wire.ToolSpec {
         name: CODEX_TOOL_NAME,
         description: "Hand a whole task to OpenAI's Codex CLI agent, which runs on the user's own ChatGPT/Codex sign-in. It works in the current directory under its own sandbox and approval settings, may edit files, and returns its final answer. It can take minutes.",
         schema: CODEX_SCHEMA,
-        read_only: false,
+        access: .Delegate,
         mode: .Sequential,
         snippet: "Hand a task to OpenAI's Codex CLI agent",
         guidelines: ["Use codex only when the user asks for Codex CLI: it spends that plan's quota."],

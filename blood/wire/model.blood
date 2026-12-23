@@ -37,12 +37,36 @@ pub struct Model {
 @derive(Copy, Eq)
 pub enum ToolMode { Parallel, Sequential }
 
-/// One tool as declared to the model. `schema` is a raw JSON Schema object.
+/// The most a tool can do outside the session, as this program knows it. A tool's own word for it is not enough.
+@derive(Copy, Eq)
+pub enum Access {
+    /// Changes nothing outside the session.
+    Read
+    /// Changes files.
+    Edit
+    /// Runs commands of the model's choosing.
+    Execute
+    /// Hands work to an agent that has tools of its own.
+    Delegate
+    /// Comes from outside this program, which cannot tell what it does.
+    Unverified
+}
+
+/// Whether a tool with this access may run in `mode`. Everything that offers or runs a tool asks here.
+pub fn Access.allowed_in(a: Access, mode: AgentMode) -> bool {
+    match mode {
+        .Build => true,
+        .Plan => a == .Read,
+    }
+}
+
+/// One tool as declared to the model. `schema` is a raw JSON Schema object. `access` has no default, so that no tool
+/// is offered without an answer.
 pub struct ToolSpec {
     pub name: str
     pub description: str
     pub schema: str
-    pub read_only: bool = false
+    pub access: Access
     pub mode: ToolMode = .Parallel
     /// One line for the tool list in the system prompt; "" leaves the tool out of it.
     pub snippet: str = ""

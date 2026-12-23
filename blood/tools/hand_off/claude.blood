@@ -14,7 +14,7 @@ priv fn claude_spec() -> wire.ToolSpec {
         name: CLAUDE_TOOL_NAME,
         description: "Hand a whole task to Anthropic's Claude agent, which runs on the user's own Claude sign-in. It works in the current directory with its own tools, may edit files, and returns its final answer. The user's Claude settings decide which commands it may run. It can take minutes.",
         schema: CLAUDE_SCHEMA,
-        read_only: false,
+        access: .Delegate,
         // Two agents editing one directory at once would undo each other's work.
         mode: .Sequential,
         snippet: "Hand a task to Anthropic's Claude agent",

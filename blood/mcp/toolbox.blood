@@ -191,6 +191,7 @@ priv fn is_mcp_call(name: str) -> bool {
 priv fn declared_mcp_specs(mgr: Manager) -> Vec<wire.ToolSpec> {
     let out: Vec<wire.ToolSpec> = []
     let need_search = false
+    let finds_readers = false
     let need_resources = false
     for slot in mgr.slots {
         if !slot.config.enabled || !slot.connected { continue }
@@ -199,33 +200,35 @@ priv fn declared_mcp_specs(mgr: Manager) -> Vec<wire.ToolSpec> {
             if t.exposure == .Hidden || !tool_allowed(mgr, t.full_name) { continue }
             if !t.declarable { continue }
             if t.exposure == .Direct || mgr.loaded.contains(t.full_name) {
-                out.push(spec_of(t))
+                out.push(spec_of(slot.config, t))
             } else {
                 need_search = true
+                if access_of(slot.config, t) == .Read { finds_readers = true }
             }
         }
     }
-    if need_search { out.push(tool_search_spec()) }
+    // Searching changes nothing, but a mode that keeps only readers has no use for it when it cannot find one.
+    if need_search { out.push(tool_search_spec(if finds_readers { .Read } else { .Unverified })) }
     if need_resources {
         out.push(wire.ToolSpec {
             name: LIST_RESOURCES_TOOL.clone(),
             description: "List resources offered by connected MCP servers.",
             schema: LIST_RESOURCES_SCHEMA.clone(),
-            read_only: true,
+            access: .Read,
             snippet: "List MCP server resources",
         })
         out.push(wire.ToolSpec {
             name: LIST_RESOURCE_TEMPLATES_TOOL.clone(),
             description: "List resource URI templates offered by connected MCP servers.",
             schema: LIST_TEMPLATES_SCHEMA.clone(),
-            read_only: true,
+            access: .Read,
             snippet: "List MCP resource templates",
         })
         out.push(wire.ToolSpec {
             name: READ_RESOURCE_TOOL.clone(),
             description: "Read a resource from a connected MCP server by server name and URI.",
             schema: READ_RESOURCE_SCHEMA.clone(),
-            read_only: true,
+            access: .Read,
             snippet: "Read an MCP resource",
         })
     }
@@ -239,18 +242,23 @@ priv fn deferred_tools(mgr: Manager) -> Vec<DeferredTool> {
         let ns = "${slot.config.name} ${server_summary(slot)}"
         for t in slot.tools {
             if t.exposure == .Hidden || t.exposure == .Direct || !tool_allowed(mgr, t.full_name) { continue }
-            out.push(DeferredTool { spec: spec_of(t), namespace_text: ns.clone() })
+            out.push(DeferredTool { spec: spec_of(slot.config, t), namespace_text: ns.clone() })
         }
     }
     out
 }
 
-priv fn spec_of(t: DiscoveredTool) -> wire.ToolSpec {
+// `readOnlyHint` is the server's own claim. It counts only for a server whose claims the user has said to trust.
+priv fn access_of(config: ServerConfig, t: DiscoveredTool) -> wire.Access {
+    if config.trust_read_only && t.read_only_hint { .Read } else { .Unverified }
+}
+
+priv fn spec_of(config: ServerConfig, t: DiscoveredTool) -> wire.ToolSpec {
     wire.ToolSpec {
         name: t.full_name.clone(),
         description: t.description.clone(),
         schema: t.schema.clone(),
-        read_only: t.read_only,
+        access: access_of(config, t),
     }
 }
 

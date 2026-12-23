@@ -31,7 +31,7 @@ test "mistral_request encodes headers, reasoning mode, messages and normalized t
                 call_id: "call_long_identifier_1", tool: "bgrep", content: [.Text { text: "ok" }], at_ms: 3,
             }),
         ],
-        tools: [wire.ToolSpec { name: "bgrep", description: "Search", schema: "{\"type\":\"object\",\"properties\":{}}" }],
+        tools: [wire.ToolSpec { name: "bgrep", description: "Search", schema: "{\"type\":\"object\",\"properties\":{}}", access: .Read }],
         thinking: .Medium,
         session_id: "s-42",
     }

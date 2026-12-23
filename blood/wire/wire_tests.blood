@@ -42,3 +42,11 @@ test "events cross threads through a channel" {
         std.sync.Channel.release(move ch)
     }
 }
+
+test "plan mode allows only tools known to change nothing" {
+    let all: Vec<Access> = [.Read, .Edit, .Execute, .Delegate, .Unverified]
+    for a in all {
+        assert a.allowed_in(.Build)
+        assert a.allowed_in(.Plan) == (a == .Read)
+    }
+}

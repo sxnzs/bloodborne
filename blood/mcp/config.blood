@@ -20,6 +20,8 @@ pub struct ServerConfig {
     pub protocol: str = "auto",
     pub description: str = "",
     pub exposures: Exposures = Exposures {},
+    /// Whether Plan mode believes the server's `readOnlyHint`. Only the user-level file can say so.
+    pub trust_read_only: bool = false,
     pub transport: ServerTransport,
 }
 
@@ -97,6 +99,9 @@ priv fn is_override_only(entry: std.json.Value) -> bool {
     cfg_member(entry, "command").is_null() && cfg_member(entry, "url").is_null() && cfg_member(entry, "type").is_null()
 }
 
+// A project must not be able to loosen Plan mode for the user.
+priv const TRUST_IS_USER_LEVEL: str = "trustReadOnlyHint is only allowed in the user-level mcp.json"
+
 priv fn apply_override(mut out: LoadedConfig, name: str, entry: std.json.Value, path: str) {
     let norm = name.replace("-", "_")
     let at: Option<u64> = .None
@@ -105,6 +110,10 @@ priv fn apply_override(mut out: LoadedConfig, name: str, entry: std.json.Value, 
     }
     let .Some(idx) = at else {
         out.errors.push("MCP server \"$name\" in $path: override requires a matching user-level server")
+        return
+    }
+    if !cfg_member(entry, "trustReadOnlyHint").is_null() {
+        out.errors.push("MCP server \"$name\" in $path: $TRUST_IS_USER_LEVEL")
         return
     }
     let enabled_v = cfg_member(entry, "enabled")
@@ -186,6 +195,14 @@ priv fn parse_server_entry(
         .Err(msg) => return .Err(msg),
     }
 
+    let trust_read_only = false
+    let trust_v = cfg_member(entry, "trustReadOnlyHint")
+    if !trust_v.is_null() {
+        if source == "project" { return .Err(TRUST_IS_USER_LEVEL) }
+        let .Some(b) = trust_v.as_bool() else { return .Err("trustReadOnlyHint must be true or false") }
+        trust_read_only = b
+    }
+
     let transport = if use_http {
         parse_http_transport(entry, source, env, cache)?
     } else {
@@ -193,7 +210,7 @@ priv fn parse_server_entry(
     }
     .Ok(ServerConfig {
         name: name.clone(), source: source.clone(), enabled, timeout_ms, protocol: protocol.clone(),
-        description: description.clone(), exposures, transport,
+        description: description.clone(), exposures, trust_read_only, transport,
     })
 }
 

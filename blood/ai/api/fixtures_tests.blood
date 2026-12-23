@@ -44,7 +44,7 @@ priv fn read_tool() -> wire.ToolSpec {
         name: "read",
         description: "Read a file",
         schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"title\":\"drop\"}",
-        read_only: true,
+        access: .Read,
     }
 }
 

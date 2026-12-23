@@ -63,7 +63,7 @@ test "claude's failures say why" {
 test "claude is offered only with a program, and never as read-only" {
     provide { std.sys.Host, wire.Abort.Never } {
         provide { Toolbox.Live(setup_in("/tmp"), ["read"]), Toolbox.HandOff(setup_in("/tmp"), HandOffPrograms { antigravity: .Some("/nowhere/agy"), claude: .Some("/nowhere/claude") }) } {
-            assert offered() == "read antigravity claude" && !wire.Toolbox.specs()[2].read_only
+            assert offered() == "read antigravity claude" && wire.Toolbox.specs()[2].access == .Delegate
             assert ask("claude", r#"{"task":"x"}"#).is_error
         }
     }

@@ -114,15 +114,17 @@ priv fn chat_args(req: wire.Request, known: Option<Turn>) -> Vec<str> {
         args.append_move(["--tools=", "--strict-mcp-config", "--no-session-persistence", "--system-prompt=${req.system}"])
         return args
     }
-    if req.tools.any(|t| !t.read_only) {
-        // It may edit files. Nobody can answer its questions, so it refuses what its settings would ask about.
-        args.push("--permission-mode=acceptEdits")
+    let edits = req.tools.any({ t => t.access == .Edit })
+    if edits || req.tools.any({ t => t.access == .Execute }) {
+        // Nobody can answer its questions, so it refuses what its settings would ask about. It edits files only if the
+        // session offers a tool for that: `--exclude-tools edit,write` counts for Claude too.
+        args.push(if edits { "--permission-mode=acceptEdits" } else { "--disallowed-tools=Edit,Write,NotebookEdit" })
         if has_blood_cli_tools(req.tools) {
             args.push("--allowed-tools=$BLOOD_ALLOWED_TOOLS")
             if known is .None { args.push("--append-system-prompt=$BLOOD_APPEND_PROMPT") }
         }
     } else {
-        // Plan mode: the tools that could change something do not exist.
+        // Plan mode, or a session without tools that change something: Claude's own do not exist either.
         args.append_move(["--tools=Read,Grep,Glob", "--strict-mcp-config"])
     }
     // Every turn is a conversation of its own that starts as a copy, so going back in the session tree works.

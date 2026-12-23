@@ -5,9 +5,9 @@ namespace agent
 priv layer SearchTools(open: std.sync.Shared<std.sync.Mutex<bool>>): wire.Toolbox needs { wire.Toolbox } {
     fn specs() -> Vec<wire.ToolSpec> {
         let out = wire.Toolbox.specs()
-        out.push(wire.ToolSpec { name: "find", description: "", schema: "{}" })
+        out.push(wire.ToolSpec { name: "find", description: "", schema: "{}", access: .Read })
         let opened = std.sync.Shared.with_mutex(open) { mut o => o }
-        if opened { out.push(wire.ToolSpec { name: "found", description: "", schema: "{}", snippet: "Was found" }) }
+        if opened { out.push(wire.ToolSpec { name: "found", description: "", schema: "{}", access: .Read, snippet: "Was found" }) }
         out
     }
     fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome {
@@ -18,7 +18,7 @@ priv layer SearchTools(open: std.sync.Shared<std.sync.Mutex<bool>>): wire.Toolbo
 }
 
 test "a wrapping toolbox adds tools, and a tool found during a run is declared before the next request" {
-    let below = wire.ToolSpec { name: "low", description: "", schema: "{}" }
+    let below = wire.ToolSpec { name: "low", description: "", schema: "{}", access: .Read }
     let shared = std.sync.Shared.new_mutex(Stage { replies: [calling(["find", "low"])], specs: [below] })
     defer std.sync.Shared.release_mutex(move shared)
     let open = std.sync.Shared.new_mutex(false)

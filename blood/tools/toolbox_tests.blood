@@ -22,8 +22,12 @@ test "specs follow the selection and carry schemas the models accept" {
             for spec in wire.Toolbox.specs() {
                 assert spec.description.len > 0
                 assert (try std.json.Value.parse(spec.schema)).is_ok()
-                let writes = spec.name == "bash" || spec.name == "edit" || spec.name == "write"
-                assert spec.read_only == !writes
+                let expected: wire.Access = match spec.name {
+                    "bash" => .Execute,
+                    "edit" | "write" => .Edit,
+                    _ => .Read,
+                }
+                assert spec.access == expected
             }
         }
         provide { Toolbox.Live(setup_in("/tmp"), ["bgrep", "blood_scout"]) } {

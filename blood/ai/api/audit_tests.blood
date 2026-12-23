@@ -58,7 +58,7 @@ priv fn audit_request(model: wire.Model, thinking: str) -> wire.Request {
             name: "read",
             description: "Read a file",
             schema: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#,
-            read_only: true,
+            access: .Read,
         }],
         thinking: wire.thinking_from(thinking) ?? .Off,
         session_id: "audit-session",

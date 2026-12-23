@@ -115,7 +115,7 @@ pub fn todowrite_spec() -> wire.ToolSpec {
         name: TODOWRITE_TOOL_NAME,
         description: "Replace the session's todo list, which the user sees while you work. Send every item each time, with its status: pending, in_progress, completed or cancelled.",
         schema: TODOWRITE_SCHEMA,
-        read_only: true,
+        access: .Read,
         // `.Sequential` would make every other call of the batch wait, and lists are often sent along with `task`
         // calls. The list is replaced under a lock, so two at once leave one list or the other, never a mix.
         mode: .Parallel,
@@ -130,7 +130,7 @@ pub fn todoread_spec() -> wire.ToolSpec {
         name: TODOREAD_TOOL_NAME,
         description: "Read the session's todo list.",
         schema: TODOREAD_SCHEMA,
-        read_only: true,
+        access: .Read,
         // Next to a `todowrite` in one batch it has to wait for the new list.
         mode: .Sequential,
         snippet: "Read the session's todo list",

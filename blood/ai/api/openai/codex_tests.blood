@@ -32,7 +32,7 @@ test "codex_request sets account header, bloodborne originator and Responses bod
         model: codex_model("https://chatgpt.com/backend-api"),
         system: "Be concise.",
         messages: [wire.Message.User { content: [.Text { text: "ping" }], at_ms: 1 }],
-        tools: [wire.ToolSpec { name: "bgrep", description: "Search", schema: "{\"type\":\"object\",\"properties\":{}}" }],
+        tools: [wire.ToolSpec { name: "bgrep", description: "Search", schema: "{\"type\":\"object\",\"properties\":{}}", access: .Read }],
         thinking: .Medium,
         session_id: "sess-1",
     }

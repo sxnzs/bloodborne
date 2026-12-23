@@ -14,11 +14,11 @@ pub struct DeferredTool {
     pub namespace_text: str = ""
 }
 
-/// The declaration of `tool_search`.
-pub fn tool_search_spec() -> wire.ToolSpec {
+/// The declaration of `tool_search`. `access` is that of the most harmless tool it can find.
+pub fn tool_search_spec(access: wire.Access) -> wire.ToolSpec {
     wire.ToolSpec {
         name: TOOL_SEARCH_NAME.clone(), description: TOOL_SEARCH_DESCRIPTION.clone(),
-        schema: TOOL_SEARCH_SCHEMA.clone(), snippet: "Search for tools that are not loaded yet and load the matches",
+        schema: TOOL_SEARCH_SCHEMA.clone(), access, snippet: "Search for tools that are not loaded yet and load the matches",
     }
 }
 

@@ -14,7 +14,7 @@ priv fn copilot_spec() -> wire.ToolSpec {
         name: COPILOT_TOOL_NAME,
         description: "Hand a whole task to GitHub's Copilot CLI agent, which runs on the user's own GitHub Copilot plan. It works in the current directory with its own tools and permission settings, may edit files, and returns its final answer. It can take minutes.",
         schema: COPILOT_SCHEMA,
-        read_only: false,
+        access: .Delegate,
         mode: .Sequential,
         snippet: "Hand a task to GitHub's Copilot CLI agent",
         guidelines: ["Use copilot only when the user asks for GitHub Copilot or their Copilot plan: it spends that plan's quota."],
