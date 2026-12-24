@@ -81,7 +81,7 @@ When closing issues via commit:
 
 ## Releasing
 
-The version is in `blood/app/package.blood` and in `VERSION` in `blood/wire/model.blood`; change both. Run `scripts/verify-native.sh`, then `scripts/build-blood-release.sh`, which writes the archive and `SHA256SUMS` to `blood/out/release/`.
+The version is in `blood/app/package.blood` and in `VERSION` in `blood/wire/model.blood`; change both. Run `scripts/verify-native.sh`, push, and publish the archives that the CI run of that commit uploads. Do not publish an archive built on a rolling distribution: it needs that system's glibc.
 
 ## User Override
 

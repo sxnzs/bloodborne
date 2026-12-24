@@ -6,9 +6,22 @@
 
 A monstrously fast fork of [Pi](https://pi.dev) v1.9.1, written in the [Blood](https://blood-lang.org/) programming language. On this night of the hunt, let us rewrite the web in Blood.
 
-The native port in [`blood/`](blood/README.md) builds to a single 8.6 MiB binary with no Node at run time. It passes 846 workspace tests across 11 packages plus a 14-scenario live PTY harness, and reads your existing `~/.pi/agent` profile and v3 JSONL sessions.
+The native port in [`blood/`](blood/README.md) builds to a single binary of about 9 MB with no Node at run time. It passes 870 workspace tests across 11 packages plus a 14-scenario live PTY harness, and reads your existing `~/.pi/agent` profile and v3 JSONL sessions.
 
 ## Quickstart
+
+Download the [latest release](https://github.com/sxnzs/bloodborne/releases/latest) for Linux on x64 or ARM64. It needs glibc 2.39 or newer (Ubuntu 24.04, Fedora 40, Debian 13), and on x64 a processor with AVX2.
+
+```bash
+case "$(uname -m)" in x86_64) arch=x64 ;; aarch64) arch=arm64 ;; esac
+base=https://github.com/sxnzs/bloodborne/releases/latest/download
+curl -fLO "$base/bloodborne-linux-$arch.tar.gz" -fLO "$base/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS
+tar -xzf "bloodborne-linux-$arch.tar.gz"
+./bloodborne-*-linux-$arch/bloodborne doctor
+```
+
+Or build it yourself, on Linux or macOS. macOS is untested.
 
 ```bash
 git clone https://github.com/sxnzs/bloodborne.git
@@ -19,7 +32,7 @@ blood build app --release -o out/bloodborne
 ./out/bloodborne
 ```
 
-You need the [Blood toolchain](https://blood-lang.org/) (built with v0.0.19). At run time, the binary calls `/usr/bin/curl` for model requests and looks for `bgrep`, `bfd`, `bdu`, `bjq`, and `bawk` in `~/.local/bin` or `BLOODBORNE_BIN_DIR`. See [`blood/README.md`](blood/README.md#what-the-binary-needs-at-run-time) for details.
+Building needs the [Blood toolchain](https://blood-lang.org/) (v0.0.19). At run time, the binary calls `/usr/bin/curl` for model requests and looks for `bgrep`, `bfd`, `bdu`, `bjq`, and `bawk` in `~/.local/bin` or `BLOODBORNE_BIN_DIR`. See [`blood/README.md`](blood/README.md#what-the-binary-needs-at-run-time) for details.
 
 Inside a session, run `/login` to connect a provider. Here are a few common commands:
 
@@ -60,7 +73,7 @@ Measured on Linux ARM64 (Apple M5, 10 cores), 10 runs, against stock Pi 1.11.0 i
 | `--help` | 0.64 ms (2.08 ms) | 145.45 ms (176.75 ms) | 227.3x |
 | `--list-models` | 21.90 ms (27.25 ms) | 147.29 ms (164.33 ms) | 6.7x |
 
-Standalone release binary: `8.64 MiB` (`9,061,488` bytes; `8.20 MiB` at the time of the v0.1.0 benchmark above). Verify the port with `scripts/verify-native.sh` (type check, 846 unit tests, release build, smoke checks, and 14-scenario live PTY harness) and package a tarball with `SHA256SUMS` via `scripts/build-blood-release.sh`.
+The table was measured with v0.1.0. Verify the port with `scripts/verify-native.sh` (type check, 870 unit tests, release build, smoke checks, and 14-scenario live PTY harness) and package a tarball with `SHA256SUMS` via `scripts/build-blood-release.sh`.
 
 ## Repository Layout
 
@@ -89,7 +102,7 @@ The native port in `blood/` includes web tools, session todos, `bloodborne serve
 scripts/build-blood-release.sh
 ```
 
-Archives are written to `blood/out/release/`. That directory is gitignored.
+Archives are written to `blood/out/release/`. That directory is gitignored. The published archives come from the `Verify native Blood port` workflow, which builds them on Ubuntu 24.04 so that they run on older systems than the one a release is made on.
 
 ## Open Source, Credits & Contributing
 

@@ -13,12 +13,24 @@ concurrency:
 
 jobs:
   verify:
-    runs-on: ubuntu-24.04
+    name: verify (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            os: ubuntu-24.04
+            blood: linux-x86_64
+            sha256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+          - arch: arm64
+            os: ubuntu-24.04-arm
+            blood: linux-arm64
+            sha256: 248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
       # Keep in step with BLOOD_VERSION in scripts/verify-native.sh, which refuses any other version.
       BLOOD_VERSION: 0.0.19
-      BLOOD_SHA256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -26,11 +38,14 @@ jobs:
           persist-credentials: false
 
       - name: Install Blood
+        env:
+          BLOOD_ARCHIVE: blood-${{ env.BLOOD_VERSION }}-${{ matrix.blood }}.tar.gz
+          BLOOD_SHA256: ${{ matrix.sha256 }}
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/blood.tar.gz"
           curl -fsSL --retry 3 -o "$archive" \
-            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$BLOOD_ARCHIVE"
           echo "$BLOOD_SHA256  $archive" | sha256sum -c -
           mkdir "$RUNNER_TEMP/blood"
           tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
@@ -38,3 +53,15 @@ jobs:
 
       - name: Verify
         run: scripts/verify-native.sh
+
+      - name: Package
+        run: scripts/build-blood-release.sh --skip-build
+
+      # A release publishes these: they run on older systems than an archive built on a rolling distribution.
+      - name: Keep the archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bloodborne-linux-${{ matrix.arch }}
+          path: blood/out/release/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14

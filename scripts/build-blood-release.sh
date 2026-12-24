@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Packages the native Blood port as blood/out/release/bloodborne-v<version>-<os>-<arch>.tar.gz
+# Packages the native Blood port as blood/out/release/bloodborne-<os>-<arch>.tar.gz
 # and writes SHA256SUMS beside it.
 # Usage: scripts/build-blood-release.sh [--skip-build]
 #   --skip-build   Package the existing blood/out/bloodborne instead of building it.
@@ -38,7 +38,8 @@ case "$ARCH" in
 esac
 
 NAME="bloodborne-v$VER-$OS-$ARCH"
-ARCHIVE="$RELEASE_DIR/$NAME.tar.gz"
+# The file name has no version, so that a link to the latest release stays the same. The folder inside has it.
+ARCHIVE="$RELEASE_DIR/bloodborne-$OS-$ARCH.tar.gz"
 trap 'rm -rf "$STAGE_PARENT"' EXIT
 rm -rf "$STAGE_PARENT"
 mkdir -p "$STAGE_PARENT/$NAME"
@@ -61,12 +62,12 @@ if command -v sha256sum >/dev/null; then
 else
 	sha256=(shasum -a 256)
 fi
-# Cover every platform archive of this version, so archives built elsewhere can be added before a rerun.
+# Cover the archive of every platform, so archives of this version that were built elsewhere can be added before a rerun.
 cd "$RELEASE_DIR"
-"${sha256[@]}" "bloodborne-v$VER"-*.tar.gz >SHA256SUMS
+"${sha256[@]}" bloodborne-[!v]*.tar.gz >SHA256SUMS
 "${sha256[@]}" -c SHA256SUMS
 
-read -r digest _ < <("${sha256[@]}" "$NAME.tar.gz")
+read -r digest _ < <("${sha256[@]}" "${ARCHIVE##*/}")
 echo "Archive: $ARCHIVE"
 echo "Size:    $(wc -c <"$ARCHIVE" | tr -d '[:space:]') bytes"
 echo "SHA256:  $digest"
