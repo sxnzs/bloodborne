@@ -164,6 +164,19 @@ test "the environment drops session variables and prefers the tool directory" {
     assert shell_environment([("PATH", "/h/bin:/usr/bin")], "/h/bin") == ["PATH=/h/bin:/usr/bin"]
 }
 
+test "a command does not see hidden variables, and sees every other one" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-hidden")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let setup = setup_in(temp.path())
+        setup.shell_env = ["PATH=/usr/bin:/bin", "SOME_API_KEY=secret", "SOME_API_KEY_FILE=/k", "PAIR=a=b"]
+        let shown = "echo \"[$$SOME_API_KEY] [$$SOME_API_KEY_FILE] [$$PAIR]\""
+        assert bash_says(setup, shown) == "[secret] [/k] [a=b]\n"
+        setup.hidden_from_bash = ["SOME_API_KEY"]
+        assert bash_says(setup, shown) == "[] [/k] [a=b]\n"
+    }
+}
+
 test "characters split across chunks are decoded once" {
     provide { std.sys.MemFs, std.sys.Random.Live } {
         let capture = new_capture("/tmp", "pi-bash")

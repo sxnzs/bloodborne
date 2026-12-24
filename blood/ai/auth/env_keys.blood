@@ -25,6 +25,17 @@ const ENV_KEYS: [(str, str); 44] = [
     ("qwen-token-plan-individual-cn", "QWEN_TOKEN_PLAN_CN_API_KEY"),
 ]
 
+// Keys and tokens that are read outside the table. AWS access keys are left out: they are for more than models.
+const OTHER_SECRETS: [str; 4] = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "GOOGLE_CLOUD_ACCESS_TOKEN"]
+
+/// Every variable that holds a model provider's key or token.
+pub fn key_variables() -> Vec<str> {
+    let out: Vec<str> = []
+    for (_, variable) in ENV_KEYS { out.push(variable.clone()) }
+    for variable in OTHER_SECRETS { out.push(variable.clone()) }
+    out
+}
+
 /// The first set variable's value for `provider`, or "".
 pub fn env_api_key(provider: str, env: Map<str, str>) -> str {
     for (name, variable) in ENV_KEYS {

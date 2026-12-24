@@ -30,7 +30,7 @@ pub fn rule_for(key: str) -> Option<Rule> {
     match key {
         "$$schema" | "lastChangelogVersion" | "defaultProvider" | "defaultModel" | "theme" | "externalEditor" | "shellPath" => .Some(.Text),
         "shellCommandPrefix" | "trackingId" | "deviceId" | "sessionDir" | "httpProxy" | "markdown.codeBlockIndent" => .Some(.Text),
-        "radiusIntroShown" | "hideThinkingBlock" | "collapseChangelog" | "enableAnalytics" | "enableSkillCommands" => .Some(.Switch),
+        "shellApiKeys" | "radiusIntroShown" | "hideThinkingBlock" | "collapseChangelog" | "enableAnalytics" | "enableSkillCommands" => .Some(.Switch),
         "showHardwareCursor" | "fullscreenCopyOnSelect" | "compaction.enabled" | "branchSummary.skipPrompt" | "retry.enabled" => .Some(.Switch),
         "terminal.showImages" | "terminal.clearOnShrink" | "terminal.showTerminalProgress" => .Some(.Switch),
         "images.autoResize" | "images.blockImages" | "warnings.anthropicExtraUsage" => .Some(.Switch),
@@ -82,6 +82,7 @@ priv fn word_rule(key: str) -> Option<Rule> {
 /// Keys that only the user's own file may set, because a project must not decide them.
 pub fn is_global_only(key: str) -> bool {
     key == "defaultProjectTrust" || key == "deviceId" || key == "cacheWarming" || key == "httpProxy"
+        || key == "shellApiKeys"
 }
 
 /// What is wrong with `v` as the value of `key`, or nothing.

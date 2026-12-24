@@ -37,6 +37,9 @@ test "failed turns are skipped and unanswered calls get a result" {
     assert out.len() == 5
     assert out[1] is .Assistant(_)
     assert out[2] is .ToolResult(r) && r.is_error && r.call_id == "t1"
+    // The call may have run before the program stopped, so the model must not take it for one that never did.
+    let .ToolResult(unanswered) = out[2].clone() else { return }
+    assert unanswered.content[0] is .Text { text, .. } && text.contains("may have run") && text.contains("before you repeat it")
     assert out[3] is .System { .. }
     assert out[4] is .User { .. }
 }

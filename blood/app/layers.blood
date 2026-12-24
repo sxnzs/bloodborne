@@ -66,6 +66,10 @@ pub fn tool_names(a: Args, settings: agent.Settings) -> tools.ToolSelection fail
 pub fn tool_setup(place: Place, cwd: str, settings: agent.Settings) -> tools.Setup needs { std.sys.Env } {
     let c = std.json.Cursor.new(settings.raw)
     let bin_dir = std.sys.Env.var_non_empty("BLOODBORNE_BIN_DIR") ?? std.path.join(place.home, ".local/bin")
+    // Read from the user's own file only: a project must not be able to ask for the keys.
+    let keys_allowed = std.json.Cursor.new(settings.global).bool_or("shellApiKeys", false) ?? false
+    let hidden = if keys_allowed { [] } else { ai.key_variables() }
+    hidden.push(TOKEN_VARIABLE.clone())
     tools.Setup {
         cwd: cwd.clone(),
         home: place.home.clone(),
@@ -74,6 +78,7 @@ pub fn tool_setup(place: Place, cwd: str, settings: agent.Settings) -> tools.Set
         shell: c.str_or("shellPath", "") ?? "",
         command_prefix: c.str_or("shellCommandPrefix", "") ?? "",
         shell_env: tools.shell_environment(std.sys.Env.vars(), bin_dir),
+        hidden_from_bash: hidden,
         resize_images: settings.resize_images,
         compact: std.sys.Env.var("BLOODBORNE_COMPACT") == .Some("1"),
     }

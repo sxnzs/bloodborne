@@ -234,6 +234,9 @@ priv struct Pending {
     held: Vec<wire.Message> = [],
 }
 
+// A call without a stored result was cut off, or the conversation was branched there. Nobody knows how far it got.
+const UNKNOWN_OUTCOME: str = "No result was recorded for this call. It may have run, completely or in part. If it changes anything, check what it already did before you repeat it."
+
 // An API refuses a tool call without a result, and a result must directly follow its call.
 priv fn answer_every_call(messages: Vec<wire.Message>) -> Vec<wire.Message> {
     let pending = Pending {}
@@ -273,7 +276,7 @@ priv fn close_calls(mut pending: Pending, mut out: Vec<wire.Message>) {
         out.push(.ToolResult(wire.ToolResult {
             call_id: c.id.clone(),
             tool: c.name.clone(),
-            content: [.Text { text: "No result provided" }],
+            content: [.Text { text: UNKNOWN_OUTCOME }],
             is_error: true,
         }))
     }

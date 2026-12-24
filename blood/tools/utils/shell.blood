@@ -20,6 +20,16 @@ pub fn shell_environment(vars: Vec<(str, str)>, bin_dir: str) -> Vec<str> {
     out
 }
 
+/// `env` without the variables named in `hidden`.
+pub fn without_variables(env: Vec<str>, hidden: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in env {
+        let end = entry.find("=") ?? entry.len()
+        if !hidden.contains(entry[0..end]) { out.push(entry.clone()) }
+    }
+    out
+}
+
 /// The `shellPath` setting, else /bin/bash, else bash or sh found on PATH.
 pub fn resolve_shell(setup: Setup) -> str needs { std.sys.Fs } fails { Refusal } {
     if setup.shell != "" {

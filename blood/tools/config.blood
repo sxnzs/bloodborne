@@ -14,8 +14,10 @@ pub struct Setup {
     pub shell: str = ""
     /// Lines run before every bash command.
     pub command_prefix: str = ""
-    /// The environment of bash commands, as "NAME=value"; see `shell_environment`.
+    /// The environment of bash commands and hand-off agents, as "NAME=value"; see `shell_environment`.
     pub shell_env: Vec<str> = []
+    /// Variables bash commands do not get. Hand-off agents do: they sign in with their own keys.
+    pub hidden_from_bash: Vec<str> = []
     /// Shrink large images before they are sent to a model.
     pub resize_images: bool = true
     /// `BLOODBORNE_COMPACT=1`: while `blood` is on, leave the CLI tools it covers out of requests.

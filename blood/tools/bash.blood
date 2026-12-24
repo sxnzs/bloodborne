@@ -126,7 +126,7 @@ priv fn start_shell(shell: str, script: str, setup: Setup) -> std.sys.IoChild
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, script)
     std.sys.in_dir(mut cmd, setup.cwd)
-    if setup.shell_env.len() > 0 { cmd.env = .Some(setup.shell_env.clone()) }
+    if setup.shell_env.len() > 0 { cmd.env = .Some(without_variables(setup.shell_env, setup.hidden_from_bash)) }
     let options = std.sys.SpawnOptions.piped()
     options.stdin = .Null
     options.stdout = .Capture

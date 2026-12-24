@@ -135,6 +135,19 @@ test "bash never gets an outer agent's session variables" {
     }
 }
 
+test "bash gets provider keys only if the user's own settings say so" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("OPENAI_API_KEY", "k"), ("PATH", "/usr/bin")])?) } {
+        let place = test_place()
+        let usual = tool_setup(place, "/w", agent.settings_from("{}", "{}"))
+        assert usual.hidden_from_bash.contains("OPENAI_API_KEY") && usual.hidden_from_bash.contains("ANTHROPIC_AUTH_TOKEN")
+        assert usual.shell_env.contains("OPENAI_API_KEY=k")
+        let allowed = tool_setup(place, "/w", agent.settings_from(r#"{"shellApiKeys":true}"#, "{}"))
+        assert allowed.hidden_from_bash == ["BLOODBORNE_SERVER_TOKEN"]
+        let by_project = tool_setup(place, "/w", agent.settings_from("{}", r#"{"shellApiKeys":true}"#))
+        assert by_project.hidden_from_bash == usual.hidden_from_bash
+    }
+}
+
 test "a model without a key is found and named, and an unknown one is not" {
     provide { std.sys.Stdio.Null, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, TestProvider } {
         std.sys.Fs.make_dir_all("/w")?
