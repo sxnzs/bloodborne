@@ -1,0 +1,145 @@
+// Frames that reuse what was drawn before, against frames made from nothing after every event.
+namespace front
+
+priv const PIECES: [str; 16] = [
+    "Some words, ", "`a[0]` and **bold", "** text\n", "\n", "\n\n", "- item\n", "  1. deep\n", "```rust\n", "fn a() {}\n", "```\n",
+    "> quote\n", "# Title\n\n", "| a | b |\n|---|---|\n", "| 1 | 2 |\n", "\ttab ", "end.\n\n",
+]
+
+@derive(Copy)
+priv struct Dice { seed: u64 = 7 }
+
+priv fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+    d.seed = (d.seed * 1_103_515_245 + 12_345) % 2_147_483_648
+    d.seed / 65_536 % sides
+}
+
+priv fn empty_reply() -> wire.AssistantMessage { wire.AssistantMessage { content: [], api: "", provider: "", model: "" } }
+
+// One event that can follow anything. `n` makes ids and texts differ.
+priv fn some_event(mut dice: Dice, n: u64) -> wire.Event {
+    let id = "c${dice.roll(6)}"
+    match dice.roll(24) {
+        0 => .MessageStart(.User { content: [.Text { text: "question $n" }], at_ms: 1 }),
+        1 | 2 => .MessageStart(.Assistant(empty_reply())),
+        3 => {
+            let done = empty_reply()
+            done.content = [.Thinking { text: "hm" }, .Text { text: "The **whole** answer $n\n\n- a\n- b" }, .Call(wire.ToolCall { id, name: "read", args: "{\"path\":\"$n\"}" })]
+            done.stop = if dice.roll(3) == 0 { .Error } else { .Stop }
+            .MessageEnd(.Assistant(done))
+        }
+        4 => .ToolStart(wire.ToolCall { id, name: "read", args: "{\"path\":\"$n\"}" }),
+        5 => .ToolUpdate { call_id: id, tool: "bash", output: "line\n".repeat(dice.roll(5)) },
+        6 => .ToolEnd(wire.ToolResult { call_id: id, tool: "read", content: [.Text { text: "x" }], is_error: dice.roll(4) == 0 }),
+        7 => .MessageDelta(.CallStart { index: 2 + dice.roll(2), id, name: "read" }),
+        8 => .Settled { aborted: dice.roll(2) == 0 },
+        9 => .Notice { text: "note $n", is_error: false },
+        10 => .MessageDelta(.Thinking { index: 0, text: PIECES[dice.roll(16)].clone() }),
+        11 => .AgentStart,
+        12 => if dice.roll(6) == 0 {
+            .Reset { messages: [.User { content: [.Text { text: "again" }], at_ms: 1 }] }
+        } else {
+            .TurnStart
+        },
+        _ => .MessageDelta(.Text { index: 1, text: PIECES[dice.roll(16)].clone() }),
+    }
+}
+
+priv fn encoded(frame: Frame, width: u64) -> Vec<str> {
+    let theme = builtin_theme(true)
+    let out: Vec<str> = []
+    for row in frame.rows { out.push(encode_row(theme, .Truecolor, row, width)) }
+    out
+}
+
+test "a frame of the regular mode writes what it would write if every row were made again" {
+    let dice = Dice {}
+    let ui = Ui.new("/w", "/home/u", default_keybindings())
+    ui.scrollback = true
+    let transcript = Transcript {}
+    let screen = Scrollback.new()
+    let full_screen = Scrollback.new()
+    let (left_out, width) = (0u64, 60u64)
+    for n in 0u64..1500 {
+        let _ = ui.event(some_event(mut dice, n))
+        match dice.roll(60) {
+            0 => ui.show_thinking = !ui.show_thinking,
+            1 => ui.expanded = !ui.expanded,
+            2 => width = 40 + dice.roll(40),
+            _ => {},
+        }
+        // Several events can come before a frame.
+        if dice.roll(3) == 0 { continue }
+        let other = ui.clone()
+        let fresh = Transcript {}
+        let whole = compose_scrollback(mut other, mut fresh, width, 20, 0)
+        let frame = compose_scrollback(mut ui, mut transcript, width, 20, 0, screen.kept())
+        left_out += frame.same
+        assert transcript.height() == fresh.height() && frame.cursor == whole.cursor
+        assert frame.same + frame.rows.len() == whole.rows.len()
+        let want = full_screen.update(encoded(whole, width), whole.cursor, width, 20)
+        assert screen.update_from(frame.same, encoded(frame, width), frame.cursor, width, 20) == want
+    }
+    assert left_out > 10_000
+}
+
+// The heap bytes of `frames` frames that each add a word to a reply below `items` entries.
+priv fn frame_bytes(items: u64, regular: bool, frames: u64) -> u64 {
+    let ui = streaming_ui(items)
+    ui.scrollback = regular
+    let transcript = Transcript {}
+    let screen = Scrollback.new()
+    let from: u64 = 0
+    for n in 0..frames + 1 {
+        // The first frame draws everything.
+        if n == 1 { from = std.perf.heap_bytes() }
+        let _ = ui.event(.MessageDelta(.Text { index: 0, text: "word " }))
+        if regular {
+            let frame = compose_scrollback(mut ui, mut transcript, 80, 24, 0, screen.kept())
+            let _ = screen.update_from(frame.same, encoded(frame, 80), frame.cursor, 80, 24)
+        } else {
+            let _ = compose(mut ui, mut transcript, 80, 24, 0)
+        }
+    }
+    std.perf.heap_bytes() - from
+}
+
+test "a frame costs the same in a long session" {
+    for regular in [false, true] { assert frame_bytes(2000, regular, 10) < 2 * frame_bytes(100, regular, 10) }
+}
+
+test "a reply four times as long costs about four times as much to stream" {
+    let costs: Vec<u64> = []
+    for bytes in [10_000u64, 40_000] {
+        let from = std.perf.heap_bytes()
+        let _ = stream_reply(bytes)
+        costs.push(std.perf.heap_bytes() - from)
+    }
+    assert costs[1] < 6 * costs[0]
+}
+
+test "a fullscreen frame is the same with an old transcript and a new one" {
+    let dice = Dice { seed: 99 }
+    let ui = Ui.new("/w", "/home/u", default_keybindings())
+    let transcript = Transcript {}
+    for n in 0u64..1000 {
+        let _ = ui.event(some_event(mut dice, n))
+        if dice.roll(3) == 0 { continue }
+        ui.scroll = dice.roll(4) * 5
+        let other = ui.clone()
+        let fresh = Transcript {}
+        let want = compose(mut other, mut fresh, 60, 24, 0)
+        assert encoded(compose(mut ui, mut transcript, 60, 24, 0), 60) == encoded(want, 60)
+    }
+}
+
+test "a frame after a change of colors leaves no row out" {
+    let ui = streaming_ui(20)
+    ui.scrollback = true
+    let transcript = Transcript {}
+    let whole = compose_scrollback(mut ui, mut transcript, 60, 20, 0).rows.len()
+    assert compose_scrollback(mut ui, mut transcript, 60, 20, 0, whole).same > 0
+    transcript.redraw()
+    let again = compose_scrollback(mut ui, mut transcript, 60, 20, 0, whole)
+    assert again.same == 0 && again.rows.len() == whole
+}

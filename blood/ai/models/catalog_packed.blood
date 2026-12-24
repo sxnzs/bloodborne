@@ -53,10 +53,39 @@ pub fn pack_catalog(data: ModelData) -> str fails { BadData } {
     for f in data.files {
         let parsed = try std.json.Value.parse(f.json)
         let .Ok(value) = parsed else { fail BadData { reason: "${f.provider}.json is not JSON" } }
-        text.push("${f.provider} ${value.encode()}\n")
+        text.push("${f.provider} ${marked_json(value)}\n")
     }
     std.enc.base64_str(std.compress.deflate.deflate_zlib_level(text, 9), .Standard)
 }
+
+/// The JSON of a model file, with a tab before each chat model. Encoded text has no other tabs, so a reader finds the
+/// models without going through what is around them.
+pub fn marked_json(file: std.json.Value) -> str {
+    if !file.is_object() { return file.encode() }
+    let out = "{"
+    for (api, group) in members(file) {
+        if out.len() > 1 { out.push(",") }
+        out.push("${encoded_key(api)}:")
+        if !group.is_object() {
+            out.push(group.encode())
+            continue
+        }
+        out.push("{")
+        let first = true
+        for (key, model) in members(group) {
+            if !first { out.push(",") }
+            first = false
+            out.push("${encoded_key(key)}:")
+            if key.starts_with("chat:") { out.push("\t") }
+            out.push(model.encode())
+        }
+        out.push("}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn encoded_key(key: str) -> str { std.json.Value.Str { value: key.clone() }.encode() }
 
 /// Reads what `pack_catalog` wrote. Line breaks in it are ignored.
 pub fn unpack_catalog(packed: str) -> ModelData fails { BadData } {

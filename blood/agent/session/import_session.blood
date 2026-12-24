@@ -6,12 +6,11 @@ namespace agent
 pub fn import_session(input: str, dir: str, base: str, home: str) -> Session needs { std.sys.Fs } fails { ExportError } {
     let source = absolute(input, base, home)
     if !is_file(source) { fail ExportError { text: "File not found: $source" } }
-    let readable = try Session.read(source)
-    if readable is .Err(e) { fail ExportError { text: e.text() } }
+    if (try Session.read(source)) is .Err(e) { fail ExportError { text: e.text() } }
     let dest = copy_in(source, dir)?
     let loaded = try Session.load(dest)
-    match loaded {
-        .Ok(found) => found.clone(),
+    match move loaded {
+        .Ok(found) => found,
         .Err(e) => fail ExportError { text: e.text() },
     }
 }

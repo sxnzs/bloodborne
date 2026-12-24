@@ -309,9 +309,10 @@ priv fn raw_or(c: std.json.Cursor, key: str, fallback: str) -> str fails { std.j
 priv fn blocks_from(c: std.json.Cursor) -> Vec<Block> fails { std.json.Bad } {
     let .Some(v) = c.opt_field("content")? else { return [] }
     if v.kind()? is .Str { return [.Text { text: v.as_str()? }] }
-    let out: Vec<Block> = []
+    // Most messages have one block, and a long session keeps very many of them.
+    let out: Vec<Block> = Vec.with_capacity(1)
     while v.next_elem()? is .Some(e) {
-        if block_from(e)? is .Some(b) { out.push(b.clone()) }
+        if block_from(e)? is .Some(b) { out.push(b) }
     }
     out
 }

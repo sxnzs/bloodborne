@@ -25,8 +25,8 @@ pub fn export_file_html(input: str, out: str, base: str, home: str, theme: wire.
     let path = absolute(input, base, home)
     if !is_file(path) { fail ExportError { text: "File not found: $path" } }
     let read = try Session.read(path)
-    let s = match read {
-        .Ok(found) => found.clone(),
+    let s = match move read {
+        .Ok(found) => found,
         .Err(e) => fail ExportError { text: e.text() },
     }
     write_page(session_page(s, ExportState {}, theme), out, path, base, home)?

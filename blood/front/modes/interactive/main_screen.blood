@@ -24,29 +24,40 @@ pub fn Scrollback.reset(mut screen: Scrollback) {
     screen.clear = true
 }
 
-/// The bytes that turn what is on the terminal into `rows`, with the cursor on the given column
-/// and row. Every byte of a row comes from `encode_row`.
+/// How many rows of the last update it still has. The next one can leave out the ones at the top that are the same.
+pub fn Scrollback.kept(screen: Scrollback) -> u64 { screen.written.len() }
+
+/// `update_from` for all rows.
 pub fn Scrollback.update(mut screen: Scrollback, rows: Vec<str>, cursor: Option<(u64, u64)>, width: u64, height: u64) -> str {
+    screen.update_from(0, rows.clone(), cursor, width, height)
+}
+
+/// The bytes that turn what is on the terminal into the first `same` rows it has now and `rows` below them, with the
+/// cursor on the given column and row. Every byte of a row comes from `encode_row`.
+pub fn Scrollback.update_from(mut screen: Scrollback, same: u64, move rows: Vec<str>, cursor: Option<(u64, u64)>, width: u64, height: u64) -> str {
     let out: str = "\x1b[?2026h\x1b[?25l"
     let resized = !screen.written.is_empty() && (screen.width != width || screen.height != height)
     screen.width = width
     screen.height = height
-    let first = first_difference(screen.written, rows)
-    if screen.clear || resized || (first is .Some(row) && row < screen.top) || (!screen.written.is_empty() && rows.len() <= screen.top) {
+    let first = first_difference(screen.written, same, rows)
+    let before = screen.written.len()
+    screen.written.truncate(same)
+    for text in move rows { screen.written.push(move text) }
+    let count = screen.written.len()
+    if screen.clear || resized || (first is .Some(row) && row < screen.top) || (before > 0 && count <= screen.top) {
         out.push("\x1b[2J\x1b[H\x1b[3J")
-        write_all(mut screen, mut out, rows)
-    } else if screen.written.is_empty() {
+        write_all(mut screen, mut out)
+    } else if before == 0 {
         out.push("\r")
-        write_all(mut screen, mut out, rows)
+        write_all(mut screen, mut out)
     } else if first is .Some(row) {
-        rewrite(mut screen, mut out, rows, row)
+        rewrite(mut screen, mut out, before, row)
     }
     screen.clear = false
-    screen.written = rows.clone()
     // The host's teardown returns to this saved position and leaves the shell below it.
-    move_to(mut screen, mut out, if rows.is_empty() { 0 } else { rows.len() - 1 })
+    move_to(mut screen, mut out, count.saturating_sub(1))
     out.push("\x1b7")
-    if cursor is .Some((column, row)) && row >= screen.top && row < rows.len() {
+    if cursor is .Some((column, row)) && row >= screen.top && row < count {
         move_to(mut screen, mut out, row)
         out.push("\r")
         if column > 0 { out.push("\x1b[${column}C") }
@@ -56,23 +67,24 @@ pub fn Scrollback.update(mut screen: Scrollback, rows: Vec<str>, cursor: Option<
     out
 }
 
-priv fn first_difference(before: Vec<str>, after: Vec<str>) -> Option<u64> {
-    let shared = std.num.min<u64>(before.len(), after.len())
+// The first row that changes when `after` takes the place of what `before` has from row `same` on.
+priv fn first_difference(before: Vec<str>, same: u64, after: Vec<str>) -> Option<u64> {
+    let shared = std.num.min<u64>(before.len() - same, after.len())
     for i in 0..shared {
-        if before[i] != after[i] { return .Some(i) }
+        if before[same + i] != after[i] { return .Some(same + i) }
     }
-    if before.len() == after.len() { return .None }
-    .Some(shared)
+    if before.len() == same + after.len() { return .None }
+    .Some(same + shared)
 }
 
-priv fn write_all(mut screen: Scrollback, mut out: str, rows: Vec<str>) {
-    for i in 0..rows.len() {
+priv fn write_all(mut screen: Scrollback, mut out: str) {
+    for i in 0..screen.written.len() {
         if i > 0 { out.push("\r\n") }
         out.push("\x1b[2K")
-        out.push(rows[i])
+        out.push(screen.written[i])
     }
-    screen.at = if rows.is_empty() { 0 } else { rows.len() - 1 }
-    screen.top = rows.len().saturating_sub(screen.height)
+    screen.at = screen.written.len().saturating_sub(1)
+    screen.top = screen.written.len().saturating_sub(screen.height)
 }
 
 priv fn move_to(mut screen: Scrollback, mut out: str, row: u64) {
@@ -86,27 +98,27 @@ priv fn move_to(mut screen: Scrollback, mut out: str, row: u64) {
     screen.at = row
 }
 
-// Writes the rows from `from` to the end, then blanks what the old content had below them.
-priv fn rewrite(mut screen: Scrollback, mut out: str, rows: Vec<str>, from: u64) {
-    let before = screen.written.len()
+// Writes the rows from `from` to the end, then blanks what was below them when there were `before` rows.
+priv fn rewrite(mut screen: Scrollback, mut out: str, before: u64, from: u64) {
+    let count = screen.written.len()
     // A row to stand on has to exist already; appended rows are reached by line feeds.
-    let start = std.num.min<u64>(from, std.num.min<u64>(before, rows.len()).saturating_sub(1))
+    let start = std.num.min<u64>(from, std.num.min<u64>(before, count).saturating_sub(1))
     let begin = if start < screen.top { screen.top } else { start }
     move_to(mut screen, mut out, begin)
     out.push("\r")
-    for i in begin..rows.len() {
+    for i in begin..count {
         if i > begin { out.push("\r\n") }
         out.push("\x1b[2K")
-        out.push(rows[i])
+        out.push(screen.written[i])
         screen.at = i
     }
-    if before > rows.len() {
-        for i in rows.len()..before {
+    if before > count {
+        for i in count..before {
             out.push("\r\n\x1b[2K")
             screen.at = i
         }
     }
-    screen.top = std.num.max<u64>(screen.top, rows.len().saturating_sub(screen.height))
+    screen.top = std.num.max<u64>(screen.top, count.saturating_sub(screen.height))
 }
 
 /// One row as text and color sequences, no wider than the terminal. A rail takes the place of the

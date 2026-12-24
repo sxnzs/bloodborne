@@ -675,27 +675,25 @@ priv fn rpc_state(rpc: RpcSession) -> str {
         if status.session_path is .Some(path) { w.field_str("sessionFile", path) }
         w.field_str("sessionId", status.session_id)
         if status.session_name is .Some(name) { w.field_str("sessionName", name) }
-        w.field_u64("messageCount", conversation(rpc.messages).len())
+        w.field_u64("messageCount", conversation_len(rpc.messages))
         w.field_u64("pendingMessageCount", status.queued)
         wire.put_todos(mut w, rpc.todos)
     }
     w.finish()
 }
 
-// The messages of the conversation, without the system prompt entries.
-priv fn conversation(messages: Vec<wire.Message>) -> Vec<wire.Message> {
-    let out: Vec<wire.Message> = []
-    for message in messages {
-        if !(message is .System { .. }) { out.push(message.clone()) }
-    }
-    out
+// How many messages the conversation has, without the system prompt entries.
+priv fn conversation_len(messages: Vec<wire.Message>) -> u64 {
+    let count: u64 = 0
+    for message in messages { if !(message is .System { .. }) { count += 1 } }
+    count
 }
 
 priv fn rpc_messages(messages: Vec<wire.Message>) -> str {
     let w = std.json.Writer.new()
     w.object() { mut w =>
         w.field_array("messages") { mut w =>
-            for message in conversation(messages) { put_json(mut w, message.to_json()) }
+            for message in messages { if !(message is .System { .. }) { put_json(mut w, message.to_json()) } }
         }
     }
     w.finish()
@@ -729,7 +727,7 @@ priv fn rpc_stats(rpc: RpcSession) -> str {
         w.field_u64("assistantMessages", assistants)
         w.field_u64("toolCalls", calls)
         w.field_u64("toolResults", results)
-        w.field_u64("totalMessages", conversation(rpc.messages).len())
+        w.field_u64("totalMessages", conversation_len(rpc.messages))
         w.field_object("tokens") { mut w =>
             w.field_u64("input", usage.input)
             w.field_u64("output", usage.output)
@@ -766,11 +764,13 @@ priv fn rpc_command_list(commands: Vec<wire.SlashCommand>) -> str {
     w.finish()
 }
 
-// The text of the last assistant message that said anything.
+// The text of the last assistant message, passing over ones that were aborted before they said anything.
 priv fn rpc_last_text(messages: Vec<wire.Message>) -> str {
     let found: Option<str> = .None
-    for message in messages {
-        let .Assistant(reply) = message else { continue }
+    let at = messages.len()
+    while at > 0 {
+        at -= 1
+        let .Assistant(reply) = messages[at] else { continue }
         if reply.stop == .Aborted && reply.content.is_empty() { continue }
         let text: str = ""
         for block in reply.content {
@@ -778,6 +778,7 @@ priv fn rpc_last_text(messages: Vec<wire.Message>) -> str {
         }
         let trimmed = text.trim()
         found = if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        break
     }
     let w = std.json.Writer.new()
     w.object() { mut w =>

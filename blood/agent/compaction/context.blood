@@ -88,12 +88,14 @@ pub fn Session.messages(s: Session) -> Vec<wire.Message> {
 
 /// What a front end shows for the session. Hidden shell runs are included, because the user ran them.
 pub fn Session.shown_messages(s: Session) -> Vec<wire.Message> {
-    let out: Vec<wire.Message> = []
-    for p in s.project() {
-        if s.entries[p.index].kind is .Shell { run, .. } {
-            out.push(.Shell(run.clone()))
+    let context = s.project()
+    let out: Vec<wire.Message> = Vec.with_capacity(context.len())
+    for p in context {
+        // Not `message_at` first: it copies the whole message, only for `shown` to put another in its place.
+        if s.entries[p.index].shown() is .Some(m) {
+            if p.adds || m is .Shell(_) { out.push(m) }
         } else if s.message_at(p) is .Some(m) {
-            out.push(s.entries[p.index].shown(m))
+            out.push(m)
         }
     }
     out

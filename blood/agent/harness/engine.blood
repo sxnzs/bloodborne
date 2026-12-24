@@ -362,10 +362,10 @@ priv fn Engine.export(e: Engine, path: str, format: str, theme: wire.ExportTheme
 priv fn Engine.import(mut e: Engine, path: str, todos: TodoStore) needs { Host, wire.Provider, std.sys.Fs } {
     let .Some(dir) = e.setup.session_dir else { return complain("Failed to import session: sessions are not saved in this run") }
     let imported = try import_session(path, dir, e.setup.sources.cwd, e.setup.sources.home)
-    match imported {
+    match move imported {
         .Ok(session) => {
             let stored = session.header.cwd.clone()
-            e.core.session = session.clone()
+            e.core.session = session
             e.adopt_settings()
             show_session(e, todos)
             if !stored.is_empty() && !is_dir(stored) {

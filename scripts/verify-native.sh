@@ -56,6 +56,50 @@ zsh_comp="$(env -i HOME="$home" PATH=/usr/bin:/bin ./out/bloodborne completions 
 fish_comp="$(env -i HOME="$home" PATH=/usr/bin:/bin ./out/bloodborne completions fish)"
 [[ "$fish_comp" == *"complete -c bloodborne"* ]] || die "bloodborne completions fish failed"
 
+# What a session costs must not grow faster than the session. Sizes are compared with each other, so the speed of the
+# machine does not matter.
+write_session() { # path, turns
+	awk -v turns="$2" -v cwd="$tmp" 'BEGIN {
+		words = "The hunter reads the file and finds two faults in the way it keeps the light. "
+		for (i = 0; i < 4; i++) words = words words
+		time = "\"timestamp\":\"2026-01-01T00:00:00.000Z\""
+		printf "{\"type\":\"session\",\"version\":3,\"id\":\"scaling\",%s,\"cwd\":\"%s\"}\n", time, cwd
+		parent = "null"
+		for (i = 1; i <= turns; i++) {
+			printf "{\"type\":\"message\",\"id\":\"u%d\",\"parentId\":%s,%s,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"%s\"}],\"timestamp\":1}}\n", i, parent, time, words
+			printf "{\"type\":\"message\",\"id\":\"a%d\",\"parentId\":\"u%d\",%s,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"%s\"}],\"api\":\"x\",\"provider\":\"p\",\"model\":\"m\",\"usage\":{\"input\":%d,\"output\":5,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":%d,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"stop\",\"timestamp\":1}}\n", i, i, time, words, i, i + 5
+			parent = "\"a" i "\""
+		}
+	}' >"$1"
+}
+# Opens a session in RPC mode and runs 200 engine jobs. Sets `peak` to the most memory it took to open, in KB, and `took` to
+# the milliseconds from the open session to the exit.
+measure_session() { # path
+	local line pid start out in
+	coproc RPC { exec env -i HOME="$home" PATH=/usr/bin:/bin ANTHROPIC_API_KEY=x ./out/bloodborne --mode rpc --session "$1"; }
+	pid=$RPC_PID out=${RPC[0]} in=${RPC[1]}
+	echo '{"type":"get_state","id":"open"}' >&"$in"
+	while IFS= read -r line <&"$out" && [[ "$line" != *'"id":"open"'* ]]; do :; done
+	peak="$(awk '/^VmHWM/ { print $2 }' "/proc/$pid/status")"
+	start="${EPOCHREALTIME/[.,]/}"
+	for ((i = 0; i < 200; i++)); do echo '{"type":"set_auto_compaction","enabled":true}'; done >&"$in"
+	exec {in}>&-
+	cat <&"$out" >/dev/null
+	wait "$pid" || die "bloodborne failed on a session of $(wc -c <"$1") bytes"
+	took=$(((${EPOCHREALTIME/[.,]/} - start) / 1000))
+}
+if [[ -r /proc/self/status ]]; then
+	write_session "$tmp/small.jsonl" 400
+	write_session "$tmp/large.jsonl" 4000
+	measure_session "$tmp/small.jsonl"
+	small_peak=$peak small_took=$took
+	measure_session "$tmp/large.jsonl"
+	added=$((($(wc -c <"$tmp/large.jsonl") - $(wc -c <"$tmp/small.jsonl")) / 1024))
+	echo "verify-native: $added KB more session took $((peak - small_peak)) KB more memory; 200 jobs took $small_took ms and $took ms"
+	((peak - small_peak <= 4 * added + 40000)) || die "opening a session takes more than 4 times its size and 40 MB in memory"
+	((took <= 3 * small_took + 100)) || die "an engine job gets slower as the session grows"
+fi
+
 # Live PTY harness: checks alt-screen, scrollback, resize, search, themes, images, and terminal teardown.
 blood build front_harness.main -o "$tmp/front-harness"
 "$tmp/front-harness" drive

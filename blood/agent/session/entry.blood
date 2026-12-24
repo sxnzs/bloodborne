@@ -205,13 +205,13 @@ pub fn Entry.adds_message(e: Entry) -> bool {
     }
 }
 
-/// How a front end shows an entry the model sees as `m`: shell runs and summaries keep their own role.
-pub fn Entry.shown(e: Entry, m: wire.Message) -> wire.Message {
+/// How a front end shows an entry that keeps a role of its own there: a shell run or a summary.
+pub fn Entry.shown(e: Entry) -> Option<wire.Message> {
     match e.kind {
-        .Shell { run, .. } => .Shell(run.clone()),
-        .Compaction(c) => .Summary(wire.Summary { kind: .Compaction, text: c.summary.clone(), tokens_before: c.tokens_before, at_ms: e.at_ms }),
-        .BranchSummary { summary, from_id } => .Summary(wire.Summary { kind: .Branch, text: summary.clone(), from_id: from_id.clone(), at_ms: e.at_ms }),
-        _ => m.clone(),
+        .Shell { run, .. } => .Some(.Shell(run.clone())),
+        .Compaction(c) => .Some(.Summary(wire.Summary { kind: .Compaction, text: c.summary.clone(), tokens_before: c.tokens_before, at_ms: e.at_ms })),
+        .BranchSummary { summary, from_id } => .Some(.Summary(wire.Summary { kind: .Branch, text: summary.clone(), from_id: from_id.clone(), at_ms: e.at_ms })),
+        _ => .None,
     }
 }
 

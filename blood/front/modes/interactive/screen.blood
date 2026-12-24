@@ -13,6 +13,8 @@ priv const PLACEHOLDER: str = "Ask anything…  / commands · @ files · ! shell
 
 /// The rows of a frame, the cursor cell and the room the next input works with.
 pub struct Frame {
+    /// The rows above `rows` that are the same as in the frame before. Only the regular mode leaves rows out.
+    pub same: u64 = 0
     pub rows: Vec<Line> = []
     pub cursor: Option<(u64, u64)> = .None
     pub room: Room = Room {}
@@ -48,16 +50,22 @@ pub fn compose(mut ui: Ui, mut transcript: Transcript, width: u64, height: u64, 
     frame
 }
 
-/// The frame of the regular mode: every row of the session, for the terminal to scroll.
-pub fn compose_scrollback(mut ui: Ui, mut transcript: Transcript, width: u64, height: u64, now_ms: u64) -> Frame {
+/// The frame of the regular mode: every row of the session, for the terminal to scroll. `kept` is how many rows of the
+/// frame before the caller still has. Of those, the ones at the top that did not change are only counted.
+pub fn compose_scrollback(mut ui: Ui, mut transcript: Transcript, width: u64, height: u64, now_ms: u64, kept: u64 = 0) -> Frame {
     transcript.update(ui.view, card_layout(ui, width))
+    ui.view.mark_drawn()
     let panel = bottom_panel(ui, width, height)
     note_busy(mut ui, now_ms)
     let frame = Frame { room: Room { editor: content_width(width), transcript: height } }
-    for row in header_rows(ui, width) { frame.rows.push(row.clone()) }
-    for row in transcript.window(0, transcript.height()) { frame.rows.push(row.clone()) }
+    let header = header_rows(ui, width)
+    let same = transcript.take_same()
+    // The title is as old as the first row below it.
+    if same > 0 && kept >= header.len() + same { frame.same = header.len() + same } else { same = 0 }
+    if same == 0 { for row in header { frame.rows.push(row.clone()) } }
+    for row in transcript.window(same, transcript.height() - same) { frame.rows.push(row.clone()) }
     for row in status_rows(ui, width, height, now_ms) { frame.rows.push(row.clone()) }
-    let panel_top = frame.rows.len()
+    let panel_top = frame.same + frame.rows.len()
     for row in panel.rows { frame.rows.push(row.clone()) }
     for row in footer_rows(ui.view, ui.branch, ui.home, width) { frame.rows.push(row.clone()) }
     if panel.cursor is .Some((column, row)) { frame.cursor = .Some((column, panel_top + row)) }
@@ -113,6 +121,7 @@ priv fn header_rows(ui: Ui, width: u64) -> Vec<Line> {
 
 priv fn transcript_rows(mut ui: Ui, mut transcript: Transcript, width: u64, page: u64) -> Vec<Line> {
     transcript.update(ui.view, card_layout(ui, width))
+    ui.view.mark_drawn()
     let header = if welcomes(ui, transcript, width, page) { welcome_rows(ui, transcript, width, page) } else { header_rows(ui, width) }
     let total = header.len() + transcript.height()
     // New output below must not move what is being read.

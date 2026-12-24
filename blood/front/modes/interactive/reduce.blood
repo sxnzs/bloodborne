@@ -205,6 +205,7 @@ priv fn finish_reply(mut view: View, move message: wire.AssistantMessage) {
     if view.open_reply is .Some(at) {
         view.items[at].entry = .Reply(done)
         view.items[at].rev += 1
+        if at < view.drawn_to { view.drawn_to = at }
     } else {
         view.items.push(Item { entry: .Reply(done) })
     }
@@ -332,6 +333,7 @@ priv fn change_tool(mut view: View, at: u64, change: (mut ToolView) -> ()) {
         other => view.items[at].entry = move other,
     }
     view.items[at].rev = rev + 1
+    if at < view.drawn_to { view.drawn_to = at }
 }
 
 priv fn change_reply(mut view: View, at: u64, change: (mut Reply) -> ()) {
@@ -346,6 +348,7 @@ priv fn change_reply(mut view: View, at: u64, change: (mut Reply) -> ()) {
         other => view.items[at].entry = move other,
     }
     view.items[at].rev = rev + 1
+    if at < view.drawn_to { view.drawn_to = at }
 }
 
 priv fn shell_end(run: wire.ShellRun) -> ShellEnd {
@@ -390,6 +393,7 @@ priv fn reset(mut view: View, move messages: Vec<wire.Message>) {
     view.items = []
     view.tools = Map.new()
     view.settled_to = 0
+    view.drawn_to = 0
     view.open_reply = .None
     view.generation += 1
     for message in move messages {

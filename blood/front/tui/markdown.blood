@@ -25,15 +25,23 @@ priv struct Writer {
 /// Renders `source`. Text takes `base` and `base_attr` unless markdown gives it another style.
 pub fn markdown(source: str, base: Tok, base_attr: u64 = 0) -> Vec<Line> {
     let out = Writer { base, base_attr }
-    md.parse_events(safe(source), .Gfm, { batch, inlines =>
+    write_blocks(mut out, safe(source))
+    trim_end_gaps(mut out)
+    out.lines
+}
+
+priv fn write_blocks(mut out: Writer, source: str) {
+    md.parse_events(source, .Gfm, { batch, inlines =>
         for i in 0..batch.events.len {
             block(mut out, batch.events[i], batch, mut inlines)
             // Paragraphs of a tight list sit directly under each other.
             if batch.events[i] is .Para { .. } && md.is_tight_para(batch.events, i) { trim_gap(mut out) }
         }
     })
+}
+
+priv fn trim_end_gaps(mut out: Writer) {
     while !out.lines.is_empty() && is_gap(out.lines[out.lines.len() - 1]) { out.lines.truncate(out.lines.len() - 1) }
-    out.lines
 }
 
 priv fn bytes_text(bytes: [u8]) -> str { str.from_utf8_lossy(bytes) }

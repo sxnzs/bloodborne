@@ -99,6 +99,8 @@ pub struct View {
     priv tools: Map<str, u64> = Map.new()
     /// No tool before this position is pending or running.
     priv settled_to: u64 = 0
+    /// No entry before this position changed since a renderer last called `mark_drawn`. New entries do not lower it.
+    priv drawn_to: u64 = 0
     /// Counts transcript replacements, so renderers drop their caches.
     pub generation: u64 = 0
     pub closed: bool = false
@@ -115,6 +117,9 @@ pub fn View.new(cwd: str) -> View {
 pub fn View.busy(view: View) -> bool {
     !(view.activity is .Idle)
 }
+
+/// Notes that every entry has been drawn as it is now.
+pub fn View.mark_drawn(mut view: View) { view.drawn_to = view.items.len() }
 
 /// Adds a local line to the transcript, for front end messages.
 pub fn View.note(mut view: View, text: str, is_error: bool) {

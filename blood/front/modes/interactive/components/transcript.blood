@@ -21,6 +21,19 @@ priv struct Cached {
     lone: bool
     /// Drawn right under the lone call before it, without the empty row between them.
     joined: bool = false
+    /// Set while the entry is a reply that is still arriving.
+    live: Option<LiveReply> = .None
+}
+
+/// How far the rows of an arriving reply are final. Only its last part can still grow.
+priv struct LiveReply {
+    part: u64
+    /// The size of the parts before it, which tells whether they are still the ones that were drawn.
+    before: u64
+    thinking: bool
+    text: LiveMarkdown
+    /// The rows that stay as they are when the text goes on.
+    settled: u64
 }
 
 priv fn Cached.new(item: Item, at: u64, layout: Layout) -> Cached {
@@ -32,13 +45,87 @@ priv fn Cached.new(item: Item, at: u64, layout: Layout) -> Cached {
 // The first row that is drawn.
 priv fn Cached.skip(cached: Cached) -> u64 { if cached.joined { 1 } else { 0 } }
 
+// The rows that are drawn.
+priv fn Cached.height(cached: Cached) -> u64 { cached.rows.len().saturating_sub(cached.skip()) }
+
+// Draws the entry as it is now, and returns the first of its rows that can be different.
+priv fn Cached.renew(mut cached: Cached, item: Item, at: u64, layout: Layout) -> u64 {
+    if item.entry is .Reply(reply) && cached.grow(reply, layout) is .Some(first) {
+        cached.rev = item.rev
+        return first
+    }
+    let joined = cached.joined
+    cached = Cached.new(item, at, layout)
+    cached.joined = joined
+    0
+}
+
+// Adds what arrived of a reply below the rows that are final. Nothing if its rows have to be made from the start.
+priv fn Cached.grow(mut cached: Cached, reply: Reply, layout: Layout) -> Option<u64> {
+    let last = reply.parts.len().saturating_sub(1)
+    if !reply.streaming || reply.parts.is_empty() || reply.stop != .Stop { return .None }
+    let thinking = reply.parts[last] is .Thinking { .. }
+    if thinking && !layout.show_thinking { return .None }
+    // A view: a long reply is not copied for every piece of it.
+    let text: view str = match reply.parts[last] {
+        .Text { text } | .Thinking { text } => std.text.trim_view(text),
+        .Other => "",
+    }
+    if text.is_empty() { return .None }
+    let before = parts_size(reply, last)
+    let from: u64 = 0
+    let kept = std.mem.replace(mut cached.live, .None)
+    let live = match move kept {
+        .Some(l) if l.part == last && l.before == before && l.thinking == thinking => {
+            from = l.settled
+            l
+        }
+        _ => start_live(mut cached, reply, last, thinking, before, layout),
+    }
+    let lines = live.text.next(text)?
+    if lines.settled.is_empty() && lines.open.is_empty() && !live.text.gave_lines() { return .None }
+    cached.rows.truncate(live.settled)
+    for row in move padded(lines.settled, layout.width, .Plain, .Plain) { cached.rows.push(move row) }
+    live.settled = cached.rows.len()
+    for row in move padded(lines.open, layout.width, .Plain, .Plain) { cached.rows.push(move row) }
+    cached.live = .Some(move live)
+    .Some(from)
+}
+
+// Leaves only the rows above the text of part `at`, as `entry_rows` and `reply_rows` put them.
+priv fn start_live(mut cached: Cached, reply: Reply, at: u64, thinking: bool, before: u64, layout: Layout) -> LiveReply {
+    let above = Reply { stop: reply.stop }
+    for i in 0..at { above.parts.push(reply.parts[i].clone()) }
+    cached.rows = [blank()]
+    cached.lone = false
+    for row in move reply_rows(above, layout) { cached.rows.push(move row) }
+    if cached.rows.len() > 1 { cached.rows.push(blank()) }
+    let text = if thinking { LiveMarkdown.new(.ThinkingText, ITALIC) } else { LiveMarkdown.new(.Text) }
+    LiveReply { part: at, before, thinking, text, settled: cached.rows.len() }
+}
+
+priv fn parts_size(reply: Reply, count: u64) -> u64 {
+    let size: u64 = 0
+    for i in 0..count {
+        match reply.parts[i] {
+            .Text { text } | .Thinking { text } => size += text.len(),
+            .Other => {},
+        }
+    }
+    size
+}
+
 /// Rows of every entry, rebuilt only where something changed.
 pub struct Transcript {
     priv cache: Vec<Cached> = []
     priv key: (u64, u64, bool, bool) = no_key()
     priv cell: CellSize = CellSize {}
+    /// The first row of every entry.
+    priv starts: Vec<u64> = []
     priv total: u64 = 0
     priv version: u64 = 0
+    /// The rows from the top that are the same as at the last `take_same`.
+    priv same: u64 = 0
 }
 
 priv fn no_key() -> (u64, u64, bool, bool) { (0, 0, false, false) }
@@ -46,10 +133,16 @@ priv fn no_key() -> (u64, u64, bool, bool) { (0, 0, false, false) }
 /// Rows in all entries after the last `update`.
 pub fn Transcript.height(transcript: Transcript) -> u64 { transcript.total }
 
+/// How many rows from the top have not changed since the last call.
+pub fn Transcript.take_same(mut transcript: Transcript) -> u64 { std.mem.replace(mut transcript.same, transcript.total) }
+
+/// Makes the next `take_same` answer 0, for when the same rows look different.
+pub fn Transcript.redraw(mut transcript: Transcript) { transcript.same = 0 }
+
 /// Changes whenever `update` changed any row.
 pub fn Transcript.version(transcript: Transcript) -> u64 { transcript.version }
 
-/// Brings the cached rows up to date with the view.
+/// Brings the cached rows up to date with the view. Looks only at entries from the first one that changed on.
 pub fn Transcript.update(mut transcript: Transcript, view: View, layout: Layout) {
     let key = (view.generation, layout.width, layout.expanded, layout.show_thinking)
     if transcript.key != key || transcript.cell != layout.cell {
@@ -62,45 +155,67 @@ pub fn Transcript.update(mut transcript: Transcript, view: View, layout: Layout)
         transcript.cache.truncate(view.items.len())
         transcript.version += 1
     }
-    let total: u64 = 0
-    let after_lone = false
-    for i in 0..view.items.len() {
-        let rev = view.items[i].rev
+    let first = std.num.min<u64>(view.drawn_to, transcript.cache.len())
+    let row = if first == 0 { 0 } else { transcript.starts[first - 1] + transcript.cache[first - 1].height() }
+    let after_lone = transcript.ends_lone(first)
+    transcript.starts.truncate(first)
+    for i in first..view.items.len() {
+        // The first row of the entry that is not what it was.
+        let changed: Option<u64> = .None
         if i == transcript.cache.len() {
             transcript.cache.push(Cached.new(view.items[i], i, layout))
-            transcript.version += 1
-        } else if transcript.cache[i].rev != rev {
-            transcript.version += 1
-            transcript.cache[i] = Cached.new(view.items[i], i, layout)
+            changed = .Some(0)
+        } else if transcript.cache[i].rev != view.items[i].rev {
+            changed = .Some(transcript.cache[i].renew(view.items[i], i, layout))
         }
         // A reply that only makes calls has no rows, and does not come between them.
-        if transcript.cache[i].rows.is_empty() { continue }
-        let lone = transcript.cache[i].lone
-        let joined = lone && after_lone
-        if transcript.cache[i].joined != joined {
-            transcript.cache[i].joined = joined
-            transcript.version += 1
+        if !transcript.cache[i].rows.is_empty() {
+            let lone = transcript.cache[i].lone
+            let joined = lone && after_lone
+            if transcript.cache[i].joined != joined {
+                transcript.cache[i].joined = joined
+                changed = .Some(0)
+            }
+            after_lone = lone
         }
-        after_lone = lone
-        total += transcript.cache[i].rows.len() - transcript.cache[i].skip()
+        if changed is .Some(at) {
+            transcript.version += 1
+            transcript.same = std.num.min<u64>(transcript.same, row + at.saturating_sub(transcript.cache[i].skip()))
+        }
+        transcript.starts.push(row)
+        row += transcript.cache[i].height()
     }
-    transcript.total = total
+    transcript.total = row
+    transcript.same = std.num.min<u64>(transcript.same, row)
+}
+
+// Whether the last entry with rows before position `at` is a lone call.
+priv fn Transcript.ends_lone(transcript: Transcript, at: u64) -> bool {
+    let i = at
+    while i > 0 {
+        i -= 1
+        if !transcript.cache[i].rows.is_empty() { return transcript.cache[i].lone }
+    }
+    false
 }
 
 /// Copies the rows `from..from + count` of the whole transcript.
 pub fn Transcript.window(transcript: Transcript, from: u64, count: u64) -> Vec<Line> {
     let out: Vec<Line> = []
-    let at: u64 = 0
-    for i in 0..transcript.cache.len() {
+    // The last entry that starts at or above `from`.
+    let (low, high) = (0u64, transcript.starts.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if transcript.starts[middle] <= from { low = middle + 1 } else { high = middle }
+    }
+    for i in low.saturating_sub(1)..transcript.cache.len() {
         if out.len() >= count { break }
         let skip = transcript.cache[i].skip()
-        let size = transcript.cache[i].rows.len() - skip
-        if at + size > from {
-            for r in 0..size {
-                if at + r >= from && out.len() < count { out.push(transcript.cache[i].rows[skip + r].clone()) }
-            }
+        let at = transcript.starts[i]
+        for r in from.saturating_sub(at)..transcript.cache[i].height() {
+            if out.len() >= count { break }
+            out.push(transcript.cache[i].rows[skip + r].clone())
         }
-        at += size
     }
     out
 }

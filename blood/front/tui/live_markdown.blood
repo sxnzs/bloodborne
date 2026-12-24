@@ -1,0 +1,130 @@
+// Markdown that is still arriving: the lines of finished blocks are kept, and only the last block is rendered again.
+namespace front
+
+/// The state of one text that only grows.
+pub struct LiveMarkdown {
+    priv base: Tok
+    priv base_attr: u64
+    /// The text whose lines have been given out as final. It ends where the last block starts.
+    priv done: str = ""
+    /// The last line with text that was given out and the gaps after it, which a later block can still take away.
+    priv held: Vec<Line> = []
+    /// Set once the parts of the text no longer stand on their own.
+    priv whole: bool = false
+}
+
+/// The lines to add to the ones given out before, and the ones to show below them until the next call.
+pub struct LiveLines {
+    pub settled: Vec<Line> = []
+    pub open: Vec<Line> = []
+}
+
+/// Nothing rendered yet. The arguments are those of `markdown`.
+pub fn LiveMarkdown.new(base: Tok, base_attr: u64 = 0) -> LiveMarkdown { LiveMarkdown { base, base_attr } }
+
+/// The next lines, or nothing if `source` does not continue the last one in a way that keeps what was given out:
+/// then the caller has to render all of it with `markdown`.
+pub fn LiveMarkdown.next(mut m: LiveMarkdown, source: str) -> Option<LiveLines> {
+    if m.whole || !source.starts_with(m.done) { return .None }
+    let rest: str = source[m.done.len()..].clone()
+    let text = safe(rest)
+    // Escape sequences are cut from the text as a whole, and a link definition changes the blocks before it.
+    if (text != rest && text != rest.replace("\t", "   ")) || may_define_link(text) {
+        m.whole = true
+        return .None
+    }
+    let out = LiveLines {}
+    let cut = last_block_start(text)
+    if cut > 0 {
+        let writer = Writer { base: m.base, base_attr: m.base_attr, lines: std.mem.take(mut m.held) }
+        let given: u64 = if has_text(writer.lines) { 1 } else { 0 }
+        write_blocks(mut writer, text[..cut])
+        // A gap can still go. A line with text cannot.
+        let keep = writer.lines.len()
+        while keep > 0 && is_gap(writer.lines[keep - 1]) { keep -= 1 }
+        for i in given..keep { out.settled.push(writer.lines[i].clone()) }
+        for i in keep.saturating_sub(1)..writer.lines.len() { m.held.push(writer.lines[i].clone()) }
+        // Tabs are wider in `text`, so the place in `source` is found by its line.
+        m.done.push(first_lines(rest, newlines(text[..cut])))
+        text = text[cut..].clone()
+    }
+    let writer = Writer { base: m.base, base_attr: m.base_attr, lines: m.held.clone() }
+    let given: u64 = if has_text(m.held) { 1 } else { 0 }
+    write_blocks(mut writer, text)
+    trim_end_gaps(mut writer)
+    for i in given..writer.lines.len() { out.open.push(writer.lines[i].clone()) }
+    .Some(out)
+}
+
+/// Whether any line has been given out as final.
+pub fn LiveMarkdown.gave_lines(m: LiveMarkdown) -> bool { has_text(m.held) }
+
+priv fn has_text(lines: Vec<Line>) -> bool { !lines.is_empty() && !is_gap(lines[0]) }
+
+priv fn newlines(text: str) -> u64 {
+    let count: u64 = 0
+    for b in std.bytes.of_str(text) { if b == '\n' { count += 1 } }
+    count
+}
+
+// The first `count` lines of `text`, with their ends.
+priv fn first_lines(text: str, count: u64) -> str {
+    let bytes = std.bytes.of_str(text)
+    let left = count
+    for i in 0..bytes.len() {
+        if left == 0 { return text[..i].clone() }
+        if bytes[i] == '\n' { left -= 1 }
+    }
+    text.clone()
+}
+
+// Where the line starts on which the last top-level block begins, going by complete lines only: `2` can still become
+// `2. next`, which belongs to the list before it. More text changes nothing before this place.
+priv fn last_block_start(text: str) -> u64 {
+    let bytes = std.bytes.of_str(text)
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] != '\n' { end -= 1 }
+    let depth: u64 = 0
+    let start: u64 = 0
+    md.parse_events(text[..end], .Gfm, { batch, _ =>
+        for i in 0..batch.events.len {
+            let opens = depth == 0
+            match batch.events[i] {
+                .Quote { count } => depth += count,
+                .Item { position, .. } => {
+                    opens = opens && position is .First { .. }
+                    depth += 1
+                }
+                .EndQuote { count } | .EndList { count, .. } => {
+                    opens = false
+                    depth = depth.saturating_sub(count)
+                }
+                .EndItem => {
+                    opens = false
+                    depth = depth.saturating_sub(1)
+                }
+                _ => {},
+            }
+            if opens { start = batch.sources[i].start }
+        }
+    })
+    while start > 0 && bytes[start - 1] != '\n' { start -= 1 }
+    start
+}
+
+// Whether a line could be or end a link definition, `[label]: address`, also inside a list or a quote.
+priv fn may_define_link(text: str) -> bool {
+    if !text.contains("]:") { return false }
+    for line in std.text.split_views(text, "\n") {
+        let end = line.find("]:") ?? line.len()
+        if end == line.len() { continue }
+        let open = line.find("[") ?? line.len()
+        // The label can have started on a line before.
+        if open > end { return true }
+        let before: view str = line[..open]
+        let plain = true
+        for b in std.bytes.of_str(before) { if !" \t>-+*.)0123456789".contains(str.from_utf8_lossy([b])) { plain = false } }
+        if plain { return true }
+    }
+    false
+}

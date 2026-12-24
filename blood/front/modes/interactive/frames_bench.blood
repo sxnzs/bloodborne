@@ -14,12 +14,19 @@ priv fn streaming_ui(items: u64) -> Ui {
     ui
 }
 
+// Paragraphs of 40 words, so that a frame costs the same however often it is measured.
+priv fn next_piece(mut count: u64) -> str {
+    count += 1
+    if count % 40 == 0 { "end.\n\n" } else { "word " }
+}
+
 priv fn fullscreen(mut b: std.perf.Bencher, items: u64) -> u64 {
     let ui = streaming_ui(items)
     let transcript = Transcript {}
     let rows = compose(mut ui, mut transcript, 100, 40, 0).rows.len()
+    let count: u64 = 0
     while b.step() {
-        let _ = ui.event(.MessageDelta(.Text { index: 0, text: "x" }))
+        let _ = ui.event(.MessageDelta(.Text { index: 0, text: next_piece(mut count) }))
         rows += compose(mut ui, mut transcript, 100, 40, 0).rows.len()
     }
     rows
@@ -36,12 +43,13 @@ priv fn regular(mut b: std.perf.Bencher, items: u64) -> u64 {
     let screen = Scrollback.new()
     let theme = builtin_theme(true)
     let bytes: u64 = 0
+    let count: u64 = 0
     while b.step() {
-        let _ = ui.event(.MessageDelta(.Text { index: 0, text: "x" }))
-        let frame = compose_scrollback(mut ui, mut transcript, 100, 40, 0)
+        let _ = ui.event(.MessageDelta(.Text { index: 0, text: next_piece(mut count) }))
+        let frame = compose_scrollback(mut ui, mut transcript, 100, 40, 0, screen.kept())
         let rows: Vec<str> = []
         for row in frame.rows { rows.push(encode_row(theme, .Truecolor, row, 100)) }
-        bytes += screen.update(rows, frame.cursor, 100, 40).len()
+        bytes += screen.update_from(frame.same, rows, frame.cursor, 100, 40).len()
     }
     bytes
 }
@@ -50,19 +58,23 @@ pub fn bench_frame_regular_50(mut b: std.perf.Bencher) -> u64 { regular(mut b, 5
 pub fn bench_frame_regular_5000(mut b: std.perf.Bencher) -> u64 { regular(mut b, 5000) }
 
 // A whole reply that arrives in pieces of 100 bytes, with a frame after each.
-priv fn streamed(mut b: std.perf.Bencher, bytes: u64) -> u64 {
+priv fn stream_reply(bytes: u64) -> u64 {
     let whole = PARAGRAPH.repeat(bytes / PARAGRAPH.len() + 1)
     let rows: u64 = 0
-    while b.step() {
-        let ui = streaming_ui(2)
-        let transcript = Transcript {}
-        let at: u64 = 0
-        while at < bytes {
-            let _ = ui.event(.MessageDelta(.Text { index: 0, text: whole[at..at + 100].clone() }))
-            rows += compose(mut ui, mut transcript, 100, 40, 0).rows.len()
-            at += 100
-        }
+    let ui = streaming_ui(2)
+    let transcript = Transcript {}
+    let at: u64 = 0
+    while at < bytes {
+        let _ = ui.event(.MessageDelta(.Text { index: 0, text: whole[at..at + 100].clone() }))
+        rows += compose(mut ui, mut transcript, 100, 40, 0).rows.len()
+        at += 100
     }
+    rows
+}
+
+priv fn streamed(mut b: std.perf.Bencher, bytes: u64) -> u64 {
+    let rows: u64 = 0
+    while b.step() { rows += stream_reply(bytes) }
     rows
 }
 

@@ -116,9 +116,9 @@ pub fn open_session(a: Args, place: Place, dir: Option<str>) -> agent.Session
     agent.Session.start(place.cwd, .Some(d.clone()), id, .None)
 }
 
-priv fn opened(result: Result<agent.Session, agent.SessionError>) -> agent.Session fails { Refused } {
-    match result {
-        .Ok(found) => found.clone(),
+priv fn opened(move result: Result<agent.Session, agent.SessionError>) -> agent.Session fails { Refused } {
+    match move result {
+        .Ok(found) => found,
         .Err(e) => fail Refused { reason: e.text() },
     }
 }

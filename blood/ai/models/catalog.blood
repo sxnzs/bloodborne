@@ -56,16 +56,15 @@ pub fn load_catalog(files: CatalogFiles) -> Catalog needs { std.sys.Fs } fails {
     out
 }
 
-// The same data written the way `pack_catalog` writes it, so that a part of the text is also what encoding that part
-// gives. A file that is not JSON has no models.
+// The same data written the way `pack_catalog` writes it. A file that is not JSON has no models.
 priv fn canonical(data: ModelData) -> ModelData {
     let out = ModelData { generated_ms: data.generated_ms }
-    for f in data.files { out.files.push(ModelFile { provider: f.provider.clone(), json: settings(f.json).encode() }) }
+    for f in data.files { out.files.push(ModelFile { provider: f.provider.clone(), json: marked_json(settings(f.json)) }) }
     out
 }
 
-// Takes canonical data. The models of `data` in their order, changed by `providers`, then the ones that `providers` adds. Only the models of
-// a provider that is named there are read into values, since nothing else can change.
+// Takes canonical data. The models of `data` in their order, changed by `providers`, then the ones that `providers`
+// adds. Only the models of a provider that is named there are read into values, since nothing else can change.
 priv fn catalog_with(data: ModelData, providers: std.json.Value) -> std.Result<Catalog, str> {
     let out = Catalog {}
     for (name, config) in members(providers) { out.setups.insert(name.clone(), setup_of(config)) }
@@ -73,7 +72,7 @@ priv fn catalog_with(data: ModelData, providers: std.json.Value) -> std.Result<C
     let read: Vec<Option<Entry>> = []
     let changing: Vec<std.json.Value> = []
     for f in data.files {
-        let added = try add_data_file(mut read, mut changing, std.json.Cursor.new(f.json), providers)
+        let added = try add_data_file(mut read, mut changing, f.json, providers)
         if added.is_err() { return .Err("${f.provider}: the model data is damaged") }
     }
     let changed = apply_models_json(changing, providers)?
@@ -114,22 +113,19 @@ priv fn skipped_provider(name: str) -> bool {
     false
 }
 
-// A data file is `{ api: { "chat:<id>": model } }`.
-priv fn add_data_file(mut read: Vec<Option<Entry>>, mut changing: Vec<std.json.Value>, file: std.json.Cursor, providers: std.json.Value) fails { std.json.Bad } {
-    if !(file.kind()? is .Object) { return }
-    let groups = file
-    while groups.next_field()? is .Some(group) {
-        let models = group.value
-        if !(models.kind()? is .Object) { continue }
-        while models.next_field()? is .Some(f) {
-            if !f.key_str()?.starts_with("chat:") { continue }
-            let entry = read_entry(f.value)?
-            if providers.get_view(entry.model.provider) is .Some(_) {
-                changing.push(value_of(f.value)?)
-                read.push(.None)
-            } else {
-                read.push(.Some(entry))
-            }
+// Reads the models of a file that `marked_json` wrote. Going from mark to mark reads each model once; going down from the
+// top would read it once for every level it is in.
+priv fn add_data_file(mut read: Vec<Option<Entry>>, mut changing: Vec<std.json.Value>, text: str, providers: std.json.Value) fails { std.json.Bad } {
+    let parts = std.text.split_views(text, "\t")
+    for i in 1..parts.len() {
+        // The model and what is between it and the next one.
+        let model = std.json.Cursor.new(parts[i])
+        let entry = if parts[i].starts_with("{") { read_entry(model)? } else { blank_entry() }
+        if providers.get_view(entry.model.provider) is .Some(_) {
+            changing.push(value_of(model)?)
+            read.push(.None)
+        } else {
+            read.push(.Some(entry))
         }
     }
 }
@@ -179,10 +175,11 @@ priv fn entry_of(raw: std.json.Value) -> Entry {
     }
 }
 
+priv fn blank_entry() -> Entry { Entry { model: wire.Model { id: "", name: "", api: "", provider: "", base_url: "" } } }
+
 // `entry_of` for a model that is still text. One pass over its members, since looking each one up reads the model again.
 priv fn read_entry(raw: std.json.Cursor) -> Entry fails { std.json.Bad } {
-    let out = Entry { model: wire.Model { id: "", name: "", api: "", provider: "", base_url: "" } }
-    if !(raw.kind()? is .Object) { return out }
+    let out = blank_entry()
     let fields = raw
     while fields.next_field()? is .Some(f) {
         let v = f.value

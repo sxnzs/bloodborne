@@ -52,6 +52,8 @@ priv struct Session {
     external_editor: str
     /// Set in the regular mode.
     scrollback: Option<Scrollback>
+    /// The colors the terminal had in the last frame of the regular mode.
+    depth: terminal.ColorDepth
     pictures: Pictures
     transcript: Transcript
     /// The room of the last frame, which vertical movement works with.
@@ -76,6 +78,7 @@ priv fn session_for(move ui: Ui, move theme: Theme, options: InteractiveOptions,
         theme_files: options.theme_files.clone(), wanted_theme: options.theme.clone(), light,
         external_editor: options.external_editor.clone(),
         scrollback: if options.regular { .Some(Scrollback.new()) } else { .None },
+        depth: .Mono,
         pictures: Pictures {},
         transcript: Transcript {}, room: Room {}, cols: 0, rows: 0, dirty: true, copies: [], closed: false, leave: .None,
     }
@@ -203,14 +206,13 @@ priv fn perform(mut session: Session, commands: std.sync.Channel<wire.Command>, 
     }
 }
 
-// The whole transcript is drawn from the theme each frame, so nothing else has to change.
 priv fn change_theme(mut session: Session, name: str) needs { std.sys.Fs } {
     let (theme, problem) = load_theme(session.theme_files, name, session.light)
     if problem is .Some(text) {
         session.ui.view.note(text, true)
         return
     }
-    session.theme = theme.clone()
+    use_theme(mut session, theme)
     session.wanted_theme = name.clone()
     session.ui.theme_name = name.clone()
     session.ui.view.note("Theme: $name", false)
@@ -219,7 +221,13 @@ priv fn change_theme(mut session: Session, name: str) needs { std.sys.Fs } {
 // Draws in `name` while the theme picker is open, leaving the saved choice alone until Enter.
 priv fn preview_theme(mut session: Session, name: str) needs { std.sys.Fs } {
     let (theme, problem) = load_theme(session.theme_files, name, session.light)
-    if problem is .None { session.theme = theme.clone() }
+    if problem is .None { use_theme(mut session, theme) }
+}
+
+// The rows stay the same and look different.
+priv fn use_theme(mut session: Session, theme: Theme) {
+    session.theme = theme.clone()
+    session.transcript.redraw()
 }
 
 /// The terminal window title: session name or project folder, prefixed while working.
@@ -242,7 +250,7 @@ priv fn follow_background(mut session: Session, light: bool) needs { std.sys.Fs 
     if light == session.light { return }
     session.light = light
     let (theme, _) = load_theme(session.theme_files, session.wanted_theme, light)
-    session.theme = theme.clone()
+    use_theme(mut session, theme)
     session.ui.theme_name = theme.name.clone()
 }
 
@@ -368,7 +376,10 @@ priv fn draw(mut session: Session, mut rt: tui.Runtime<Msg>, mut host: terminal.
     }
     let (width, height) = (size.ws_col.to_u64(), size.ws_row.to_u64())
     let now = std.sys.Clock.now() / 1_000_000
-    if session.scrollback is .Some(screen) { return draw_scrollback(mut session, screen.clone(), mut host, rt.caps.color, width, height, now) }
+    if session.scrollback is .Some(_) {
+        let taken = std.mem.replace(mut session.scrollback, .None)
+        return draw_scrollback(mut session, move taken ?? Scrollback.new(), mut host, rt.caps.color, width, height, now)
+    }
     let frame = compose(mut session.ui, mut session.transcript, width, height, now)
     session.room = frame.room
     session.dirty = false
@@ -386,7 +397,11 @@ priv fn draw(mut session: Session, mut rt: tui.Runtime<Msg>, mut host: terminal.
 }
 
 priv fn draw_scrollback(mut session: Session, move screen: Scrollback, mut host: terminal.Host, depth: terminal.ColorDepth, width: u64, height: u64, now_ms: u64) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
-    let frame = compose_scrollback(mut session.ui, mut session.transcript, width, height, now_ms)
+    if depth != session.depth {
+        session.depth = depth
+        session.transcript.redraw()
+    }
+    let frame = compose_scrollback(mut session.ui, mut session.transcript, width, height, now_ms, screen.kept())
     session.room = frame.room
     session.dirty = false
     let rows: Vec<str> = []
@@ -397,7 +412,7 @@ priv fn draw_scrollback(mut session: Session, move screen: Scrollback, mut host:
         }
         rows.push(text)
     }
-    let bytes = screen.update(rows, frame.cursor, width, height)
+    let bytes = screen.update_from(frame.same, rows, frame.cursor, width, height)
     session.scrollback = .Some(screen)
     host.write(std.bytes.of_str(bytes))
 }

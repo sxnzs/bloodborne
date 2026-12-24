@@ -1,0 +1,68 @@
+// Text that arrives in pieces has to look at every step as if it had been rendered whole.
+namespace front
+
+priv fn same_spans(a: Vec<Span>, b: Vec<Span>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].text != b[i].text || a[i].color != b[i].color || a[i].attr != b[i].attr { return false }
+    }
+    true
+}
+
+priv fn same_lines(a: Vec<Line>, b: Vec<Line>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !same_spans(a[i].spans, b[i].spans) || !same_spans(a[i].cont, b[i].cont) { return false }
+    }
+    true
+}
+
+// The first length at which the pieces differ from the whole, and how often the whole had to be rendered.
+priv fn compare_steps(source: str, step: u64) -> (Option<u64>, u64) {
+    let live = LiveMarkdown.new(.Text)
+    let settled: Vec<Line> = []
+    let whole: u64 = 0
+    let at: u64 = 0
+    while at < source.len() {
+        at = std.num.min<u64>(at + step, source.len())
+        while !source.is_char_boundary(at) { at += 1 }
+        let text = source[..at].trim()
+        let want = markdown(text, .Text)
+        let .Some(lines) = live.next(text) else {
+            whole += 1
+            continue
+        }
+        for l in lines.settled { settled.push(l.clone()) }
+        let got: Vec<Line> = settled.clone()
+        for l in lines.open { got.push(l.clone()) }
+        if !same_lines(got, want) { return (.Some(at), whole) }
+    }
+    (.None, whole)
+}
+
+priv const MIXED: str = "# Title\n\nSome **bold** `a[0]` and arr[1] text\nover two lines.\n\n1. one\n\n2. two\n   - deep\n\n     more\n10. ten\n\n\nTitle two\n---\n\n> quote\nlazy\n>\n> - in it\n\n- a\n- b\n\n-\n\nafter\n\n```rust\nfn a() {\n\n    1\n}\n\n\n```\n~~~\nopen\n~~~\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n<div>\nraw\n\n</div>\n\n<!-- a\n\nb -->\n\n    indented\n\n    code\n\n***\n- [ ] todo\n- [x] done\n\n漢字 é ok\ttab\n\n\ttabbed code\n\nlast [link](http://x) words"
+
+test "a growing text looks like the whole text after every piece" {
+    for step in [1u64, 2, 3, 7, 40, 1000] {
+        let (differs, whole) = compare_steps(MIXED, step)
+        assert differs is .None && whole == 0
+    }
+}
+
+test "text whose parts do not stand alone is left to a full render" {
+    let (_, defined) = compare_steps("see [a]\n\nmore\n\n[a]: http://x\n\nend", 1)
+    assert defined > 0
+    let (_, quoted) = compare_steps("see [a]\n\n> 1. [a]: http://x\n\nend", 1)
+    assert quoted > 0
+    let (_, escaped) = compare_steps("one\n\ntwo \x1b[31mred\x1b[0m\n\nend", 1)
+    assert escaped > 0
+    // Something that only looks like it is not.
+    let (differs, plain) = compare_steps("the value a[0]: one\n\nthen `b[1]: two`\n\nend", 1)
+    assert differs is .None && plain == 0
+}
+
+test "a text that is not a continuation is refused" {
+    let live = LiveMarkdown.new(.Text)
+    assert live.next("one\n\ntwo\n\nthree") is .Some(_)
+    assert live.next("other\n\ntwo\n\nthree") is .None
+}
