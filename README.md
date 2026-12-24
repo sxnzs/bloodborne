@@ -10,7 +10,7 @@ The native port in [`blood/`](blood/README.md) builds to a single binary of abou
 
 ## Quickstart
 
-Download the [latest release](https://github.com/sxnzs/bloodborne/releases/latest) for Linux on x64 or ARM64. It needs glibc 2.39 or newer (Ubuntu 24.04, Fedora 40, Debian 13), and on x64 a processor with AVX2.
+Download the [latest release](https://github.com/sxnzs/bloodborne/releases/latest) for Linux on x64 or ARM64. It needs glibc 2.36 or newer (Debian 12, Ubuntu 24.04, Fedora 37), and on x64 a processor with AVX2.
 
 ```bash
 case "$(uname -m)" in x86_64) arch=x64 ;; aarch64) arch=arm64 ;; esac
