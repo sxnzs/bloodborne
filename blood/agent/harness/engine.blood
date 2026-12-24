@@ -90,6 +90,7 @@ priv fn read_commands(commands: std.sync.Channel<wire.Command>, work: std.sync.C
             .AbortShell => ask_abort_in(desk, .Shell),
             .LoginInput { value, .. } => push_login_input(desk, value),
             .LoginCancel => cancel_login(desk),
+            .AnswerCall { request_id, answer } => answer_call(desk, request_id, answer),
             .ClearQueue => {
                 Host.emit(clear_queue(desk))
                 Host.emit(queue_event(desk))
@@ -195,7 +196,7 @@ priv fn Engine.handle(mut e: Engine, c: wire.Command, desk: std.sync.Shared<std.
             let before = todos.get()
             // The todo tools go around `AgentToolbox`, not below it; see `TodoToolbox`.
             let ran = try {
-                provide { AgentToolbox(e.agent_mode, cfg), TodoToolbox(todos.items, e.setup.todo_write_enabled, e.setup.todo_read_enabled) } {
+                provide { DeskApprover(desk), AgentToolbox(e.agent_mode, cfg), TodoToolbox(todos.items, e.setup.todo_write_enabled, e.setup.todo_read_enabled) } {
                     e.core.prompt = .Some(e.setup.prompt.clone())
                     e.core.declare_prompt()?
                     drive(mut e.core, [.User { content, at_ms: now_ms() }])?
@@ -225,6 +226,7 @@ priv fn Engine.handle(mut e: Engine, c: wire.Command, desk: std.sync.Shared<std.
             let msg: str = match mode {
                 .Plan => "Switched to plan mode (read-only tools)",
                 .Build => "Switched to build mode (all active tools)",
+                .Ask => "Switched to ask mode (edits, commands and other agents wait for your yes)",
             }
             Host.emit(.Notice { text: msg, is_error: false })
             e.report(desk, false)
@@ -272,7 +274,7 @@ priv fn Engine.handle(mut e: Engine, c: wire.Command, desk: std.sync.Shared<std.
             if persist { save_scope(mut e, desk, ids) }
         }
         // The reader keeps these for itself.
-        .Steer { .. } | .FollowUp { .. } | .ClearQueue | .Abort | .AbortRetry | .AbortShell | .Quit => {}
+        .Steer { .. } | .FollowUp { .. } | .ClearQueue | .Abort | .AbortRetry | .AbortShell | .AnswerCall { .. } | .Quit => {}
         .Navigate { entry_id, summarize, instructions } => {
             e.report(desk, true)
             navigate(mut e, entry_id, summarize, instructions, todos)?

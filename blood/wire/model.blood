@@ -55,10 +55,13 @@ pub enum Access {
 /// Whether a tool with this access may run in `mode`. Everything that offers or runs a tool asks here.
 pub fn Access.allowed_in(a: Access, mode: AgentMode) -> bool {
     match mode {
-        .Build => true,
+        .Build | .Ask => true,
         .Plan => a == .Read,
     }
 }
+
+/// Whether a call of a tool with this access has to wait for the user's yes in `mode`.
+pub fn Access.waits_in(a: Access, mode: AgentMode) -> bool { mode == .Ask && a != .Read }
 
 /// One tool as declared to the model. `schema` is a raw JSON Schema object. `access` has no default, so that no tool
 /// is offered without an answer.

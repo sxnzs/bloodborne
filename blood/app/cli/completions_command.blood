@@ -47,7 +47,7 @@ _bloodborne() {
     cword=$COMP_CWORD
 
     local subcommands="serve attach auth claude-go mcp doctor completions"
-    local opts="-p --print --mode --model --provider --models --api-key --thinking --agent --plan --list-models -c --continue -r --resume --session --export --session-id --fork --session-dir --no-session -n --name -t --tools -xt --exclude-tools -nt --no-tools -nbt --no-builtin-tools --system-prompt --append-system-prompt --skill -ns --no-skills --prompt-template -np --no-prompt-templates --theme --use-theme --no-themes --tui-mode --verbose --offline -nc --no-context-files -a --approve -na --no-approve --no-mcp --agent-dir -h --help -v --version"
+    local opts="-p --print --mode --model --provider --models --api-key --thinking --agent --plan --ask --list-models -c --continue -r --resume --session --export --session-id --fork --session-dir --no-session -n --name -t --tools -xt --exclude-tools -nt --no-tools -nbt --no-builtin-tools --system-prompt --append-system-prompt --skill -ns --no-skills --prompt-template -np --no-prompt-templates --theme --use-theme --no-themes --tui-mode --verbose --offline -nc --no-context-files -a --approve -na --no-approve --no-mcp --agent-dir -h --help -v --version"
 
     if [[ $cword -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "$subcommands $opts" -- "$cur") )
@@ -92,7 +92,7 @@ _bloodborne() {
             return 0
             ;;
         --agent)
-            COMPREPLY=( $(compgen -W "build plan" -- "$cur") )
+            COMPREPLY=( $(compgen -W "build ask plan" -- "$cur") )
             return 0
             ;;
         --tui-mode)
@@ -169,8 +169,9 @@ _bloodborne() {
         '--models[Models to cycle through]:list:' \
         '--api-key[API key for this run]:key:' \
         '--thinking[Thinking level]:level:(off minimal low medium high xhigh max)' \
-        '--agent[Agent mode]:agent:(build plan)' \
+        '--agent[Agent mode]:agent:(build ask plan)' \
         '--plan[Start in read-only Plan mode]' \
+        '--ask[Start in Ask mode]' \
         '--list-models[List available models]' \
         '(-c --continue)'{-c,--continue}'[Continue the latest session]' \
         '(-r --resume)'{-r,--resume}'[Pick a session to resume]' \
@@ -235,8 +236,9 @@ complete -c bloodborne -l provider -x -d "Restrict --model to one provider"
 complete -c bloodborne -l models -x -d "Models to cycle through"
 complete -c bloodborne -l api-key -x -d "API key for this run"
 complete -c bloodborne -l thinking -x -a "off minimal low medium high xhigh max" -d "Thinking level"
-complete -c bloodborne -l agent -x -a "build plan" -d "Agent mode"
+complete -c bloodborne -l agent -x -a "build ask plan" -d "Agent mode"
 complete -c bloodborne -l plan -d "Start in read-only Plan mode"
+complete -c bloodborne -l ask -d "Start in Ask mode"
 complete -c bloodborne -l list-models -d "List available models"
 complete -c bloodborne -s c -l continue -d "Continue latest session"
 complete -c bloodborne -s r -l resume -d "Pick a session to resume"

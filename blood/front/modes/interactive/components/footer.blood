@@ -73,12 +73,12 @@ priv fn status_bar(view: View, width: u64) -> Line {
 
 // `prefix` is put in front of the model's name.
 priv fn mode_and_model(status: wire.Status, prefix: str) -> Line {
-    // The text lines up with the editor's. Build is the usual mode, so only Plan has a color.
+    // The text lines up with the editor's. Build is the usual mode, so only the others have a color.
     let row = Line {}
-    if status.agent_mode == .Plan {
-        row.add("  Plan", .Warning, BOLD)
-    } else {
-        row.add("  Build", .Muted)
+    match status.agent_mode {
+        .Plan => row.add("  Plan", .Warning, BOLD),
+        .Ask => row.add("  Ask", .Accent, BOLD),
+        .Build => row.add("  Build", .Muted),
     }
     row.add("  ", .Plain)
     let .Some(model) = status.model else {

@@ -130,6 +130,28 @@ pub fn RecordStream.encode(mut stream: RecordStream, event: wire.Event, now_ms: 
         .Reset { messages: _ } => {},
         .Notice { text: _, is_error: _ } => {},
         .ShellResult(_) | .Queue { .. } | .Dequeued { .. } | .Tree { .. } | .Draft { .. } | .Exported { .. } => {},
+        // Ask mode. The names are the same in RPC mode and on a server.
+        .CallWaits { request_id, call, always } => {
+            let w = std.json.Writer.new()
+            w.object() { mut w =>
+                w.field_str("type", "approval_request")
+                w.field_str("requestId", request_id)
+                w.field_str("toolCallId", call.id)
+                w.field_str("toolName", call.name)
+                w.key("args")
+                w.raw(if (try std.json.Value.parse(call.args)).is_ok() { call.args.clone() } else { json_str(call.args) }) ?? w.null()
+                w.field_str("always", always)
+            }
+            out.push(w.finish())
+        }
+        .CallAnswered { request_id } => {
+            let w = std.json.Writer.new()
+            w.object() { mut w =>
+                w.field_str("type", "approval_resolved")
+                w.field_str("requestId", request_id)
+            }
+            out.push(w.finish())
+        }
         .Settings { .. } | .Providers(_) | .LoginPrompt { .. } | .LoginDone { .. } | .Resources(_) | .TrustRequest { .. } => {},
         .Closed => {},
     }

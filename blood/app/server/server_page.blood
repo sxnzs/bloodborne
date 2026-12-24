@@ -112,8 +112,10 @@ textarea::placeholder { color: var(--dim); opacity: 1; }
 .ctx-fill.high { background: var(--ember); }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; margin-top: .6rem; }
 .modes { display: flex; }
+.modes button { border-radius: 0; }
 .modes button:first-child { border-radius: 3px 0 0 3px; }
-.modes button:last-child { border-radius: 0 3px 3px 0; border-left: 0; }
+.modes button:last-child { border-radius: 0 3px 3px 0; }
+.modes button + button { border-left: 0; }
 .modes [aria-pressed=true] { background: var(--mode); border-color: var(--mode); color: var(--ground); font-weight: 700; }
 .hint { flex: 1; min-width: 7rem; color: var(--quiet); font: .8rem var(--code); }
 .hint.bad { color: var(--ember); }
@@ -131,6 +133,8 @@ textarea::placeholder { color: var(--dim); opacity: 1; }
   .hint { order: 1; flex-basis: 100%; }
   .modes { margin-right: auto; }
 }
+.asking { border-left: 3px solid var(--lamp); background: var(--ground); padding: .65rem .9rem .8rem; margin-bottom: .8rem; }
+.asking pre { max-height: 40vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: .5rem 0 0; font: 13.5px/1.5 var(--code); }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
@@ -147,12 +151,22 @@ textarea::placeholder { color: var(--dim); opacity: 1; }
 <main id="main" tabindex="-1"><div class="column log" id="log" aria-live="polite"></div></main>
 <footer><div class="column">
   <ul class="todos" id="todos" aria-label="Todo list" hidden></ul>
+  <section class="asking" id="asking" aria-labelledby="asking-title" hidden>
+    <strong id="asking-title"></strong>
+    <pre id="asking-call" tabindex="0"></pre>
+    <div class="actions">
+      <button type="button" data-answer="once">Yes</button>
+      <button type="button" data-answer="always" id="asking-always"></button>
+      <button type="button" data-answer="no">No</button>
+    </div>
+  </section>
   <form id="form">
     <div class="write"><textarea id="prompt" rows="2" aria-label="Message to the agent" placeholder="What should change?" autofocus></textarea></div>
     <div class="ctx-track" aria-hidden="true"><div class="ctx-fill" id="ctx-fill"></div></div>
     <div class="actions">
       <div class="modes" role="group" aria-label="Agent mode">
         <button type="button" id="plan" aria-pressed="false">PLAN</button>
+        <button type="button" id="ask" aria-pressed="false">ASK</button>
         <button type="button" id="build" aria-pressed="false">BUILD</button>
       </div>
       <span class="hint" id="hint" role="status"></span>
@@ -178,7 +192,7 @@ const token = new URLSearchParams(location.search).get('token');
 const path = name => token ? name + '?token=' + encodeURIComponent(token) : name;
 const main = at('main'), log = at('log'), prompt = at('prompt');
 const modelSelect = at('model-select'), thinkingSelect = at('thinking-select');
-const EMPTY = 'No messages yet. Describe a change below. In Plan mode the agent reads the project and proposes; in Build mode it edits files and runs commands.';
+const EMPTY = 'No messages yet. Describe a change below. In Plan mode the agent reads the project and proposes; in Build mode it edits files and runs commands; in Ask mode it asks you before each of those.';
 let busy = false, ended = false, waiting = 0;
 let reply = null;
 let tools = new Map();
@@ -393,7 +407,7 @@ function setStatus(s) {
   at('branch').textContent = s.gitBranch ? '\u2387 ' + s.gitBranch : '';
   document.title = (busy ? 'Working: ' : '') + folder + ' - Bloodborne';
   document.documentElement.dataset.mode = s.agentMode;
-  for (const mode of ['plan', 'build']) at(mode).setAttribute('aria-pressed', String(s.agentMode === mode));
+  for (const mode of ['plan', 'ask', 'build']) at(mode).setAttribute('aria-pressed', String(s.agentMode === mode));
   at('abort').disabled = !busy;
   prompt.placeholder = busy ? 'Add something for the running agent' : 'What should change?';
   link(busy ? 'Working' : 'Ready');
@@ -440,12 +454,30 @@ function setTodos(items) {
   }));
 }
 
+// The question of Ask mode. The whole call is shown, so that nobody allows what they did not see.
+let asked = null;
+function setAsking(e) {
+  asked = e ? e.requestId : null;
+  at('asking').hidden = !e;
+  if (!e) return;
+  const args = e.args && typeof e.args === 'object' ? e.args : {};
+  const command = e.toolName === 'bash' && typeof args.command === 'string';
+  at('asking-title').textContent = command ? 'Run this command?' : 'Allow ' + e.toolName + '?';
+  at('asking-call').textContent = command ? args.command : JSON.stringify(e.args, null, 2);
+  at('asking-always').textContent = 'Yes, and allow ' + e.always + ' for this run';
+}
+for (const button of document.querySelectorAll('[data-answer]')) button.addEventListener('click', () => {
+  if (asked) command({ type: 'answer_approval', requestId: asked, answer: button.dataset.answer });
+});
+
 function receive(e) {
   switch (e.type) {
+    case 'approval_request': setAsking(e); break;
+    case 'approval_resolved': if (e.requestId === asked) setAsking(null); break;
     case 'status': setStatus(e); break;
     case 'models': knownModels = Array.isArray(e.models) ? e.models : []; syncSelectors(); break;
     case 'todos_updated': setTodos(e.todos); break;
-    case 'reset': rebuild(e.messages); break;
+    case 'reset': setAsking(null); rebuild(e.messages); break;
     case 'message_start': if (e.message.role === 'assistant') startReply(); break;
     case 'message_update': {
       const d = e.assistantMessageEvent;
@@ -522,7 +554,7 @@ at('form').addEventListener('submit', async e => {
   at('send').disabled = ended;
 });
 at('abort').addEventListener('click', () => command({ type: 'abort' }));
-for (const mode of ['plan', 'build']) at(mode).addEventListener('click', async () => {
+for (const mode of ['plan', 'ask', 'build']) at(mode).addEventListener('click', async () => {
   if (await command({ type: 'set_agent_mode', mode }) && busy) hint('The mode changes when the agent is done.');
 });
 modelSelect.addEventListener('change', () => {

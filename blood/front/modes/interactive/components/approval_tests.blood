@@ -1,0 +1,96 @@
+// The question before a call in Ask mode: what it shows, and that only a chosen yes is a yes.
+namespace front
+
+priv fn waiting(name: str, args: str) -> wire.Event {
+    .CallWaits { request_id: "ask-1", call: wire.ToolCall { id: "c", name: name.clone(), args: args.clone() }, always: "this exact command" }
+}
+
+priv fn answers(effects: Vec<Effect>) -> Vec<str> {
+    let out: Vec<str> = []
+    for effect in effects { if effect is .Send(.AnswerCall { request_id, answer }) { out.push("$request_id ${answer.name()}") } }
+    out
+}
+
+priv fn asking_open(ui: Ui) -> bool { ui.overlay is .Some(o) && o.kind == .Approval }
+
+priv fn down() -> terminal.Event { code_key(terminal.KEY_DOWN, 0) }
+
+test "enter allows a call once, the second choice always, and escape refuses it" {
+    let ui = ready_ui()
+    let _ = ui.event(waiting("bash", "{\"command\":\"make\"}"))
+    assert asking_open(ui)
+    assert answers(press(mut ui, enter(), 0)) == ["ask-1 once"] && ui.overlay is .None
+
+    let _ = ui.event(waiting("bash", "{\"command\":\"make\"}"))
+    let _ = press(mut ui, down(), 0)
+    assert answers(press(mut ui, enter(), 0)) == ["ask-1 always"]
+
+    let _ = ui.event(waiting("bash", "{\"command\":\"make\"}"))
+    assert answers(press(mut ui, escape(), 0)) == ["ask-1 no"] && !asking_open(ui)
+}
+
+test "tab goes from plan back to the mode it came from" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "/ask")
+    assert sent(press(mut ui, enter(), 0)) == ["mode ask"]
+    for (mode, next) in [(wire.AgentMode.Ask, "mode plan"), (.Plan, "mode ask"), (.Build, "mode plan"), (.Plan, "mode build")] {
+        let _ = ui.event(.Status(wire.Status { cwd: "/w", agent_mode: mode }))
+        assert sent(press(mut ui, code_key(terminal.KEY_TAB, 0), 0)) == [next.clone()]
+    }
+}
+
+test "a message that is being written never becomes a yes" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "please st")
+    let _ = ui.event(waiting("bash", "{\"command\":\"rm -r x\"}"))
+    assert answers(press(mut ui, enter(), 0)) == ["ask-1 no"]
+    assert ui.editor.text == "please st"
+
+    // The first letters can also come after the question.
+    let fresh = ready_ui()
+    let _ = fresh.event(waiting("bash", "{\"command\":\"rm -r x\"}"))
+    assert answers(keys_in(mut fresh, "stop")) == []
+    assert answers(press(mut fresh, enter(), 0)) == ["ask-1 no"]
+}
+
+test "the question waits for an open list, and goes when the call no longer waits" {
+    let ui = ready_ui()
+    open_thinking(mut ui)
+    let _ = ui.event(waiting("bash", "{\"command\":\"make\"}"))
+    assert ui.overlay is .Some(o) && o.kind == .Thinking
+    assert answers(press(mut ui, escape(), 0)) == [] && asking_open(ui)
+    let _ = ui.event(.CallAnswered { request_id: "ask-0" })
+    assert asking_open(ui)
+    let _ = ui.event(.CallAnswered { request_id: "ask-1" })
+    assert ui.overlay is .None && ui.asking is .None
+}
+
+priv fn call_text(name: str, args: str, most: u64) -> str {
+    let out: Vec<str> = []
+    for row in asking_rows(wire.ToolCall { id: "c", name: name.clone(), args: args.clone() }, 40, most) {
+        let text = ""
+        for span in row.spans { text.push(span.text) }
+        out.push(text.trim())
+    }
+    std.text.join(out, "|")
+}
+
+test "the whole call is shown, or how much of it is not" {
+    assert call_text("bash", "{\"command\":\"cd a\\nmake\"}", 9) == "cd a|make"
+    assert call_text("bash", "{\"command\":\"a\\nb\\nc\\nrm x\"}", 3) == "a|b|… 2 more rows are not shown"
+    assert call_text("edit", "{\"path\":\"p\",\"edits\":[{\"oldText\":\"x\",\"newText\":\"y\\nz\"}]}", 9) == "p|- x|+ y|+ z"
+    assert call_text("write", "{\"path\":\"p\",\"content\":\"n\\n\"}", 9) == "p|+ n"
+    // An escape sequence must not hide anything, and arguments of another shape are shown as they are.
+    assert !call_text("bash", "{\"command\":\"ls \\u001b[8m; rm x\"}", 9).contains("\u{1B}")
+    assert call_text("bash", "{\"cmd\":1}", 9) == "{\"cmd\":1}"
+    assert call_text("server_tool", "{\"a\":2}", 9) == "{\"a\":2}"
+}
+
+test "the question is drawn with the command and the three answers" {
+    let ui = ready_ui()
+    let _ = ui.event(waiting("bash", "{\"command\":\"make install\"}"))
+    let transcript = Transcript {}
+    let page = ""
+    for row in compose(mut ui, mut transcript, 80, 30, 0).rows { for span in row.spans { page.push(span.text) } }
+    for part in ["Run this command?", "make install", "Yes, and allow this exact command for this run", "No"] { assert page.contains(part) }
+}

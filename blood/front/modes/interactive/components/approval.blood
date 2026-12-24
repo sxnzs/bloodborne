@@ -1,0 +1,96 @@
+// The question Ask mode puts before a call: what would run, and yes, always or no.
+namespace front
+
+/// A call that waits for an answer.
+pub struct Asking {
+    pub request_id: str
+    pub call: wire.ToolCall
+    /// What `Always` covers, in the core's words.
+    pub always: str
+}
+
+/// Opens the question unless something else is open. It then waits until that is closed.
+pub fn show_asking(mut ui: Ui) {
+    let .Some(asking) = ui.asking.clone() else { return }
+    if ui.overlay is .Some(_) || ui.screen is .Some(_) { return }
+    let items: Vec<PickItem> = [
+        PickItem { label: "Yes", value: "once" },
+        PickItem { label: "Yes, and allow ${safe_one(asking.always)} for this run", value: "always" },
+        PickItem { label: "No", value: "no" },
+    ]
+    let picker = Picker.new(asking_title(asking.call), items)
+    // Whoever is writing is about to press enter for another reason.
+    if !ui.editor.is_empty() { picker.select_value("no") }
+    ui.overlay = .Some(Overlay { kind: .Approval, picker })
+    close_completion(mut ui)
+}
+
+/// The call no longer waits, so its question goes away.
+pub fn drop_asking(mut ui: Ui, request_id: str) {
+    if ui.asking is .Some(asking) && asking.request_id == request_id {
+        ui.asking = .None
+        if ui.overlay is .Some(o) && o.kind == .Approval { ui.overlay = .None }
+    }
+}
+
+/// Sends the answer that was chosen.
+pub fn answer_asking(mut ui: Ui, answer: wire.Approval, mut effects: Vec<Effect>) {
+    let .Some(asking) = ui.asking.clone() else { return }
+    ui.asking = .None
+    effects.push(.Send(.AnswerCall { request_id: asking.request_id.clone(), answer }))
+}
+
+priv fn asking_title(call: wire.ToolCall) -> str {
+    match call.name {
+        "bash" => "Run this command?",
+        "edit" | "write" => "Change this file?",
+        _ => "Allow ${safe_one(call.name)}?",
+    }
+}
+
+/// What would run, as rows of at most `width` cells. If it takes more than `most` rows, the last one says how many
+/// are left out, so that nobody allows what they did not see.
+pub fn asking_rows(call: wire.ToolCall, width: u64, most: u64) -> Vec<Line> {
+    let panel = Panel {}
+    for (text, color) in asking_text(call) { for part in text.split("\n") { panel.wrapped(width, part, color) } }
+    let count = panel.rows.len()
+    if count <= most || most == 0 { return panel.rows.clone() }
+    let out: Vec<Line> = []
+    for i in 0..most - 1 { out.push(panel.rows[i].clone()) }
+    let hidden = count - out.len()
+    out.push(line(clip("  … $hidden more rows are not shown", width), .Warning))
+    out
+}
+
+priv fn asking_text(call: wire.ToolCall) -> Vec<(str, Tok)> {
+    let args = std.json.Value.parse(call.args) ?? .Null
+    let out: Vec<(str, Tok)> = []
+    match call.name {
+        "bash" => out.push((text_arg(args, "command"), .Text)),
+        "write" => {
+            out.push((text_arg(args, "path"), .Text))
+            out.push((signed("+", text_arg(args, "content")), .ToolDiffAdded))
+        }
+        "edit" => {
+            out.push((text_arg(args, "path"), .Text))
+            if args.get_view("edits") is .Some(edits) {
+                for i in 0..edits.len() {
+                    let .Some(one) = edits.at_view(i) else { continue }
+                    let change = one.to_owned()
+                    out.push((signed("-", text_arg(change, "oldText")), .ToolDiffRemoved))
+                    out.push((signed("+", text_arg(change, "newText")), .ToolDiffAdded))
+                }
+            }
+        }
+        _ => {}
+    }
+    // Arguments that are not as expected are shown as they came.
+    if out.is_empty() || out[0].0.trim().is_empty() { return [(call.args.clone(), .Text)] }
+    out
+}
+
+priv fn signed(sign: str, text: str) -> str {
+    let rows: Vec<str> = []
+    for row in text.trim_end().split("\n") { rows.push("$sign $row") }
+    std.text.join(rows, "\n")
+}

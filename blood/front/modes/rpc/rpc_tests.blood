@@ -50,6 +50,7 @@ priv fn kinds(commands: Vec<wire.Command>) -> Vec<str> {
             .SetThinking(level) => "thinking ${level.name()}",
             .SetAgentMode(mode) => "mode ${mode.name()}",
             .ListModels => "list_models",
+            .AnswerCall { request_id, answer } => "$request_id ${answer.name()}",
             .Shell { line, hidden } => "shell $line $hidden",
             .Compact { instructions } => "compact $instructions",
             _ => "other",
@@ -282,6 +283,22 @@ test "set_agent_mode validates mode and reflects in get_state" {
     let ok = rpc.line("{\"type\":\"set_agent_mode\",\"mode\":\"plan\"}")
     assert kinds(ok.send) == ["mode plan"]
     assert string_at(one(rpc.line("{\"type\":\"get_state\"}"))?, "data.agentMode") == "plan"
+}
+
+test "a waiting call is answered by its id, and refused when the input ends" {
+    let rpc = rpc_started()
+    let question: wire.Event = .CallWaits { request_id: "ask-1", call: wire.ToolCall { id: "c", name: "bash", args: "{\"command\":\"ls\"}" }, always: "this exact command" }
+    let shown = one(rpc.event(question.clone(), 0))?
+    assert string_at(shown, "type") == "approval_request" && string_at(shown, "requestId") == "ask-1"
+    assert string_at(shown, "toolName") == "bash" && string_at(shown, "args.command") == "ls"
+    assert rpc.line("{\"type\":\"answer_approval\",\"requestId\":\"ask-1\",\"answer\":\"sure\"}").send.is_empty()
+    assert rpc.line("{\"type\":\"answer_approval\",\"requestId\":\"ask-7\",\"answer\":\"once\"}").send.is_empty()
+    assert kinds(rpc.line("{\"type\":\"answer_approval\",\"requestId\":\"ask-1\",\"answer\":\"once\"}").send) == ["ask-1 once"]
+
+    let _ = rpc.line("{\"type\":\"prompt\",\"message\":\"hi\"}")
+    let _ = rpc.event(question.clone(), 0)
+    assert kinds(rpc.end().send) == ["ask-1 no"]
+    assert kinds(rpc.event(question.clone(), 0).send) == ["ask-1 no"]
 }
 
 test "rpc_serve buffers early lines until the initial Status event arrives" {

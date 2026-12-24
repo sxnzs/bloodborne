@@ -39,6 +39,11 @@ pub fn command_from(body: str) -> wire.Command fails { BadCommand } {
             let .Some(mode) = wire.agent_mode_from(name) else { fail BadCommand { reason: "Unknown agent mode: $name" } }
             .SetAgentMode(mode)
         }
+        "answer_approval" => {
+            let raw = required(request, kind, "answer")?
+            let .Some(answer) = wire.approval_from(raw) else { fail BadCommand { reason: "Unknown answer: $raw" } }
+            .AnswerCall { request_id: required(request, kind, "requestId")?, answer }
+        }
         "set_thinking" => {
             let name = required(request, kind, "level")?
             let .Some(level) = wire.thinking_from(name) else { fail BadCommand { reason: "Unknown thinking level: $name" } }
@@ -74,6 +79,11 @@ pub fn command_json(command: wire.Command) -> Option<str> {
         .SetAgentMode(mode) => {
             w.field_str("type", "set_agent_mode")
             w.field_str("mode", mode.name())
+        }
+        .AnswerCall { request_id, answer } => {
+            w.field_str("type", "answer_approval")
+            w.field_str("requestId", request_id)
+            w.field_str("answer", answer.name())
         }
         .SetThinking(level) => {
             w.field_str("type", "set_thinking")

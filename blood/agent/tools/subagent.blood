@@ -17,6 +17,8 @@ const GENERAL_BUILD_PREAMBLE: str = "You are a focused subagent inside bloodborn
 
 const GENERAL_PLAN_PREAMBLE: str = "You are a read-only subagent inside bloodborne (parent is in Plan mode). Inspect the codebase and return a concise summary with exact file paths. Do not modify files or run shell commands."
 
+const REFUSED: str = "The user did not allow this call, so it did not run. Do not try the same thing another way. Go on without it, or ask the user what they want instead."
+
 /// Configuration captured from the parent engine when spawning subagents.
 pub struct SubagentConfig {
     pub cwd: str
@@ -37,7 +39,7 @@ pub fn task_spec(mode: wire.AgentMode) -> wire.ToolSpec {
         name: TASK_TOOL_NAME,
         description: TASK_DESCRIPTION,
         schema: TASK_SCHEMA,
-        access: match mode { .Plan => .Read, .Build => .Delegate },
+        access: match mode { .Plan => .Read, .Build | .Ask => .Delegate },
         mode: .Parallel,
         snippet: "Delegate a focused task to a bounded subagent (explore or general)",
         guidelines: ["Use task with agent=\"explore\" for broad read-only codebase searches, or agent=\"general\" for self-contained subtasks."],
@@ -76,7 +78,7 @@ priv layer SubagentHost(
     fn take_follow_up() -> Vec<Queued> { [] }
 }
 
-priv layer SubagentToolbox(mode: wire.AgentMode): wire.Toolbox needs { wire.Toolbox } {
+priv layer SubagentToolbox(mode: wire.AgentMode): wire.Toolbox needs { wire.Toolbox, Approver } {
     fn specs() -> Vec<wire.ToolSpec> {
         let out: Vec<wire.ToolSpec> = []
         for t in wire.Toolbox.specs() {
@@ -90,16 +92,16 @@ priv layer SubagentToolbox(mode: wire.AgentMode): wire.Toolbox needs { wire.Tool
         if call.name == TASK_TOOL_NAME {
             return subagent_error("Nested subagent calls are not allowed")
         }
-        if mode != .Build && !allowed(wire.Toolbox.specs(), call.name, mode) {
+        if mode == .Plan && !allowed(wire.Toolbox.specs(), call.name, mode) {
             return subagent_error("Tool \"${call.name}\" is disabled in read-only subagent mode")
         }
-        wire.Toolbox.run(call, context, on)
+        run_if_approved(mode, call, context, on)
     }
 }
 
-/// Wraps the session toolbox to enforce Plan-mode read-only gating and expose the `task` subagent tool.
+/// Wraps the session toolbox to enforce Plan-mode read-only gating, let calls wait in Ask mode, and expose the `task` subagent tool.
 pub layer AgentToolbox(mode: wire.AgentMode, cfg: SubagentConfig): wire.Toolbox
-    needs { wire.Toolbox, Host, wire.Provider, wire.Abort, Pause, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    needs { wire.Toolbox, Approver, Host, wire.Provider, wire.Abort, Pause, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     fn specs() -> Vec<wire.ToolSpec> {
         let base = wire.Toolbox.specs()
         if base.is_empty() { return [] }
@@ -115,13 +117,25 @@ pub layer AgentToolbox(mode: wire.AgentMode, cfg: SubagentConfig): wire.Toolbox
         // The specs are asked for only when needed: listing them waits for a running MCP call.
         if call.name == TASK_TOOL_NAME {
             if !cfg.task_enabled || wire.Toolbox.specs().is_empty() { return subagent_error("Tool task not found") }
+            // In Ask mode the subagent's own calls wait, so starting it need not.
             return run_subagent(call, cfg)
         }
-        if mode != .Build && !allowed(wire.Toolbox.specs(), call.name, mode) {
+        if mode == .Plan && !allowed(wire.Toolbox.specs(), call.name, mode) {
             return subagent_error("Tool \"${call.name}\" is disabled in plan mode. Switch to build mode (/build or Tab) to edit files or run shell commands.")
         }
-        wire.Toolbox.run(call, context, on)
+        run_if_approved(mode, call, context, on)
     }
+}
+
+// A tool that is not declared can do anything, as far as this program knows.
+priv fn run_if_approved(mode: wire.AgentMode, call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome
+    needs { wire.Toolbox, Approver } {
+    if mode == .Ask {
+        let access: wire.Access = .Unverified
+        for t in wire.Toolbox.specs() { if t.name == call.name { access = t.access } }
+        if access.waits_in(mode) && !Approver.ask(call, access) { return subagent_error(REFUSED) }
+    }
+    wire.Toolbox.run(call, context, on)
 }
 
 // A tool that is not declared is not allowed.
@@ -176,7 +190,7 @@ priv fn parse_task_args(raw: str) -> std.Result<TaskArgs, str> {
 }
 
 priv fn run_subagent(call: wire.ToolCall, cfg: SubagentConfig) -> wire.ToolOutcome
-    needs { wire.Toolbox, Host, wire.Provider, wire.Abort, Pause, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    needs { wire.Toolbox, Approver, Host, wire.Provider, wire.Abort, Pause, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let args = match parse_task_args(call.args) {
         .Ok(parsed) => parsed,
         .Err(why) => return subagent_error(why),

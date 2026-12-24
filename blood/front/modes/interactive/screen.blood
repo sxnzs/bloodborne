@@ -362,11 +362,19 @@ priv fn overlay_panel(ui: Ui, overlay: Overlay, width: u64, height: u64) -> Pane
     let picker = overlay.picker.clone()
     let notes: Vec<Line> = if overlay.loading { [] } else { note_rows(picker, width) }
     let count = picker.items.len()
+    // Title, choices, keys, edges and the rows around them stay; the call gets what is left.
+    let call: Vec<Line> = if overlay.kind == .Approval && ui.asking is .Some(asking) {
+        asking_rows(asking.call, width, std.num.max(height.saturating_sub(count + 12), 3))
+    } else { [] }
     let listed = if overlay.loading || count > OVERLAY_ROWS { OVERLAY_ROWS } else { count }
     // Edges, title, query, position and keys, then up to four empty rows. Three rows stay for the rest.
-    let airy = height >= 6 + 4 + notes.len() + listed + 3
+    let airy = height >= 6 + 4 + notes.len() + call.len() + listed + 3
     let panel = Panel.titled(width, picker.title)
     panel.space(airy)
+    if !call.is_empty() {
+        for row in call { panel.rows.push(row.clone()) }
+        panel.space(airy)
+    }
     if overlay.kind.searches() {
         let query = safe_one(picker.query)
         let column = cells(query) + CONTENT_COLUMN + 2
@@ -384,7 +392,8 @@ priv fn overlay_panel(ui: Ui, overlay: Overlay, width: u64, height: u64) -> Pane
     }
     panel.space(airy)
     panel.keys(width, [
-        ("↑↓", "navigate"), (ui.keys.label("tui.select.confirm"), "select"), (ui.keys.label("tui.select.cancel"), "cancel"),
+        ("↑↓", "navigate"), (ui.keys.label("tui.select.confirm"), "select"),
+        (ui.keys.label("tui.select.cancel"), if overlay.kind == .Approval { "no" } else { "cancel" }),
     ])
     panel.close()
     panel

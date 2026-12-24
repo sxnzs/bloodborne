@@ -88,7 +88,7 @@ pub fn View.apply(mut view: View, move event: wire.Event) {
             view.resources.items = list.clone()
             view.resources.count += 1
         }
-        .TrustRequest { .. } => {}
+        .TrustRequest { .. } | .CallWaits { .. } | .CallAnswered { .. } => {}
         .Closed => {
             settle(mut view, false)
             view.closed = true

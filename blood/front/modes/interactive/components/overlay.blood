@@ -10,10 +10,12 @@ pub enum OverlayKind {
     Models, Thinking, Themes, Import, Fork, Trust
     /// How to sign in, then the providers that take an account, or the ones that take an API key.
     LoginWays, AccountLogins, KeyLogins
+    /// Whether a waiting call may run.
+    Approval
 }
 
 /// Whether typing narrows the list.
-pub fn OverlayKind.searches(kind: OverlayKind) -> bool { kind != .LoginWays }
+pub fn OverlayKind.searches(kind: OverlayKind) -> bool { kind != .LoginWays && kind != .Approval }
 
 /// An open selector.
 pub struct Overlay {
@@ -165,7 +167,7 @@ pub fn refresh_overlay(mut ui: Ui) {
         .Models => overlay.picker.set_items(model_items(ui.view)),
         .Fork => overlay.picker.set_items(fork_items(ui.view)),
         .AccountLogins | .KeyLogins => overlay.picker.set_items(login_items(ui.view, overlay.kind)),
-        .Thinking | .Themes | .Import | .Trust | .LoginWays => {},
+        .Thinking | .Themes | .Import | .Trust | .LoginWays | .Approval => {},
     }
     if !chosen.is_empty() {
         overlay.picker.select_value(chosen)
@@ -207,6 +209,7 @@ pub fn overlay_key(mut ui: Ui, event: terminal.Event, mut effects: Vec<Effect>) 
             effects.push(.PreviewTheme(overlay.saved_theme.clone()))
         }
         ui.overlay = .None
+        if overlay.kind == .Approval { answer_asking(mut ui, .No, mut effects) }
         // The provider list is the second step: back to the first.
         if overlay.kind == .AccountLogins || overlay.kind == .KeyLogins { open_login(mut ui, mut effects) }
         return
@@ -236,6 +239,9 @@ pub fn overlay_key(mut ui: Ui, event: terminal.Event, mut effects: Vec<Effect>) 
             let at = std.text.prev_grapheme(query, query.len())
             overlay.picker.set_query(query[..at].clone())
         }
+    } else if overlay.kind == .Approval && typed_text(event) is .Some(_) {
+        // Someone who types did not mean to answer, so the enter that follows must not be a yes.
+        overlay.picker.select_value("no")
     } else if overlay.kind.searches() && typed_text(event) is .Some(text) {
         let query = overlay.picker.query.clone()
         query.push(text)
@@ -282,6 +288,7 @@ priv fn choose(mut ui: Ui, kind: OverlayKind, value: str, mut effects: Vec<Effec
             }
             effects.push(.Send(.Trust { trusted, remember }))
         }
+        .Approval => answer_asking(mut ui, wire.approval_from(value) ?? .No, mut effects),
         .LoginWays => open_logins(mut ui, if value == API_KEY_METHOD { .KeyLogins } else { .AccountLogins }),
         .AccountLogins | .KeyLogins => {
             let at = std.text.find(value, "|") catch { std.NotFound { .. } => value.len() }

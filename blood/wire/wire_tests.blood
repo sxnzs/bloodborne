@@ -48,5 +48,7 @@ test "plan mode allows only tools known to change nothing" {
     for a in all {
         assert a.allowed_in(.Build)
         assert a.allowed_in(.Plan) == (a == .Read)
+        assert a.allowed_in(.Ask) && a.waits_in(.Ask) == (a != .Read)
+        assert !a.waits_in(.Build) && !a.waits_in(.Plan)
     }
 }

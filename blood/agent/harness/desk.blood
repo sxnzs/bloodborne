@@ -24,6 +24,7 @@ pub struct Desk {
     login_inputs: Vec<str> = []
     login_cancelled: bool = false
     login_active: bool = false
+    approvals: Approvals = Approvals {}
 }
 
 /// Reports an abort the user asked for. Providers and tools poll it.

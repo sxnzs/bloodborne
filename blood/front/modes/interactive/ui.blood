@@ -45,6 +45,10 @@ pub struct Ui {
     pub editor: Editor = Editor.new()
     pub keys: Keybindings
     pub overlay: Option<Overlay> = .None
+    /// The call that waits for an answer in Ask mode.
+    pub asking: Option<Asking> = .None
+    /// The mode to go back to from Plan mode, so that a look at a plan does not end Ask mode.
+    pub work_mode: wire.AgentMode = .Build
     pub screen: Option<Screen> = .None
     /// Wall-clock time, for ages in lists. Zero until the loop sets it.
     pub now_unix_ms: u64 = 0
@@ -102,7 +106,12 @@ pub fn Ui.event(mut ui: Ui, move event: wire.Event) -> Vec<Effect> {
         .Queue { steering, follow_up } => ui.queued = queued_from(steering, follow_up),
         .Dequeued { steering, follow_up } => dequeued(mut ui, steering, follow_up),
         .Draft { text } => ui.editor.set_text(text),
+        .Status(status) => { if status.agent_mode != .Plan { ui.work_mode = status.agent_mode } }
         .TrustRequest { cwd } => open_trust(mut ui, cwd),
+        .CallWaits { request_id, call, always } => {
+            ui.asking = .Some(Asking { request_id: request_id.clone(), call: call.clone(), always: always.clone() })
+        }
+        .CallAnswered { request_id } => drop_asking(mut ui, request_id),
         .LoginPrompt { request_id, message, url, code, wants_input, secret, .. } => {
             if wants_input {
                 ui.screen = .Some(.Login(LoginScreen {
@@ -136,6 +145,7 @@ pub fn Ui.event(mut ui: Ui, move event: wire.Event) -> Vec<Effect> {
     }
     if ui.view.tree.count != trees && ui.overlay is .Some(o) && o.kind == .Fork { refresh_overlay(mut ui) }
     if seen is .Some(kept) { ui.screen_event(kept, mut effects) }
+    show_asking(mut ui)
     effects
 }
 
@@ -225,6 +235,16 @@ pub fn Ui.pasted(mut ui: Ui, result: Pasted) -> Vec<Effect> {
 
 /// Applies one key or wheel event. `now_ms` is a monotonic clock.
 pub fn Ui.key(mut ui: Ui, event: terminal.Event, room: Room, now_ms: u64) -> Vec<Effect> {
+    let effects = ui.apply_key(event, room, now_ms)
+    // The key may have closed what a waiting call's question had to wait for.
+    show_asking(mut ui)
+    effects
+}
+
+// Plan mode, or the way back from it.
+priv fn other_mode(ui: Ui) -> wire.AgentMode { if ui.view.status.agent_mode == .Plan { ui.work_mode } else { .Plan } }
+
+priv fn Ui.apply_key(mut ui: Ui, event: terminal.Event, room: Room, now_ms: u64) -> Vec<Effect> {
     let effects: Vec<Effect> = []
     if event is .Mouse { kind, .. } {
         if kind == terminal.MOUSE_SCROLL_UP { ui.scroll += WHEEL_ROWS }
@@ -433,8 +453,7 @@ priv fn app_key(mut ui: Ui, event: terminal.Event, room: Room, now_ms: u64, mut 
     } else if keys.is(event, "app.thinking.cycle") {
         cycle_thinking(mut ui, mut effects)
     } else if keys.is(event, "app.agent.cycle") {
-        let next: wire.AgentMode = if ui.view.status.agent_mode == .Plan { .Build } else { .Plan }
-        effects.push(.Send(.SetAgentMode(next)))
+        effects.push(.Send(.SetAgentMode(other_mode(ui))))
     } else if keys.is(event, "app.thinking.toggle") {
         ui.show_thinking = !ui.show_thinking
     } else if keys.is(event, "app.tools.expand") {

@@ -37,6 +37,8 @@ priv struct RpcPending {
 
 /// What RPC mode knows about the session, kept from the events.
 pub struct RpcSession {
+    /// The id of the call that waits for an answer.
+    priv asking: Option<str> = .None
     priv records: RecordStream = RecordStream.new()
     priv status: wire.Status = wire.Status { cwd: "" }
     priv messages: Vec<wire.Message> = []
@@ -80,6 +82,7 @@ pub fn RpcSession.line(mut rpc: RpcSession, line: str) -> RpcStep {
 pub fn RpcSession.end(mut rpc: RpcSession) -> RpcStep {
     let step = RpcStep {}
     rpc.input_ended = true
+    rpc_refuse_asking(mut rpc, mut step)
     rpc_finish(mut rpc, mut step)
     step
 }
@@ -125,6 +128,11 @@ pub fn RpcSession.event(mut rpc: RpcSession, move event: wire.Event, now_ms: u64
             let done: Option<u64> = try rpc.jobs.remove(0)
             rpc_settled(mut rpc, done, aborted, mut step)
         }
+        .CallWaits { request_id, .. } => {
+            rpc.asking = .Some(request_id.clone())
+            if rpc.input_ended { rpc_refuse_asking(mut rpc, mut step) }
+        }
+        .CallAnswered { .. } => rpc.asking = .None,
         .Closed => {
             rpc.closed = true
             for waiting in rpc.pending { step.out.push(rpc_failure(waiting.id, waiting.command, "The agent stopped")) }
@@ -141,6 +149,13 @@ priv fn rpc_finish(mut rpc: RpcSession, mut step: RpcStep) {
         rpc.quit_sent = true
         step.send.push(.Quit)
     }
+}
+
+// With its input closed the client can no longer answer, and the run would wait for ever.
+priv fn rpc_refuse_asking(mut rpc: RpcSession, mut step: RpcStep) {
+    let .Some(asked) = rpc.asking.clone() else { return }
+    rpc.asking = .None
+    step.send.push(.AnswerCall { request_id: asked, answer: .No })
 }
 
 priv fn rpc_running(rpc: RpcSession) -> bool { !rpc.jobs.is_empty() }
@@ -237,6 +252,21 @@ priv fn rpc_command(mut rpc: RpcSession, id: Option<str>, kind: str, request: st
             }
             rpc.status.agent_mode = mode
             step.send.push(.SetAgentMode(mode))
+            step.out.push(rpc_success(id, kind, ""))
+        }
+        "answer_approval" => {
+            let .Some(asked) = rpc_text(request, "requestId") else { return rpc_missing(id, kind, "requestId", mut step) }
+            let raw: str = rpc_text(request, "answer") ?? ""
+            let .Some(answer) = wire.approval_from(raw) else {
+                step.out.push(rpc_failure(id, kind, "Unknown answer: $raw. Use once, always or no"))
+                return
+            }
+            if rpc.asking != .Some(asked.clone()) {
+                step.out.push(rpc_failure(id, kind, "No call waits for an answer to $asked"))
+                return
+            }
+            rpc.asking = .None
+            step.send.push(.AnswerCall { request_id: asked, answer })
             step.out.push(rpc_success(id, kind, ""))
         }
         "cycle_thinking_level" => rpc_cycle_thinking(mut rpc, id, mut step),

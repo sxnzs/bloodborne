@@ -1,0 +1,104 @@
+// Ask mode: which calls wait, what each answer does, and that a call never runs without one.
+namespace agent
+
+/// Answers the call in front with the next of `answers` whenever the asking call pauses. With none left the run is
+/// aborted, as a user would do.
+priv layer Answering(desk: std.sync.Shared<std.sync.Mutex<Desk>>, answers: std.sync.Shared<std.sync.Mutex<Vec<wire.Approval>>>): Pause {
+    fn wait(ms: u64) -> bool {
+        let next: Option<wire.Approval> = std.sync.Shared.with_mutex(answers) { mut a => if a.is_empty() { .None } else { (try a.remove(0)).ok() } }
+        let .Some(answer) = next else { return false }
+        let front = std.sync.Shared.with_mutex(desk) { mut d => d.approvals.waiting[0].clone() }
+        // A late answer, and one to a call that never asked, change nothing.
+        answer_call(desk, "ask-99", .Always)
+        answer_call(desk, front, answer)
+        true
+    }
+}
+
+priv struct Asked {
+    ran: Vec<str> = []
+    questions: Vec<str> = []
+    closed: u64 = 0
+    results: Vec<str> = []
+}
+
+// The text each call came to.
+priv fn run_calls(mode: wire.AgentMode, calls: Vec<(str, str)>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Vec<str>
+    needs { wire.Toolbox, Host, wire.Provider, wire.Abort, Pause, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let cfg = SubagentConfig { cwd: "/w", model: test_model(), parent_mode: mode }
+    let out: Vec<str> = []
+    provide { DeskApprover(desk), AgentToolbox(mode, cfg) } {
+        for (name, args) in calls {
+            let o = wire.Toolbox.run(wire.ToolCall { id: "c", name: name.clone(), args: args.clone() }, wire.ToolContext {}, { _text => })
+            out.push(content_text(o.content, "\n"))
+        }
+    }
+    out
+}
+
+// Runs `calls`, each a tool and its arguments, one after another in `mode`.
+priv fn asked(mode: wire.AgentMode, calls: Vec<(str, str)>, given: Vec<wire.Approval>, replies: Vec<wire.AssistantMessage> = []) -> Asked {
+    let shared = std.sync.Shared.new_mutex(Stage { specs: mixed_specs(), replies: replies.clone() })
+    defer std.sync.Shared.release_mutex(move shared)
+    let desk = std.sync.Shared.new_mutex(Desk {})
+    defer std.sync.Shared.release_mutex(move desk)
+    let answers = std.sync.Shared.new_mutex(given.clone())
+    defer std.sync.Shared.release_mutex(move answers)
+    let output: std.sync.Channel<wire.Event> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move output)
+    let out = Asked {}
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+        provide { DeskAbort(desk), DeskHost(desk, output), Answering(desk, answers), FakeProvider(shared), FakeTools(shared) } {
+            out.results = run_calls(mode, calls, desk)
+        }
+    }
+    while output.try_recv() is .Ok(e) {
+        if e is .CallWaits { call, always, .. } { out.questions.push("${call.name}: $always") }
+        if e is .CallAnswered { .. } { out.closed += 1 }
+    }
+    out.ran = std.sync.Shared.with_mutex(shared) { mut s => s.ran.clone() }
+    out
+}
+
+test "in ask mode a call that can change something runs only after a yes" {
+    let a = asked(.Ask, [("read", "{}"), ("write", "{}"), ("bash", "{}")], [.No, .Once])
+    assert a.questions == ["write: all file edits", "bash: this exact command"]
+    assert a.ran == ["read", "bash"]
+    assert a.results[1].contains("did not allow this call")
+    assert a.closed == 2
+}
+
+test "no answer is a no, also when the run is stopped" {
+    let a = asked(.Ask, [("bash", "{}")], [])
+    assert a.ran.is_empty() && a.questions.len() == 1 && a.closed == 1
+}
+
+test "always covers later edits and the same command, but no other command" {
+    let a = asked(.Ask, [
+        ("write", "{\"path\":\"a\"}"), ("write", "{\"path\":\"b\"}"),
+        ("bash", "{\"command\":\"ls\"}"), ("bash", "{\"command\":\"ls\"}"), ("bash", "{\"command\":\"rm x\"}"),
+    ], [.Always, .Always, .No])
+    assert a.questions == ["write: all file edits", "bash: this exact command", "bash: this exact command"]
+    assert a.ran == ["write", "write", "bash", "bash"]
+}
+
+test "a tool that is not declared waits too, and the other modes never ask" {
+    let a = asked(.Ask, [("server_tool", "{}")], [.No])
+    assert a.questions == ["server_tool: every call of server_tool"] && a.ran.is_empty()
+    assert asked(.Build, [("bash", "{}")], []).ran == ["bash"]
+    let plan = asked(.Plan, [("bash", "{}")], [])
+    assert plan.ran.is_empty() && plan.questions.is_empty()
+}
+
+test "a subagent starts without a question, and its own calls ask" {
+    let a = asked(.Ask, [("task", "{\"prompt\":\"write a file\",\"agent\":\"general\"}")], [.No], [
+        call_tool("sub1", "write", "{\"path\":\"a\"}"), reply("could not"),
+    ])
+    assert a.questions == ["write: all file edits"]
+    assert a.ran.is_empty() && a.results == ["could not"]
+}
+
+test "modes and answers survive their names" {
+    for m in [wire.AgentMode.Build, .Ask, .Plan] { assert wire.agent_mode_from(m.name()) == .Some(m) }
+    for a in [wire.Approval.Once, .Always, .No] { assert wire.approval_from(a.name()) == .Some(a) }
+}

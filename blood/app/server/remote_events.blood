@@ -164,6 +164,12 @@ pub fn event_from(text: str) -> Option<wire.Event> fails { std.json.Bad } {
                 summary, error: c.opt_str("errorMessage")?, aborted: c.bool_or("aborted", false)?, will_retry: c.bool_or("willRetry", false)?,
             }
         }
+        "approval_request" => .CallWaits {
+            request_id: c.field("requestId")?.as_str()?,
+            call: wire.ToolCall { id: c.str_or("toolCallId", "")?, name: c.str_or("toolName", "")?, args: raw_text(c.field("args")?)? },
+            always: c.str_or("always", "")?,
+        },
+        "approval_resolved" => .CallAnswered { request_id: c.field("requestId")?.as_str()? },
         "todos_updated" => .Todos(todos_from(c)?),
         "status" => .Status(status_from(c)?),
         "reset" => {

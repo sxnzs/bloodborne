@@ -15,20 +15,47 @@ pub struct ExportTheme {
     pub info_bg: Option<str> = .None
 }
 
-/// The active agent mode: Build allows all active tools; Plan restricts the model to read-only tools.
+/// The active agent mode: Build allows all active tools, Ask allows them after the user said yes to the call, and
+/// Plan restricts the model to read-only tools.
 @derive(Copy, Eq)
-pub enum AgentMode { Build, Plan }
+pub enum AgentMode { Build, Ask, Plan }
 
 /// Canonical lowercase name of an agent mode.
 pub fn AgentMode.name(m: AgentMode) -> str {
-    match m { .Build => "build", .Plan => "plan" }
+    match m { .Build => "build", .Ask => "ask", .Plan => "plan" }
 }
 
-/// Parses "build" or "plan" (case-insensitive).
+/// Parses "build", "ask" or "plan" (case-insensitive).
 pub fn agent_mode_from(s: str) -> Option<AgentMode> {
     match std.text.lower(s.trim()) {
         "build" => .Some(.Build),
+        "ask" => .Some(.Ask),
         "plan" => .Some(.Plan),
+        _ => .None,
+    }
+}
+
+/// The user's answer to a call that waits in Ask mode.
+@derive(Copy, Eq)
+pub enum Approval {
+    /// Run this call.
+    Once
+    /// Run it, and do not ask again for what `Event.CallWaits` names in `always`.
+    Always
+    No
+}
+
+/// The word that stands for the answer in JSON.
+pub fn Approval.name(a: Approval) -> str {
+    match a { .Once => "once", .Always => "always", .No => "no" }
+}
+
+/// Parses "once", "always" or "no".
+pub fn approval_from(s: str) -> Option<Approval> {
+    match s {
+        "once" => .Some(.Once),
+        "always" => .Some(.Always),
+        "no" => .Some(.No),
         _ => .None,
     }
 }
@@ -56,6 +83,8 @@ pub enum Command {
     SetModel { provider: str, id: str }
     SetThinking(Thinking)
     SetAgentMode(AgentMode)
+    /// Answers an `Event.CallWaits`. Does nothing if that call no longer waits.
+    AnswerCall { request_id: str, answer: Approval }
     /// The models to cycle through, as "provider/id"; empty for all. `persist` saves them as the default.
     SetScopedModels { ids: Vec<str>, persist: bool }
     /// Answered by `Event.Models`.
@@ -250,6 +279,11 @@ pub enum Event {
     ToolStart(ToolCall)
     ToolUpdate { call_id: str, tool: str, output: str }
     ToolEnd(ToolResult)
+    /// In Ask mode, a call that runs only after a `Command.AnswerCall`. One waits at a time. `always` says what
+    /// the answer `Always` allows.
+    CallWaits { request_id: str, call: ToolCall, always: str }
+    /// The call no longer waits: it was answered, by this front end or another, or the run was stopped.
+    CallAnswered { request_id: str }
     /// What a `Command.Shell` came to. It follows the `ToolEnd` that shows the same output.
     ShellResult(ShellRun)
     RetryStart { attempt: u64, max: u64, delay_ms: u64, error: str }

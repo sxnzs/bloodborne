@@ -67,7 +67,7 @@ priv const ACTIONS: [(str, str, str); 91] = [
     ("app.model.cycleForward", "ctrl+p", "Next model"),
     ("app.model.cycleBackward", "shift+ctrl+p", "Previous model"),
     ("app.thinking.cycle", "shift+tab", "Cycle thinking level"),
-    ("app.agent.cycle", "tab", "Switch Build / Plan agent mode"),
+    ("app.agent.cycle", "tab", "Switch to Plan agent mode and back"),
     ("app.thinking.save", "ctrl+s", "Save thinking level"),
     ("app.thinking.toggle", "ctrl+t", "Show or hide thinking"),
     ("app.tools.expand", "ctrl+o", "Expand or collapse tool output"),

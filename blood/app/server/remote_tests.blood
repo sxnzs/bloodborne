@@ -64,6 +64,7 @@ test "events survive the way to a client" {
         .RetryStart { attempt: 1, max: 3, delay_ms: 2_000, error: "busy" }, .RetryEnd { ok: false },
         .CompactionStart { reason: "threshold" }, .CompactionEnd { summary: .Some("short"), error: .None, aborted: false, will_retry: true },
         .CompactionEnd { summary: .None, error: .Some("no"), aborted: true, will_retry: false },
+        .CallWaits { request_id: "ask-1", call: wire.ToolCall { id: "c2", name: "bash", args: "{\"command\":\"ls\"}" }, always: "this exact command" }, .CallAnswered { request_id: "ask-1" },
         .Settled { aborted: true }, .Closed,
     ]
     assert altered(events) == []
@@ -78,7 +79,7 @@ test "an unknown record is skipped and a broken one refused" {
 test "commands survive the way to the server" {
     let commands: Vec<wire.Command> = [
         .Prompt { text: "a \"b\"\nc", images: [.Image { data: "QUJD", mime: "image/png" }] }, .Steer { text: "s", images: [] }, .FollowUp { text: "f", images: [] },
-        .Abort, .AbortRetry, .AbortShell, .ClearQueue, .ListModels, .Shell { line: "ls", hidden: true }, .SetAgentMode(.Plan), .SetThinking(.High),
+        .Abort, .AbortRetry, .AbortShell, .ClearQueue, .ListModels, .Shell { line: "ls", hidden: true }, .SetAgentMode(.Plan), .SetAgentMode(.Ask), .AnswerCall { request_id: "ask-1", answer: .Always }, .SetThinking(.High),
         .SetModel { provider: "p", id: "one" }, .SetName { name: "n" }, .NewSession, .Compact { instructions: "keep a" }, .Quit,
     ]
     for c in commands {
@@ -94,6 +95,7 @@ test "a command that makes no sense says why" {
         ("{\"type\":\"dance\"}", "Unknown command: dance"), ("{\"type\":\"prompt\"}", "prompt requires a string message"),
         ("{\"type\":\"prompt\",\"message\":\" \"}", "prompt requires a string message"), ("{\"type\":\"steer\",\"message\":7}", "steer requires a string message"),
         ("{\"type\":\"set_agent_mode\",\"mode\":\"idle\"}", "Unknown agent mode: idle"), ("{\"type\":\"set_thinking\",\"level\":\"deep\"}", "Unknown thinking level: deep"),
+        ("{\"type\":\"answer_approval\",\"answer\":\"maybe\"}", "Unknown answer: maybe"),
         ("{\"type\":\"set_model\",\"provider\":\"p\"}", "set_model requires a string modelId"),
         ("{\"type\":\"prompt\",\"message\":\"a\",\"images\":[{\"data\":\"QUJD\"}]}", "Every image needs a string data and mimeType"),
     ]

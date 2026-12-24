@@ -219,6 +219,8 @@ priv struct Hub {
     partial: Vec<wire.Event> = []
     /// The tools that are running.
     tools: Vec<wire.ToolCall> = []
+    /// The question about the call that waits in Ask mode.
+    asking: Option<wire.Event> = .None
 }
 
 priv fn Hub.new() -> Hub { Hub { stream: front.RecordStream.new() } }
@@ -250,6 +252,10 @@ priv fn Hub.take(mut hub: Hub, mut frames: std.bytes.Bytes, move event: wire.Eve
 priv fn Hub.note(mut hub: Hub, move event: wire.Event) {
     if event is .MessageStart(.Assistant(_)) {
         hub.partial = [move event]
+        return
+    }
+    if event is .CallWaits { .. } {
+        hub.asking = .Some(move event)
         return
     }
     match move event {
@@ -285,6 +291,7 @@ priv fn Hub.note(mut hub: Hub, move event: wire.Event) {
         .CompactionEnd { summary: .Some(text), .. } => hub.messages.push(.Summary(wire.Summary { kind: .Compaction, text: text.clone() })),
         .ToolStart(call) => hub.tools.push(call.clone()),
         .ToolEnd(result) => hub.tools.retain() { call => call.id != result.call_id },
+        .CallAnswered { .. } => hub.asking = .None,
         .Closed => hub.closed = true,
         _ => {},
     }
@@ -338,6 +345,7 @@ priv fn Hub.snapshot(hub: Hub) -> std.bytes.Bytes {
     if hub.running { events.push(.AgentStart) }
     for e in hub.partial { events.push(e.clone()) }
     for call in hub.tools { events.push(.ToolStart(call.clone())) }
+    if hub.asking is .Some(question) { events.push(question.clone()) }
     let stream = front.RecordStream.new()
     let frames = std.bytes.Bytes.new()
     for e in events { for r in event_records(mut stream, e, 0) { put_frame(mut frames, r) } }

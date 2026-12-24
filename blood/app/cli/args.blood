@@ -204,6 +204,7 @@ priv fn Args.flag(mut a: Args, word: str) -> bool {
         "--no-approve" | "-na" => { a.trust = .Some(false) }
         "--no-mcp" => { a.no_mcp = true }
         "--plan" => { a.agent_mode = .Plan }
+        "--ask" => { a.agent_mode = .Ask }
         "--no-extensions" | "-ne" => {}
         _ => return false,
     }
@@ -248,7 +249,7 @@ priv fn Args.set(mut a: Args, word: str, value: str) {
         "--agent" => {
             match wire.agent_mode_from(value) {
                 .Some(mode) => { a.agent_mode = mode }
-                .None => a.errors.push("Invalid agent mode \"$value\". Valid values: build, plan"),
+                .None => a.errors.push("Invalid agent mode \"$value\". Valid values: build, ask, plan"),
             }
         }
         "--session" => { a.session = .Some(value.clone()) }
@@ -329,6 +330,7 @@ priv fn Args.check_together(mut a: Args) {
     }
     if a.provider is .Some(_) && a.model is .None { a.errors.push("--provider requires --model") }
     if a.attach && a.attach_url is .None && !a.help && !a.version { a.errors.push("attach requires the URL of a server, like http://127.0.0.1:4096") }
+    if a.agent_mode == .Ask && (a.print || a.mode == .Json) { a.errors.push("Ask mode needs someone to answer, so it cannot be combined with --print or --mode json") }
     if a.serve && (a.print || a.mode != .Text) { a.errors.push("serve cannot be combined with --print or --mode") }
     if (a.serve || a.doctor) && !(a.messages.is_empty() && a.files.is_empty()) {
         a.errors.push("${if a.serve { "serve" } else { "doctor" }} takes no prompts")
@@ -364,7 +366,9 @@ Model:
   --api-key <key>                Use this key for the provider of --model, without saving it
 
 Mode:
-  --agent <build|plan>           Start in Build mode (all tools) or Plan mode (read-only)
+  --agent <build|ask|plan>       Start in Build mode (all tools), Ask mode (edits and commands wait for
+                                 your yes) or Plan mode (read-only)
+  --ask                          Start in Ask mode (same as --agent ask)
   --plan                         Start in read-only Plan mode (same as --agent plan)
   -p, --print                    Answer the prompts, print the last reply and exit
   --mode <text|json|rpc>         json prints one event per line and exits; rpc serves commands on stdin

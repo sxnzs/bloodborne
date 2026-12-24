@@ -18,6 +18,7 @@ pub fn slash_command(mut ui: Ui, text: str, mut effects: Vec<Effect>) -> bool {
         "thinking" => thinking_command(mut ui, argument, mut effects),
         "plan" => effects.push(.Send(.SetAgentMode(.Plan))),
         "build" => effects.push(.Send(.SetAgentMode(.Build))),
+        "ask" => effects.push(.Send(.SetAgentMode(.Ask))),
         "mode" => mode_command(mut ui, argument, mut effects),
         "resume" => open_sessions(mut ui, mut effects),
         "tree" => open_tree(mut ui, mut effects),
@@ -75,13 +76,12 @@ pub fn slash_command(mut ui: Ui, text: str, mut effects: Vec<Effect>) -> bool {
 
 priv fn mode_command(mut ui: Ui, argument: str, mut effects: Vec<Effect>) {
     if argument.is_empty() {
-        let next: wire.AgentMode = if ui.view.status.agent_mode == .Plan { .Build } else { .Plan }
-        effects.push(.Send(.SetAgentMode(next)))
+        effects.push(.Send(.SetAgentMode(other_mode(ui))))
         return
     }
     match wire.agent_mode_from(argument) {
         .Some(mode) => effects.push(.Send(.SetAgentMode(mode))),
-        .None => ui.view.note("Usage: /mode [build|plan]", true),
+        .None => ui.view.note("Usage: /mode [build|ask|plan]", true),
     }
 }
 
@@ -115,7 +115,7 @@ priv fn trust_command(mut ui: Ui, argument: str, mut effects: Vec<Effect>) {
 }
 
 priv fn changelog_text() -> str {
-    "bloodborne ${wire.VERSION} (native Blood port)\n- Terminal UI: a welcome for empty sessions, prompts, panels and the editor on soft-edged surfaces, tool cards beside a rail, a context gauge line under the editor, a working row with the time spent, live-preview /theme persistence, and built-in themes (blood, yharnam, clocktower, hunters-dream, dark, light)\n- Native Blood binary with 9 provider wire APIs (curl HTTPS default, native TLS opt-in), bloodborne auth CLI, bloodborne claude-go (Claude Code on OpenCode Go), direct Claude chat via unmodified claude, and antigravity/claude/copilot/gemini/codex hand-off tools\n- Blood CLI tools (bgrep, bfd, bdu, bjq, bawk -safe), blood_scout, and opt-in Hunt Mode (--tools +blood)\n- MCP client (stdio + Streamable HTTP, tool_search, resources, bloodborne mcp CLI)\n- Session tree, fork, clone, share, resume, scoped models, settings, themes, login, JSON and RPC modes\n- Plan/Build agent modes (--plan, --agent, /plan, /build, /mode, Tab) and bounded task subagent (explore / general)\n- Read-only web tools (webfetch, websearch) and session todo list (todowrite, todoread, TUI strip)\n- Multi-client HTTP/SSE server (bloodborne serve, built-in Yharnam web UI, bloodborne attach), bloodborne completions, and bloodborne doctor\n- Built on Pi (https://github.com/earendil-works/pi) and Blood (https://github.com/anomalyco/blood)"
+    "bloodborne ${wire.VERSION} (native Blood port)\n- Terminal UI: a welcome for empty sessions, prompts, panels and the editor on soft-edged surfaces, tool cards beside a rail, a context gauge line under the editor, a working row with the time spent, live-preview /theme persistence, and built-in themes (blood, yharnam, clocktower, hunters-dream, dark, light)\n- Native Blood binary with 9 provider wire APIs (curl HTTPS default, native TLS opt-in), bloodborne auth CLI, bloodborne claude-go (Claude Code on OpenCode Go), direct Claude chat via unmodified claude, and antigravity/claude/copilot/gemini/codex hand-off tools\n- Blood CLI tools (bgrep, bfd, bdu, bjq, bawk -safe), blood_scout, and opt-in Hunt Mode (--tools +blood)\n- MCP client (stdio + Streamable HTTP, tool_search, resources, bloodborne mcp CLI)\n- Session tree, fork, clone, share, resume, scoped models, settings, themes, login, JSON and RPC modes\n- Plan, Ask and Build agent modes (--plan, --ask, --agent, /plan, /ask, /build, /mode, Tab) and bounded task subagent (explore / general)\n- Read-only web tools (webfetch, websearch) and session todo list (todowrite, todoread, TUI strip)\n- Multi-client HTTP/SSE server (bloodborne serve, built-in Yharnam web UI, bloodborne attach), bloodborne completions, and bloodborne doctor\n- Built on Pi (https://github.com/earendil-works/pi) and Blood (https://github.com/anomalyco/blood)"
 }
 
 priv fn bug_report_text(status: wire.Status) -> str {

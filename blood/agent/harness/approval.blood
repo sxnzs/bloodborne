@@ -1,0 +1,98 @@
+// Ask mode: a call that can change something waits here until the user answers.
+namespace agent
+
+/// Asks the user whether a call may run. Calls that run in parallel ask one after another.
+pub shareable service Approver {
+    /// Returns when the user has answered. An abort is a no.
+    fn ask(call: wire.ToolCall, access: wire.Access) -> bool
+}
+
+/// The calls that wait, in the order they asked, and what the user allowed for the rest of this run.
+pub struct Approvals {
+    asked: u64 = 0
+    waiting: Vec<str> = []
+    answers: Map<str, wire.Approval> = Map.new()
+    allowed: Vec<str> = []
+}
+
+const POLL_MS: u64 = 50
+
+/// Asks through events and reads the answers from the desk.
+pub layer DeskApprover(desk: std.sync.Shared<std.sync.Mutex<Desk>>): Approver needs { Host, Pause } {
+    fn ask(call: wire.ToolCall, access: wire.Access) -> bool {
+        let scope_key = allowed_key(call, access)
+        let id = std.sync.Shared.with_mutex(desk) { mut d => d.approvals.join() }
+        let shown = false
+        let yes = false
+        loop {
+            let turn = std.sync.Shared.with_mutex(desk) { mut d => d.approvals.look(id, scope_key) }
+            if turn is .Answered(said) {
+                yes = said
+                break
+            }
+            if turn is .Front && !shown {
+                Host.emit(.CallWaits { request_id: id.clone(), call: call.clone(), always: always_text(call, access) })
+                shown = true
+            }
+            if !Pause.wait(POLL_MS) { break }
+        }
+        std.sync.Shared.with_mutex(desk) { mut d => d.approvals.leave(id) }
+        if shown { Host.emit(.CallAnswered { request_id: id.clone() }) }
+        yes
+    }
+}
+
+/// Where a waiting call stands.
+@derive(Copy)
+priv enum Turn {
+    /// Another call is being asked about.
+    Behind
+    Front
+    Answered(bool)
+}
+
+priv fn Approvals.join(mut a: Approvals) -> str {
+    a.asked += 1
+    let id = "ask-${a.asked}"
+    a.waiting.push(id.clone())
+    id
+}
+
+priv fn Approvals.look(mut a: Approvals, id: str, key: str) -> Turn {
+    // An earlier answer may have allowed this call while it waited.
+    if a.allowed.contains(key) { return .Answered(true) }
+    if a.answers.remove(id) is .Some(answer) {
+        if answer == .Always { a.allowed.push(key.clone()) }
+        return .Answered(answer != .No)
+    }
+    if a.waiting.len() > 0 && a.waiting[0] == id { .Front } else { .Behind }
+}
+
+priv fn Approvals.leave(mut a: Approvals, id: str) {
+    a.waiting.retain() { w => w != id }
+    let _ = a.answers.remove(id)
+}
+
+/// Keeps the user's answer for the call that is being asked about. An answer to anything else is late, and dropped.
+pub fn answer_call(desk: std.sync.Shared<std.sync.Mutex<Desk>>, request_id: str, answer: wire.Approval) {
+    std.sync.Shared.with_mutex(desk) { mut d =>
+        if d.approvals.waiting.len() > 0 && d.approvals.waiting[0] == request_id { d.approvals.answers.insert(request_id.clone(), answer) }
+    }
+}
+
+// What `Always` covers: every edit, this very command, or every call of another tool.
+priv fn allowed_key(call: wire.ToolCall, access: wire.Access) -> str {
+    match access {
+        .Edit => "edit",
+        .Execute => "${call.name} ${call.args}",
+        .Read | .Delegate | .Unverified => call.name.clone(),
+    }
+}
+
+priv fn always_text(call: wire.ToolCall, access: wire.Access) -> str {
+    match access {
+        .Edit => "all file edits",
+        .Execute => "this exact command",
+        .Read | .Delegate | .Unverified => "every call of ${call.name}",
+    }
+}

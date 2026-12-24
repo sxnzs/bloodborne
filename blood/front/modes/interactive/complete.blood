@@ -6,7 +6,7 @@ priv struct Builtin {
     description: str
 }
 
-priv const BUILTINS: [(str, str); 28] = [
+priv const BUILTINS: [(str, str); 29] = [
     ("model", "Select model"),
     ("scoped-models", "Select models to cycle through"),
     ("thinking", "Set thinking level"),
@@ -15,6 +15,7 @@ priv const BUILTINS: [(str, str); 28] = [
     ("mode", "Toggle or set Build / Plan agent mode"),
     ("theme", "Change the color theme"),
     ("settings", "Change settings"),
+    ("ask", "Ask mode: edits and commands wait for your yes"),
     ("tree", "Browse and navigate the session tree"),
     ("fork", "Fork from a previous user message"),
     ("resume", "Resume another session"),
@@ -124,7 +125,7 @@ pub fn thinking_picker(model: Option<wire.Model>, query: str) -> Picker {
 }
 
 /// Agent modes matching what follows `/mode`.
-pub fn mode_picker(query: str) -> Picker { word_picker(["build", "plan"], query) }
+pub fn mode_picker(query: str) -> Picker { word_picker(["build", "ask", "plan"], query) }
 
 /// Trust actions matching what follows `/trust`.
 pub fn trust_picker(query: str) -> Picker { word_picker(["once", "always", "no", "never"], query) }

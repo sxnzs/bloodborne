@@ -78,7 +78,7 @@ pub fn run_print(
             run.closed = true
             break
         }
-        pump(mut run, events, options)
+        pump(mut run, commands, events, options)
     }
     let report = final_report(run.last.clone())
     let _ = commands.send(.Quit)
@@ -94,7 +94,7 @@ pub fn run_print(
 }
 
 // Takes events until the current prompt settles.
-priv fn pump(mut run: Run, events: std.sync.Channel<wire.Event>, options: PrintOptions) needs { std.sys.Stdio, std.sys.Clock } {
+priv fn pump(mut run: Run, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>, options: PrintOptions) needs { std.sys.Stdio, std.sys.Clock } {
     loop {
         let event: wire.Event = events.recv() catch { std.sync.ChannelClosed => .Closed }
         let settled = event is .Settled { .. }
@@ -104,6 +104,8 @@ priv fn pump(mut run: Run, events: std.sync.Channel<wire.Event>, options: PrintO
             std.sys.Stdio.eprintln("The agent stopped before it finished")
             return
         }
+        // Nobody is there to ask.
+        if event is .CallWaits { request_id, .. } { let _ = commands.send(.AnswerCall { request_id: request_id.clone(), answer: .No }) }
         take(mut run, event, options)
         if settled { return }
     }
