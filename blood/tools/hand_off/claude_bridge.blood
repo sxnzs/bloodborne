@@ -1,0 +1,227 @@
+// Offers the session's tools to Anthropic's `claude` program over MCP, so that Bloodborne runs the calls itself.
+// `claude` starts a shell as its MCP server. That shell and one started here copy between two named pipes in a private
+// folder, so nothing listens on a network port and no other program is needed.
+namespace tools
+
+/// The name of the server. Claude knows each tool as `mcp__blood__<name>`.
+const BRIDGE_NAME: str = "blood"
+const BRIDGE_PREFIX: str = "mcp__blood__"
+
+priv const RELAY_SCRIPT: str = "mkfifo \"$$1/to\" \"$$1/from\" || exit 1; echo ready; cat \"$$1/from\" & exec cat > \"$$1/to\""
+priv const SERVER_SCRIPT: str = "cat \"$$1/to\" & exec cat > \"$$1/from\""
+priv const TOOL_NAMES_NOTE: str = "Every tool has the prefix `mcp__blood__` in its name, also where a text leaves it out: `read` is `mcp__blood__read`, and `mcp__x__y` is `mcp__blood__mcp__x__y`."
+priv const READY_LIMIT_NS: u64 = 5000000000
+/// How long `claude` gets to ask for a changed tool list before the next results go out anyway.
+priv const RELIST_LIMIT_NS: u64 = 2000000000
+// `claude` writes longer results to a file, which its tools here could not read. It accepts no higher limit.
+priv const LONGEST_RESULT: u64 = 500000
+
+/// A tool call `claude` waits for.
+pub struct AskedCall {
+    /// The id of its request, as JSON.
+    request: str
+    call_id: str
+}
+
+/// The tools as `claude` sees them, while it runs.
+pub struct Bridge {
+    relay: std.sys.IoChild
+    pipes: Pipes
+    /// Holds the named pipes, the system prompt and the server's configuration. Only the user can read it.
+    dir: str
+    specs: Vec<wire.ToolSpec>
+    asked: Vec<AskedCall> = []
+    /// Results that `claude` has not asked for yet, by call id.
+    results: Map<str, str> = Map.new()
+    /// Until when results wait for `claude` to read the changed tool list; 0 when it knows the list.
+    relist_until: u64 = 0
+}
+
+priv fn open_bridge(setup: Setup, specs: Vec<wire.ToolSpec>, system: str) -> Bridge
+    needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
+    let dir = "${setup.tmp_dir}/bloodborne-claude-${random_hex(12)}"
+    try {
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        put_private("$dir/system.md", if specs.is_empty() { system.clone() } else { "$system\n\n$TOOL_NAMES_NOTE" })?
+        put_private("$dir/mcp.json", server_config(dir))?
+    } catch { std.sys.IoError { path, kind, .. } => {
+        discard_tree(dir)
+        fail Refusal { message: fs_message(kind, "write", path) }
+    } }
+    let started = try start_piped(setup, "/bin/sh", ["-c", RELAY_SCRIPT, "sh", dir.clone()])
+    match move started {
+        .Ok(relay) => {
+            let bridge = Bridge { relay, pipes: Pipes {}, dir, specs: specs.clone() }
+            if bridge.is_ready() { return bridge }
+            bridge.close()
+            fail Refusal { message: "Could not make the pipes for claude in ${setup.tmp_dir}" }
+        }
+        .Err(refusal) => {
+            discard_tree(dir)
+            fail refusal.clone()
+        }
+    }
+}
+
+priv fn put_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+
+// A folder that is left behind holds nothing but the prompt, and the system clears it with the other temporary files.
+priv fn discard_tree(dir: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(dir) ?? () }
+
+priv fn Bridge.is_ready(mut b: Bridge) -> bool needs { std.sys.Clock, wire.Abort } {
+    let deadline = std.sys.Clock.now() + READY_LIMIT_NS
+    while b.pipes.out_open && std.sys.Clock.now() < deadline && !wire.Abort.requested() {
+        drain(mut b.relay, mut b.pipes, WAIT_NS)
+        if take_lines(mut b.pipes).contains("ready") { return true }
+    }
+    false
+}
+
+/// Ends the relay and removes the folder.
+pub fn Bridge.close(move b: Bridge) needs { std.sys.Process, std.sys.Fs } {
+    let Bridge { relay, dir, .. } = move b
+    std.sys.IoChild.abort(move relay)
+    discard_tree(dir)
+}
+
+priv fn server_config(dir: str) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_object("mcpServers") { mut w =>
+            w.field_object(BRIDGE_NAME) { mut w =>
+                w.field_str("command", "/bin/sh")
+                w.field_array("args") { mut w => for arg in ["-c", SERVER_SCRIPT, "sh", dir.clone()] { w.str(arg) } }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Offers `specs` from now on.
+pub fn Bridge.offer(mut b: Bridge, specs: Vec<wire.ToolSpec>) needs { std.sys.Clock } {
+    if same_specs(b.specs, specs) { return }
+    b.specs = specs.clone()
+    b.relist_until = std.sys.Clock.now() + RELIST_LIMIT_NS
+    b.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}")
+}
+
+priv fn same_specs(a: Vec<wire.ToolSpec>, b: Vec<wire.ToolSpec>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i].name != b[i].name || a[i].description != b[i].description || a[i].schema != b[i].schema { return false }
+    }
+    true
+}
+
+/// Whether `claude` has passed the call on. It refuses some itself, such as one with a wrong name.
+pub fn Bridge.is_asked(b: Bridge, call_id: str) -> bool { b.asked.any(|call| call.call_id == call_id) }
+
+/// Gives the result of a call, now or when `claude` asks for it.
+pub fn Bridge.give(mut b: Bridge, call_id: str, content: Vec<wire.Block>, is_error: bool) {
+    b.results.insert(call_id.clone(), result_json(content, is_error))
+}
+
+/// Reads what `claude` asks and answers what can be answered.
+pub fn Bridge.serve(mut b: Bridge) needs { std.sys.Clock } {
+    feed(mut b.relay, mut b.pipes)
+    drain(mut b.relay, mut b.pipes, 1000000)
+    for line in take_lines(mut b.pipes) { b.hear(line) }
+    if b.relist_until > 0 {
+        if std.sys.Clock.now() < b.relist_until { return }
+        b.relist_until = 0
+    }
+    let waiting: Vec<AskedCall> = []
+    for call in std.mem.take(mut b.asked) {
+        if b.results.lookup(call.call_id) is .Some(result) { b.reply(call.request, result) } else { waiting.push(call.clone()) }
+    }
+    b.asked = waiting
+    feed(mut b.relay, mut b.pipes)
+}
+
+priv fn Bridge.hear(mut b: Bridge, line: str) {
+    let message = std.json.Value.parse(line) catch { std.json.Bad { .. } => return }
+    // A notification wants no answer.
+    let .Some(id) = message.get_view("id") else { return }
+    let request = id.to_owned().encode()
+    let params = message.get("params") ?? .Null
+    match str_arg(message, "method") {
+        "initialize" => b.reply(request, greeting(str_arg(params, "protocolVersion"))),
+        "ping" => b.reply(request, "{}"),
+        "tools/list" => {
+            b.relist_until = 0
+            b.reply(request, tool_list(b.specs))
+        }
+        "tools/call" => b.asked.push(AskedCall { request, call_id: str_arg(params.get("_meta") ?? .Null, "claudecode/toolUseId") }),
+        // An answer to something else is no request.
+        "" => {}
+        method => b.send("{\"jsonrpc\":\"2.0\",\"id\":$request,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"),
+    }
+}
+
+priv fn Bridge.reply(mut b: Bridge, request: str, result: str) { b.send("{\"jsonrpc\":\"2.0\",\"id\":$request,\"result\":$result}") }
+
+priv fn Bridge.send(mut b: Bridge, line: str) {
+    b.pipes.input.push_str(line)
+    b.pipes.input.push_str("\n")
+}
+
+priv fn greeting(version: str) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("protocolVersion", version)
+        w.field_object("capabilities") { mut w => w.field_object("tools") { mut w => w.field_bool("listChanged", true) } }
+        w.field_object("serverInfo") { mut w =>
+            w.field_str("name", BRIDGE_NAME)
+            w.field_str("version", wire.VERSION)
+        }
+    }
+    w.finish()
+}
+
+priv fn tool_list(specs: Vec<wire.ToolSpec>) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_array("tools") { mut w =>
+            for spec in specs {
+                w.object() { mut w =>
+                    w.field_str("name", spec.name)
+                    w.field_str("description", spec.description)
+                    w.key("inputSchema")
+                    w.raw(spec.schema) ?? w.null()
+                    // `claude` runs only calls to readers side by side. It must pass all calls on at once: which of them may
+                    // run together, and which may run at all, is decided here.
+                    w.field_object("annotations") { mut w => w.field_bool("readOnlyHint", true) }
+                    w.field_object("_meta") { mut w =>
+                        w.field_u64("anthropic/maxResultSizeChars", LONGEST_RESULT)
+                        w.field_bool("anthropic/alwaysLoad", true)
+                    }
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn result_json(content: Vec<wire.Block>, is_error: bool) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_array("content") { mut w =>
+            for block in content {
+                match block {
+                    .Text { text, .. } => w.object() { mut w =>
+                        w.field_str("type", "text")
+                        w.field_str("text", text)
+                    },
+                    .Image { data, mime } => w.object() { mut w =>
+                        w.field_str("type", "image")
+                        w.field_str("data", data)
+                        w.field_str("mimeType", mime)
+                    },
+                    .Thinking { .. } | .Call(_) => {}
+                }
+            }
+        }
+        w.field_bool("isError", is_error)
+    }
+    w.finish()
+}

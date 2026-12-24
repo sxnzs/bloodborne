@@ -107,12 +107,21 @@ priv fn agent_name(agent: Agent) -> str {
 }
 
 priv fn start_agent(setup: Setup, program: str, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { Refusal } {
+    start_with(setup, program, args, .Null)?
+}
+
+// `start_agent` for a program that is written to.
+priv fn start_piped(setup: Setup, program: str, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { Refusal } {
+    start_with(setup, program, args, .Pipe)?
+}
+
+priv fn start_with(setup: Setup, program: str, args: Vec<str>, stdin: std.sys.StdinMode) -> std.sys.IoChild needs { std.sys.Process } fails { Refusal } {
     let cmd = std.sys.command(program)
     for arg in args { std.sys.arg(mut cmd, arg) }
     std.sys.in_dir(mut cmd, setup.cwd)
     if setup.shell_env.len() > 0 { cmd.env = .Some(setup.shell_env.clone()) }
     let options = std.sys.SpawnOptions.piped()
-    options.stdin = .Null
+    options.stdin = stdin
     options.stdout = .Capture
     options.stderr = .Capture
     options.own_group = true

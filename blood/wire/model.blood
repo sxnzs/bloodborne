@@ -119,7 +119,7 @@ pub layer Abort.Never: Abort {
     fn requested() -> bool { false }
 }
 
-/// The `api` of a model that an installed agent program answers for. It works with tools of its own.
+/// The `api` of a model that an installed agent program talks to. The program repeats failed requests by itself.
 pub const PROGRAM_API: str = "agent-program"
 
 /// Streams model responses.

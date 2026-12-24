@@ -1,24 +1,37 @@
-// Conversations through a shell script that plays `claude`. Its events are cut down from real runs.
+// Conversations through a shell script that plays `claude`, MCP included. Its events are cut down from real runs.
 namespace tools
 
-// Records its arguments, one a line, then does what the first word of the prompt says.
+// Records its arguments and its input, then does what the first word of the message says. In `rpc` is what it was
+// answered over MCP, one answer a line.
 const FAKE_CHAT: str = """
 #!/bin/sh
-: > args; resumed=; for a in "$$@"; do printf '%s\\n' "$$a" >> args; case "$$a" in --resume=*) resumed=$${a#--resume=};; esac; prompt=$$a; done
+: > args; resumed=; for a in "$$@"; do printf '%s\\n' "$$a" >> args; case "$$a" in --resume=*) resumed=$${a#--resume=};; --system-prompt-file=*) dir=$${a#--system-prompt-file=}; dir=$${dir%/system.md};; esac; done
+cat > input; cp "$$dir/system.md" system; cp "$$dir/mcp.json" config; echo "$$dir" > dir
 piece() { echo '{"type":"stream_event","parent_tool_use_id":null,"event":'"$$1"'}'; }
-text() { piece '{"type":"content_block_start","content_block":{"type":"text","text":""}}'; piece '{"type":"content_block_delta","delta":{"type":"text_delta","text":"'"$$1"'"}}'; }
+stop() { piece '{"type":"content_block_stop"}'; }
+text() { piece '{"type":"content_block_start","content_block":{"type":"text","text":""}}'; piece '{"type":"content_block_delta","delta":{"type":"text_delta","text":"'"$$1"'"}}'; stop; }
+call() { piece '{"type":"content_block_start","content_block":{"type":"tool_use","id":"'"$$1"'","name":"mcp__blood__read","input":{}}}'
+  piece '{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\\"path\\":"}}'; piece '{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"\\"'"$$1"'\\"}"}}'; stop; }
+paused() { piece '{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":2,"output_tokens":5,"cache_read_input_tokens":100,"cache_creation_input_tokens":10}}'; piece '{"type":"message_stop"}'; }
 end() { echo '{"type":"result","session_id":"s-2",'"$$1"'}'; }
+fine() { end '"subtype":"success","is_error":false,"result":"'"$$1"'"'; }
+ask() { echo "$$1" >&3; read -r answer <&4; printf '%s\\n' "$$answer" >> rpc; }
+connect() { : > rpc; exec 3> "$$dir/from" 4< "$$dir/to"; ask '{"jsonrpc":"2.0","id":"probe","method":"server/discover"}'
+  ask '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}'; echo '{"jsonrpc":"2.0","method":"notifications/initialized"}' >&3
+  ask '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'; }
+pass() { echo '{"jsonrpc":"2.0","id":'"$$1"',"method":"tools/call","params":{"name":"read","arguments":{},"_meta":{"claudecode/toolUseId":"'"$$2"'"}}}' >&3; }
+heard() { read -r answer <&4; printf '%s\\n' "$$answer" >> rpc; }
+refuse() { echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"'"$$1"'","is_error":true,"content":"No such tool"}]}}'; }
+echo $$$$ > pid
 if [ "$$resumed" = gone ]; then end '"subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: gone"]'; exit 1; fi
-case "$$prompt" in
-work*) text 'Looking.'; echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"'"$$PWD"'/note.txt"}}]}}'
-  echo '{"type":"assistant","parent_tool_use_id":"t-1","message":{"content":[{"type":"tool_use","name":"Grep","input":{}}]}}'
-  piece '{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":""}}'
-  text 'It says '; piece '{"type":"content_block_delta","delta":{"type":"text_delta","text":"4417."}}'; text 'Done.'
-  piece '{"type":"message_delta","usage":{"input_tokens":2,"output_tokens":5,"cache_read_input_tokens":100,"cache_creation_input_tokens":10}}'
-  end '"subtype":"success","is_error":false,"result":"Done."';;
-limit*) end '"subtype":"success","is_error":true,"result":"You have hit your limit, overloaded"'; exit 1;;
-wait*) text 'Hm'; trap 'echo asked > ended; exit 0' TERM; sleep 0.3; echo ready > ready; while :; do sleep 0.05; done;;
-*) end '"subtype":"success","is_error":false,"result":"fine"';;
+case "$$(cat input)" in
+*'"text":"two calls'*) connect; piece '{"type":"content_block_start","content_block":{"type":"thinking"}}'; piece '{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Hm."}}'; stop
+  text 'Looking.'; call t-1; call t-2; paused; pass 2 t-1; pass 3 t-2; heard; heard; text 'It says 4417.'; fine 'It says 4417.';;
+*'"text":"grow'*) connect; call t-1; paused; pass 2 t-1; heard; ask '{"jsonrpc":"2.0","id":3,"method":"tools/list"}'; heard; fine grown;;
+*'"text":"both wrong'*) connect; call t-1; paused; refuse t-1; text 'Sorry.'; call t-2; call t-3; paused; pass 2 t-3; refuse t-2; heard; fine;;
+*'"text":"limit'*) end '"subtype":"success","is_error":true,"result":"You have hit your limit, overloaded"'; exit 1;;
+*'"text":"wait'*) piece '{"type":"content_block_start","content_block":{"type":"text","text":""}}'; piece '{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hm"}}'; sleep 0.3; echo ready > ready; while :; do sleep 0.05; done;;
+*) fine fine;;
 esac
 """
 
@@ -29,43 +42,74 @@ priv fn user_says(text: str) -> wire.Message { .User { content: [.Text { text: t
 priv fn spec_of(name: str, access: wire.Access) -> wire.ToolSpec { wire.ToolSpec { name: name.clone(), description: "", schema: "{}", access } }
 
 priv fn chat_request(messages: Vec<wire.Message>) -> wire.Request {
-    wire.Request { model: chat_model(), system: "be brief", messages: messages.clone(), tools: [spec_of("read", .Read), spec_of("edit", .Edit)], thinking: .High }
+    wire.Request { model: chat_model(), system: "be brief", messages: messages.clone(), tools: [spec_of("read", .Read), spec_of("edit", .Edit)], thinking: .High, session_id: "here" }
 }
 
-// Asks the script in `dir`, and writes down the deltas.
-priv fn converse(dir: str, req: wire.Request, mut heard: Vec<str>) -> wire.AssistantMessage
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } fails { std.sys.IoError } {
+priv fn result_of(id: str, text: str) -> wire.Message { .ToolResult(wire.ToolResult { call_id: id.clone(), tool: "read", content: [.Text { text: text.clone() }] }) }
+
+priv fn install(dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } fails { std.sys.IoError } {
     put("$dir/claude", FAKE_CHAT)?
     let _ = bash_says(setup_in(dir), "chmod +x claude")
-    claude_chat(setup_in(dir), "$dir/claude", req) { d =>
+}
+
+priv fn is_gone(dir: str, pid: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } {
+    bash_says(setup_in(dir), "kill -0 $pid 2>/dev/null && echo there || echo gone").starts_with("gone")
+}
+
+// Asks through the provider in scope, and writes down the deltas.
+priv fn converse(req: wire.Request, mut heard: Vec<str>) -> wire.AssistantMessage needs { wire.Provider } {
+    wire.Provider.stream(req) { d =>
         match d {
             .Start => heard.push("start"),
             .Text { index, text } => heard.push("$index text $text"),
-            .Thinking { index, text } => heard.push("$index step ${text.trim()}"),
+            .Thinking { index, text } => heard.push("$index thinking $text"),
+            .CallStart { index, id, name } => heard.push("$index call $id $name"),
+            .CallArgs { index, json } => heard.push("$index args $json"),
             .BlockEnd { index } => heard.push("$index end"),
-            _ => heard.push("unexpected"),
         }
     }
 }
 
-test "a message is answered in text and steps, and names the conversation" {
+test "the calls of a message come to the session, and the same claude goes on with the results" {
     provide { std.sys.Host, wire.Abort.Never } {
         let temp = std.test.TempDir.with_prefix("tools-chat")?
         defer std.test.TempDir.close_quiet(move temp)
-        let heard: Vec<str> = []
-        let got = converse(temp.path(), chat_request([user_says("work on it")]), mut heard)?
-        assert heard == [
-            "start", "0 text Looking.", "0 end", "1 step Read note.txt", "1 end", "2 text It says ", "2 text 4417.", "2 end",
-            "3 text Done.", "3 end",
-        ]
-        assert got.content.len() == 4 && got.stop == .Stop && got.response_id == .Some("s-2")
-        assert got.usage.total == 117 && got.usage.cost.total == 0.0
-        assert got.provider == "anthropic" && got.model == "claude-opus-5-6"
-        assert contents("${temp.path()}/args") == "--print\n--verbose\n--output-format=stream-json\n--include-partial-messages\n--model=claude-opus-5-6\n--effort=high\n--permission-mode=acceptEdits\n--\nwork on it\n"
-        // An answer that was not streamed is shown too.
-        heard.clear()
-        assert block_text(converse(temp.path(), chat_request([user_says("hi")]), mut heard)?.content) == "fine"
-        assert heard == ["start", "0 text fine", "0 end"]
+        let dir = temp.path().clone()
+        install(dir)?
+        provide { Keys("p"), tools.Provider.Claude(setup_in(dir), .Some("$dir/claude")) } {
+            let heard: Vec<str> = []
+            let req = chat_request([user_says("two calls")])
+            let first = converse(req, mut heard)
+            assert heard == [
+                "start", "0 thinking Hm.", "0 end", "1 text Looking.", "1 end", "2 call t-1 read", "2 args {\"path\":", "2 args \"t-1\"}", "2 end",
+                "3 call t-2 read", "3 args {\"path\":", "3 args \"t-2\"}", "3 end",
+            ]
+            assert first.stop == .ToolUse && first.response_id is .None && first.content.len() == 4
+            assert first.content[2] is .Call(c) && c.id == "t-1" && c.name == "read" && c.args == "{\"path\":\"t-1\"}"
+            assert first.usage.total == 117 && first.usage.cost.total == 0.0 && first.provider == "anthropic"
+            let private = contents("$dir/dir").trim()
+            assert contents("$dir/args") == "--print\n--verbose\n--input-format=stream-json\n--output-format=stream-json\n--include-partial-messages\n--model=claude-opus-5-6\n--effort=high\n--setting-sources=\n--tools=\n--strict-mcp-config\n--system-prompt-file=$private/system.md\n--mcp-config=$private/mcp.json\n--allowed-tools=mcp__blood\n"
+            assert contents("$dir/system") == "be brief\n\n$TOOL_NAMES_NOTE" && (std.sys.Fs.stat(private)?.mode & 511) == 448
+            assert contents("$dir/input") == "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"two calls\"}]}}\n"
+
+            // The results in the order they came in, an image, and what the user wrote meanwhile.
+            req.messages.push(.Assistant(first))
+            req.messages.push(result_of("t-2", "second"))
+            req.messages.push(.ToolResult(wire.ToolResult { call_id: "t-1", tool: "read", content: [.Text { text: "4417" }, .Image { data: "QQ==", mime: "image/png" }], is_error: true }))
+            req.messages.push(user_says("hurry"))
+            heard.clear()
+            let second = converse(req, mut heard)
+            assert heard == ["start", "0 text It says 4417.", "0 end"]
+            assert second.stop == .Stop && second.response_id == .Some("s-2") && block_text(second.content) == "It says 4417."
+            let answers = contents("$dir/rpc").lines()
+            assert answers.len() == 5 && answers[0].contains("-32601") && answers[0].contains("\"id\":\"probe\"")
+            assert answers[1].contains("\"protocolVersion\":\"2025-11-25\"") && answers[1].contains("\"listChanged\":true")
+            assert answers[2].contains("\"name\":\"read\"") && answers[2].contains("\"inputSchema\":{}") && answers[2].contains("\"anthropic/maxResultSizeChars\":500000")
+            assert answers[3] == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"4417\"},{\"type\":\"image\",\"data\":\"QQ==\",\"mimeType\":\"image/png\"}],\"isError\":true}}"
+            assert answers[4].contains("\"text\":\"second\"") && answers[4].contains("while you were working") && answers[4].contains("hurry")
+            // Nothing is left of the private folder.
+            assert !std.sys.Fs.exists(private)?
+        }
     }
 }
 
@@ -73,61 +117,112 @@ test "the next message continues a copy of the conversation, with only what clau
     provide { std.sys.Host, wire.Abort.Never } {
         let temp = std.test.TempDir.with_prefix("tools-chat-next")?
         defer std.test.TempDir.close_quiet(move temp)
-        let heard: Vec<str> = []
-        let answered = wire.AssistantMessage { content: [.Text { text: "one" }], api: wire.PROGRAM_API, provider: "anthropic", model: "m", response_id: .Some("s-1") }
-        let _ = converse(temp.path(), chat_request([user_says("first"), .Assistant(answered.clone()), user_says("second")]), mut heard)?
-        assert contents("${temp.path()}/args").ends_with("--permission-mode=acceptEdits\n--resume=s-1\n--fork-session\n--\nsecond\n")
+        let dir = temp.path().clone()
+        install(dir)?
+        provide { Keys("p"), tools.Provider.Claude(setup_in(dir), .Some("$dir/claude")) } {
+            let heard: Vec<str> = []
+            let answered = wire.AssistantMessage { content: [.Text { text: "one" }], api: wire.PROGRAM_API, provider: "anthropic", model: "m", response_id: .Some("s-1") }
+            assert block_text(converse(chat_request([user_says("first"), .Assistant(answered.clone()), user_says("second")]), mut heard).content) == "fine"
+            // An answer that was not streamed is shown too.
+            assert heard == ["start", "0 text fine", "0 end"]
+            assert contents("$dir/args").ends_with("--resume=s-1\n--fork-session\n") && contents("$dir/input").contains("\"text\":\"second\"}]")
+            assert !contents("$dir/input").contains("first")
 
-        // Another model answered in between.
-        let other = wire.AssistantMessage { content: [.Text { text: "two" }], api: "x", provider: "p", model: "m", response_id: .Some("r") }
-        let result = wire.ToolResult { call_id: "c", tool: "read", content: [.Text { text: "a file" }] }
-        let _ = converse(temp.path(), chat_request([.Assistant(answered.clone()), user_says("second"), .Assistant(other), .ToolResult(result), user_says("third")]), mut heard)?
-        let sent = contents("${temp.path()}/args")
-        assert sent.contains("--resume=s-1\n") && !sent.contains("one\n")
-        assert sent.ends_with("--\n<conversation_so_far>\nUser:\nsecond\n\nAssistant:\ntwo\n\nResult of read:\na file\n</conversation_so_far>\n\nthird\n")
+            // Another model answered in between, and the user sends an image.
+            let other = wire.AssistantMessage { content: [.Text { text: "two" }], api: "x", provider: "p", model: "m", response_id: .Some("r") }
+            let last = wire.Message.User { content: [.Text { text: "third" }, .Image { data: "QQ==", mime: "image/png" }], at_ms: 0 }
+            let _ = converse(chat_request([.Assistant(answered.clone()), user_says("second"), .Assistant(other), result_of("c", "a file"), last]), mut heard)
+            let sent = contents("$dir/input")
+            assert contents("$dir/args").contains("--resume=s-1\n") && !sent.contains("one")
+            assert sent.contains("<conversation_so_far>\\nUser:\\nsecond\\n\\nAssistant:\\ntwo\\n\\nResult of read:\\na file\\n</conversation_so_far>\"},{\"type\":\"text\",\"text\":\"third\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"QQ==\"}}]")
 
-        // Claude no longer has the conversation.
-        answered.response_id = .Some("gone")
-        let got = converse(temp.path(), chat_request([user_says("first"), .Assistant(answered), user_says("second")]), mut heard)?
-        assert got.stop == .Stop && !contents("${temp.path()}/args").contains("--resume")
-        assert contents("${temp.path()}/args").contains("User:\nfirst\n\nAssistant:\none\n")
+            // Something read a binary file. Zero bytes cannot go into an argument.
+            let binary = converse(chat_request([user_says("read it"), result_of("c", "a\0b"), user_says("go on")]), mut heard)
+            assert binary.stop == .Stop && contents("$dir/input").contains("a\\u0000b")
+
+            // Claude no longer has the conversation.
+            answered.response_id = .Some("gone")
+            let got = converse(chat_request([user_says("first"), .Assistant(answered), user_says("second")]), mut heard)
+            assert got.stop == .Stop && !contents("$dir/args").contains("--resume")
+            assert contents("$dir/input").contains("User:\\nfirst\\n\\nAssistant:\\none\\n")
+        }
     }
 }
 
-test "build mode with Blood CLI tools allowlists them and guides turn 1" {
-    let req = chat_request([user_says("x")])
-    req.tools.push(spec_of("bgrep", .Read))
-    let first = chat_args(req.clone(), .None)
-    assert first.contains("--allowed-tools=$BLOOD_ALLOWED_TOOLS")
-    assert first.contains("--append-system-prompt=$BLOOD_APPEND_PROMPT")
-    let next = chat_args(req, .Some(Turn { at: 0, conversation: "s-1" }))
-    assert next.contains("--allowed-tools=$BLOOD_ALLOWED_TOOLS")
-    assert !next.contains("--append-system-prompt=$BLOOD_APPEND_PROMPT")
+test "a claude that waits is ended when the conversation goes elsewhere, and with the provider" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-chat-left")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        install(dir)?
+        let heard: Vec<str> = []
+        provide { Keys("p"), tools.Provider.Claude(setup_in(dir), .Some("$dir/claude")) } {
+            let asked = converse(chat_request([user_says("two calls")]), mut heard)
+            let private = contents("$dir/dir").trim()
+            let pid = contents("$dir/pid").trim()
+            assert !is_gone(dir, pid)
+            // One of another session, like a subagent's, leaves it alone.
+            let elsewhere = chat_request([user_says("hi")])
+            elsewhere.session_id = "there"
+            assert converse(elsewhere, mut heard).stop == .Stop && std.sys.Fs.exists(private)?
+            // The second result is missing: the user stopped the run and wrote something new.
+            let next = chat_request([user_says("two calls"), .Assistant(asked), result_of("t-1", "x"), user_says("hi")])
+            assert block_text(converse(next, mut heard).content) == "fine"
+            assert !std.sys.Fs.exists(private)? && is_gone(dir, pid)
+            let _ = converse(chat_request([user_says("two calls")]), mut heard)
+        }
+        assert is_gone(dir, contents("$dir/pid").trim()) && !std.sys.Fs.exists(contents("$dir/dir").trim())?
+    }
 }
 
-test "plan mode gives claude only tools that read, and a summary none" {
+test "tools that appear during an answer are offered before its results are given" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-chat-grow")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        install(dir)?
+        provide { Keys("p"), tools.Provider.Claude(setup_in(dir), .Some("$dir/claude")) } {
+            let heard: Vec<str> = []
+            let req = chat_request([user_says("grow")])
+            let asked = converse(req, mut heard)
+            req.messages.push(.Assistant(asked))
+            req.messages.push(result_of("t-1", "found"))
+            req.tools.push(spec_of("found_tool", .Read))
+            assert block_text(converse(req, mut heard).content) == "grown"
+            let answers = contents("$dir/rpc").lines()
+            assert answers[3].contains("notifications/tools/list_changed") && answers[4].contains("found_tool") && answers[5].contains("\"text\":\"found\"")
+        }
+    }
+}
+
+test "a call that claude refuses itself does not run here" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-chat-wrong")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        install(dir)?
+        provide { Keys("p"), tools.Provider.Claude(setup_in(dir), .Some("$dir/claude")) } {
+            let heard: Vec<str> = []
+            let req = chat_request([user_says("both wrong")])
+            let asked = converse(req, mut heard)
+            // The first message had only a refused call, so claude went on by itself. Of the second, one call is left.
+            assert asked.stop == .ToolUse && asked.content.len() == 2
+            assert asked.content[0] is .Text { text, .. } && text == "Sorry." && asked.content[1] is .Call(c) && c.id == "t-3"
+            req.messages.push(.Assistant(asked))
+            req.messages.push(result_of("t-3", "found"))
+            assert converse(req, mut heard).stop == .Stop && contents("$dir/rpc").contains("found")
+        }
+    }
+}
+
+test "a summary gets no tools, and claude is told to wait for slow ones" {
     let req = chat_request([user_says("x")])
-    req.tools = [spec_of("read", .Read)]
-    let plan = std.text.join(chat_args(req, .None), " ")
-    assert plan.ends_with("--tools=Read,Grep,Glob --strict-mcp-config") && !plan.contains("acceptEdits")
     req.tools = []
-    let summary = std.text.join(chat_args(req, .Some(Turn { at: 0, conversation: "s-1" })), " ")
-    assert summary.ends_with("--tools= --strict-mcp-config --no-session-persistence --system-prompt=be brief")
-}
-
-test "claude edits files only when the session offers a tool that does" {
-    let req = chat_request([user_says("x")])
-    // `--exclude-tools edit,write,bash` leaves `task`, which is no leave to edit.
-    req.tools = [spec_of("read", .Read), spec_of("task", .Delegate), spec_of("mcp__a__b", .Unverified)]
-    let none = std.text.join(chat_args(req, .None), " ")
-    assert none.ends_with("--tools=Read,Grep,Glob --strict-mcp-config") && !none.contains("acceptEdits")
-    // `--exclude-tools edit,write` keeps commands and refuses edits.
-    req.tools.push(spec_of("bash", .Execute))
-    let commands = std.text.join(chat_args(req, .None), " ")
-    assert commands.contains("--disallowed-tools=Edit,Write,NotebookEdit") && !commands.contains("acceptEdits") && !commands.contains("--tools=")
-    req.tools.push(spec_of("write", .Edit))
-    let edits = std.text.join(chat_args(req, .None), " ")
-    assert edits.contains("--permission-mode=acceptEdits") && !edits.contains("--disallowed-tools")
+    let summary = std.text.join(chat_args(req, .Some(Turn { at: 0, conversation: "s-1" }), "/d"), " ")
+    assert summary.ends_with("--tools= --strict-mcp-config --system-prompt-file=/d/system.md --no-session-persistence")
+    let given = chat_environment(["HOME=/h", "MCP_TOOL_TIMEOUT=5"])
+    assert given.len() == 1 + CHAT_ENVIRONMENT.len() && given[0] == "HOME=/h" && !given.contains("MCP_TOOL_TIMEOUT=5")
+    assert given.contains("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=0") && chat_environment([]).is_empty()
 }
 
 test "a failed or stopped answer says so, and the next message does not continue it" {
@@ -137,18 +232,24 @@ test "a failed or stopped answer says so, and the next message does not continue
         let dir = temp.path().clone()
         let heard: Vec<str> = []
         provide { wire.Abort.Never } {
-            let refused = converse(dir, chat_request([user_says("limit")]), mut heard)?
-            assert refused.stop == .Error && refused.error is .Some(why) && why.starts_with("claude: You have hit your limit") && why.contains("claude auth login")
-            assert last_turn([.Assistant(refused)]) is .None
-            let long = converse(dir, chat_request([user_says(std.text.repeat("x", LONGEST_TASK + 1))]), mut heard)?
-            assert long.error is .Some(why) && why.contains("too long for claude")
-            assert claude_chat(setup_in(dir), "/nowhere/claude", chat_request([user_says("x")]), { _ => {} }).stop == .Error
+            install(dir)?
+            provide { Keys("p"), tools.Provider.Claude(setup_in(dir), .Some("$dir/claude")) } {
+                let refused = converse(chat_request([user_says("limit")]), mut heard)
+                assert refused.stop == .Error && refused.error is .Some(why) && why.starts_with("claude: You have hit your limit") && why.contains("claude auth login")
+                assert last_turn([.Assistant(refused)]) is .None
+            }
+            provide { Keys("p"), tools.Provider.Claude(setup_in(dir), .Some("/nowhere/claude")) } {
+                let missing = converse(chat_request([user_says("x")]), mut heard)
+                assert missing.stop == .Error && missing.error is .Some(why) && !why.contains("auth login")
+            }
         }
         provide { StopOnce("$dir/ready") } {
-            let stopped = converse(dir, chat_request([user_says("wait")]), mut heard)?
-            assert stopped.stop == .Aborted && stopped.response_id is .None && block_text(stopped.content) == "Hm"
+            provide { Keys("p"), tools.Provider.Claude(setup_in(dir), .Some("$dir/claude")) } {
+                let stopped = converse(chat_request([user_says("wait")]), mut heard)
+                assert stopped.stop == .Aborted && stopped.response_id is .None && block_text(stopped.content) == "Hm"
+            }
         }
-        assert contents("$dir/ended") == "asked\n"
+        provide { wire.Abort.Never } { assert is_gone(dir, contents("$dir/pid").trim()) }
     }
 }
 
