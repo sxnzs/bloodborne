@@ -19,7 +19,7 @@ pub enum IdRule {
 }
 
 /// The transcript as `model` should see it: other models' private reasoning dropped, call ids
-/// rewritten by `rule`, failed turns skipped and every tool call answered.
+/// rewritten by `rule`, failed turns skipped, stopped ones cut to their text and every tool call answered.
 pub fn transform_messages(messages: Vec<wire.Message>, model: wire.Model, rule: IdRule) -> Vec<wire.Message> {
     answer_every_call(adapt_to_model(messages, model, rule))
 }
@@ -246,7 +246,11 @@ priv fn answer_every_call(messages: Vec<wire.Message>) -> Vec<wire.Message> {
             .Assistant(a) => {
                 close_calls(mut pending, mut out)
                 // A turn that failed part way is not replayed: the model retries from before it.
-                if a.stop == .Error || a.stop == .Aborted { continue }
+                if a.stop == .Error { continue }
+                if a.stop == .Aborted {
+                    if text_alone(a) is .Some(said) { out.push(.Assistant(said)) }
+                    continue
+                }
                 for b in a.content {
                     if b is .Call(c) { pending.calls.push(c.clone()) }
                 }
@@ -268,6 +272,17 @@ priv fn answer_every_call(messages: Vec<wire.Message>) -> Vec<wire.Message> {
     }
     close_calls(mut pending, mut out)
     out
+}
+
+// What a reply said before the user stopped it. The user still sees that text and may refer to it. Its calls never
+// ran, its reasoning may be cut, and a text signature can name an item that is refused without that reasoning.
+priv fn text_alone(a: wire.AssistantMessage) -> Option<wire.AssistantMessage> {
+    let said = a.clone()
+    said.content = []
+    for b in a.content {
+        if b is .Text { text, .. } && !std.text.trim(text).is_empty() { said.content.push(.Text { text: text.clone() }) }
+    }
+    if said.content.is_empty() { .None } else { .Some(said) }
 }
 
 priv fn close_calls(mut pending: Pending, mut out: Vec<wire.Message>) {

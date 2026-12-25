@@ -44,6 +44,26 @@ test "failed turns are skipped and unanswered calls get a result" {
     assert out[4] is .User { .. }
 }
 
+test "a reply the user stopped keeps its text, which is still on the screen, and nothing else" {
+    let model = test_model("openai-responses", "openai", "b")
+    let stopped = reply_from(model, [
+        .Thinking { text: "hm", signature: .Some("cut") },
+        .Text { text: "half", signature: .Some("msg_1") },
+        .Call(wire.ToolCall { id: "t1", name: "read", args: "{\"pa" }),
+    ])
+    stopped.stop = .Aborted
+    let out = transform_messages([user("go"), .Assistant(stopped.clone()), user("next")], model, .Responses)
+    assert out.len() == 3
+    let .Assistant(kept) = out[1].clone() else { assert false; return }
+    // The signature names an item that needs the reasoning before it.
+    assert kept.content.len() == 1 && kept.content[0] is .Text { text: "half", signature: .None }
+    assert out[2] is .User { .. }
+
+    // Stopped before any text.
+    stopped.content = [.Thinking { text: "hm" }, .Text { text: " \n" }]
+    assert transform_messages([user("go"), .Assistant(stopped.clone()), user("next")], model, .Responses).len() == 2
+}
+
 test "images become one note for a model without vision" {
     let model = test_model("anthropic-messages", "anthropic", "b")
     model.images = false
