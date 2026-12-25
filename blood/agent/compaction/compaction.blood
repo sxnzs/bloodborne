@@ -127,7 +127,7 @@ priv fn ask(core: Core, prompt: str, label: str) -> Summary
             let wait = core.retry.wait_ms(attempt, m)
             // Nothing else shows this wait, and a server may ask for a long one.
             if wait > core.retry.delay_ms(attempt) {
-                Host.emit(.Notice { text: "$label waits ${wait / 1000}s, as the provider asked.", is_error: false })
+                Host.emit(.Notice { text: "$label waits ${wait / 1000}s before it tries again.", is_error: false })
             }
             if !Pause.wait(wait) { fail .Cancelled }
             continue

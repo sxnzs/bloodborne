@@ -56,9 +56,17 @@ test "retryable texts" {
     let program = failed("overloaded_error")
     program.api = wire.PROGRAM_API
     assert !is_retryable(program)
-    let refused = failed("overloaded_error")
-    refused.server_retry = .Never
-    assert !is_retryable(refused)
+}
+
+test "a server's wait counts between the usual wait and the cap" {
+    let m = failed("overloaded_error")
+    let p = RetryPolicy { cap_ms: 20000 }
+    for (asked, want) in [(1000u64, 4000u64), (7000, 7000), (45000, 20000)] {
+        m.retry_after_ms = .Some(asked)
+        assert p.wait_ms(2, m) == want
+    }
+    m.retry_after_ms = .None
+    assert p.wait_ms(2, m) == 4000
 }
 
 test "retry waits double up to the cap" {

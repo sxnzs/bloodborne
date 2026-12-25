@@ -68,18 +68,23 @@ priv fn leading_number(text: str) -> Option<f64> {
 
 const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
-/// `Wed, 21 Oct 2015 07:28:00 GMT` as epoch milliseconds.
+/// `Wed, 21 Oct 2015 07:28:00 GMT` as epoch milliseconds. Any other form is `None`.
 pub fn http_date_ms(text: str) -> Option<i64> {
     let t = std.text.trim(text)
-    if t.len() != 29 || !t.ends_with(" GMT") { return .None }
+    if t.len() != 29 { return .None }
+    // By byte, because a server can send a character of several bytes anywhere.
+    let shape = "..., .. ... .... ..:..:.. GMT"
+    for i in 0..shape.len() { if shape.byte(i) != '.' && t.byte(i) != shape.byte(i) { return .None } }
     let day = digits_at(t, 5, 2)?
     let year = digits_at(t, 12, 4)?
     let hour = digits_at(t, 17, 2)?
     let minute = digits_at(t, 20, 2)?
     let second = digits_at(t, 23, 2)?
+    if day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 { return .None }
     let month = 0i64
     for i in 0..12u64 {
-        if t[8..11] == MONTHS[i] { month = i.to_i64() + 1 }
+        let name = MONTHS[i]
+        if t.byte(8) == name.byte(0) && t.byte(9) == name.byte(1) && t.byte(10) == name.byte(2) { month = i.to_i64() + 1 }
     }
     if month == 0 { return .None }
     // Days since 1970-01-01, counting years from March so the leap day is last.

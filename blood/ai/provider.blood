@@ -312,22 +312,18 @@ priv fn send_with_retries(config: ProviderConfig, ready: Prepared, began: u64, o
             .Done { message } => return message.clone(),
             .Refused { status, headers, problem } => {
                 if !retryable(status, headers) || problem.starts_with(PLAN_USED_UP) {
-                    let refused = failed_message(ready.model, began, problem)
-                    if header_value(headers, "x-should-retry") == .Some("false") { refused.server_retry = .Never }
-                    return refused
+                    return failed_message(ready.model, began, problem)
                 }
                 let wait = retry_delay(headers, tried, wall_ms().to_i64(), jitter())
                 let limit = config.max_retry_delay_ms
-                if wait.from_server && limit > 0 && wait.ms > limit {
+                let too_long = wait.from_server && limit > 0 && wait.ms > limit
+                if tried >= config.max_retries || too_long {
                     let asked = (wait.ms + 999) / 1000
                     let most = (limit + 999) / 1000
-                    let refused = failed_message(ready.model, began, "Server requested ${asked}s retry delay (max: ${most}s). $problem")
-                    refused.server_retry = .Never
-                    return refused
-                }
-                if tried >= config.max_retries {
-                    let refused = failed_message(ready.model, began, problem)
-                    if wait.from_server { refused.server_retry = .After { ms: wait.ms } }
+                    let why = if tried >= config.max_retries { "" } else { "Server requested ${asked}s retry delay (max: ${most}s). " }
+                    let refused = failed_message(ready.model, began, "$why$problem")
+                    // The agent may try again by itself, and then waits this long.
+                    if wait.from_server { refused.retry_after_ms = .Some(if too_long { limit } else { wait.ms }) }
                     return refused
                 }
                 if !sleep_unless_aborted(wait.ms) {

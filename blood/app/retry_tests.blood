@@ -62,14 +62,14 @@ test "a server's word on retrying is followed without any setting" {
             let four = after_refusals(state, [("retry-after-ms", "9500"), ("retry-after", "0"), ("retry-after", "soon"), ("retry-after", "1")])?
             assert four.waits == [9500, 4000, 8000] && four.sent == 4
 
-            // Too long a wait ends the run and says so.
-            for text in ["120", "99999999999999999999999999"] {
-                let long = after_refusals(state, [("retry-after", text.clone())])?
-                assert long.waits.is_empty() && long.sent == 1
-                assert long.ends[0].starts_with("Server requested ") && long.ends[0].ends_with("s retry delay (max: 60s). 429 slow down")
-            }
-            let never = after_refusals(state, [("x-should-retry", "false")])?
-            assert never.waits.is_empty() && never.sent == 1 && never.ends == ["429 slow down"]
+            // A wait over the limit is cut to it, and the run goes on until its tries are used up.
+            let long = after_refusals(state, [("retry-after", "120"), ("retry-after", "99999999999999999999999999")])?
+            assert long.waits == [60000, 60000] && long.sent == 3
+            let busy = after_refusals(state, [("retry-after", "120"), ("retry-after", "120"), ("retry-after", "120"), ("retry-after", "120")])?
+            assert busy.waits == [60000, 60000, 60000] && busy.sent == 4
+            // This header is for the provider's own retries. The agent goes by what the error says.
+            let refused = after_refusals(state, [("x-should-retry", "false")])?
+            assert refused.waits == [2000] && refused.sent == 2
         }
     }
 }

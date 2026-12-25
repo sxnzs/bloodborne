@@ -14,7 +14,7 @@ test "messages survive a round trip unchanged" {
 test "what a server said about retrying is not written" {
     let m = AssistantMessage { api: "a", provider: "p", model: "m", stop: .Error, error: .Some("429") }
     let json = m.to_json()
-    m.server_retry = .After { ms: 7000 }
+    m.retry_after_ms = .Some(7000)
     assert m.to_json() == json
 }
 

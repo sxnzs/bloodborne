@@ -55,10 +55,10 @@ test "a second overflow gives up" {
 
 test "a summary waits as long as the server asks, says so, and Esc ends the wait" {
     let busy = broken("503")
-    busy.server_retry = .After { ms: 45000 }
+    busy.retry_after_ms = .Some(45000)
     let s = play_all(Stage { replies: [broken("prompt is too long"), busy.clone(), reply("SUMMARY")] }, 4)?
     assert s.waits == [45000] && s.requests.len() == 4
-    assert only(s, ["compact", "Summ"]) == "compact overflow,Summarization waits 45s, as the provider asked.,compact. ok"
+    assert only(s, ["compact", "Summ"]) == "compact overflow,Summarization waits 45s before it tries again.,compact. ok"
     let left = play_all(Stage { replies: [broken("prompt is too long"), busy], abort_in_wait: true }, 4)?
     assert left.waits == [45000] && left.requests.len() == 2
 }
