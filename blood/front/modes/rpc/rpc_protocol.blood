@@ -250,7 +250,8 @@ priv fn rpc_command(mut rpc: RpcSession, id: Option<str>, kind: str, request: st
                 step.out.push(rpc_failure(id, kind, "Unknown agent mode: $raw"))
                 return
             }
-            rpc.status.agent_mode = mode
+            // A run keeps the mode it began with; the core reports the new one when it takes over.
+            if !rpc_running(rpc) { rpc.status.agent_mode = mode }
             step.send.push(.SetAgentMode(mode))
             step.out.push(rpc_success(id, kind, ""))
         }

@@ -285,6 +285,15 @@ test "set_agent_mode validates mode and reflects in get_state" {
     assert string_at(one(rpc.line("{\"type\":\"get_state\"}"))?, "data.agentMode") == "plan"
 }
 
+test "a mode that is set during a run is reported when the core has switched" {
+    let rpc = rpc_started()
+    let _ = rpc.line("{\"type\":\"prompt\",\"message\":\"hi\"}")
+    assert kinds(rpc.line("{\"type\":\"set_agent_mode\",\"mode\":\"plan\"}").send) == ["mode plan"]
+    assert string_at(one(rpc.line("{\"type\":\"get_state\"}"))?, "data.agentMode") == "build"
+    let _ = rpc.event(.Status(wire.Status { cwd: "/w", agent_mode: .Plan }), 0)
+    assert string_at(one(rpc.line("{\"type\":\"get_state\"}"))?, "data.agentMode") == "plan"
+}
+
 test "a waiting call is answered by its id, and refused when the input ends" {
     let rpc = rpc_started()
     let question: wire.Event = .CallWaits { request_id: "ask-1", call: wire.ToolCall { id: "c", name: "bash", args: "{\"command\":\"ls\"}" }, always: "this exact command" }
