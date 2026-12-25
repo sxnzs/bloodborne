@@ -144,7 +144,7 @@ priv fn edit_file(
     // After a change the model has not seen, it still does not know the whole file.
     let known = !changed_unseen(turns, setup, path, before.view_of())
     write_replacing(path, after.view_of(), .Some(before))?
-    if known { note_seen(turns, setup, path, after.view_of()) }
+    if known { note_written(turns, setup, path, after.view_of()) }
     let count = pairs.len()
     detailed_outcome("Successfully replaced $count block(s) in $shown.", details)
 }

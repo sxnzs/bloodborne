@@ -18,6 +18,8 @@ pub struct ToolOutcome {
 pub struct ToolContext {
     pub session_id: str = ""
     pub session_path: Option<str> = .None
+    /// The response that makes the call. Calls with the same one were written before any of them had a result.
+    pub reply_id: str = ""
     pub provider: str = ""
     pub model: str = ""
     pub thinking: Thinking = .Off

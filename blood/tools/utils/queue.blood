@@ -1,11 +1,11 @@
 // The mutation queue: calls that change the same file run one at a time, in the order they arrived.
 namespace tools
 
-/// Tickets handed out and served, per file, and what was last seen in each (see `note_seen`).
+/// Tickets handed out and served, per file, and what was last seen in each.
 pub struct Turns {
     pub issued: Map<str, u64> = Map.new()
     pub served: Map<str, u64> = Map.new()
-    pub seen: Map<str, str> = Map.new()
+    pub seen: Map<str, Seen> = Map.new()
 }
 
 /// The key two spellings of one file share: its real path, or the path itself before it exists.

@@ -45,7 +45,9 @@ pub fn run_agent(mut core: Core, prompts: Vec<wire.Message>, poll_first: bool) -
         more = false
         if action is .Dispatch || action is .Truncate {
             // Refused calls always need another turn.
-            let batch = if action is .Truncate { Batch { results: refuse_truncated(calls) } } else { run_tools(calls, core.sequential_tools, core.tool_context()) }
+            let context = core.tool_context()
+            context.reply_id = end.last_id.clone()
+            let batch = if action is .Truncate { Batch { results: refuse_truncated(calls) } } else { run_tools(calls, core.sequential_tools, context) }
             results = batch.results.clone()
             more = batch_wants_more(batch.stops)
             for r in results { let _ = core.keep(.ToolResult(r.clone()))? }

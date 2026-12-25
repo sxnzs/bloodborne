@@ -34,17 +34,18 @@ priv fn write_file(setup: Setup, turns: view std.sync.Mutex<Turns>, path: str, s
     }
     check_abort()?
     let bytes = std.bytes.of_str(content)
-    write_replacing(path, bytes.view_of(), known_content(setup, turns, path, shown)?)?
-    note_seen(turns, setup, path, bytes.view_of())
+    write_replacing(path, bytes.view_of(), known_content(setup, turns, path, shown, bytes.view_of())?)?
+    note_written(turns, setup, path, bytes.view_of())
 }
 
-// What the file holds now, or nothing if it is new or cannot be read. Refuses if the conversation knows an older content.
-priv fn known_content(setup: Setup, turns: view std.sync.Mutex<Turns>, path: str, shown: str) -> Option<Vec<u8>>
-    needs { std.sys.Fs } fails { Refusal } {
+// What the file holds now, or nothing if it is new or cannot be read. Refuses if the conversation knows an older
+// content, unless writing `next` would change nothing.
+priv fn known_content(setup: Setup, turns: view std.sync.Mutex<Turns>, path: str, shown: str, next: [u8])
+    -> Option<Vec<u8>> needs { std.sys.Fs } fails { Refusal } {
     let target = resolve_target(path)?
     if target.mode is .None { return .None }
     let .Ok(now) = try std.sys.Fs.read(path) else { return .None }
-    if changed_unseen(turns, setup, path, now.view_of()) {
+    if !std.bytes.eq(now.view_of(), next) && changed_unseen(turns, setup, path, now.view_of()) {
         // `read` does not follow a link, so it needs the file's own name.
         let name = if target.path == path { shown } else { target.path }
         fail Refusal { message: "$shown changed after you last read or wrote it: the user or a command changed it. Nothing was written. Use read on $name, then write again." }

@@ -76,6 +76,12 @@ test "tools are told which conversation and model they run for" {
     assert c.session_id == "sid" && c.session_path is .Some(_) && c.provider == "p" && c.model == "m" && !c.images
 }
 
+test "calls of one response are told that they belong together" {
+    let s = play(Stage { replies: [calling(["a", "b"]), calling(["c"])] }, false)?
+    let ids = [s.contexts[0].reply_id.clone(), s.contexts[1].reply_id.clone(), s.contexts[2].reply_id.clone()]
+    assert !ids[0].is_empty() && ids[0] == ids[1] && ids[1] != ids[2]
+}
+
 test "the level follows what each model offers and returns with the one that has it" {
     let few = test_model()
     few.id = "few"

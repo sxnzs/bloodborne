@@ -11,7 +11,7 @@ priv const BINARY_SNIFF_BYTES: u64 = 8000
 /// Reads `path`. Text comes truncated with a note on how to continue.
 pub fn read_tool(setup: Setup, turns: view std.sync.Mutex<Turns>, args: std.json.Value) -> wire.ToolOutcome
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
-    let (outcome, _range) = read_with_range(setup, args) { path, bytes => note_seen(turns, setup, path, bytes) }?
+    let (outcome, _range) = read_with_range(setup, args) { path, bytes => note_read(turns, setup, path, bytes) }?
     outcome
 }
 

@@ -1,21 +1,55 @@
 // What each conversation last saw in a file, so that `write` does not undo a change made by somebody else.
 namespace tools
 
-// The content is kept as a digest: a session may read many large files.
+/// What one conversation knows of one file. Contents are kept as digests: a session may read many large files.
+pub struct Seen {
+    known: Option<str> = .None
+    /// What a read found, until the model has the result of the response `read_in`.
+    read: Option<str> = .None
+    read_in: str = ""
+    /// The response that last wrote the file.
+    wrote_in: str = ""
+}
+
 priv fn digest(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
 
 priv fn seen_key(setup: Setup, path: str) -> str needs { std.sys.Fs } { "${setup.session}\n${queue_key(path)}" }
 
-/// Notes that the conversation knows the file at `path` to hold `bytes`.
-pub fn note_seen(turns: view std.sync.Mutex<Turns>, setup: Setup, path: str, bytes: [u8]) needs { std.sys.Fs } {
+// Calls of one response were all written before any of them had a result. A read counts from the next response on.
+priv fn Seen.settle(mut s: Seen, reply: str) {
+    if s.read.is_none() || (s.read_in == reply && !reply.is_empty()) { return }
+    s.known = s.read.clone()
+    s.read = .None
+}
+
+/// Notes that `read` found `bytes` in the file at `path`.
+pub fn note_read(turns: view std.sync.Mutex<Turns>, setup: Setup, path: str, bytes: [u8]) needs { std.sys.Fs } {
     let key = seen_key(setup, path)
     let now = digest(bytes)
-    turns.with { mut t => t.seen.insert(key.clone(), now.clone()) }
+    turns.with { mut t =>
+        let s = t.seen.get_cloned(key) ?? Seen {}
+        s.settle(setup.reply)
+        // Beside a write of the same response, this may be the content from before it.
+        if s.wrote_in != setup.reply || setup.reply.is_empty() {
+            s.read = .Some(now.clone())
+            s.read_in = setup.reply.clone()
+            let _ = t.seen.insert(key.clone(), s)
+        }
+    }
+}
+
+/// Notes that the conversation itself made the file at `path` hold `bytes`.
+pub fn note_written(turns: view std.sync.Mutex<Turns>, setup: Setup, path: str, bytes: [u8]) needs { std.sys.Fs } {
+    let key = seen_key(setup, path)
+    let now = digest(bytes)
+    turns.with { mut t => t.seen.insert(key.clone(), Seen { known: .Some(now.clone()), wrote_in: setup.reply.clone() }) }
 }
 
 /// Whether the file at `path`, which holds `bytes`, is not as the conversation last saw it. A file it never saw is not.
 pub fn changed_unseen(turns: view std.sync.Mutex<Turns>, setup: Setup, path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
     let key = seen_key(setup, path)
-    let .Some(before) = turns.with({ mut t => t.seen.lookup(key) }) else { return false }
-    before != digest(bytes)
+    let last = turns.with({ mut t => t.seen.get_cloned(key) }) ?? Seen {}
+    last.settle(setup.reply)
+    let .Some(known) = last.known else { return false }
+    known != digest(bytes)
 }

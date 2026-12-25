@@ -61,6 +61,53 @@ priv fn ask_in(session: str, name: str, args: str) -> str needs { wire.Toolbox }
     said(wire.Toolbox.run(call(name, args), wire.ToolContext { session_id: session.clone() }) { _text => {} })
 }
 
+// A call of the response `reply`.
+priv fn ask_of(reply: str, name: str, args: str) -> str needs { wire.Toolbox } {
+    said(wire.Toolbox.run(call(name, args), wire.ToolContext { session_id: "s", reply_id: reply.clone() }) { _text => {} })
+}
+
+test "a read counts for a write only once the model has its result" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-reply")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let read_a = "{\"path\":\"a\"}"
+        let write_a = "{\"path\":\"a\",\"content\":\"mine\"}"
+        provide { Toolbox.Live(setup_in(dir), ["read", "edit", "write"]) } {
+            put("$dir/a", "one")?
+            assert ask_of("r1", "read", read_a) == "one"
+            put("$dir/a", "two")?
+            // Both calls are in one response, so the model wrote the second before it knew what the first gives.
+            assert ask_of("r2", "read", read_a) == "two"
+            assert ask_of("r2", "write", write_a).contains("changed after you last") && contents("$dir/a") == "two"
+            assert ask_of("r3", "write", write_a).starts_with("Successfully")
+            // What the response wrote itself is known at once, and a read beside it takes nothing away.
+            assert ask_of("r4", "read", read_a) == "mine"
+            assert ask_of("r4", "edit", "{\"path\":\"a\",\"oldText\":\"mine\",\"newText\":\"ours\"}").starts_with("Successfully")
+            assert ask_of("r4", "write", write_a).starts_with("Successfully")
+            assert ask_of("r4", "read", read_a) == "mine"
+            assert ask_of("r5", "write", write_a).starts_with("Successfully")
+            // The user undoes the last write, back to something the model once read.
+            assert ask_of("r5", "write", "{\"path\":\"a\",\"content\":\"new\"}").starts_with("Successfully")
+            put("$dir/a", "mine")?
+            assert ask_of("r6", "write", "{\"path\":\"a\",\"content\":\"newer\"}").contains("changed after you last")
+        }
+    }
+}
+
+test "a write of what the file holds already is not refused" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-same")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        provide { Toolbox.Live(setup_in(dir), ["write"]) } {
+            assert write_a("s", "a", "one") == "ok"
+            put("$dir/a", "two")?
+            assert write_a("s", "a", "two") == "ok" && write_a("s", "a", "three") == "ok"
+        }
+    }
+}
+
 priv fn write_a(session: str, path: str, content: str) -> str needs { wire.Toolbox } {
     let answer = ask_in(session, "write", "{\"path\":\"$path\",\"content\":\"$content\"}")
     if answer.starts_with("Successfully") { "ok" } else { answer }
