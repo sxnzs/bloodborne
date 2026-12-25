@@ -28,7 +28,6 @@ pub struct SubagentConfig {
     pub compaction: CompactionPolicy = CompactionPolicy {}
     pub sequential_tools: bool = false
     pub files: Vec<ContextFile> = []
-    pub parent_mode: wire.AgentMode = .Build
     /// Off when the command line leaves `task` out.
     pub task_enabled: bool = true
 }
@@ -118,7 +117,7 @@ pub layer AgentToolbox(mode: wire.AgentMode, cfg: SubagentConfig): wire.Toolbox
         if call.name == TASK_TOOL_NAME {
             if !cfg.task_enabled || wire.Toolbox.specs().is_empty() { return subagent_error("Tool task not found") }
             // In Ask mode the subagent's own calls wait, so starting it need not.
-            return run_subagent(call, cfg)
+            return run_subagent(call, mode, cfg)
         }
         if mode == .Plan && !allowed(wire.Toolbox.specs(), call.name, mode) {
             return subagent_error("Tool \"${call.name}\" is disabled in plan mode. Switch to build mode (/build or Tab) to edit files or run shell commands.")
@@ -189,13 +188,13 @@ priv fn parse_task_args(raw: str) -> std.Result<TaskArgs, str> {
     .Ok(TaskArgs { prompt, agent_kind, label })
 }
 
-priv fn run_subagent(call: wire.ToolCall, cfg: SubagentConfig) -> wire.ToolOutcome
+priv fn run_subagent(call: wire.ToolCall, parent: wire.AgentMode, cfg: SubagentConfig) -> wire.ToolOutcome
     needs { wire.Toolbox, Approver, Host, wire.Provider, wire.Abort, Pause, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let args = match parse_task_args(call.args) {
         .Ok(parsed) => parsed,
         .Err(why) => return subagent_error(why),
     }
-    let mode: wire.AgentMode = if args.agent_kind == "explore" { .Plan } else { cfg.parent_mode }
+    let mode: wire.AgentMode = if args.agent_kind == "explore" { .Plan } else { parent }
     let read_only = mode == .Plan
     let state = std.sync.Shared.new_mutex(SubagentState {})
     defer std.sync.Shared.release_mutex(move state)

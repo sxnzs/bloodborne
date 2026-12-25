@@ -25,7 +25,7 @@ priv struct Asked {
 // The text each call came to.
 priv fn run_calls(mode: wire.AgentMode, calls: Vec<(str, str)>, desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Vec<str>
     needs { wire.Toolbox, Host, wire.Provider, wire.Abort, Pause, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } {
-    let cfg = SubagentConfig { cwd: "/w", model: test_model(), parent_mode: mode }
+    let cfg = SubagentConfig { cwd: "/w", model: test_model() }
     let out: Vec<str> = []
     provide { DeskApprover(desk), AgentToolbox(mode, cfg) } {
         for (name, args) in calls {

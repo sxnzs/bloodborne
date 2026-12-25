@@ -190,7 +190,6 @@ priv fn Engine.handle(mut e: Engine, c: wire.Command, desk: std.sync.Shared<std.
                 compaction: e.core.compaction,
                 sequential_tools: e.core.sequential_tools,
                 files: e.setup.prompt.files.clone(),
-                parent_mode: e.agent_mode,
                 task_enabled: e.setup.task_enabled,
             }
             let before = todos.get()
