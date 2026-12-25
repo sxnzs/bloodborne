@@ -116,7 +116,22 @@ pub fn make_room(mut core: Core, reply: Reply, even_aborted: bool) -> bool
 pub fn compact_if_full(mut core: Core) needs { Host, wire.Provider, wire.Abort, Pause, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     if core.model.context_window == 0 { return }
     let tokens = core.session.estimate().tokens
-    if core.compaction.wants(tokens, core.model.context_window) { let _ = compact_auto(mut core, .Threshold, false) }
+    if !core.compaction.wants(tokens, core.model.context_window) { return }
+    warn_of_small_window(mut core)
+    let _ = compact_auto(mut core, .Threshold, false)
+}
+
+// Says once for each model that its window has no useful room beside the instructions, which no compaction can change.
+priv fn warn_of_small_window(mut core: Core) needs { Host } {
+    let m = core.model.clone()
+    if !core.compaction.flexible || core.warned_model == m.id { return }
+    let prompt = core.session.prompt_state().tokens()
+    if core.compaction.room(m.context_window, prompt) >= useful_room(m.context_window) { return }
+    core.warned_model = m.id.clone()
+    Host.emit(.Notice {
+        text: "The context window of ${m.name} (${m.context_window} tokens) is too small for this setup: the instructions and tools alone take about $prompt. Older messages will be summarised often. Use a model with a larger window, fewer tools or a shorter AGENTS.md.",
+        is_error: false,
+    })
 }
 
 @derive(Copy)

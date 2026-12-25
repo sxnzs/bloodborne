@@ -15,6 +15,10 @@ test "settings read values, defaults and model overrides" {
     assert s.compaction_for("p", "m", 200000).keep_recent == 20000
     // On a small window only the value nobody wrote shrinks.
     assert s.compaction_for("p", "z", 32000).reserve == 10 && s.compaction_for("p", "z", 32000).keep_recent == 10000
+    assert s.compaction_for("p", "z", 32000).flexible && !s.compaction_for("p", "z", 200000).flexible
+    for written in [r#"{"compaction":{"keepRecentTokens":10000}}"#, r#"{"compaction":{"modelOverrides":{"p/m":{"keepRecentTokens":10000}}}}"#] {
+        assert !settings_from(written, "{}").compaction_for("p", "m", 32000).flexible
+    }
 }
 
 test "a settings file must be an object" {

@@ -19,11 +19,17 @@ pub fn CompactReason.name(r: CompactReason) -> str {
     }
 }
 
+// The policy beside the instructions and tools the model gets now.
+priv fn Core.fitting_policy(c: Core) -> CompactionPolicy {
+    if !c.compaction.flexible { return c.compaction }
+    c.compaction.beside(c.model.context_window, c.session.prompt_state().tokens())
+}
+
 /// Compacts because the user asked. Every outcome is reported through events.
 pub fn compact_now(mut core: Core, instructions: str) -> bool
     needs { Host, wire.Provider, wire.Abort, Pause, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     Host.emit(.CompactionStart { reason: "manual" })
-    let plan = core.session.plan(core.compaction)
+    let plan = core.session.plan(core.fitting_policy())
     if plan is .Some(p) { return finish(mut core, p, .Manual, instructions, false) }
     let branch = core.session.branch()
     let again = !branch.is_empty() && core.session.entries[branch[branch.len() - 1]].kind is .Compaction(_)
@@ -36,7 +42,10 @@ pub fn compact_now(mut core: Core, instructions: str) -> bool
 /// tells the front end that the failed request is sent again afterwards.
 pub fn compact_auto(mut core: Core, reason: CompactReason, then_retry: bool) -> bool
     needs { Host, wire.Provider, wire.Abort, Pause, std.sys.Clock, std.sys.Fs, std.sys.Random } {
-    let .Some(plan) = core.session.plan(core.compaction) else { return false }
+    let policy = core.fitting_policy()
+    let .Some(plan) = core.session.plan(policy) else { return false }
+    // Beside long instructions the context can stay over the threshold. Wait until there is enough to summarise.
+    if reason == .Threshold && policy.flexible && plan.takes() < useful_room(core.model.context_window) { return false }
     Host.emit(.CompactionStart { reason: reason.name() })
     finish(mut core, plan, reason, "", then_retry)
 }

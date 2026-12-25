@@ -7,6 +7,8 @@ pub struct CompactionPolicy {
     pub enabled: bool = true
     pub reserve: u64 = 16384
     pub keep_recent: u64 = 20000
+    /// `keep_recent` follows from a small window, not from the settings, so it can shrink further. See `beside`.
+    pub flexible: bool = false
 }
 
 // The smallest window that has room for the usual reserve and recent work.
@@ -19,7 +21,25 @@ pub fn CompactionPolicy.for_window(window: u64) -> CompactionPolicy {
     if window == 0 || window >= FULL_POLICY_WINDOW { return p }
     p.reserve = p.reserve * window / FULL_POLICY_WINDOW
     p.keep_recent = p.keep_recent * window / FULL_POLICY_WINDOW
+    p.flexible = true
     p
+}
+
+/// What a window has left for the conversation, below the reserve and beside `prompt` tokens of instructions and tools.
+pub fn CompactionPolicy.room(p: CompactionPolicy, window: u64, prompt: u64) -> u64 {
+    let used = p.reserve + prompt
+    if window > used { window - used } else { 0 }
+}
+
+/// The least a conversation needs, and the least a compaction must take away to be worth its request.
+priv fn useful_room(window: u64) -> u64 { window / 8 }
+
+/// The policy beside `prompt` tokens that no compaction takes away. A quarter of the remaining room is kept, so that
+/// the summary and the next turns fit in the rest.
+pub fn CompactionPolicy.beside(p: CompactionPolicy, window: u64, prompt: u64) -> CompactionPolicy {
+    let out = p
+    if p.flexible { out.keep_recent = std.num.min(p.keep_recent, std.num.max(p.room(window, prompt) / 4, window / 32)) }
+    out
 }
 
 /// Whether a context of `tokens` leaves less than the reserve free.
@@ -66,6 +86,14 @@ pub fn Session.plan(s: Session, policy: CompactionPolicy) -> Option<Plan> {
     if plan.history.is_empty() && plan.turn_start.is_empty() { return .None }
     note_files(mut plan)
     .Some(plan)
+}
+
+/// The size of what the plan replaces with a summary.
+pub fn Plan.takes(p: Plan) -> u64 {
+    let n: u64 = 0
+    for m in p.history { n += message_tokens(m) }
+    for m in p.turn_start { n += message_tokens(m) }
+    n
 }
 
 priv fn Session.messages_between(s: Session, all: Vec<Projected>, from: u64, to: u64) -> Vec<wire.Message> {

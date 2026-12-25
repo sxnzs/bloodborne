@@ -18,6 +18,8 @@ pub struct Core {
     pub attempt: u64 = 0
     /// Whether this prompt already used its one compact-and-retry.
     pub recovered: bool = false
+    /// The model whose window was already reported as too small.
+    pub warned_model: str = ""
 }
 
 /// Appends a message to the session and returns its entry id.

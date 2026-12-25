@@ -138,17 +138,18 @@ pub fn Settings.branch_reserve(s: Settings) -> u64 { num_at(s.raw, "branchSummar
 /// When to compact for one model. `compaction.modelOverrides["provider/id"]` wins over the general values,
 /// and a value nobody wrote follows from the model's context window.
 pub fn Settings.compaction_for(s: Settings, provider: str, id: str, window: u64) -> CompactionPolicy {
-    let usual = CompactionPolicy.for_window(window)
-    let general = CompactionPolicy {
-        enabled: bool_at(s.raw, "compaction", "enabled", true),
-        reserve: num_at(s.raw, "compaction", "reserveTokens", usual.reserve),
-        keep_recent: num_at(s.raw, "compaction", "keepRecentTokens", usual.keep_recent),
-    }
+    let policy = CompactionPolicy.for_window(window)
+    policy.enabled = bool_at(s.raw, "compaction", "enabled", true)
     let own = part(part(part(s.raw, "compaction"), "modelOverrides"), "$provider/$id")
-    let c = std.json.Cursor.new(own)
-    general.reserve = c.u64_or("reserveTokens", general.reserve) ?? general.reserve
-    general.keep_recent = c.u64_or("keepRecentTokens", general.keep_recent) ?? general.keep_recent
-    general
+    for written in [part(s.raw, "compaction"), own] {
+        let c = std.json.Cursor.new(written)
+        policy.reserve = c.u64_or("reserveTokens", policy.reserve) ?? policy.reserve
+        if (c.opt_u64("keepRecentTokens") ?? .None) is .Some(tokens) {
+            policy.keep_recent = tokens
+            policy.flexible = false
+        }
+    }
+    policy
 }
 
 priv fn provider_num(raw: str, key: str) -> Option<u64> {

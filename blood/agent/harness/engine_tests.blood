@@ -133,14 +133,8 @@ test "a compaction with nothing to do says so" {
     assert found
 }
 
-// Which of nine prompts of about 2000 tokens each led to a compaction, on a model with a window of 12000.
-priv fn compacted_prompts(setup: Setup, before: Vec<wire.Command>) -> str {
-    let small = test_model()
-    small.id = "small"
-    small.context_window = 12000
-    let commands = before.clone()
-    for _i in 0..9 { commands.push(.Prompt { text: "word ".repeat(1600), images: [] }) }
-    let s = served(Stage { models: [small] }, setup.clone(), commands)
+// Which prompts led to a compaction, as numbers from 1.
+priv fn compactions(s: Served) -> str {
     let out: Vec<str> = []
     let prompt: u64 = 0
     for e in s.events {
@@ -148,6 +142,57 @@ priv fn compacted_prompts(setup: Setup, before: Vec<wire.Command>) -> str {
         if e is .CompactionEnd { summary: .Some(_), .. } { out.push("$prompt") }
     }
     std.text.join(out, " ")
+}
+
+priv fn small_model(window: u64) -> wire.Model {
+    let small = test_model()
+    small.id = "small"
+    small.context_window = window
+    small
+}
+
+// Nine prompts of about 2000 tokens each, with a model whose window is 12000 at hand.
+priv fn compacted_prompts(setup: Setup, before: Vec<wire.Command>) -> str {
+    let commands = before.clone()
+    for _i in 0..9 { commands.push(.Prompt { text: "word ".repeat(1600), images: [] }) }
+    compactions(served(Stage { models: [small_model(12000)] }, setup.clone(), commands))
+}
+
+// Sixteen turns of about 500 tokens, and summaries of 300, below instructions of `prompt` tokens.
+priv fn long_talk(window: u64, prompt: u64) -> Served {
+    let setup = test_setup()
+    setup.model = .Some(small_model(window))
+    setup.prompt.append = "rule".repeat(prompt)
+    let commands: Vec<wire.Command> = []
+    for _i in 0..16 { commands.push(.Prompt { text: "ask ".repeat(200), images: [] }) }
+    let replies: Vec<wire.AssistantMessage> = []
+    for _i in 0..40 { replies.push(reply("word".repeat(300))) }
+    served(Stage { replies }, setup, commands)
+}
+
+test "a small window leaves room for the instructions, so not every turn is compacted" {
+    for (window, prompt, most) in [(8000u64, 3000u64, 5u64), (12000, 3000, 3), (16000, 9000, 6)] {
+        let s = long_talk(window, prompt)
+        let times = compactions(s).split(" ").len()
+        assert times <= most && times > 0
+        assert notices(s) == ""
+        // The context itself never outgrew the window.
+        for req in s.stage.requests {
+            let size = req.system.len() / 4
+            for m in req.messages { size += message_tokens(m) }
+            assert size < window
+        }
+    }
+}
+
+test "a window that the instructions nearly fill is named as the problem, once" {
+    let s = long_talk(12000, 9000)
+    assert notices(s).split("|").len() == 1
+    assert notices(s).starts_with("The context window of M (12000 tokens) is too small for this setup")
+    let first = compactions(s)
+    assert first.split(" ").len() <= 6
+    // Another model may fit.
+    assert notices(long_talk(100000, 9000)) == ""
 }
 
 test "a small context window is compacted before it is full, but not on every turn" {

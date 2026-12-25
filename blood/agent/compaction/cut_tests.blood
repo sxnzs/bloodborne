@@ -54,6 +54,11 @@ test "the usual values shrink only on a window too small for them" {
     let small = CompactionPolicy.for_window(12000)
     assert small.reserve == 3072 && small.keep_recent == 3750
     assert !small.wants(8928, 12000) && small.wants(8929, 12000)
+    // The instructions take part of the room, and never all of what is kept.
+    assert small.beside(12000, 0).keep_recent == 2232 && small.beside(12000, 5000).keep_recent == 982
+    assert small.beside(12000, 50000).keep_recent == 375
+    let written = CompactionPolicy { keep_recent: 5000 }
+    assert written.beside(12000, 5000).keep_recent == 5000
 }
 
 test "a transcript is written as labelled text" {
