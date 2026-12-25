@@ -42,9 +42,9 @@ priv fn apply_settings(mut e: Engine, desk: std.sync.Shared<std.sync.Mutex<Desk>
     let retrying = e.core.retry.enabled
     e.core.retry = next.retry
     if next.retry.enabled == old.retry.enabled { e.core.retry.enabled = retrying }
-    let (provider, id) = (e.core.model.provider.clone(), e.core.model.id.clone())
-    e.core.compaction = next.compaction_for(provider, id)
-    if e.core.compaction.enabled != old.compaction_for(provider, id).enabled { e.auto_compaction = .None }
+    let (provider, id, window) = (e.core.model.provider.clone(), e.core.model.id.clone(), e.core.model.context_window)
+    e.core.compaction = next.compaction_for(provider, id, window)
+    if e.core.compaction.enabled != old.compaction_for(provider, id, window).enabled { e.auto_compaction = .None }
     if e.auto_compaction is .Some(on) { e.core.compaction.enabled = on }
     let (steering_all, follow_up_all) = queue_modes(desk)
     set_queue_modes(desk,

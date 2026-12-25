@@ -157,7 +157,7 @@ priv fn engine_for(move setup: Setup, move session: Session) -> Engine {
         thinking: if has_model { model.nearest_level(setup.thinking) } else { setup.thinking },
         retry: setup.settings.retry,
     }
-    core.compaction = setup.settings.compaction_for(core.model.provider, core.model.id)
+    core.compaction = setup.settings.compaction_for(core.model.provider, core.model.id, core.model.context_window)
     let wanted = setup.thinking
     let agent_mode = setup.agent_mode
     let scoped = setup.scoped.clone()
@@ -423,7 +423,7 @@ priv fn Engine.set_model(mut e: Engine, provider: str, id: str) needs { Host, wi
 
 priv fn Engine.use_model(mut e: Engine, m: wire.Model) {
     e.core.model = m.clone()
-    e.core.compaction = e.setup.settings.compaction_for(m.provider, m.id)
+    e.core.compaction = e.setup.settings.compaction_for(m.provider, m.id, m.context_window)
     if e.auto_compaction is .Some(on) { e.core.compaction.enabled = on }
     e.has_model = true
     e.core.thinking = m.nearest_level(e.wanted)

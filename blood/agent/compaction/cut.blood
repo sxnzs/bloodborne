@@ -9,6 +9,19 @@ pub struct CompactionPolicy {
     pub keep_recent: u64 = 20000
 }
 
+// The smallest window that has room for the usual reserve and recent work.
+priv const FULL_POLICY_WINDOW: u64 = 64000
+
+/// The policy for a model with this context window (0 if unknown). On a small window the usual values would keep more
+/// than fits, so they shrink with it.
+pub fn CompactionPolicy.for_window(window: u64) -> CompactionPolicy {
+    let p = CompactionPolicy {}
+    if window == 0 || window >= FULL_POLICY_WINDOW { return p }
+    p.reserve = p.reserve * window / FULL_POLICY_WINDOW
+    p.keep_recent = p.keep_recent * window / FULL_POLICY_WINDOW
+    p
+}
+
 /// Whether a context of `tokens` leaves less than the reserve free.
 pub fn CompactionPolicy.wants(p: CompactionPolicy, tokens: u64, window: u64) -> bool {
     p.enabled && tokens + p.reserve > window

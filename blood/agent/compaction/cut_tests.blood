@@ -46,6 +46,16 @@ test "threshold leaves the reserve free" {
     assert !p.wants(99999, 100000)
 }
 
+test "the usual values shrink only on a window too small for them" {
+    for window in [0u64, 64000, 65536, 100000, 1000000] {
+        let p = CompactionPolicy.for_window(window)
+        assert p.reserve == 16384 && p.keep_recent == 20000
+    }
+    let small = CompactionPolicy.for_window(12000)
+    assert small.reserve == 3072 && small.keep_recent == 3750
+    assert !small.wants(8928, 12000) && small.wants(8929, 12000)
+}
+
 test "a transcript is written as labelled text" {
     let call = calling(["read"])
     call.content.push(.Thinking { text: "secret" })

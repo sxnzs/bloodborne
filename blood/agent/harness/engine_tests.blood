@@ -133,6 +133,34 @@ test "a compaction with nothing to do says so" {
     assert found
 }
 
+// Which of nine prompts of about 2000 tokens each led to a compaction, on a model with a window of 12000.
+priv fn compacted_prompts(setup: Setup, before: Vec<wire.Command>) -> str {
+    let small = test_model()
+    small.id = "small"
+    small.context_window = 12000
+    let commands = before.clone()
+    for _i in 0..9 { commands.push(.Prompt { text: "word ".repeat(1600), images: [] }) }
+    let s = served(Stage { models: [small] }, setup.clone(), commands)
+    let out: Vec<str> = []
+    let prompt: u64 = 0
+    for e in s.events {
+        if e is .MessageStart(.User { .. }) { prompt += 1 }
+        if e is .CompactionEnd { summary: .Some(_), .. } { out.push("$prompt") }
+    }
+    std.text.join(out, " ")
+}
+
+test "a small context window is compacted before it is full, but not on every turn" {
+    let setup = test_setup()
+    let switch: Vec<wire.Command> = [.SetModel { provider: "p", id: "small" }]
+    assert compacted_prompts(setup, switch) == "5 8"
+    // Values the user wrote are taken as they are, on any window.
+    setup.settings = settings_from(r#"{"compaction":{"keepRecentTokens":5000,"reserveTokens":16384}}"#, "{}")
+    assert compacted_prompts(setup, switch) == "4 5 6 7 8 9"
+    // Another model keeps the usual values.
+    assert compacted_prompts(test_setup(), []) == ""
+}
+
 test "a message queued as a job ends is handed back, not lost" {
     let desk = std.sync.Shared.new_mutex(Desk {})
     defer std.sync.Shared.release_mutex(move desk)

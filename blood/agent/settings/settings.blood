@@ -135,12 +135,14 @@ priv fn tool_list(raw: str) -> Option<Vec<str>> {
 /// Tokens to keep free when a branch is summarised.
 pub fn Settings.branch_reserve(s: Settings) -> u64 { num_at(s.raw, "branchSummary", "reserveTokens", 16384) }
 
-/// When to compact for one model. `compaction.modelOverrides["provider/id"]` wins over the general values.
-pub fn Settings.compaction_for(s: Settings, provider: str, id: str) -> CompactionPolicy {
+/// When to compact for one model. `compaction.modelOverrides["provider/id"]` wins over the general values,
+/// and a value nobody wrote follows from the model's context window.
+pub fn Settings.compaction_for(s: Settings, provider: str, id: str, window: u64) -> CompactionPolicy {
+    let usual = CompactionPolicy.for_window(window)
     let general = CompactionPolicy {
         enabled: bool_at(s.raw, "compaction", "enabled", true),
-        reserve: num_at(s.raw, "compaction", "reserveTokens", 16384),
-        keep_recent: num_at(s.raw, "compaction", "keepRecentTokens", 20000),
+        reserve: num_at(s.raw, "compaction", "reserveTokens", usual.reserve),
+        keep_recent: num_at(s.raw, "compaction", "keepRecentTokens", usual.keep_recent),
     }
     let own = part(part(part(s.raw, "compaction"), "modelOverrides"), "$provider/$id")
     let c = std.json.Cursor.new(own)
