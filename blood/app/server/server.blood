@@ -14,7 +14,7 @@ const MAX_HEAD_BYTES: u64 = 65_536
 const MAX_BODY_BYTES: u64 = 64_000_000
 const MAX_CLIENTS: u64 = 128
 // A client that is this far behind the engine is cut off. It gets the whole state when it comes back.
-const MAX_BACKLOG_BYTES: u64 = 64_000_000
+const MAX_BACKLOG_BYTES: u64 = 16_777_216
 const READ_BYTES: u64 = 262_144
 // How long an idle server sleeps between two looks at its sockets.
 const PAUSE_NS: u64 = 10_000_000
@@ -120,6 +120,15 @@ priv fn without_brackets(host: str) -> str {
 /// program on a reachable machine in.
 pub fn Server.run(server: Server, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>, token: str)
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    server.run_with_backlog(commands, events, token, MAX_BACKLOG_BYTES)
+}
+
+/// Like `Server.run`, cutting off any streaming client whose unsent buffer exceeds `max_backlog_bytes`.
+pub fn Server.run_with_backlog(
+    server: Server, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>,
+    token: str, max_backlog_bytes: u64,
+)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     // A client that leaves in the middle of an answer must not end the program.
     std.sys.Process.ignore_sigpipe()
     let hub = Hub.new()
@@ -137,20 +146,22 @@ pub fn Server.run(server: Server, commands: std.sync.Channel<wire.Command>, even
         if !fresh.is_empty() { broadcast(mut clients, fresh) }
         idle = fresh.is_empty()
         if hub.ready && accept_waiting(server, mut clients, now) { idle = false }
-        if serve_all(mut clients, hub, commands, token, now) { idle = false }
+        if serve_all(mut clients, hub, commands, token, now, max_backlog_bytes) { idle = false }
     }
-    say_goodbye(mut clients, hub, commands, token)
+    say_goodbye(mut clients, hub, commands, token, max_backlog_bytes)
     clients.drain_with() { move c => hang_up(move c) }
 }
 
 // What the engine still had to say goes out, as long as somebody reads it.
-priv fn say_goodbye(mut clients: Vec<Client>, hub: Hub, commands: std.sync.Channel<wire.Command>, token: str) needs { std.sys.Net, std.sys.Clock } {
+priv fn say_goodbye(
+    mut clients: Vec<Client>, hub: Hub, commands: std.sync.Channel<wire.Command>, token: str, max_backlog_bytes: u64,
+) needs { std.sys.Net, std.sys.Clock } {
     let started = std.sys.Clock.now()
     for i in 0..clients.len_linear() { if clients[i].phase is .Streaming { clients[i].phase = .Answered } }
     while clients.len_linear() > 0 {
         let now = std.sys.Clock.now()
         if now - started >= FAREWELL_NS { return }
-        if !serve_all(mut clients, hub, commands, token, now) { std.sys.Clock.sleep(std.time.millis(2)) }
+        if !serve_all(mut clients, hub, commands, token, now, max_backlog_bytes) { std.sys.Clock.sleep(std.time.millis(2)) }
     }
 }
 
@@ -174,11 +185,14 @@ priv fn accept_waiting(server: Server, mut clients: Vec<Client>, now: u64) -> bo
 }
 
 // Moves every connection on by one step. False when none had anything to do.
-priv fn serve_all(mut clients: Vec<Client>, hub: Hub, commands: std.sync.Channel<wire.Command>, token: str, now: u64) -> bool needs { std.sys.Net } {
+priv fn serve_all(
+    mut clients: Vec<Client>, hub: Hub, commands: std.sync.Channel<wire.Command>, token: str, now: u64,
+    max_backlog_bytes: u64,
+) -> bool needs { std.sys.Net } {
     let worked = false
     let i: u64 = 0
     while i < clients.len_linear() {
-        match clients[i].step(hub, commands, token, now) {
+        match clients[i].step(hub, commands, token, now, max_backlog_bytes) {
             .Idle => i += 1,
             .Worked => {
                 worked = true
@@ -389,7 +403,10 @@ priv struct Client {
     encouraged: bool = false
 }
 
-priv fn Client.step(mut c: Client, hub: Hub, commands: std.sync.Channel<wire.Command>, token: str, now: u64) -> Step needs { std.sys.Net } {
+priv fn Client.step(
+    mut c: Client, hub: Hub, commands: std.sync.Channel<wire.Command>, token: str, now: u64,
+    max_backlog_bytes: u64,
+) -> Step needs { std.sys.Net } {
     let worked = false
     let read = try std.sys.Net.recv_upto(c.fd, mut c.rx, READ_BYTES)
     match read {
@@ -425,7 +442,7 @@ priv fn Client.step(mut c: Client, hub: Hub, commands: std.sync.Channel<wire.Com
     let quiet = now - c.touched
     match c.phase {
         .Reading => if quiet >= SILENCE_NS { return .Over },
-        .Streaming => if c.tx.len() - c.sent > MAX_BACKLOG_BYTES { return .Over },
+        .Streaming => if c.tx.len() - c.sent > max_backlog_bytes { return .Over },
         .Answered => {
             if quiet >= SILENCE_NS { return .Over }
             if c.tx.is_empty() {

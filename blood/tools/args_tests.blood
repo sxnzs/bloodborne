@@ -40,3 +40,28 @@ test "wrong types and bounds name the path" {
 test "arguments that are not JSON are refused" {
     assert refusal("{\"path\":").starts_with("Invalid arguments for tool \"sample\": ")
 }
+
+test "compiled schema matches patterns like decode_args" {
+    let compiled = compile_schema("blood_scout", SCOUT_SCHEMA)?
+    let ok_json = "{\"symbol\":\"scout_tool\",\"path\":\"src/tools\"}"
+    let from_compiled = decode_with_schema("blood_scout", compiled, ok_json)?
+    let from_raw = decode_args("blood_scout", SCOUT_SCHEMA, ok_json)?
+    assert str_arg(from_compiled, "symbol") == str_arg(from_raw, "symbol")
+    assert str_arg(from_compiled, "path") == str_arg(from_raw, "path")
+
+    let bad_sym = "{\"symbol\":\"bad sym\",\"path\":\".\"}"
+    let err_a = try { let _ = decode_with_schema("blood_scout", compiled, bad_sym)?; "ok" } catch { Refusal { message } => message }
+    let err_b = try { let _ = decode_args("blood_scout", SCOUT_SCHEMA, bad_sym)?; "ok" } catch { Refusal { message } => message }
+    assert err_a == err_b && err_a.contains("symbol: expected to match")
+
+    let bad_path = "{\"symbol\":\"ok\",\"path\":\"a\\nb\"}"
+    let err_c = try { let _ = decode_with_schema("blood_scout", compiled, bad_path)?; "ok" } catch { Refusal { message } => message }
+    assert err_c.contains("path: expected to match")
+}
+
+test "an invalid schema pattern fails matching cleanly" {
+    let bad_schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\",\"pattern\":\"(\"}}}"
+    let compiled = compile_schema("bad", bad_schema)?
+    let err = try { let _ = decode_with_schema("bad", compiled, "{\"x\":\"a\"}")?; "ok" } catch { Refusal { message } => message }
+    assert err.contains("x: expected to match (")
+}

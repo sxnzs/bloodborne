@@ -2,7 +2,7 @@
 namespace tools
 
 priv fn run_scout(setup: Setup, json: str, callable: Vec<str>) -> str
-    needs { std.sys.Process, std.sys.Clock, wire.Abort } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } {
     let done = try {
         let args = decode_args("blood_scout", SCOUT_SCHEMA, json)?
         scout_tool(setup, args, callable)?
@@ -84,5 +84,117 @@ test "Blood's methods count as definitions and its test files as tests" {
         let parts = report.split("Test paths:\n")
         assert parts.len() == 2
         assert !parts[0].contains("access_tests.blood") && parts[1].contains("access_tests.blood:1:")
+    }
+}
+
+priv fn make_executable(path: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    put(path, body)?
+    chmod("755", path)?
+}
+
+priv fn write_stub_cli_tools(bin_dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(bin_dir)?
+    make_executable("$bin_dir/bgrep", "#!/bin/sh\necho 'src/lib.blood:1:pub fn target_fn() {}'\n")?
+    make_executable("$bin_dir/bfd", "#!/bin/sh\nexit 0\n")?
+}
+
+priv fn find_blood_on_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(listed) = std.sys.Env.var("PATH") else { return .None }
+    for dir in listed.split(":") {
+        if dir != "" && path_exists("$dir/blood") { return .Some("$dir/blood") }
+    }
+    .None
+}
+
+test "find_blood_workspace prefers enclosing workspace.blood over inner package.blood" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("tools-scout-ws")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        std.sys.Fs.make_dir_all("$dir/ws/pkg/src")?
+        std.sys.Fs.make_dir_all("$dir/solo/sub")?
+        std.sys.Fs.make_dir_all("$dir/plain")?
+        put("$dir/ws/workspace.blood", "Workspace { members: [\"pkg\"] }\n")?
+        put("$dir/ws/pkg/package.blood", "Package { name: \"pkg\" version: \"0.1.0\" }\n")?
+        put("$dir/solo/package.blood", "Package { name: \"solo\" version: \"0.1.0\" }\n")?
+        assert find_blood_workspace(dir, dir, "ws/pkg/src") == .Some(("$dir/ws", "pkg/src"))
+        assert find_blood_workspace(dir, dir, "solo/sub") == .Some(("$dir/solo", "sub"))
+        assert find_blood_workspace(dir, dir, "plain").is_none()
+    }
+}
+
+test "blood_scout notes missing blood binary and falls back to bgrep" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-scout-noblood")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let stub_bin = "$dir/bin"
+        let empty_home = "$dir/home"
+        std.sys.Fs.make_dir_all("$dir/src")?
+        std.sys.Fs.make_dir_all(empty_home)?
+        write_stub_cli_tools(stub_bin)?
+        put("$dir/package.blood", "Package { name: \"demo\" version: \"0.1.0\" }\n")?
+        put("$dir/src/lib.blood", "pub fn target_fn() {}\n")?
+        let setup = setup_in(dir)
+        setup.bin_dir = stub_bin
+        setup.home = empty_home
+        setup.shell_env = ["PATH=/nonexistent"]
+        let report = run_scout(setup, "{\"symbol\":\"target_fn\",\"path\":\"src\"}", ["bgrep", "bfd"])
+        assert report.contains("Compiler query skipped: blood binary not found; falling back to bgrep/bfd.")
+        assert report.contains("Lexical references (may include definitions):")
+        assert report.contains("src/lib.blood:1:pub fn target_fn() {}")
+    }
+}
+
+test "blood_scout preserves failing blood diagnostic and falls back to bgrep" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-scout-failblood")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let stub_bin = "$dir/bin"
+        let empty_home = "$dir/home"
+        std.sys.Fs.make_dir_all("$dir/src")?
+        std.sys.Fs.make_dir_all(empty_home)?
+        write_stub_cli_tools(stub_bin)?
+        make_executable("$stub_bin/blood", "#!/bin/sh\necho 'boom: database locked' >&2\nexit 1\n")?
+        put("$dir/package.blood", "Package { name: \"demo\" version: \"0.1.0\" }\n")?
+        put("$dir/src/lib.blood", "pub fn target_fn() {}\n")?
+        let setup = setup_in(dir)
+        setup.bin_dir = stub_bin
+        setup.home = empty_home
+        setup.shell_env = ["PATH=/nonexistent"]
+        let report = run_scout(setup, "{\"symbol\":\"target_fn\",\"path\":\"src\"}", ["bgrep", "bfd"])
+        assert report.contains("Compiler query failed (boom: database locked); falling back to bgrep/bfd.")
+        assert !report.contains("no direct callers")
+        assert report.contains("Lexical references (may include definitions):")
+        assert report.contains("src/lib.blood:1:pub fn target_fn() {}")
+    }
+}
+
+test "blood_scout returns compiler declarations and callers in a real Blood package" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-scout-realblood")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        std.sys.Fs.make_dir_all("$dir/src")?
+        put("$dir/package.blood", "Package {\n    name: \"demo\"\n    version: \"0.1.0\"\n}\n")?
+        put("$dir/src/lib.blood", "namespace demo\n\npub fn helper() -> i64 { 1 }\n\npub fn caller_fn() -> i64 { helper() }\n")?
+        assert find_blood_workspace(dir, dir, "src") == .Some((dir.clone(), "src"))
+        let .Some(blood_bin) = find_blood_on_path() else { return }
+        let stub_bin = "$dir/bin"
+        let empty_home = "$dir/home"
+        std.sys.Fs.make_dir_all(empty_home)?
+        write_stub_cli_tools(stub_bin)?
+        let blood_dir = parent_or_root(blood_bin)
+        let setup = setup_in(dir)
+        setup.bin_dir = stub_bin
+        setup.home = empty_home
+        setup.shell_env = ["PATH=$blood_dir:/usr/bin:/bin"]
+        let report = run_scout(setup, "{\"symbol\":\"helper\",\"path\":\"src\"}", ["bgrep", "bfd"])
+        assert report.contains("Compiler declarations:\n")
+        assert report.contains("pub fn helper() -> i64")
+        assert report.contains("Compiler callers:\n")
+        assert report.contains("demo.helper <- demo.caller_fn")
+        assert report.contains("Lexical references (may include definitions):")
     }
 }

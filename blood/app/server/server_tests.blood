@@ -392,3 +392,127 @@ test "only hosts that can be bound are taken" {
     assert is_loopback("localhost") && is_loopback("127.0.0.1") && is_loopback("[::1]") && !is_loopback("0.0.0.0") && !is_loopback("::")
     assert is_token("aZ9-._~+/==") && !is_token("a b") && !is_token("") && !is_token("a\n") && !is_token("a=b")
 }
+
+// Reads bytes until `WouldBlock` without decoding UTF-8 on every chunk. Returns true on EOF or reset.
+priv fn drain_nonblocking(fd: std.os.Fd, mut seen: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    loop {
+        let read = try std.sys.Net.recv_upto(fd, mut seen, 65_536)
+        match read {
+            .Ok(0) => return true,
+            .Ok(_) => {},
+            .Err(e) => return !(e.kind is .WouldBlock),
+        }
+    }
+    false
+}
+
+test "a stalled listener is cut off without slowing health or other listeners" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let commands: std.sync.Channel<wire.Command> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move commands)
+        let events: std.sync.Channel<wire.Event> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move events)
+        let server = Server.open("127.0.0.1", 0)?
+        let port = server.port
+        let wrong = Wrong {}
+        scope {
+            let http_side = fork { server.run_with_backlog(commands, events, "", 4_096) }
+            let _ = events.send(.Status(wire.Status { cwd: "/w" }))
+            // Wait until the hub marks itself ready before opening SSE streams.
+            wrong.unless(state_reaches(port, "\"cwd\":\"/w\""), "server not ready")
+            let partial = dial(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n") catch { std.sys.IoError { .. } => {
+                let _ = events.send(.Closed)
+                std.tasks.Task.join_ok(move http_side)
+                Server.close(move server)
+                assert false
+                return
+            } }
+            let fast = dial(port, get("/events")) catch { std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move partial)
+                let _ = events.send(.Closed)
+                std.tasks.Task.join_ok(move http_side)
+                Server.close(move server)
+                assert false
+                return
+            } }
+            let stalled = dial(port, get("/events")) catch { std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move fast)
+                std.sys.Net.close_quiet(move partial)
+                let _ = events.send(.Closed)
+                std.tasks.Task.join_ok(move http_side)
+                Server.close(move server)
+                assert false
+                return
+            } }
+            let fast_seen = std.bytes.Bytes.new()
+            let stalled_seen = std.bytes.Bytes.new()
+            wrong.unless(read_until(fast, mut fast_seen, "\"type\":\"reset\"").contains("\"type\":\"reset\""), "fast initial reset")
+            wrong.unless(read_until(stalled, mut stalled_seen, "text/event-stream").contains("text/event-stream"), "stalled headers")
+            fast_seen.clear()
+            wrong.unless(answer_to(port, get("/health")).starts_with("HTTP/1.1 200 OK\r\n"), "health while partial and stalled open")
+            // Send up to 16 MiB in 32 KiB chunks, draining `fast` after each chunk so only `stalled` fills its backlog.
+            let chunk = std.text.repeat("x", 32_768)
+            let total_fast: u64 = 0
+            let burst_start = std.sys.Clock.now()
+            for i in 0..512 {
+                let _ = events.send(.Notice { text: chunk.clone(), is_error: false })
+                let target = (i + 1) * 32_768
+                while total_fast < target && std.sys.Clock.now() - burst_start < 10_000_000_000 {
+                    fast_seen.clear()
+                    let _ = drain_nonblocking(fast, mut fast_seen)
+                    if fast_seen.is_empty() {
+                        std.sys.Clock.sleep(std.time.millis(1))
+                    } else {
+                        total_fast += fast_seen.len()
+                    }
+                }
+            }
+            let _ = events.send(.Notice { text: "done-marker", is_error: false })
+            let got_marker = false
+            let started = std.sys.Clock.now()
+            fast_seen.clear()
+            while std.sys.Clock.now() - started < 5_000_000_000 {
+                let _ = drain_nonblocking(fast, mut fast_seen)
+                if std.text.from_utf8_lossy(fast_seen.view_of()).contains("done-marker") {
+                    got_marker = true
+                    break
+                }
+                if fast_seen.len() > 65_536 {
+                    let keep = std.bytes.Bytes.new()
+                    keep.push_bytes(fast_seen.view_span(std.bytes.Span { off: (fast_seen.len() - 1024).to_u32(), len: 1024 }))
+                    fast_seen = keep
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            wrong.unless(got_marker, "fast listener did not receive done-marker")
+            wrong.unless(answer_to(port, get("/health")).starts_with("HTTP/1.1 200 OK\r\n"), "health after burst")
+            // Verify stalled was evicted (EOF or reset) before `.Closed` is sent and never received `done-marker`.
+            let stalled_closed = false
+            let saw_marker = false
+            let check_buf = std.bytes.Bytes.new()
+            let wait_start = std.sys.Clock.now()
+            while std.sys.Clock.now() - wait_start < 5_000_000_000 {
+                check_buf.clear()
+                let closed = drain_nonblocking(stalled, mut check_buf)
+                if !check_buf.is_empty() && std.text.from_utf8_lossy(check_buf.view_of()).contains("done-marker") {
+                    saw_marker = true
+                }
+                if closed {
+                    stalled_closed = true
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            wrong.unless(stalled_closed, "stalled listener was not cut off before close")
+            wrong.unless(!saw_marker, "stalled listener received done-marker")
+            std.sys.Net.close_quiet(move stalled)
+            std.sys.Net.close_quiet(move fast)
+            std.sys.Net.close_quiet(move partial)
+            let _ = events.send(.Closed)
+            std.tasks.Task.join_ok(move http_side)
+        }
+        Server.close(move server)
+        for w in wrong.list { std.sys.Stdio.eprintln("wrong: $w") }
+        assert wrong.list == []
+    }
+}

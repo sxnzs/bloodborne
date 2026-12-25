@@ -6,14 +6,27 @@ namespace tools
 pub layer Toolbox.Live(setup: Setup, active: Vec<str>): wire.Toolbox
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } {
     let turns: std.sync.Mutex<Turns> = std.sync.Mutex.new(Turns {})
+    let compiled: Map<str, CompiledSchema> = compile_active_schemas(active)
 
     fn specs() -> Vec<wire.ToolSpec> {
         offered_specs(active, setup.compact)
     }
 
     fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome {
-        run_call(setup.within(context), turns, active, call, on)
+        run_call(setup.within(context), turns, active, compiled, call, on)
     }
+}
+
+priv fn compile_active_schemas(active: Vec<str>) -> Map<str, CompiledSchema> {
+    let out: Map<str, CompiledSchema> = Map.new()
+    for name in active {
+        if out.get_view(name).is_some() { continue }
+        let .Some(spec) = tool_spec(name) else { continue }
+        if (try compile_schema(name, spec.schema)) is .Ok(schema) {
+            out.insert(name.clone(), move schema)
+        }
+    }
+    out
 }
 
 /// The declarations of the active tools, in order. `blood_scout` is offered only with `bgrep` and
@@ -74,14 +87,15 @@ priv fn prompt_text(name: str) -> (str, Vec<str>) {
         "bdu" => ("Measure disk usage (non-interactive)", [NATIVE_RULE]),
         "bjq" => ("Query JSON/NDJSON files or stdin (jq syntax)", [NATIVE_RULE]),
         "bawk" => ("Process text fields (safe AWK)", [NATIVE_RULE]),
-        "blood_scout" => ("Trace an identifier's definition, callers, and tests in one call", ["Use blood_scout first to find a symbol's definition, callers and tests in one call."]),
+        "blood_scout" => ("Trace an identifier's definition, callers, and tests in one call (compiler-backed in Blood workspaces, bgrep/bfd fallback)", ["Use blood_scout first to find a symbol's definition, callers and tests in one call."]),
         "blood" => ("Run bounded Blood pipelines across bgrep, bfd, bdu, bjq, bawk, and read in one call", ["Use blood to combine searches, counts, file reads, and summaries in one call"]),
         _ => ("", []),
     }
 }
 
 priv fn run_call(
-    setup: Setup, turns: view std.sync.Mutex<Turns>, active: Vec<str>, call: wire.ToolCall, on: str -> (),
+    setup: Setup, turns: view std.sync.Mutex<Turns>, active: Vec<str>, compiled: Map<str, CompiledSchema>,
+    call: wire.ToolCall, on: str -> (),
 ) -> wire.ToolOutcome
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } {
     let name = call.name
@@ -93,7 +107,11 @@ priv fn run_call(
     }
     let raw = if name == "edit" { prepare_edit_args(call.args) } else { call.args.clone() }
     let done = try {
-        let args = decode_args(name, schema, raw)?
+        let args = if compiled.get_view(name) is .Some(precompiled) {
+            decode_with_schema(name, precompiled, raw)?
+        } else {
+            decode_args(name, schema, raw)?
+        }
         dispatch(setup, turns, active, name, args, on)?
     }
     match done {

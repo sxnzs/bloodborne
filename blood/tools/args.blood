@@ -1,16 +1,31 @@
 // Argument decoding: loose model JSON coerced to the tool's schema, and the refusals the model reads.
 namespace tools
 
-/// The arguments of one call coerced to `schema`. Properties the schema does not name are kept and ignored.
-pub fn decode_args(tool: str, schema: str, raw: str) -> std.json.Value fails { Refusal } {
+/// A parsed tool schema with its `"pattern"` regular expressions compiled once.
+pub struct CompiledSchema {
+    rules: std.json.Value
+    patterns: Map<str, regex.PcreMatcher>
+}
+
+/// Parses `schema` and precompiles every non-empty `"pattern"` under `"properties"` and `"items"`.
+/// Invalid patterns are omitted so they fail matching just like `matches_pattern`.
+pub fn compile_schema(tool: str, schema: str) -> CompiledSchema fails { Refusal } {
+    let rules = parse_args(tool, schema)?
+    let patterns: Map<str, regex.PcreMatcher> = Map.new()
+    collect_patterns(rules, mut patterns)
+    CompiledSchema { rules, patterns }
+}
+
+/// The arguments of one call coerced and checked against a precompiled schema. Properties the schema
+/// does not name are kept and ignored.
+pub fn decode_with_schema(tool: str, compiled: CompiledSchema, raw: str) -> std.json.Value fails { Refusal } {
     let text = if raw.trim() == "" { "{}" } else { raw }
     let given = parse_args(tool, text)?
-    let rules = parse_args(tool, schema)?
     let w = std.json.Writer.new()
-    put_coerced(mut w, given, rules)
+    put_coerced(mut w, given, compiled.rules)
     let coerced = parse_args(tool, w.finish())?
     let errors: Vec<str> = []
-    check_value(coerced, rules, "", mut errors)
+    check_value(coerced, compiled.rules, compiled.patterns, "", mut errors)
     if errors.len() > 0 {
         let pretty = try { std.json.format_pretty(text)? } catch { std.json.Bad { .. } => text.clone() }
         let list = std.text.join(errors, "\n")
@@ -19,6 +34,12 @@ pub fn decode_args(tool: str, schema: str, raw: str) -> std.json.Value fails { R
         }
     }
     coerced
+}
+
+/// The arguments of one call coerced to `schema`. Properties the schema does not name are kept and ignored.
+pub fn decode_args(tool: str, schema: str, raw: str) -> std.json.Value fails { Refusal } {
+    let compiled = compile_schema(tool, schema)?
+    decode_with_schema(tool, compiled, raw)?
 }
 
 /// The string property `key`, or "" when it is absent.
@@ -218,7 +239,28 @@ priv fn refuse_at(mut errors: Vec<str>, path: str, message: str) {
     errors.push("  - $shown: $message")
 }
 
-priv fn check_value(value: std.json.Value, rules: std.json.Value, path: str, mut errors: Vec<str>) {
+priv fn collect_patterns(rules: std.json.Value, mut patterns: Map<str, regex.PcreMatcher>) {
+    let pattern = schema_str(rules, "pattern")
+    if pattern != "" && patterns.get_view(pattern).is_none() {
+        let compiled_res = try regex.compile_pcre_with(pattern, regex.PcreOptions {})
+        if compiled_res is .Ok(m) {
+            patterns.insert(pattern.clone(), move m)
+        }
+    }
+    if rules.get_view("properties") is .Some(props) && props is .Object { values, .. } {
+        for i in 0u64..values.len() {
+            collect_patterns(values[i], mut patterns)
+        }
+    }
+    if rules.get_view("items") is .Some(item) {
+        collect_patterns(item, mut patterns)
+    }
+}
+
+priv fn check_value(
+    value: std.json.Value, rules: std.json.Value, patterns: Map<str, regex.PcreMatcher>,
+    path: str, mut errors: Vec<str>,
+) {
     let kind = schema_str(rules, "type")
     if kind != "" && !has_type(value, kind) {
         let actual = type_name(value)
@@ -226,10 +268,10 @@ priv fn check_value(value: std.json.Value, rules: std.json.Value, path: str, mut
     }
     check_enum(value, rules, path, mut errors)
     match value {
-        .Str { value } => check_string(value, rules, path, mut errors),
+        .Str { value } => check_string(value, rules, patterns, path, mut errors),
         .Number { .. } => check_number(value.as_f64() ?? 0.0, rules, path, mut errors),
-        .Object { .. } => check_object(value, rules, path, mut errors),
-        .List { .. } => check_array(value, rules, path, mut errors),
+        .Object { .. } => check_object(value, rules, patterns, path, mut errors),
+        .List { .. } => check_array(value, rules, patterns, path, mut errors),
         _ => {}
     }
 }
@@ -245,7 +287,10 @@ priv fn check_enum(value: std.json.Value, rules: std.json.Value, path: str, mut 
     refuse_at(mut errors, path, "expected one of $listed")
 }
 
-priv fn check_string(text: str, rules: std.json.Value, path: str, mut errors: Vec<str>) {
+priv fn check_string(
+    text: str, rules: std.json.Value, patterns: Map<str, regex.PcreMatcher>,
+    path: str, mut errors: Vec<str>,
+) {
     let length = code_points(text)
     if schema_num(rules, "minLength") is .Some(low) && length < low.to_u64() {
         let least = low.to_u64()
@@ -256,7 +301,7 @@ priv fn check_string(text: str, rules: std.json.Value, path: str, mut errors: Ve
         refuse_at(mut errors, path, "expected at most $most characters")
     }
     let pattern = schema_str(rules, "pattern")
-    if pattern != "" && !matches_pattern(pattern, text) {
+    if pattern != "" && !matches_compiled_pattern(patterns, pattern, text) {
         refuse_at(mut errors, path, "expected to match $pattern")
     }
 }
@@ -269,13 +314,9 @@ priv fn code_points(text: str) -> u64 {
     n
 }
 
-priv fn matches_pattern(pattern: str, text: str) -> bool {
-    try {
-        let m = regex.compile_pcre_with(pattern, regex.PcreOptions {})?
-        m.is_match(std.bytes.of_str(text).view_of())
-    } catch {
-        regex.Refused { .. } => false,
-    }
+priv fn matches_compiled_pattern(patterns: Map<str, regex.PcreMatcher>, pattern: str, text: str) -> bool {
+    let .Some(m) = patterns.get_view(pattern) else { return false }
+    m.is_match(std.bytes.of_str(text).view_of())
 }
 
 priv fn check_number(n: f64, rules: std.json.Value, path: str, mut errors: Vec<str>) {
@@ -289,7 +330,10 @@ priv fn check_number(n: f64, rules: std.json.Value, path: str, mut errors: Vec<s
     }
 }
 
-priv fn check_object(value: std.json.Value, rules: std.json.Value, path: str, mut errors: Vec<str>) {
+priv fn check_object(
+    value: std.json.Value, rules: std.json.Value, patterns: Map<str, regex.PcreMatcher>,
+    path: str, mut errors: Vec<str>,
+) {
     if rules.get_view("required") is .Some(required) && required is .List { items } {
         for i in 0u64..items.len() {
             let key = items[i].as_str() ?? ""
@@ -300,16 +344,19 @@ priv fn check_object(value: std.json.Value, rules: std.json.Value, path: str, mu
     let .Object { keys, values } = properties else { return }
     for i in 0u64..keys.len() {
         if value.get_view(keys[i]) is .Some(v) {
-            check_value(v, values[i], join_path(path, keys[i]), mut errors)
+            check_value(v, values[i], patterns, join_path(path, keys[i]), mut errors)
         }
     }
 }
 
-priv fn check_array(value: std.json.Value, rules: std.json.Value, path: str, mut errors: Vec<str>) {
+priv fn check_array(
+    value: std.json.Value, rules: std.json.Value, patterns: Map<str, regex.PcreMatcher>,
+    path: str, mut errors: Vec<str>,
+) {
     let .List { items } = value else { return }
     if rules.get_view("items") is .Some(item) {
         for i in 0u64..items.len() {
-            check_value(items[i], item, join_path(path, "$i"), mut errors)
+            check_value(items[i], item, patterns, join_path(path, "$i"), mut errors)
         }
     }
     if schema_num(rules, "maxItems") is .Some(high) && items.len() > high.to_u64() {
