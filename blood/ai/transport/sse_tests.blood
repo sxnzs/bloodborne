@@ -33,3 +33,79 @@ test "comment-only events are dropped and the end flushes a cut event" {
     assert parse_in_pieces(": keepalive\n\n\n", 1) == ""
     assert parse_in_pieces("event: stop\ndata: {}", 4) == "[stop|{}]"
 }
+
+// Plain reference implementation for parity checks against the byte-level fast path.
+priv fn reference_parse_sse(text: str) -> str {
+    let normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    let out = ""
+    let name = ""
+    let data = ""
+    let has_data = false
+    for line in normalized.split("\n") {
+        if line.is_empty() {
+            if !name.is_empty() || has_data { out.push("[$name|$data]") }
+            name = ""
+            data = ""
+            has_data = false
+            continue
+        }
+        if line.starts_with(":") { continue }
+        let found: Option<u64> = try line.find(":")
+        let colon = found ?? line.len()
+        let field = line[0..colon]
+        let start = if colon < line.len() { colon + 1 } else { colon }
+        let value = line[start..]
+        if value.starts_with(" ") { value = value[1..] }
+        if field == "event" {
+            name = value.clone()
+        } else if field == "data" {
+            if has_data { data.push("\n") }
+            data.push(value)
+            has_data = true
+        }
+    }
+    if !name.is_empty() || has_data { out.push("[$name|$data]") }
+    out
+}
+
+test "fast SSE parser matches reference across line endings, ignored fields, and chunk splits" {
+    for sep in ["\n", "\r\n", "\r"] {
+        let sample = ": ping${sep}id: 42${sep}retry: 1000${sep}event: a${sep}data: {\"x\":1}${sep}${sep}event:${sep}data: two${sep}data:lines${sep}${sep}event: utf8${sep}data: é and ✓"
+        let want = reference_parse_sse(sample)
+        for size in 1u64..40 {
+            assert parse_in_pieces(sample, size) == want
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn feed_ignored_zero_alloc(mut s: Sse, bytes: [u8], mut out: Vec<SseEvent>) -> u64 {
+    s.push_into(bytes, mut out)
+    out.len()
+}
+
+test "comments, blank lines, and ignored fields allocate zero heap memory" {
+    let parser = Sse {}
+    let out: Vec<SseEvent> = Vec.new()
+    out.reserve(4)
+    let ignored = std.bytes.of_str(": keepalive\n\nid: 7\nretry: 1000\n\n")
+    let a0: u64 = std.perf.heap_allocs()
+    let count = feed_ignored_zero_alloc(mut parser, ignored.view_of(), mut out)
+    assert std.perf.heap_allocs() == a0
+    assert count == 0 && out.is_empty()
+}
+
+test "streaming 100 SSE events into a reserved vector stays within allocation budget" {
+    let parser = Sse {}
+    let out: Vec<SseEvent> = Vec.new()
+    out.reserve(100)
+    let chunk = std.bytes.of_str("data: {\"delta\":\"hi\"}\n\n")
+    let a0: u64 = std.perf.heap_allocs()
+    for _ in 0u64..100 {
+        parser.push_into(chunk.view_of(), mut out)
+    }
+    let used = std.perf.heap_allocs() - a0
+    assert out.len() == 100 && out[0].data == "{\"delta\":\"hi\"}"
+    // Each event decodes its payload once and moves `name`/`data` into `out` without cloning.
+    assert used <= 250
+}

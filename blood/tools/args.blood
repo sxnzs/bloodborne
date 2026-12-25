@@ -316,7 +316,7 @@ priv fn code_points(text: str) -> u64 {
 
 priv fn matches_compiled_pattern(patterns: Map<str, regex.PcreMatcher>, pattern: str, text: str) -> bool {
     let .Some(m) = patterns.get_view(pattern) else { return false }
-    m.is_match(std.bytes.of_str(text).view_of())
+    m.is_match(text)
 }
 
 priv fn check_number(n: f64, rules: std.json.Value, path: str, mut errors: Vec<str>) {

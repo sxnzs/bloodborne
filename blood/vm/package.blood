@@ -2,4 +2,5 @@
 Package {
     name: "vm"
     version: "0.1.0"
+    caps: []
 }

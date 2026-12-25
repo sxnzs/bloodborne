@@ -182,3 +182,28 @@ test "the toolbox offers blood with the helpers of its tools and can hide the co
         }
     }
 }
+
+test "HostGate enforces allow, callable, piped read, byte caps, and call limits" {
+    let gate = HostGate { allow: ["read", "bgrep"], callable: ["read"], max_calls: 2 }
+    assert (try authorize_host_call(mut gate, vm.ToolRequest { tool: "bfd", piped: false, arguments: [] })) is .Err(Refusal { message })
+        && message == "Blood capability denied: bfd"
+    assert (try authorize_host_call(mut gate, vm.ToolRequest { tool: "bgrep", piped: false, arguments: [] })) is .Err(Refusal { message })
+        && message == "Blood tool not callable: bgrep"
+    assert (try authorize_host_call(mut gate, vm.ToolRequest { tool: "read", piped: true, arguments: ["a"] })) is .Err(Refusal { message })
+        && message == "read does not accept stdin"
+    let big_arg = std.text.repeat("a", vm.MAX_TOOL_BYTES + 1)
+    assert (try authorize_host_call(mut gate, vm.ToolRequest { tool: "read", piped: false, arguments: [big_arg] })) is .Err(Refusal { message })
+        && message == "Blood tool arguments exceed 64 KiB"
+    assert gate.calls == 0 && gate.arg_bytes == 0 && gate.reply_bytes == 0
+
+    authorize_host_call(mut gate, vm.ToolRequest { tool: "read", piped: false, arguments: ["a.txt"] })?
+    record_host_reply(mut gate, "hello")?
+    assert (try record_host_reply(mut gate, std.text.repeat("b", vm.MAX_TOOL_BYTES + 1))) is .Err(Refusal { message })
+        && message == "Blood tool output exceeds 64 KiB"
+    assert gate.calls == 1 && gate.arg_bytes == 5 && gate.reply_bytes == 5
+
+    authorize_host_call(mut gate, vm.ToolRequest { tool: "read", piped: false, arguments: ["b.txt"] })?
+    assert (try authorize_host_call(mut gate, vm.ToolRequest { tool: "read", piped: false, arguments: ["c.txt"] })) is .Err(Refusal { message })
+        && message == "Blood host call limit exceeded"
+    assert gate.calls == 2 && gate.arg_bytes == 10 && gate.reply_bytes == 5
+}

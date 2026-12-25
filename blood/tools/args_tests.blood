@@ -65,3 +65,22 @@ test "an invalid schema pattern fails matching cleanly" {
     let err = try { let _ = decode_with_schema("bad", compiled, "{\"x\":\"a\"}")?; "ok" } catch { Refusal { message } => message }
     assert err.contains("x: expected to match (")
 }
+
+test "precompiled schema allocates far less than decode_args" {
+    let compiled = compile_schema("blood_scout", SCOUT_SCHEMA)?
+    let sample = "{\"symbol\":\"scout_tool\",\"path\":\"src/tools\"}"
+    // Warm up once before measuring.
+    let _ = decode_with_schema("blood_scout", compiled, sample)?
+    let _ = decode_args("blood_scout", SCOUT_SCHEMA, sample)?
+    let a0: u64 = std.perf.heap_allocs()
+    for _ in 0u64..20 {
+        let _ = decode_with_schema("blood_scout", compiled, sample)?
+    }
+    let compiled_allocs = std.perf.heap_allocs() - a0
+    let b0: u64 = std.perf.heap_allocs()
+    for _ in 0u64..20 {
+        let _ = decode_args("blood_scout", SCOUT_SCHEMA, sample)?
+    }
+    let raw_allocs = std.perf.heap_allocs() - b0
+    assert compiled_allocs * 3 < raw_allocs
+}

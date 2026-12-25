@@ -158,3 +158,37 @@ test "an upgrade that cannot be finished leaves the old file and nothing else" {
         assert std.sys.Fs.list("/s")?.len() == 1
     }
 }
+
+priv layer FailAppend: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .Append { fail std.sys.IoError { path: path.clone(), kind: .Denied } }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "a failed append rolls back memory and leaves the session file untouched" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let before = "$HEAD\n$USER\n$ANSWER\n"
+        std.sys.write_text("/s.jsonl", before)?
+        let s = Session.load("/s.jsonl")?
+        let prev_len = s.entries.len()
+        let prev_leaf = s.leaf.clone()
+        let prev_name = s.name()
+        provide { FailAppend } {
+            let failed = try s.append("session_info") { mut w => w.field_str("name", "Lost") }
+            assert failed is .Err(.Io { .. })
+        }
+        assert s.entries.len() == prev_len
+        assert s.leaf == prev_leaf
+        assert s.name() == prev_name
+        assert s.by_id.len() == prev_len
+        assert std.sys.Fs.read_text("/s.jsonl")? == before
+        let next_id = s.append("session_info") { mut w => w.field_str("name", "Kept") }?
+        assert s.entries.len() == prev_len + 1
+        assert s.leaf == .Some(next_id)
+        assert s.name() == .Some("Kept")
+        let after = std.sys.Fs.read_text("/s.jsonl")?
+        assert after.starts_with(before) && after.contains("\"parentId\":\"b1\"") && after.contains("\"name\":\"Kept\"")
+    }
+}

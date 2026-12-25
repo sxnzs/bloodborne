@@ -50,3 +50,37 @@ test "the account page puts what is connected first" {
     ]
     assert account_page(providers, Ink { on: false }) == "\n  Connected\n  ✓ near  signed in\n\n  Available\n    far   API key\n      Takes a key.\n\n    else  account (signed in with another program, not used here)\n"
 }
+
+test "run_auth_command writes output and errors to captured stdio" {
+    let env = std.sys.EnvMap.from([])?
+    provide { std.sys.Host, TestAccounts } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env.clone()) } {
+            assert run_auth_command(["list"]) == 0
+            let out = std.sys.Stdio.CaptureControl.stdout_text()?
+            let err = std.sys.Stdio.CaptureControl.stderr_text()?
+            assert err == "" && out.contains("both") && out.contains("keyed")
+        }
+        provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env.clone()) } {
+            assert run_auth_command(["login", "both"]) == 0
+            assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
+        }
+        provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env.clone()) } {
+            assert run_auth_command(["login", "both", "--browser"]) == 1
+            assert std.sys.Stdio.CaptureControl.stdout_text()? == ""
+            assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("refused browser")
+        }
+        provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env.clone()) } {
+            assert run_auth_command(["logout", "keyed"]) == 0
+            assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
+        }
+        provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env.clone()) } {
+            assert run_auth_command(["logout", "both"]) == 1
+            assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("nothing stored")
+        }
+        provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env) } {
+            assert run_auth_command(["--help"]) == 0
+            assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("Usage: bloodborne auth")
+            assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
+        }
+    }
+}

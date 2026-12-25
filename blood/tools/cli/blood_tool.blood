@@ -43,6 +43,32 @@ pub fn blood_tool(setup: Setup, args: std.json.Value, callable: Vec<str>) -> wir
     blood_within(setup, args, callable, PROGRAM_SECONDS)?
 }
 
+priv struct HostGate {
+    allow: Vec<str>
+    callable: Vec<str>
+    calls: u64 = 0
+    max_calls: u64 = vm.MAX_CALLS
+    arg_bytes: u64 = 0
+    reply_bytes: u64 = 0
+}
+
+priv fn authorize_host_call(mut gate: HostGate, request: vm.ToolRequest) fails { Refusal } {
+    if gate.calls >= gate.max_calls { fail Refusal { message: "Blood host call limit exceeded" } }
+    if !gate.allow.contains(request.tool) { fail Refusal { message: "Blood capability denied: ${request.tool}" } }
+    if !gate.callable.contains(request.tool) { fail Refusal { message: "Blood tool not callable: ${request.tool}" } }
+    if request.tool == "read" && request.piped { fail Refusal { message: "read does not accept stdin" } }
+    let bytes: u64 = 0
+    for arg in request.arguments { bytes += arg.len() }
+    if bytes > vm.MAX_TOOL_BYTES { fail Refusal { message: "Blood tool arguments exceed 64 KiB" } }
+    gate.calls += 1
+    gate.arg_bytes += bytes
+}
+
+priv fn record_host_reply(mut gate: HostGate, reply: str) fails { Refusal } {
+    if reply.len() > vm.MAX_TOOL_BYTES { fail Refusal { message: "Blood tool output exceeds 64 KiB" } }
+    gate.reply_bytes += reply.len()
+}
+
 /// `blood_tool` with its own time limit.
 pub fn blood_within(setup: Setup, args: std.json.Value, callable: Vec<str>, seconds: u64) -> wire.ToolOutcome
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
@@ -52,6 +78,7 @@ pub fn blood_within(setup: Setup, args: std.json.Value, callable: Vec<str>, seco
     let deadline = std.sys.Clock.now() + seconds * SECOND_NS
     check_running(deadline)?
     let run = started(source, allow.clone())?
+    let gate = HostGate { allow: allow.clone(), callable: callable.clone() }
     loop {
         check_running(deadline)?
         let stepped = try run.resume()
@@ -60,7 +87,7 @@ pub fn blood_within(setup: Setup, args: std.json.Value, callable: Vec<str>, seco
                 .Busy => {}
                 .Done(output) => { return detailed_outcome(output, allow_details(allow)) }
                 .Call(request) => {
-                    let answered = try answer_call(setup, callable, move request, deadline)
+                    let answered = try answer_call(setup, mut gate, move request, deadline)
                     // A call cut off by the time limit reports the limit, not how it was cut.
                     check_running(deadline)?
                     match move answered {
@@ -99,28 +126,31 @@ priv fn deliver(mut run: vm.Run, move reply: str) fails { Refusal } {
 }
 
 /// The text one tool call of a program gets back.
-priv fn answer_call(setup: Setup, callable: Vec<str>, move request: vm.ToolRequest, deadline: u64) -> str
+priv fn answer_call(setup: Setup, mut gate: HostGate, move request: vm.ToolRequest, deadline: u64) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
+    authorize_host_call(mut gate, request)?
     let vm.ToolRequest { tool, piped, arguments } = request
-    if tool == "read" {
-        if piped { fail Refusal { message: "read does not accept stdin" } }
-        return program_read(setup, callable, arguments)?
-    }
-    let input = ""
-    let rest: Vec<str> = []
-    let first = piped
-    for argument in arguments {
-        if first {
-            input = argument.clone()
-            first = false
-        } else {
-            rest.push(argument.clone())
+    let reply = if tool == "read" {
+        program_read(setup, gate.callable, arguments)?
+    } else {
+        let input = ""
+        let rest: Vec<str> = []
+        let first = piped
+        for argument in arguments {
+            if first {
+                input = argument.clone()
+                first = false
+            } else {
+                rest.push(argument.clone())
+            }
         }
+        let left = deadline - std.sys.Clock.now()
+        let whole = (left + SECOND_NS - 1) / SECOND_NS
+        let seconds = if whole < NESTED_SECONDS { whole } else { NESTED_SECONDS }
+        nested_within(setup, gate.callable, tool, rest, input, seconds)?
     }
-    let left = deadline - std.sys.Clock.now()
-    let whole = (left + SECOND_NS - 1) / SECOND_NS
-    let seconds = if whole < NESTED_SECONDS { whole } else { NESTED_SECONDS }
-    nested_within(setup, callable, tool, rest, input, seconds)?
+    record_host_reply(mut gate, reply)?
+    reply
 }
 
 /// `read` for a program: the text alone, whole. A cut or non-text result is a failure.

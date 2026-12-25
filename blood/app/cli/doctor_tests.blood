@@ -126,3 +126,34 @@ test "the page for a person lines up what was found and says how it ended" {
     assert report_page(checks, Ink { on: false }) == "\n  ◈ BLOODBORNE  doctor\n\n  ✓ app 1\n  ✓ gh     /bin/gh\n  ! shell  /bin/sh: old\n\n  1 warning · 2 fine"
     assert report_page([Check { state: .Ok, text: "a: b" }], Ink { on: true }).contains("\x1b[2mb\x1b[0m")
 }
+
+test "run_doctor reports healthy and failing states through captured stdio" {
+    let place = Place { cwd: "/w", home: "/h", agent_dir: "/a" }
+    let ok_env = std.sys.EnvMap.from([("BLOODBORNE_TRANSPORT", "native"), ("PATH", "/usr/bin")])?
+    provide {
+        std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Fixed(ok_env),
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, wire.Abort.Never, ai.Transport.Curl, std.sys.SystemProcess,
+    } {
+        std.sys.Fs.make_dir_all("/a")?
+        put("/bin/bash", "")?
+        let code = run_doctor(parse_args(["doctor"]), place)
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        let err = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert code == 0 && err == ""
+        assert out.contains("[ok] bloodborne ") && out.contains("[ok] HTTPS transport: native TLS")
+        assert out.contains("[ok] agent directory: /a") && out.contains("[ok] settings: read without problems")
+    }
+    let bad_env = std.sys.EnvMap.from([("PATH", "/nonexistent")])?
+    provide {
+        std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Fixed(bad_env),
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, wire.Abort.Never, ai.Transport.Curl, std.sys.SystemProcess,
+    } {
+        std.sys.Fs.make_dir_all("/a")?
+        put("/a/settings.json", "{bad")?
+        let code = run_doctor(parse_args(["doctor"]), place)
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        let err = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert code == 1 && err == ""
+        assert out.contains("[missing] HTTPS transport:") && out.contains("[warn] settings:")
+    }
+}

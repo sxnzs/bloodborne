@@ -14,3 +14,32 @@ test "parse_args routes completions subcommand words untouched" {
     let help = parse_args(["completions", "--help"])
     assert help.errors.is_empty() && help.completions_args == .Some(["--help"])
 }
+
+priv fn capture_completions(args: Vec<str>) -> (u8, str, str)
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let code = run_completions(args)
+    (code, std.sys.Stdio.CaptureControl.stdout_text()?, std.sys.Stdio.CaptureControl.stderr_text()?)
+}
+
+test "run_completions writes scripts to stdout and usage errors to stderr" {
+    let env = std.sys.EnvMap.from([])?
+    provide { std.sys.Env.Fixed(env) } {
+        for shell in ["bash", "zsh", "fish"] {
+            provide { std.sys.Stdio.Capture } {
+                let (code, out, err) = capture_completions([shell.clone()])?
+                assert code == 0 && err == "" && out.contains("bloodborne")
+            }
+        }
+        provide { std.sys.Stdio.Capture } {
+            let (code, out, err) = capture_completions(["--help"])?
+            assert code == 0 && err == "" && out.contains("Usage: bloodborne completions")
+        }
+        let bad_cases: Vec<Vec<str>> = [[], ["bash", "extra"], ["powershell"]]
+        for bad in bad_cases {
+            provide { std.sys.Stdio.Capture } {
+                let (code, out, err) = capture_completions(bad)?
+                assert code == 1 && out == "" && err.contains("Usage: bloodborne completions")
+            }
+        }
+    }
+}

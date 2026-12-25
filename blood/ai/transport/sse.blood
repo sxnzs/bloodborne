@@ -20,6 +20,12 @@ pub struct Sse {
 /// Takes the next piece of the stream and returns the events it completed.
 pub fn Sse.push(mut s: Sse, bytes: [u8]) -> Vec<SseEvent> {
     let out: Vec<SseEvent> = []
+    s.push_into(bytes, mut out)
+    out
+}
+
+/// Takes the next piece of the stream, appending completed events to `out`.
+pub fn Sse.push_into(mut s: Sse, bytes: [u8], mut out: Vec<SseEvent>) {
     let from = 0u64
     for i in 0..bytes.len {
         let b = bytes[i]
@@ -31,53 +37,81 @@ pub fn Sse.push(mut s: Sse, bytes: [u8]) -> Vec<SseEvent> {
             }
         }
         if b == '\n' || b == '\r' {
-            s.line.push_bytes(bytes[from..i])
-            end_line(mut s, mut out)
+            if s.line.is_empty() {
+                end_line_bytes(mut s, bytes[from..i], mut out)
+            } else {
+                let held = std.mem.replace(mut s.line, std.bytes.Bytes.new())
+                held.push_bytes(bytes[from..i])
+                end_line_bytes(mut s, held.view_of(), mut out)
+                held.clear()
+                s.line = held
+            }
             s.after_cr = b == '\r'
             from = i + 1
         }
     }
-    s.line.push_bytes(bytes[from..bytes.len])
-    out
+    if from < bytes.len { s.line.push_bytes(bytes[from..bytes.len]) }
 }
 
 /// Ends the stream: an unterminated line and an unfinished event still count.
 pub fn Sse.end(mut s: Sse) -> Vec<SseEvent> {
     let out: Vec<SseEvent> = []
-    if s.line.len() > 0 { end_line(mut s, mut out) }
-    flush_event(mut s, mut out)
-    s.after_cr = false
+    s.end_into(mut out)
     out
 }
 
-priv fn end_line(mut s: Sse, mut out: Vec<SseEvent>) {
-    let line = std.text.from_utf8_lossy(s.line.view_of())
-    s.line.clear()
-    if line.is_empty() {
+/// Ends the stream, appending any final event to `out`.
+pub fn Sse.end_into(mut s: Sse, mut out: Vec<SseEvent>) {
+    if !s.line.is_empty() {
+        let held = std.mem.replace(mut s.line, std.bytes.Bytes.new())
+        end_line_bytes(mut s, held.view_of(), mut out)
+        held.clear()
+        s.line = held
+    }
+    flush_event(mut s, mut out)
+    s.after_cr = false
+}
+
+priv fn end_line_bytes(mut s: Sse, raw: [u8], mut out: Vec<SseEvent>) {
+    if raw.len() == 0 {
         flush_event(mut s, mut out)
         return
     }
-    if line.starts_with(":") { return }
-    let found: Option<u64> = try line.find(":")
-    let colon = found ?? line.len()
-    let field = line[0..colon]
-    let start = if colon < line.len() { colon + 1 } else { colon }
-    let value = line[start..]
-    if value.starts_with(" ") { value = value[1..] }
-    if field == "event" {
-        s.name = value.clone()
-    } else if field == "data" {
+    if raw[0] == ':' { return }
+    let colon = raw.len()
+    for i in 0..raw.len() {
+        if raw[i] == ':' {
+            colon = i
+            break
+        }
+    }
+    let start = if colon < raw.len() { colon + 1 } else { colon }
+    if start < raw.len() && raw[start] == ' ' { start += 1 }
+    if eq_ascii(raw, 0, colon, "event") {
+        s.name = if start == raw.len() { "" } else { std.text.from_utf8_lossy(raw[start..raw.len()]) }
+    } else if eq_ascii(raw, 0, colon, "data") {
         if s.has_data { s.data.push("\n") }
-        s.data.push(value)
+        if start < raw.len() { s.data.push(std.text.from_utf8_lossy(raw[start..raw.len()])) }
         s.has_data = true
     }
 }
 
+priv fn eq_ascii(raw: [u8], from: u64, to: u64, target: str) -> bool {
+    if to - from != target.len() { return false }
+    for i in 0..target.len() {
+        if raw[from + i] != target.byte(i) { return false }
+    }
+    true
+}
+
 priv fn flush_event(mut s: Sse, mut out: Vec<SseEvent>) {
     if !s.name.is_empty() || s.has_data {
-        out.push(SseEvent { name: s.name.clone(), data: s.data.clone() })
+        let name = std.mem.replace(mut s.name, "")
+        let data = std.mem.replace(mut s.data, "")
+        out.push(SseEvent { name, data })
+    } else {
+        s.name.clear()
+        s.data.clear()
     }
-    s.name = ""
-    s.data = ""
     s.has_data = false
 }

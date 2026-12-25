@@ -22,6 +22,12 @@ cd "$ROOT/blood"
 # A machine that has not built the port before lacks the locked packages, and the other commands do not fetch them.
 blood pkg fetch
 blood check
+if blood map --sig --in vm '*' | grep -q 'needs {'; then
+	die "vm must stay capability-free (found a needs clause)"
+fi
+if grep -rnE 'std\.(sys|os)\.' vm/ --exclude='*_tests.blood'; then
+	die "vm must not reference std.sys or std.os"
+fi
 
 # The build has a store of its own, so it can run beside the tests. Its output is held back to keep the two apart.
 tmp="$(mktemp -d)"
