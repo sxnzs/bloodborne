@@ -1,0 +1,158 @@
+// A server that dies is started again by the next call, and one that only fails or is slow is kept.
+namespace mcp
+
+// Answers every request alike and logs what it gets. Files in its folder steer it: `broken` ends it at every
+// start, `die` at the next request and `quit` after the next answer. `slow` holds the next answer back until
+// another request arrives.
+const STEERED_SERVER: str = r#"
+echo start >> log
+[ -e broken ] && exit 1
+held=
+while IFS= read -r line; do
+  echo "$line" >> log
+  case "$line" in *'"id"'*) ;; *) continue ;; esac
+  if [ -e die ]; then rm die; echo "out of memory" >&2; exit 3; fi
+  id=${line#*'"id":'}
+  reply="{\"jsonrpc\":\"2.0\",\"id\":${id%%,*},\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"resources\":{}},\"tools\":[{\"name\":\"add\"}],\"content\":[{\"type\":\"text\",\"text\":\"reply ${id%%,*}\"}],\"contents\":[{\"uri\":\"u\",\"text\":\"page\"}],\"resources\":[{\"uri\":\"u\",\"name\":\"n\"}],\"resourceTemplates\":[{\"uriTemplate\":\"t\",\"name\":\"n\"}]}}"
+  if [ -e slow ]; then rm slow; held=$reply; continue; fi
+  printf '%s\n%s\n' "$held" "$reply"
+  held=
+  if [ -e quit ]; then rm quit; exit 0; fi
+done
+"#
+
+priv fn steered(dir: str) -> ServerConfig {
+    ServerConfig {
+        name: "math",
+        timeout_ms: 20_000,
+        exposures: Exposures { server: .Direct },
+        transport: .Stdio { command: "/bin/sh", args: ["-c", STEERED_SERVER.clone()], env: Map.new(), cwd: dir.clone() },
+    }
+}
+
+// How many times the server's log has `text`.
+priv fn logged(dir: str, text: str) -> u64 needs { std.sys.Fs } {
+    let log = (try std.sys.Fs.read_text("$dir/log")).ok() ?? ""
+    log.split(text).len() - 1
+}
+
+priv fn steer(dir: str, name: str) needs { std.sys.Fs } { assert (try std.sys.write_text("$dir/$name", "")).is_ok() }
+
+priv fn asked(name: str, args: str) -> str needs { wire.Toolbox } {
+    let out = wire.Toolbox.run(wire.ToolCall { id: "c1", name: name.clone(), args: args.clone() }, wire.ToolContext {}, |_s| {})
+    let text = if out.content[0] is .Text { text, .. } { text.clone() } else { "" }
+    if out.is_error { "error: $text" } else { text }
+}
+
+test "a stdio server that died is started again by the next call, never by the one that failed" {
+    let http = std.sync.Shared.new_mutex(BoxHttp {})
+    defer std.sync.Shared.release_mutex(move http)
+    provide { std.sys.Host, BoxTransport(http), BoxNoAbort, BaseTools } {
+        let temp = std.test.TempDir.with_prefix("mcp-reconnect")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let mgr = Manager.start(LoadedConfig { servers: [steered(dir)] }, .None, [], "0.1.0", dir, [("PATH", "/usr/bin:/bin")])
+        let specs_cache = mgr.spec_snapshot()
+        let shared = std.sync.Shared.new_mutex(move mgr)
+        provide { Toolbox.Mcp(shared, specs_cache) } {
+            assert asked("mcp__math__add", "{}") == "reply 3"
+            steer(dir, "die")
+            assert asked("mcp__math__add", "{}").starts_with("error: MCP stdio server closed unexpectedly")
+            assert logged(dir, "start\n") == 1 && logged(dir, "tools/call") == 2
+            assert asked("mcp__math__add", "{}") == "reply 3"
+            assert logged(dir, "start\n") == 2 && logged(dir, "tools/call") == 3
+
+            // The resource tools find the server again as well.
+            let calls = [
+                ("read_mcp_resource", "{\"server\":\"math\",\"uri\":\"u\"}", "page"),
+                ("list_mcp_resources", "{\"server\":\"math\"}", "\"uri\":\"u\""),
+                ("list_mcp_resource_templates", "{\"server\":\"math\"}", "\"uriTemplate\":\"t\""),
+            ]
+            for (name, args, want) in calls {
+                steer(dir, "die")
+                assert asked(name, args).starts_with("error: MCP stdio server closed unexpectedly")
+                assert asked(name, args).contains(want)
+            }
+            assert logged(dir, "start\n") == 5
+
+            // It may also end between two calls.
+            steer(dir, "quit")
+            assert asked("mcp__math__add", "{}") == "reply 4"
+            assert asked("mcp__math__add", "{}").starts_with("error: MCP stdio server closed unexpectedly")
+            assert asked("mcp__math__add", "{}") == "reply 3"
+            assert logged(dir, "start\n") == 6
+
+            // A server that ends at every start is tried once for each call.
+            steer(dir, "die")
+            steer(dir, "broken")
+            for _i in 0..3 { assert asked("mcp__math__add", "{}").starts_with("error: ") }
+            assert logged(dir, "start\n") == 8
+            assert (try std.sys.Fs.remove("$dir/broken")).is_ok()
+            assert asked("mcp__math__add", "{}") == "reply 3"
+        }
+        std.sync.Shared.release_mutex(move specs_cache)
+        std.sync.Shared.release_mutex_with(move shared) { move m => m.close() }
+    }
+}
+
+test "a stdio server that answers too late or gets bad arguments keeps its connection" {
+    let http = std.sync.Shared.new_mutex(BoxHttp {})
+    defer std.sync.Shared.release_mutex(move http)
+    provide { std.sys.Host, BoxTransport(http), BoxNoAbort } {
+        let temp = std.test.TempDir.with_prefix("mcp-late")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let client = connect_server(steered(dir), "0.1.0", [("PATH", "/usr/bin:/bin")])
+        assert client.connected
+        let (c2, bad) = client.call_tool("add", "{", dir)
+        assert bad.is_error && c2.connected
+        steer(dir, "slow")
+        c2.config.timeout_ms = 200
+        let (c3, late) = c2.call_tool("add", "{}", dir)
+        assert late.is_error && late.content[0] is .Text { text: "MCP request timed out" }
+        assert c3.connected
+        // The late answer to call 3 arrives first and is not taken for the answer to call 4.
+        c3.config.timeout_ms = 20_000
+        let (c4, next) = c3.call_tool("add", "{}", dir)
+        assert next.content[0] is .Text { text: "reply 4" }
+        assert logged(dir, "start\n") == 1
+        c4.close()
+    }
+}
+
+test "an HTTP server is initialized again only after it forgot the session" {
+    let hello = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}"#
+    let tools = r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"add","inputSchema":{"type":"object"}}]}}"#
+    let replies: Vec<str> = [
+        hello.clone(), "", tools.clone(),
+        "503",
+        r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32602,"message":"bad"}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"result":{"isError":true,"content":[{"type":"text","text":"no"}]}}"#,
+        "404",
+        hello.clone(), "", tools.clone(),
+        r#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"sum=42"}]}}"#,
+    ]
+    let http = std.sync.Shared.new_mutex(BoxHttp { replies })
+    defer std.sync.Shared.release_mutex(move http)
+    provide { BoxTransport(http), BoxNoAbort, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, BaseTools } {
+        let server = ServerConfig {
+            name: "math",
+            exposures: Exposures { server: .Direct },
+            transport: .Http { url: "https://math.example/mcp", headers: [], auth_provider: .None },
+        }
+        let mgr = Manager.start(LoadedConfig { servers: [server] }, .None, [], "0.1.0", "/tmp", [])
+        let specs_cache = mgr.spec_snapshot()
+        let shared = std.sync.Shared.new_mutex(move mgr)
+        provide { Toolbox.Mcp(shared, specs_cache) } {
+            assert call_add().is_error
+            assert asked("mcp__math__add", "{}") == "error: MCP tool error (-32602): bad"
+            assert asked("mcp__math__add", "{}") == "error: no"
+            assert asked("mcp__math__add", "{}") == "error: MCP session expired"
+            assert sent_with(http, "initialize") == 1 && sent_with(http, "tools/call") == 4
+            assert asked("mcp__math__add", "{}") == "sum=42"
+            assert sent_with(http, "initialize") == 2 && sent_with(http, "tools/call") == 5
+        }
+        std.sync.Shared.release_mutex(move specs_cache)
+        std.sync.Shared.release_mutex_with(move shared) { move m => m.close() }
+    }
+}

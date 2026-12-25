@@ -20,6 +20,7 @@ priv layer LockProbe(manager: std.sync.Shared<std.sync.Mutex<Manager>>): wire.To
 }
 
 priv struct BoxHttp {
+    /// One body for each request: "" answers 202, and a bare status such as "503" answers with that.
     replies: Vec<str> = [],
     /// The body of every request, in order.
     sent: Vec<str> = [],
@@ -30,13 +31,17 @@ priv struct BoxHttp {
 
 priv layer BoxTransport(state: std.sync.Shared<std.sync.Mutex<BoxHttp>>): ai.Transport {
     fn send(call: ai.HttpCall, on: ai.Received -> bool) fails { ai.TransportError } {
+        if call.method == "DELETE" { return }
         let body = std.sync.Shared.with_mutex(state) { mut s =>
             s.sent.push(call.body.clone())
             if s.esc_on_call && call.body.contains("tools/call") { s.aborted = true }
             if s.replies.is_empty() { "" } else { (try s.replies.remove(0)).ok() ?? "" }
         }
-        let status: u16 = if body.is_empty() { 202 } else { 200 }
-        let headers: Vec<ai.Header> = [ai.Header { name: "content-type", value: "application/json" }]
+        let status: u16 = match body { "" => 202, "404" => 404, "503" => 503, _ => 200 }
+        let headers: Vec<ai.Header> = [
+            ai.Header { name: "content-type", value: "application/json" },
+            ai.Header { name: "mcp-session-id", value: "s1" },
+        ]
         if on(.Head { status, headers }) && !body.is_empty() {
             let _ = on(.Chunk { bytes: std.bytes.of_str(body) })
         }

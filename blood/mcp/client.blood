@@ -41,6 +41,7 @@ pub struct McpClient {
     pub instructions: str = "",
     pub has_resources: bool = false,
     pub tools: Vec<DiscoveredTool> = [],
+    /// False once the link cannot carry another request.
     pub connected: bool = false,
     pub error: str = "",
     next_id: u64 = 1,
@@ -61,7 +62,9 @@ priv struct RpcReply {
 priv enum CallFailure {
     Aborted,
     TimedOut,
-    SessionExpired,
+    /// The process ended, its output cannot be followed any more, or the server forgot the session. After the
+    /// other failures the link still works: a late answer is told apart by its id.
+    Lost { message: str },
     Transient { message: str },
     Fatal { message: str },
 }
@@ -70,7 +73,7 @@ priv fn CallFailure.message(f: CallFailure) -> str {
     match f {
         .Aborted => "MCP request aborted",
         .TimedOut => "MCP request timed out",
-        .SessionExpired => "MCP session expired",
+        .Lost { message } => message.clone(),
         .Transient { message } => message.clone(),
         .Fatal { message } => message.clone(),
     }
@@ -451,7 +454,7 @@ priv fn rpc_call(move client: McpClient, method: str, params_json: str, timeout_
                 .Err(e) => .Some(match e {
                     .Aborted => .Aborted,
                     .TimedOut => .TimedOut,
-                    _ => .Fatal { message: e.describe(timeout_ms) },
+                    _ => .Lost { message: e.describe(timeout_ms) },
                 }),
             }
             (.Some(.Stdio(move s2)), fail_opt)
@@ -463,7 +466,7 @@ priv fn rpc_call(move client: McpClient, method: str, params_json: str, timeout_
                 .Err(e) => .Some(match e {
                     .Aborted => .Aborted,
                     .TimedOut => .TimedOut,
-                    .SessionExpired => .SessionExpired,
+                    .SessionExpired => .Lost { message: e.describe(timeout_ms) },
                     .Status { status, message } => {
                         if status == 408 || status == 429 || status >= 500 {
                             .Transient { message: message.clone() }
@@ -479,6 +482,7 @@ priv fn rpc_call(move client: McpClient, method: str, params_json: str, timeout_
         }
         .None => (Option.None<Link>, .Some(.Fatal { message: "MCP server is not connected" })),
     }
+    if failed is .Some(.Lost { .. }) { connected = false }
     let back = McpClient { config, instructions, has_resources, tools, connected, error, next_id, link: move next_link }
     if failed is .Some(err) { return (move back, .Err(err)) }
     if !got_reply { return (move back, .Err(.Fatal { message: "MCP server returned no matching response" })) }
