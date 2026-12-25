@@ -46,6 +46,16 @@ pub struct Usage {
     pub cost: Cost = Cost {}
 }
 
+/// What the server said about sending a failed request again.
+@derive(Copy, Eq)
+pub enum ServerRetry {
+    Unsaid
+    /// Not before this many milliseconds.
+    After { ms: u64 }
+    /// Not at all, or only after a longer wait than the settings allow.
+    Never
+}
+
 /// One finished or partial model response.
 pub struct AssistantMessage {
     pub content: Vec<Block> = []
@@ -64,6 +74,8 @@ pub struct AssistantMessage {
     /// The provider's own word for why it stopped.
     pub raw_stop: Option<str> = .None
     pub error: Option<str> = .None
+    /// For the agent that made the request. It is not part of the message's JSON.
+    pub server_retry: ServerRetry = .Unsaid
     pub at_ms: u64 = 0
 }
 

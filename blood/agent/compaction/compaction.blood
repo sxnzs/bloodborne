@@ -108,7 +108,7 @@ priv fn history_prompt(plan: Plan, focus: str) -> str {
 
 // One summary request, retried on passing faults. A cut-off summary must never become a checkpoint.
 priv fn ask(core: Core, prompt: str, label: str) -> Summary
-    needs { wire.Provider, wire.Abort, Pause, std.sys.Clock, std.sys.Random } fails { CompactError } {
+    needs { Host, wire.Provider, wire.Abort, Pause, std.sys.Clock, std.sys.Random } fails { CompactError } {
     let attempt: u64 = 0
     while true {
         let req = wire.Request {
@@ -124,7 +124,12 @@ priv fn ask(core: Core, prompt: str, label: str) -> Summary
         if m.stop is .Aborted || wire.Abort.requested() { fail .Cancelled }
         if core.retry.enabled && attempt < core.retry.max && is_retryable(m) {
             attempt += 1
-            if !Pause.wait(core.retry.delay_ms(attempt)) { fail .Cancelled }
+            let wait = core.retry.wait_ms(attempt, m)
+            // Nothing else shows this wait, and a server may ask for a long one.
+            if wait > core.retry.delay_ms(attempt) {
+                Host.emit(.Notice { text: "$label waits ${wait / 1000}s, as the provider asked.", is_error: false })
+            }
+            if !Pause.wait(wait) { fail .Cancelled }
             continue
         }
         if m.stop is .Error { fail .Failed { reason: "$label failed: ${m.error ?? "Unknown error"}" } }

@@ -18,18 +18,21 @@ pub struct Wait {
     pub from_server: bool,
 }
 
+// The longest wait a server is taken at its word for, a year. A larger number would overflow later sums.
+priv const LONGEST_WAIT_MS: u64 = 31_536_000_000
+
+priv fn asked_wait(ms: u64) -> Wait { Wait { ms: std.num.min(ms, LONGEST_WAIT_MS), from_server: true } }
+
 /// The wait before retry number `attempt` (from 0). `jitter` is in 0..1000 and
 /// shortens the backoff by up to a quarter.
 pub fn retry_delay(headers: Vec<Header>, attempt: u64, now_ms: i64, jitter: u64) -> Wait {
     if header_value(headers, "retry-after-ms") is .Some(text) {
-        if leading_number(text) is .Some(n) { return Wait { ms: (n + 0.999).to_u64(), from_server: true } }
+        if leading_number(text) is .Some(n) { return asked_wait((n + 0.999).to_u64()) }
     }
     if header_value(headers, "retry-after") is .Some(text) {
-        if leading_number(text) is .Some(seconds) {
-            return Wait { ms: (seconds * 1000.0).to_u64(), from_server: true }
-        }
+        if leading_number(text) is .Some(seconds) { return asked_wait((seconds * 1000.0).to_u64()) }
         if http_date_ms(text) is .Some(at) {
-            return Wait { ms: if at > now_ms { (at - now_ms).to_u64() } else { 0 }, from_server: true }
+            return asked_wait(if at > now_ms { (at - now_ms).to_u64() } else { 0 })
         }
     }
     let base = if attempt >= 4 { 8000u64 } else { 500u64 << attempt }

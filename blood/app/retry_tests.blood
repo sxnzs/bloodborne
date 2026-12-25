@@ -1,0 +1,75 @@
+// What a server says about retrying reaches the agent, which retries by itself.
+namespace app
+
+priv struct Refusals {
+    /// The headers of each refusal. After the last one comes a status that is not worth another try.
+    headers: Vec<Vec<ai.Header>> = []
+    sent: u64 = 0
+    waits: Vec<u64> = []
+    ends: Vec<str> = []
+}
+
+priv layer Refusing(state: std.sync.Shared<std.sync.Mutex<Refusals>>): ai.Transport, agent.Host, agent.Pause, wire.Abort, wire.Toolbox {
+    fn send(call: ai.HttpCall, on: ai.Received -> bool) fails { ai.TransportError } {
+        let headers = std.sync.Shared.with_mutex(state) { mut s =>
+            s.sent += 1
+            if s.headers.is_empty() { Option.None<Vec<ai.Header>> } else { (try s.headers.remove(0)).ok() }
+        }
+        if on(.Head { status: if headers is .Some(_) { 429 } else { 400 }, headers: headers ?? [] }) {
+            let _ = on(.Chunk { bytes: std.bytes.of_str("slow down") })
+        }
+    }
+    fn emit(move e: wire.Event) {
+        if e is .MessageEnd(.Assistant(m)) { std.sync.Shared.with_mutex(state) { mut s => s.ends.push(m.error ?? "") } }
+    }
+    fn take_steering() -> Vec<agent.Queued> { [] }
+    fn take_follow_up() -> Vec<agent.Queued> { [] }
+    fn wait(ms: u64) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s => s.waits.push(ms) }
+        true
+    }
+    fn requested() -> bool { false }
+    fn specs() -> Vec<wire.ToolSpec> { [] }
+    fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome { wire.ToolOutcome {} }
+}
+
+// One prompt with the settings as they come, on a server that refuses once for each header in `said`.
+priv fn after_refusals(state: std.sync.Shared<std.sync.Mutex<Refusals>>, said: Vec<(str, str)>) -> Refusals
+    needs {
+        agent.Host, agent.Pause, wire.Abort, wire.Toolbox, wire.Provider, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random,
+    } fails { agent.SessionError } {
+    let headers: Vec<Vec<ai.Header>> = []
+    for (name, value) in said { headers.push([ai.Header { name: name.clone(), value: value.clone() }]) }
+    std.sync.Shared.with_mutex(state) { mut s => s = Refusals { headers } }
+    let model = wire.Model {
+        id: "m", name: "M", api: "anthropic-messages", provider: "anthropic", base_url: "https://api.example", max_tokens: 1000,
+    }
+    let core = agent.Core { session: agent.Session.start("/w", .None, "id", .None), model }
+    agent.drive(mut core, [.User { content: [.Text { text: "hi" }], at_ms: 1 }])?
+    std.sync.Shared.with_mutex(state) { mut s => s.clone() }
+}
+
+test "a server's word on retrying is followed without any setting" {
+    let state = std.sync.Shared.new_mutex(Refusals {})
+    defer std.sync.Shared.release_mutex(move state)
+    let config = ai.ProviderConfig { catalog: ai.Catalog {}, env: Map.new(), api_key: "made-up-key", api_key_provider: "anthropic" }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemProcess, std.tasks.Tasks.Deterministic, Refusing(state) } {
+        provide { ai.Provider.Live(config) } {
+            let one = after_refusals(state, [("retry-after", "7")])?
+            assert one.waits[0] == 7000
+            assert one.waits.len() == 1 && one.sent == 2
+            // Never sooner than without the header, and no more often.
+            let four = after_refusals(state, [("retry-after-ms", "9500"), ("retry-after", "0"), ("retry-after", "soon"), ("retry-after", "1")])?
+            assert four.waits == [9500, 4000, 8000] && four.sent == 4
+
+            // Too long a wait ends the run and says so.
+            for text in ["120", "99999999999999999999999999"] {
+                let long = after_refusals(state, [("retry-after", text.clone())])?
+                assert long.waits.is_empty() && long.sent == 1
+                assert long.ends[0].starts_with("Server requested ") && long.ends[0].ends_with("s retry delay (max: 60s). 429 slow down")
+            }
+            let never = after_refusals(state, [("x-should-retry", "false")])?
+            assert never.waits.is_empty() && never.sent == 1 && never.ends == ["429 slow down"]
+        }
+    }
+}

@@ -11,6 +11,13 @@ test "messages survive a round trip unchanged" {
     check_same(r#"{"role":"assistant","content":[{"type":"thinking","thinking":"hm","thinkingSignature":"s","redacted":true},{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"a b","n":[1,2.5]}}],"api":"anthropic-messages","provider":"anthropic","model":"m","responseId":"r","usage":{"input":1,"output":2,"cacheRead":3,"cacheWrite":4,"totalTokens":10,"cost":{"input":0.5,"output":0.25,"cacheRead":0,"cacheWrite":0,"total":0.75}},"stopReason":"toolUse","timestamp":9}"#)?
 }
 
+test "what a server said about retrying is not written" {
+    let m = AssistantMessage { api: "a", provider: "p", model: "m", stop: .Error, error: .Some("429") }
+    let json = m.to_json()
+    m.server_retry = .After { ms: 7000 }
+    assert m.to_json() == json
+}
+
 test "string content becomes one text block" {
     let m = message_from_json(r#"{"role":"user","content":"Hello","timestamp":1}"#)?
     let .User { content, at_ms } = m else { fail NotFound {} }

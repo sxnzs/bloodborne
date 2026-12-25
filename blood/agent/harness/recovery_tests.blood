@@ -53,6 +53,16 @@ test "a second overflow gives up" {
     assert only(s, ["compact"]) == "compact overflow,compact. ok,compact. $OVERFLOW_AGAIN"
 }
 
+test "a summary waits as long as the server asks, says so, and Esc ends the wait" {
+    let busy = broken("503")
+    busy.server_retry = .After { ms: 45000 }
+    let s = play_all(Stage { replies: [broken("prompt is too long"), busy.clone(), reply("SUMMARY")] }, 4)?
+    assert s.waits == [45000] && s.requests.len() == 4
+    assert only(s, ["compact", "Summ"]) == "compact overflow,Summarization waits 45s, as the provider asked.,compact. ok"
+    let left = play_all(Stage { replies: [broken("prompt is too long"), busy], abort_in_wait: true }, 4)?
+    assert left.waits == [45000] && left.requests.len() == 2
+}
+
 test "a failed summary keeps the session as it was" {
     let s = play_all(Stage { replies: [broken("prompt is too long"), broken("bad key")] }, 4)?
     assert only(s, ["compact."]) == "compact. Context overflow recovery failed: Summarization failed: bad key"

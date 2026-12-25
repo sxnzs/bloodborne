@@ -145,6 +145,7 @@ priv fn event_name(e: wire.Event) -> str {
         .RetryStart { attempt, delay_ms, .. } => "retry $attempt $delay_ms",
         .RetryEnd { ok } => "retry. $ok",
         .CompactionStart { reason } => "compact $reason",
+        .Notice { text, .. } => text.clone(),
         .CompactionEnd { error, .. } => "compact. ${error ?? "ok"}",
         _ => "other",
     }

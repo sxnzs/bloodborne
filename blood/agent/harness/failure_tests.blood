@@ -56,6 +56,9 @@ test "retryable texts" {
     let program = failed("overloaded_error")
     program.api = wire.PROGRAM_API
     assert !is_retryable(program)
+    let refused = failed("overloaded_error")
+    refused.server_retry = .Never
+    assert !is_retryable(refused)
 }
 
 test "retry waits double up to the cap" {

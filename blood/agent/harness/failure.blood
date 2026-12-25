@@ -170,6 +170,7 @@ pub fn is_recoverable_length(m: wire.AssistantMessage, max_output: u64) -> bool 
 pub fn is_retryable(m: wire.AssistantMessage) -> bool {
     // An agent program retries by itself. Another run would repeat the work it had already done.
     if !(m.stop is .Error) || m.api == wire.PROGRAM_API { return false }
+    if m.server_retry is .Never { return false }
     let .Some(text) = m.error else { return false }
     !any_match(LASTING, text) && any_match(PASSING, text)
 }
@@ -191,4 +192,11 @@ pub fn RetryPolicy.delay_ms(p: RetryPolicy, attempt: u64) -> u64 {
         delay *= 2
     }
     if delay > p.cap_ms { p.cap_ms } else { delay }
+}
+
+/// The wait before retry number `attempt` of the request that `failed`: as long as its server asked for, but never
+/// shorter than `delay_ms`.
+pub fn RetryPolicy.wait_ms(p: RetryPolicy, attempt: u64, failed: wire.AssistantMessage) -> u64 {
+    let delay = p.delay_ms(attempt)
+    if failed.server_retry is .After { ms } && ms > delay { ms } else { delay }
 }

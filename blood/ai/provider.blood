@@ -311,15 +311,24 @@ priv fn send_with_retries(config: ProviderConfig, ready: Prepared, began: u64, o
         match attempt(ready, began, on) {
             .Done { message } => return message.clone(),
             .Refused { status, headers, problem } => {
-                if tried >= config.max_retries || !retryable(status, headers) || problem.starts_with(PLAN_USED_UP) {
-                    return failed_message(ready.model, began, problem)
+                if !retryable(status, headers) || problem.starts_with(PLAN_USED_UP) {
+                    let refused = failed_message(ready.model, began, problem)
+                    if header_value(headers, "x-should-retry") == .Some("false") { refused.server_retry = .Never }
+                    return refused
                 }
                 let wait = retry_delay(headers, tried, wall_ms().to_i64(), jitter())
                 let limit = config.max_retry_delay_ms
                 if wait.from_server && limit > 0 && wait.ms > limit {
                     let asked = (wait.ms + 999) / 1000
                     let most = (limit + 999) / 1000
-                    return failed_message(ready.model, began, "Server requested ${asked}s retry delay (max: ${most}s). $problem")
+                    let refused = failed_message(ready.model, began, "Server requested ${asked}s retry delay (max: ${most}s). $problem")
+                    refused.server_retry = .Never
+                    return refused
+                }
+                if tried >= config.max_retries {
+                    let refused = failed_message(ready.model, began, problem)
+                    if wait.from_server { refused.server_retry = .After { ms: wait.ms } }
+                    return refused
                 }
                 if !sleep_unless_aborted(wait.ms) {
                     let unsent = Decoder.of(ready.model)

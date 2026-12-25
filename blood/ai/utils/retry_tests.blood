@@ -21,6 +21,11 @@ test "the server's wait wins over backoff" {
     assert http_date_ms("Thu, 29 Feb 2024 00:00:00 GMT") is .Some(leap) && leap == 1709164800000
     assert retry_delay(one("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT"), 0, 1445412478000, 0).ms == 2000
     assert retry_delay(one("retry-after", "soon"), 1, 0, 0).ms == 1000
+    // No number a server sends can overflow what is computed from it.
+    for name in ["retry-after", "retry-after-ms"] {
+        assert retry_delay(one(name, "9".repeat(400)), 0, 0, 0).ms == LONGEST_WAIT_MS
+    }
+    assert retry_delay(one("retry-after", "Fri, 31 Dec 9999 23:59:59 GMT"), 0, 0, 0).ms == LONGEST_WAIT_MS
 }
 
 test "backoff doubles from half a second to eight, shortened by jitter" {
