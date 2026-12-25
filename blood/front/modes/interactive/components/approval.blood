@@ -73,7 +73,9 @@ priv fn asking_text(call: wire.ToolCall) -> Vec<(str, Tok)> {
         }
         "edit" => {
             out.push((text_arg(args, "path"), .Text))
-            if args.get_view("edits") is .Some(edits) {
+            // `edit` takes other shapes than the list; those are shown as they came.
+            let loose = args.get_view("oldText").is_some() || args.get_view("newText").is_some()
+            if !loose && args.get_view("edits") is .Some(edits) && edits is .List { .. } {
                 for i in 0..edits.len() {
                     let .Some(one) = edits.at_view(i) else { continue }
                     let change = one.to_owned()
@@ -81,6 +83,7 @@ priv fn asking_text(call: wire.ToolCall) -> Vec<(str, Tok)> {
                     out.push((signed("+", text_arg(change, "newText")), .ToolDiffAdded))
                 }
             }
+            if out.len() == 1 { return [(call.args.clone(), .Text)] }
         }
         _ => {}
     }

@@ -86,6 +86,19 @@ test "the whole call is shown, or how much of it is not" {
     assert call_text("server_tool", "{\"a\":2}", 9) == "{\"a\":2}"
 }
 
+test "an edit in a loose shape is shown as it came" {
+    let pair = "{\"oldText\":\"x\",\"newText\":\"y\"}"
+    let quoted = "\"{\\\"oldText\\\":\\\"x\\\",\\\"newText\\\":\\\"y\\\"}\""
+    let shapes = [
+        "{\"path\":\"p\",\"oldText\":\"x\",\"newText\":\"y\"}", "{\"path\":\"p\",\"edits\":$pair}", "{\"path\":\"p\",\"edits\":$quoted}",
+        "{\"path\":\"p\",\"edits\":[$pair],\"oldText\":\"x\",\"newText\":\"y\"}",
+    ]
+    for args in shapes {
+        // The panel is 40 columns wide, so the rows are joined again.
+        assert std.text.replace(call_text("edit", args, 9), "|", "") == args
+    }
+}
+
 test "the question is drawn with the command and the three answers" {
     let ui = ready_ui()
     let _ = ui.event(waiting("bash", "{\"command\":\"make install\"}"))
