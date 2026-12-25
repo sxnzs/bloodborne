@@ -5,6 +5,9 @@ pub const READ_DESCRIPTION: str = "Read the contents of a file. Supports text fi
 
 pub const READ_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"path\"],\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to read (relative or absolute)\"},\"offset\":{\"type\":\"number\",\"description\":\"Line number to start reading from (1-indexed)\"},\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of lines to read\"}}}"
 
+// How much of a file is searched for a NUL, the same as Git.
+priv const BINARY_SNIFF_BYTES: u64 = 8000
+
 /// Reads `path`. Text comes truncated with a note on how to continue.
 pub fn read_tool(setup: Setup, args: std.json.Value) -> wire.ToolOutcome
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
@@ -26,6 +29,9 @@ pub fn read_with_range(setup: Setup, args: std.json.Value) -> (wire.ToolOutcome,
         let shown = image_outcome(bytes.view_of(), mime, setup.resize_images)
         if shown.content.len() > 1 && !setup.blind_model.is_empty() { shown.details = blind_details(setup.blind_model) }
         return (shown, .None)
+    }
+    if is_binary(bytes.view_of()) {
+        fail Refusal { message: "Cannot read binary file: $shown. Inspect it with bash (`file`, `od`), or convert it with `iconv` if it is text." }
     }
     text_range(bytes.view_of(), shown, num_arg(args, "offset"), num_arg(args, "limit"))?
 }
@@ -121,6 +127,15 @@ priv fn image_outcome(bytes: [u8], mime: str, resize: bool) -> wire.ToolOutcome 
             text_outcome("Read image file [$mime]\n$message")
         }
     }
+}
+
+// A NUL near the start means binary, as Git decides it. Invalid UTF-8 does not: Latin-1 text is still
+// readable apart from its accents. UTF-16 text is full of NULs, so its byte order mark exempts it.
+priv fn is_binary(bytes: [u8]) -> bool {
+    if starts_at(bytes, 0, [0xFFu8, 0xFEu8]) || starts_at(bytes, 0, [0xFEu8, 0xFFu8]) { return false }
+    let end = if bytes.len() < BINARY_SNIFF_BYTES { bytes.len() } else { BINARY_SNIFF_BYTES }
+    for byte in bytes[0u64..end] { if byte == 0 { return true } }
+    false
 }
 
 // Lines are what `split("\n")` gives, so a final newline is followed by one empty line.

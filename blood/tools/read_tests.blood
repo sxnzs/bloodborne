@@ -127,6 +127,30 @@ test "images are recognised by content and attached" {
     }
 }
 
+test "a binary file is refused, text in an old encoding is not" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live, wire.Abort.Never } {
+        std.sys.Fs.write("/blob.bin", [0x00u8, 0x01u8, 0xFFu8, 0xFEu8])?
+        assert read_text_of("/", "{\"path\":\"blob.bin\"}") == "Cannot read binary file: blob.bin. Inspect it with bash (`file`, `od`), or convert it with `iconv` if it is text."
+        std.sys.Fs.write("/tool", std.bytes.of_str("\u{7F}ELF valid UTF-8\0\n"))?
+        assert read_text_of("/", "{\"path\":\"tool\",\"offset\":2}").starts_with("Cannot read binary file: tool.")
+        // Latin-1 "café", then UTF-16 "hi" with its byte order mark.
+        std.sys.Fs.write("/latin1.txt", [0x63u8, 0x61u8, 0x66u8, 0xE9u8])?
+        assert read_text_of("/", "{\"path\":\"latin1.txt\"}") == "caf\u{FFFD}"
+        std.sys.Fs.write("/le.txt", [0xFFu8, 0xFEu8, 0x68u8, 0x00u8, 0x69u8, 0x00u8])?
+        assert read_text_of("/", "{\"path\":\"le.txt\"}") == "\u{FFFD}\u{FFFD}h\0i\0"
+        std.sys.Fs.write("/be.txt", [0xFEu8, 0xFFu8, 0x00u8, 0x68u8, 0x00u8, 0x69u8])?
+        assert read_text_of("/", "{\"path\":\"be.txt\"}") == "\u{FFFD}\u{FFFD}\0h\0i"
+        put("/late.log", "${std.text.repeat("x", 8000)}\n\0")?
+        assert read_text_of("/", "{\"path\":\"late.log\",\"offset\":2}") == "\0"
+        put("/edge.log", "${std.text.repeat("x", 7999)}\0")?
+        assert read_text_of("/", "{\"path\":\"edge.log\"}").starts_with("Cannot read binary file")
+        put("/empty.txt", "")?
+        assert read_text_of("/", "{\"path\":\"empty.txt\"}") == ""
+        put("/colour.txt", "\ta\u{1B}[31mred\u{1B}[0m")?
+        assert read_text_of("/", "{\"path\":\"colour.txt\"}") == "\ta\u{1B}[31mred\u{1B}[0m"
+    }
+}
+
 test "a BMP is sent as PNG and a large picture is shrunk" {
     provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live, wire.Abort.Never } {
         std.sys.Fs.write("/a.bmp", image.bmp_encode(pixels(4u32, 3u32))?)?
