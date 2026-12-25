@@ -9,21 +9,22 @@ pub const READ_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"path\"],\"pro
 priv const BINARY_SNIFF_BYTES: u64 = 8000
 
 /// Reads `path`. Text comes truncated with a note on how to continue.
-pub fn read_tool(setup: Setup, args: std.json.Value) -> wire.ToolOutcome
+pub fn read_tool(setup: Setup, turns: view std.sync.Mutex<Turns>, args: std.json.Value) -> wire.ToolOutcome
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
-    let (outcome, _range) = read_with_range(setup, args)?
+    let (outcome, _range) = read_with_range(setup, args) { path, bytes => note_seen(turns, setup, path, bytes) }?
     outcome
 }
 
 /// What `read_tool` answers and, when its text ends in a note about the lines a `limit` left out, the
-/// lines without the note.
-pub fn read_with_range(setup: Setup, args: std.json.Value) -> (wire.ToolOutcome, Option<str>)
+/// lines without the note. `loaded` gets the file's path and all its bytes, whatever part is asked for.
+pub fn read_with_range(setup: Setup, args: std.json.Value, loaded: (str, [u8]) -> ()) -> (wire.ToolOutcome, Option<str>)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
     let shown = str_arg(args, "path")
     check_abort()?
     let path = resolve_read_path(shown, setup.cwd, setup.home)
     if is_directory(path) { return (directory_outcome(setup, shown, path)?, .None) }
     let bytes = read_bytes(setup, path)?
+    loaded(path, bytes.view_of())
     check_abort()?
     if detect_image_type(bytes.view_of()) is .Some(mime) {
         let shown = image_outcome(bytes.view_of(), mime, setup.resize_images)

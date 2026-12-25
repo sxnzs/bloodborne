@@ -11,7 +11,7 @@ pub fn write_tool(setup: Setup, turns: view std.sync.Mutex<Turns>, args: std.jso
     let shown = str_arg(args, "path")
     let content = str_arg(args, "content")
     let path = resolve_path(shown, setup.cwd, setup.home)
-    let done = in_turn(turns, queue_key(path), { => try write_file(path, content) })
+    let done = in_turn(turns, queue_key(path), { => try write_file(setup, turns, path, shown, content) })
     match done {
         .Ok(wrote) => text_outcome("Successfully wrote to $shown"),
         .Err(refusal) => { fail refusal }
@@ -23,7 +23,8 @@ pub fn check_abort() needs { wire.Abort } fails { Refusal } {
     if wire.Abort.requested() { fail Refusal { message: "Operation aborted" } }
 }
 
-priv fn write_file(path: str, content: str) needs { std.sys.Fs, std.sys.Random, wire.Abort } fails { Refusal } {
+priv fn write_file(setup: Setup, turns: view std.sync.Mutex<Turns>, path: str, shown: str, content: str)
+    needs { std.sys.Fs, std.sys.Random, wire.Abort } fails { Refusal } {
     check_abort()?
     let dir = parent_dir(path)
     let tried = try std.sys.Fs.make_dir_all(dir)
@@ -32,5 +33,21 @@ priv fn write_file(path: str, content: str) needs { std.sys.Fs, std.sys.Random, 
         .Err(error) => { fail Refusal { message: fs_message(error.kind, "mkdir", dir) } }
     }
     check_abort()?
-    write_replacing(path, std.bytes.of_str(content).view_of(), .None)?
+    let bytes = std.bytes.of_str(content)
+    write_replacing(path, bytes.view_of(), known_content(setup, turns, path, shown)?)?
+    note_seen(turns, setup, path, bytes.view_of())
+}
+
+// What the file holds now, or nothing if it is new or cannot be read. Refuses if the conversation knows an older content.
+priv fn known_content(setup: Setup, turns: view std.sync.Mutex<Turns>, path: str, shown: str) -> Option<Vec<u8>>
+    needs { std.sys.Fs } fails { Refusal } {
+    let target = resolve_target(path)?
+    if target.mode is .None { return .None }
+    let .Ok(now) = try std.sys.Fs.read(path) else { return .None }
+    if changed_unseen(turns, setup, path, now.view_of()) {
+        // `read` does not follow a link, so it needs the file's own name.
+        let name = if target.path == path { shown } else { target.path }
+        fail Refusal { message: "$shown changed after you last read or wrote it: the user or a command changed it. Nothing was written. Use read on $name, then write again." }
+    }
+    .Some(now)
 }

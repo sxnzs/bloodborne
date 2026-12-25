@@ -57,6 +57,61 @@ test "only active tools run" {
     }
 }
 
+priv fn ask_in(session: str, name: str, args: str) -> str needs { wire.Toolbox } {
+    said(wire.Toolbox.run(call(name, args), wire.ToolContext { session_id: session.clone() }) { _text => {} })
+}
+
+priv fn write_a(session: str, path: str, content: str) -> str needs { wire.Toolbox } {
+    let answer = ask_in(session, "write", "{\"path\":\"$path\",\"content\":\"$content\"}")
+    if answer.starts_with("Successfully") { "ok" } else { answer }
+}
+
+test "write does not undo a change the model has not seen" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-guard")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let refused = "a changed after you last read or wrote it: the user or a command changed it. Nothing was written. Use read on a, then write again."
+        let read_a = "{\"path\":\"a\",\"limit\":1}"
+        provide { Toolbox.Live(setup_in(dir), ["read", "bash", "edit", "write"]) } {
+            // After its own write.
+            assert write_a("s", "a", "one") == "ok"
+            put("$dir/a", "two")?
+            assert write_a("s", "a", "three") == refused
+            assert write_a("s", "a", "three") == refused && contents("$dir/a") == "two"
+            // A read, even of a part, makes the file known again.
+            assert ask_in("s", "read", read_a) == "two"
+            assert write_a("s", "a", "three") == "ok" && write_a("s", "a", "four") == "ok"
+
+            // After its own command, and under another name of the file.
+            let _ = ask_in("s", "bash", "{\"command\":\"echo formatted > a; ln -s a link\"}")
+            assert write_a("s", "link", "five").ends_with("Use read on $dir/a, then write again.") && contents("$dir/a") == "formatted\n"
+            assert ask_in("s", "read", "{\"path\":\"$dir/a\"}") == "formatted\n"
+            assert write_a("s", "link", "five") == "ok"
+
+            // Its own edit is no surprise, but an edit does not show it the user's change elsewhere in the file.
+            let edit = "{\"path\":\"a\",\"oldText\":\"five\",\"newText\":\"six\"}"
+            assert ask_in("s", "edit", edit).starts_with("Successfully")
+            assert write_a("s", "a", "five") == "ok"
+            put("$dir/a", "five and the user's line")?
+            assert ask_in("s", "edit", edit).starts_with("Successfully")
+            assert write_a("s", "a", "seven") == refused && contents("$dir/a") == "six and the user's line"
+
+            // Another conversation has not seen the file, and a file that is gone has nothing to lose.
+            assert write_a("other", "a", "eight") == "ok"
+            assert write_a("s", "a", "nine") == refused
+            std.sys.Fs.remove("$dir/a")?
+            assert write_a("s", "a", "nine") == "ok"
+
+            // A file that became binary can be replaced once read has said so.
+            std.sys.Fs.write("$dir/a", [0u8, 1u8])?
+            assert write_a("s", "a", "ten") == refused
+            assert ask_in("s", "read", read_a).starts_with("Cannot read binary file")
+            assert write_a("s", "a", "ten") == "ok"
+        }
+    }
+}
+
 test "every tool is reachable through the service" {
     provide { std.sys.Host, wire.Abort.Never } {
         let temp = std.test.TempDir.with_prefix("tools-all")?

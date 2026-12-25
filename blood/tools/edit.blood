@@ -16,7 +16,7 @@ pub fn edit_tool(setup: Setup, turns: view std.sync.Mutex<Turns>, args: std.json
         fail Refusal { message: "Edit tool input is invalid. edits must contain at least one replacement." }
     }
     let path = resolve_path(shown, setup.cwd, setup.home)
-    let done = in_turn(turns, queue_key(path), { => try edit_file(setup, path, shown, pairs) })
+    let done = in_turn(turns, queue_key(path), { => try edit_file(setup, turns, path, shown, pairs) })
     match done {
         .Ok(outcome) => outcome,
         .Err(refusal) => { fail refusal }
@@ -116,7 +116,9 @@ priv fn edit_pairs(args: std.json.Value) -> Vec<EditPair> {
     out
 }
 
-priv fn edit_file(setup: Setup, path: str, shown: str, pairs: Vec<EditPair>) -> wire.ToolOutcome
+priv fn edit_file(
+    setup: Setup, turns: view std.sync.Mutex<Turns>, path: str, shown: str, pairs: Vec<EditPair>,
+) -> wire.ToolOutcome
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } fails { Refusal } {
     check_abort()?
     check_editable(path, shown)?
@@ -137,7 +139,12 @@ priv fn edit_file(setup: Setup, path: str, shown: str, pairs: Vec<EditPair>) -> 
     check_abort()?
     let assembled = if text == content { changed.clone() } else { apply_to_original(text, found) }
     let final = if marked { "$BOM$assembled" } else { assembled.clone() }
-    write_replacing(path, std.bytes.of_str(final).view_of(), .Some(raw.clone()))?
+    let before = std.bytes.of_str(raw)
+    let after = std.bytes.of_str(final)
+    // After a change the model has not seen, it still does not know the whole file.
+    let known = !changed_unseen(turns, setup, path, before.view_of())
+    write_replacing(path, after.view_of(), .Some(before))?
+    if known { note_seen(turns, setup, path, after.view_of()) }
     let count = pairs.len()
     detailed_outcome("Successfully replaced $count block(s) in $shown.", details)
 }

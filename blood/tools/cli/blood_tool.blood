@@ -172,7 +172,7 @@ priv fn program_read(setup: Setup, callable: Vec<str>, arguments: Vec<str>) -> s
         if limit is .Some(n) { w.field_u64("limit", n) }
     }
     let args = decode_args("read", READ_SCHEMA, w.finish())?
-    let (outcome, range) = read_with_range(setup, args)?
+    let (outcome, range) = read_with_range(setup, args) { _path, _bytes => () }?
     if outcome.details != "null" {
         fail Refusal { message: "Truncated Blood read: request a smaller range with read_lines" }
     }

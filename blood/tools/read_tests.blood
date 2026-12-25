@@ -3,10 +3,7 @@ namespace tools
 
 priv fn run_read(dir: str, json: str) -> Result<wire.ToolOutcome, Refusal>
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } {
-    try {
-        let args = decode_args("read", READ_SCHEMA, json)?
-        read_tool(setup_in(dir), args)?
-    }
+    read_setup(setup_in(dir), json)
 }
 
 priv fn read_text_of(dir: str, json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } {
@@ -203,10 +200,13 @@ priv fn fake_read_bin(dir: str, name: str, body: str) -> Setup
 
 priv fn read_setup(setup: Setup, json: str) -> Result<wire.ToolOutcome, Refusal>
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } {
-    try {
+    let turns = std.sync.Mutex.new(Turns {})
+    let result = try {
         let args = decode_args("read", READ_SCHEMA, json)?
-        read_tool(setup, args)?
+        read_tool(setup, turns, args)?
     }
+    let _ = std.sync.Mutex.into_inner(move turns)
+    result
 }
 
 test "reading a directory lists its entries with bfd" {

@@ -1,0 +1,21 @@
+// What each conversation last saw in a file, so that `write` does not undo a change made by somebody else.
+namespace tools
+
+// The content is kept as a digest: a session may read many large files.
+priv fn digest(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+
+priv fn seen_key(setup: Setup, path: str) -> str needs { std.sys.Fs } { "${setup.session}\n${queue_key(path)}" }
+
+/// Notes that the conversation knows the file at `path` to hold `bytes`.
+pub fn note_seen(turns: view std.sync.Mutex<Turns>, setup: Setup, path: str, bytes: [u8]) needs { std.sys.Fs } {
+    let key = seen_key(setup, path)
+    let now = digest(bytes)
+    turns.with { mut t => t.seen.insert(key.clone(), now.clone()) }
+}
+
+/// Whether the file at `path`, which holds `bytes`, is not as the conversation last saw it. A file it never saw is not.
+pub fn changed_unseen(turns: view std.sync.Mutex<Turns>, setup: Setup, path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let key = seen_key(setup, path)
+    let .Some(before) = turns.with({ mut t => t.seen.lookup(key) }) else { return false }
+    before != digest(bytes)
+}

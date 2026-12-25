@@ -126,7 +126,7 @@ priv fn dispatch(
 ) -> wire.ToolOutcome
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } fails { Refusal } {
     match name {
-        "read" => read_tool(setup, args)?,
+        "read" => read_tool(setup, turns, args)?,
         "bash" => bash_tool(setup, args, on)?,
         "edit" => edit_tool(setup, turns, args)?,
         "write" => write_tool(setup, turns, args)?,

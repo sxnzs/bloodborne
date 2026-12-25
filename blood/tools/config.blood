@@ -24,12 +24,15 @@ pub struct Setup {
     pub compact: bool = false
     /// The model of the conversation if it cannot see images, else "". Set for each call.
     pub blind_model: str = ""
+    /// The conversation a call is made in, "" when unknown. Set for each call.
+    pub session: str = ""
 }
 
 /// `setup` for a call made in the conversation `c`: bash commands can read which one it is.
 pub fn Setup.within(setup: Setup, c: wire.ToolContext) -> Setup {
     let out = setup.clone()
     out.blind_model = if c.images { "" } else { c.model.clone() }
+    out.session = c.session_id.clone()
     if !c.session_id.is_empty() { out.shell_env.push("PI_SESSION_ID=${c.session_id}") }
     if c.session_path is .Some(path) { out.shell_env.push("PI_SESSION_FILE=$path") }
     if !c.model.is_empty() {
