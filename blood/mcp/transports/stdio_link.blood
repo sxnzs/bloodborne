@@ -138,6 +138,7 @@ priv fn child_request(
     move child: std.sys.IoChild, mut stdout_buf: std.bytes.Bytes, mut stderr_tail: std.bytes.Bytes,
     max_bytes: u64, mut closed: bool, message: str, timeout_ms: u64, on: str -> Heard,
 ) -> (std.sys.IoChild, std.Result<(), StdioFailure>) needs { std.sys.Clock, wire.Abort } {
+    if wire.Abort.requested() { return (move child, .Err(.Aborted)) }
     let deadline = stdio_deadline(timeout_ms)
     if child_write_line(mut child, message, stderr_of(stderr_tail)) is .Some(err) {
         closed = true

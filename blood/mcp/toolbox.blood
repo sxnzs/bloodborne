@@ -169,6 +169,8 @@ pub layer Toolbox.Mcp(
         // Other tools stay off the manager's lock, so parallel calls and subagents do not wait for each other.
         if !is_mcp_call(call.name) { return wire.Toolbox.run(call, context, on) }
         std.sync.Shared.with_mutex(manager) { mut mgr =>
+            // The user may have aborted while this call waited for the lock.
+            if wire.Abort.requested() { return tool_error("Operation aborted") }
             if call.name == TOOL_SEARCH_NAME {
                 let outcome = run_tool_search(deferred_tools(mgr), mut mgr.loaded, call.args)
                 let updated = declared_mcp_specs(mgr)

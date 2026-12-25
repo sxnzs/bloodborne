@@ -21,11 +21,18 @@ priv layer LockProbe(manager: std.sync.Shared<std.sync.Mutex<Manager>>): wire.To
 
 priv struct BoxHttp {
     replies: Vec<str> = [],
+    /// The body of every request, in order.
+    sent: Vec<str> = [],
+    /// A tool call reaching the server makes the user press Esc.
+    esc_on_call: bool = false,
+    aborted: bool = false,
 }
 
 priv layer BoxTransport(state: std.sync.Shared<std.sync.Mutex<BoxHttp>>): ai.Transport {
     fn send(call: ai.HttpCall, on: ai.Received -> bool) fails { ai.TransportError } {
         let body = std.sync.Shared.with_mutex(state) { mut s =>
+            s.sent.push(call.body.clone())
+            if s.esc_on_call && call.body.contains("tools/call") { s.aborted = true }
             if s.replies.is_empty() { "" } else { (try s.replies.remove(0)).ok() ?? "" }
         }
         let status: u16 = if body.is_empty() { 202 } else { 200 }
@@ -38,6 +45,22 @@ priv layer BoxTransport(state: std.sync.Shared<std.sync.Mutex<BoxHttp>>): ai.Tra
 
 priv layer BoxNoAbort: wire.Abort {
     fn requested() -> bool { false }
+}
+
+priv layer BoxAbort(state: std.sync.Shared<std.sync.Mutex<BoxHttp>>): wire.Abort {
+    fn requested() -> bool { std.sync.Shared.with_mutex(state) { mut s => s.aborted } }
+}
+
+priv fn sent_with(state: std.sync.Shared<std.sync.Mutex<BoxHttp>>, method: str) -> u64 {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        let n = 0u64
+        for body in s.sent { if body.contains("\"$method\"") { n += 1 } }
+        n
+    }
+}
+
+priv fn call_add() -> wire.ToolOutcome needs { wire.Toolbox } {
+    wire.Toolbox.run(wire.ToolCall { id: "c1", name: "mcp__math__add", args: "{}" }, wire.ToolContext {}, |_s| {})
 }
 
 priv fn has_spec(specs: Vec<wire.ToolSpec>, name: str) -> bool {
@@ -119,6 +142,54 @@ test "a built-in tool runs and specs() reads without the MCP manager's lock" {
                 let missing = wire.Toolbox.run(wire.ToolCall { id: "c2", name: "mcp__a__b", args: "{}" }, wire.ToolContext {}, |_s| {})
                 assert missing.is_error && missing.content[0] is .Text { text: "MCP tool mcp__a__b not found" }
             }
+        }
+        std.sync.Shared.release_mutex(move specs_cache)
+        std.sync.Shared.release_mutex_with(move shared) { move m => m.close() }
+    }
+}
+
+test "Esc answers the MCP calls that still wait for their turn, without sending them" {
+    let replies: Vec<str> = [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}"#,
+        "",
+        r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"add","inputSchema":{"type":"object"}}]}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"first"}]}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"second"}]}}"#,
+    ]
+    let http = std.sync.Shared.new_mutex(BoxHttp { replies, esc_on_call: true })
+    defer std.sync.Shared.release_mutex(move http)
+    provide { BoxTransport(http), BoxAbort(http), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, BaseTools, std.tasks.PoolTasks } {
+        let server = ServerConfig {
+            name: "math",
+            exposures: Exposures { server: .Direct },
+            transport: .Http { url: "https://math.example/mcp", headers: [], auth_provider: .None },
+        }
+        let mgr = Manager.start(LoadedConfig { servers: [server] }, .None, [], "0.1.0", "/tmp", [])
+        let specs_cache = mgr.spec_snapshot()
+        let shared = std.sync.Shared.new_mutex(move mgr)
+        provide { Toolbox.Mcp(shared, specs_cache) } {
+            // Both start together. The one that gets the lock is at the server when Esc is pressed.
+            let ids: Vec<str> = ["a", "b"]
+            let outcomes = std.tasks.par_map(ids) { _id => call_add() }
+            assert sent_with(http, "tools/call") == 1
+            let ran = 0u64
+            for out in outcomes {
+                if out.is_error { assert out.content[0] is .Text { text: "Operation aborted" } } else { ran += 1 }
+            }
+            assert outcomes.len() == 2 && ran == 1
+
+            // Without a connection it does not connect either.
+            let before = std.sync.Shared.with_mutex(http) { mut s => s.sent.len() }
+            let conn = std.sync.Shared.with_mutex(shared) { mut m => std.mem.replace(mut m.slots[0].conn, .None) }
+            assert call_add().is_error
+            assert std.sync.Shared.with_mutex(http) { mut s => s.sent.len() } == before
+            std.sync.Shared.with_mutex(shared) { mut m =>
+                if move conn is .Some(c) { put_conn(mut m.slots[0].conn, move c) }
+            }
+
+            // The next prompt starts with the abort cleared.
+            std.sync.Shared.with_mutex(http) { mut s => s.aborted = false }
+            assert call_add().content[0] is .Text { text: "second" }
         }
         std.sync.Shared.release_mutex(move specs_cache)
         std.sync.Shared.release_mutex_with(move shared) { move m => m.close() }

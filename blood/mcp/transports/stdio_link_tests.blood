@@ -5,6 +5,10 @@ priv layer NoAbort: wire.Abort {
     fn requested() -> bool { false }
 }
 
+priv layer Aborting: wire.Abort {
+    fn requested() -> bool { true }
+}
+
 test "stdio link exchanges JSON-RPC lines and closes cleanly" {
     provide { std.sys.Host, NoAbort } {
         let script = r#"while IFS= read -r line; do echo '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'; done"#
@@ -17,5 +21,23 @@ test "stdio link exchanges JSON-RPC lines and closes cleanly" {
         assert res.is_ok()
         assert got.contains("\"ok\":true")
         link2.close()
+    }
+}
+
+test "a request that starts after an abort is not written to the server" {
+    provide { std.sys.Host } {
+        // The server repeats every line it gets.
+        let link = StdioLink.spawn("/bin/sh", ["-c", "while IFS= read -r line; do echo \"$$line\"; done"], Map.new(), "/tmp", [])?
+        let (link2, first) = provide { Aborting } { link.request("late", 5_000) { _msg => .Answered } }
+        assert first is .Err(.Aborted)
+        let got = ""
+        let (link3, second) = provide { NoAbort } {
+            link2.request("next", 5_000) { msg =>
+                got = msg.clone()
+                .Answered
+            }
+        }
+        assert second.is_ok() && got == "next"
+        link3.close()
     }
 }
