@@ -1,6 +1,6 @@
 # Bloodborne Art & Brand Kit
 
-Mascot artwork, icons, and social assets for Bloodborne. Everything in this directory is licensed under the repository [MIT License](../LICENSE).
+Mascot artwork, icons, and social assets for Bloodborne. All files in this folder use the repository [MIT License](../LICENSE).
 
 <p align="center">
   <img alt="Bloodborne banner" src="mascot/bloodborne-banner.png" width="100%">
@@ -19,16 +19,16 @@ Mascot artwork, icons, and social assets for Bloodborne. Everything in this dire
 | --- | --- |
 | [`mascot/bloodborne-banner.png`](mascot/bloodborne-banner.png) | Repository README banner |
 | [`mascot/lantern-hunter-avatar-512.png`](mascot/lantern-hunter-avatar-512.png) | 512x512 square avatar |
-| [`mascot/lantern-hunter-128.png`](mascot/lantern-hunter-128.png) | 128x128 app/UI icon |
+| [`mascot/lantern-hunter-128.png`](mascot/lantern-hunter-128.png) | 128x128 app or UI icon |
 | [`mascot/lantern-hunter-64.png`](mascot/lantern-hunter-64.png) | 64x64 favicon (`site/assets/favicon.png`) |
 | [`mascot/lantern-hunter-32.png`](mascot/lantern-hunter-32.png) | 32x32 compact icon |
 
 ## Social & Brand Assets (`brand/`)
 
-| File | Dimensions | Slot |
+| File | Dimensions | Use |
 | --- | --- | --- |
-| [`brand/github-social-preview-1280x640.png`](brand/github-social-preview-1280x640.png) | 1280x640 | GitHub social preview / Open Graph card |
-| [`brand/x-banner-1500x500.png`](brand/x-banner-1500x500.png) | 1500x500 | X header banner (bottom-left clear for circular avatar) |
+| [`brand/github-social-preview-1280x640.png`](brand/github-social-preview-1280x640.png) | 1280x640 | GitHub social preview and Open Graph card |
+| [`brand/x-banner-1500x500.png`](brand/x-banner-1500x500.png) | 1500x500 | X header banner (bottom-left kept clear for circular avatar) |
 | [`brand/x-avatar-400x400.png`](brand/x-avatar-400x400.png) | 400x400 | X profile avatar |
 | [`brand/youtube-banner-2560x1440.png`](brand/youtube-banner-2560x1440.png) | 2560x1440 | YouTube channel banner (text inside center safe zone) |
 | [`brand/youtube-avatar-800x800.png`](brand/youtube-avatar-800x800.png) | 800x800 | YouTube channel avatar |

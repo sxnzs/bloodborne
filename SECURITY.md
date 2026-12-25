@@ -1,6 +1,6 @@
 # Security Policy
 
-Bloodborne is a coding agent that runs on your machine, as you. This page says how to report a problem and what counts as one.
+Bloodborne is a coding agent that runs on your machine under your user account. This page explains how to report a security problem and what counts as one.
 
 ## Reporting a Vulnerability
 
@@ -13,7 +13,7 @@ Please include:
 - The version (`bloodborne --version`) or commit, your system, and relevant settings
 - Any workaround you know
 
-Bloodborne is an independent fork. Report problems in Pi itself to [its maintainers](https://github.com/earendil-works/pi/security), and problems in the Blood toolchain to [its own](https://github.com/anomalyco/blood/security).
+Bloodborne is an independent fork. Report problems in Pi to [the Pi maintainers](https://github.com/earendil-works/pi/security), and problems in the Blood toolchain to [the Blood maintainers](https://github.com/anomalyco/blood/security).
 
 ## The Boundary
 
