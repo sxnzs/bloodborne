@@ -352,12 +352,18 @@ priv fn run_list_resources(mut mgr: Manager, args_json: str) -> wire.ToolOutcome
     let cursor = mgr_member(args, "cursor").as_str()
     let all: Vec<DiscoveredResource> = []
     let next_cursor: Option<str> = .None
+    let lost: Vec<str> = []
     let matched = 0u64
     for i in 0..mgr.slots.len() {
         if !mgr.slots[i].config.enabled || !mgr.slots[i].connected || !mgr.slots[i].has_resources { continue }
         if mgr.slots[i].config.exposures.server == .Hidden { continue }
         if wanted is .Some(name) && mgr.slots[i].config.name != name { continue }
         matched += 1
+        // Connecting can take the whole time limit, so a list over all servers leaves that to a call that names one.
+        if wanted.is_none() && mgr.slots[i].conn.is_none() {
+            lost.push(mgr.slots[i].config.name.clone())
+            continue
+        }
         let taken = take_conn(mut mgr, i)
         let failed: Option<str> = .None
         match move taken {
@@ -375,6 +381,7 @@ priv fn run_list_resources(mut mgr: Manager, args_json: str) -> wire.ToolOutcome
             .Err(msg) => if wanted.is_some() { failed = .Some(msg) },
         }
         if failed is .Some(msg) { return tool_error(msg) }
+        if mgr.slots[i].conn.is_none() { lost.push(mgr.slots[i].config.name.clone()) }
     }
     if wanted is .Some(name) && matched == 0 { return tool_error("MCP server \"$name\" has no resources") }
     let w = std.json.Writer.new()
@@ -393,6 +400,9 @@ priv fn run_list_resources(mut mgr: Manager, args_json: str) -> wire.ToolOutcome
     }
     w.end_array()
     if next_cursor is .Some(c) { w.field_str("nextCursor", c) }
+    if !lost.is_empty() {
+        w.field_str("note", "Not connected: ${std.text.join(lost, ", ")}. Give one as `server` to connect to it again.")
+    }
     w.end_object()
     wire.ToolOutcome { content: [.Text { text: w.finish() }] }
 }
@@ -405,12 +415,18 @@ priv fn run_list_templates(mut mgr: Manager, args_json: str) -> wire.ToolOutcome
     let cursor = mgr_member(args, "cursor").as_str()
     let all: Vec<DiscoveredTemplate> = []
     let next_cursor: Option<str> = .None
+    let lost: Vec<str> = []
     let matched = 0u64
     for i in 0..mgr.slots.len() {
         if !mgr.slots[i].config.enabled || !mgr.slots[i].connected || !mgr.slots[i].has_resources { continue }
         if mgr.slots[i].config.exposures.server == .Hidden { continue }
         if wanted is .Some(name) && mgr.slots[i].config.name != name { continue }
         matched += 1
+        // Connecting can take the whole time limit, so a list over all servers leaves that to a call that names one.
+        if wanted.is_none() && mgr.slots[i].conn.is_none() {
+            lost.push(mgr.slots[i].config.name.clone())
+            continue
+        }
         let taken = take_conn(mut mgr, i)
         let failed: Option<str> = .None
         match move taken {
@@ -428,6 +444,7 @@ priv fn run_list_templates(mut mgr: Manager, args_json: str) -> wire.ToolOutcome
             .Err(msg) => if wanted.is_some() { failed = .Some(msg) },
         }
         if failed is .Some(msg) { return tool_error(msg) }
+        if mgr.slots[i].conn.is_none() { lost.push(mgr.slots[i].config.name.clone()) }
     }
     if wanted is .Some(name) && matched == 0 { return tool_error("MCP server \"$name\" has no resources") }
     let w = std.json.Writer.new()
@@ -446,6 +463,9 @@ priv fn run_list_templates(mut mgr: Manager, args_json: str) -> wire.ToolOutcome
     }
     w.end_array()
     if next_cursor is .Some(c) { w.field_str("nextCursor", c) }
+    if !lost.is_empty() {
+        w.field_str("note", "Not connected: ${std.text.join(lost, ", ")}. Give one as `server` to connect to it again.")
+    }
     w.end_object()
     wire.ToolOutcome { content: [.Text { text: w.finish() }] }
 }

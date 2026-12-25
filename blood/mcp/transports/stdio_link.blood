@@ -153,7 +153,16 @@ priv fn child_request(
             .Err(err) => return (move child, .Err(err.clone())),
             .Ok(false) => {}
         }
-        if std.sys.Clock.now() >= deadline { return (move child, .Err(.TimedOut)) }
+        if std.sys.Clock.now() >= deadline {
+            // A process that ended is not noticed above while a child of it holds the pipes open. Only a server that
+            // stopped answering counts as ended: the child may be the one that serves.
+            if (try child.try_wait()) is .Ok(.Some(_)) {
+                closed = true
+                let stderr = stderr_of(stderr_tail)
+                return (move child, .Err(.Closed { stderr }))
+            }
+            return (move child, .Err(.TimedOut))
+        }
         let status = child_read_step(mut child, mut stdout_buf)
         child_drain_stderr(mut child, mut stderr_tail)
         match status {

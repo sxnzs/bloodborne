@@ -2,7 +2,8 @@
 namespace mcp
 
 // Answers every request alike and logs what it gets. Files in its folder steer it: `broken` ends it at every
-// start, `die` at the next request and `quit` after the next answer. `slow` holds the next answer back until
+// start, `die` at the next request and `quit` after the next answer; `leave` is `die` with a child that keeps its
+// pipes open. `slow` holds the next answer back until
 // another request arrives.
 const STEERED_SERVER: str = r#"
 echo start >> log
@@ -12,6 +13,7 @@ while IFS= read -r line; do
   echo "$line" >> log
   case "$line" in *'"id"'*) ;; *) continue ;; esac
   if [ -e die ]; then rm die; echo "out of memory" >&2; exit 3; fi
+  if [ -e leave ]; then rm leave; sleep 31 & exit 3; fi
   id=${line#*'"id":'}
   reply="{\"jsonrpc\":\"2.0\",\"id\":${id%%,*},\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"resources\":{}},\"tools\":[{\"name\":\"add\"}],\"content\":[{\"type\":\"text\",\"text\":\"reply ${id%%,*}\"}],\"contents\":[{\"uri\":\"u\",\"text\":\"page\"}],\"resources\":[{\"uri\":\"u\",\"name\":\"n\"}],\"resourceTemplates\":[{\"uriTemplate\":\"t\",\"name\":\"n\"}]}}"
   if [ -e slow ]; then rm slow; held=$reply; continue; fi
@@ -75,18 +77,27 @@ test "a stdio server that died is started again by the next call, never by the o
             }
             assert logged(dir, "start\n") == 5
 
+            // A list over all servers does not wait for a lost one to start, but says that it is missing.
+            for (name, _, want) in calls[1..3] {
+                assert asked(name, "{}").contains(want) && !asked(name, "{}").contains("Not connected")
+                steer(dir, "die")
+                for _i in 0..3 { assert asked(name, "{}").contains("\"note\":\"Not connected: math. ") }
+                assert asked(name, "{\"server\":\"math\"}").contains(want)
+            }
+            assert logged(dir, "start\n") == 7
+
             // It may also end between two calls.
             steer(dir, "quit")
             assert asked("mcp__math__add", "{}") == "reply 4"
             assert asked("mcp__math__add", "{}").starts_with("error: MCP stdio server closed unexpectedly")
             assert asked("mcp__math__add", "{}") == "reply 3"
-            assert logged(dir, "start\n") == 6
+            assert logged(dir, "start\n") == 8
 
             // A server that ends at every start is tried once for each call.
             steer(dir, "die")
             steer(dir, "broken")
             for _i in 0..3 { assert asked("mcp__math__add", "{}").starts_with("error: ") }
-            assert logged(dir, "start\n") == 8
+            assert logged(dir, "start\n") == 10
             assert (try std.sys.Fs.remove("$dir/broken")).is_ok()
             assert asked("mcp__math__add", "{}") == "reply 3"
         }
@@ -154,5 +165,22 @@ test "an HTTP server is initialized again only after it forgot the session" {
         }
         std.sync.Shared.release_mutex(move specs_cache)
         std.sync.Shared.release_mutex_with(move shared) { move m => m.close() }
+    }
+}
+
+test "a stdio server that ended while its child holds the pipes is lost after the time limit" {
+    let http = std.sync.Shared.new_mutex(BoxHttp {})
+    defer std.sync.Shared.release_mutex(move http)
+    provide { std.sys.Host, BoxTransport(http), BoxNoAbort } {
+        let temp = std.test.TempDir.with_prefix("mcp-orphan")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let client = connect_server(steered(dir), "0.1.0", [("PATH", "/usr/bin:/bin")])
+        assert client.connected
+        steer(dir, "leave")
+        client.config.timeout_ms = 300
+        let (c2, late) = client.call_tool("add", "{}", dir)
+        assert late.is_error && !c2.connected
+        c2.close()
     }
 }
