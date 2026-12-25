@@ -89,6 +89,82 @@ priv fn run_cli(setup: Setup, name: str, json: str) -> wire.ToolOutcome
     }
 }
 
+// What the only tool on offer answers to each of `calls`, if Plan mode keeps that tool.
+priv fn plan_mode_answers(calls: Vec<Vec<str>>) -> Vec<str> needs { wire.Toolbox } {
+    let out: Vec<str> = []
+    for spec in wire.Toolbox.specs() {
+        if !spec.access.allowed_in(.Plan) { continue }
+        for args in calls {
+            let w = std.json.Writer.new()
+            w.object() { mut w =>
+                w.key("args")
+                w.array() { mut w => for arg in args { w.str(arg) } }
+            }
+            let call = wire.ToolCall { id: "1", name: spec.name.clone(), args: w.finish() }
+            out.push(said(wire.Toolbox.run(call, wire.ToolContext {}) { _ => {} }))
+        }
+    }
+    out
+}
+
+test "Plan mode: `--` as the value of an option hides no flag after it" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-cli-plan")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        fake(dir, "bfd", "echo > started")?
+        fake(dir, "bdu", "echo > started")?
+        provide { Toolbox.Live(fake_setup(dir), ["bfd"]) } {
+            let refused = "bfd command execution is disabled"
+            let answers = plan_mode_answers([
+                ["--format", "--", "-x", "touch", "pwned"], ["--format", "--", "-X", "touch", "pwned"],
+                ["--format", "--", "--exec", "touch", "pwned"], ["-H", "--format", "--", "--exec=touch", "pwned"],
+            ])
+            assert answers.len() == 4
+            for answer in answers { assert answer == refused }
+        }
+        provide { Toolbox.Live(fake_setup(dir), ["bdu"]) } {
+            let refused = "bdu file export is disabled"
+            let answers = plan_mode_answers([
+                ["-E", "--", "-o", "out.json", "."], ["-aE", "--", "-o", "out.json", "."],
+                ["--exclude", "--", "--export-json", "out.json", "."],
+            ])
+            assert answers.len() == 3
+            for answer in answers { assert answer == refused }
+        }
+        assert contents("$dir/started") == "<missing>"
+    }
+    // After any other argument `--` still ends the options.
+    assert argv("bfd", ["-H", "--", "-x"]) == "-H -- -x"
+    assert argv("bfd", ["--format", "--", "--", "-x"]) == "--format -- -- -x"
+    assert argv("bfd", ["--format={}", "--", "-x"]) == "--format={} -- -x"
+    assert argv("bfd", ["-tf", "--", "-x"]) == "-tf -- -x"
+    assert argv("bdu", ["-E", "a", "--", "-old"]) == "--no-tui -E a -- -old"
+}
+
+test "Plan mode: bgrep starts no decompression program" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-cli-zip")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        fake(dir, "bgrep", "echo > started")?
+        provide { Toolbox.Live(fake_setup(dir), ["bgrep"]) } {
+            let refused = "bgrep compressed search is disabled: it runs other programs"
+            let answers = plan_mode_answers([
+                ["-z", "TODO", "."], ["-nz", "TODO", "."], ["--search-zip", "TODO", "."], ["TODO", ".", "-z"],
+                ["-e", "--", "-z", "."], ["-ne", "--", "-z", "."], ["--regexp", "--", "--search-zip", "."],
+            ])
+            assert answers.len() == 7
+            for answer in answers { assert answer == refused }
+        }
+        assert contents("$dir/started") == "<missing>"
+    }
+    assert argv("bgrep", ["-ez", "."]) == "--no-config -ez ."
+    assert argv("bgrep", ["-g*.gz", "TODO", "."]) == "--no-config -g*.gz TODO ."
+    assert argv("bgrep", ["-n", "--", "-z", "."]) == "--no-config -n -- -z ."
+    assert argv("bgrep", ["--no-search-zip", "TODO", "."]) == "--no-config --no-search-zip TODO ."
+}
+
 test "arguments reach the binary literally with an empty environment and no shell" {
     provide { std.sys.Host, wire.Abort.Never } {
         let temp = std.test.TempDir.with_prefix("tools-cli")?

@@ -19,9 +19,12 @@ pub fn command_args(name: str, args: Vec<str>) -> Vec<str> fails { Refusal } {
         if arg.contains("\u{0}") { fail Refusal { message: "Arguments must not contain NUL bytes" } }
     }
     let options = true
+    let previous = ""
     for arg in args {
-        if arg == "--" { options = false }
+        // An option can take `--` as its value, and options go on after it: `bfd --format -- -x CMD` runs CMD.
+        if arg == "--" && !may_take_next(name, previous) { options = false }
         if options { check_option(name, arg)? }
+        previous = arg.clone()
     }
     let out: Vec<str> = []
     if name == "bdu" { out.push("--no-tui") }
@@ -33,17 +36,45 @@ pub fn command_args(name: str, args: Vec<str>) -> Vec<str> fails { Refusal } {
 
 priv fn check_option(name: str, arg: str) fails { Refusal } {
     if is_long(arg, "--self-update") { fail Refusal { message: "Self-update is disabled" } }
+    if name == "bgrep" {
+        // It starts `xz`, `bzip2`, `lz4` or `uncompress` for the files it finds.
+        if is_long(arg, "--search-zip") || has_short(arg, "z", value_flags(name)) {
+            fail Refusal { message: "bgrep compressed search is disabled: it runs other programs" }
+        }
+    }
     if name == "bfd" {
         if is_long(arg, "--exec") || is_long(arg, "--exec-batch") || is_long(arg, "--list-details")
-            || has_short(arg, "xXl", "etdECSjc") {
+            || has_short(arg, "xXl", value_flags(name)) {
             fail Refusal { message: "bfd command execution is disabled" }
         }
     }
     if name == "bdu" {
-        if is_long(arg, "--export-json") || has_short(arg, "o", "djEft") {
+        if is_long(arg, "--export-json") || has_short(arg, "o", value_flags(name)) {
             fail Refusal { message: "bdu file export is disabled" }
         }
     }
+}
+
+// The short flags of `name` that take a value.
+priv fn value_flags(name: str) -> str {
+    match name {
+        "bgrep" => "ABCmdMrgGtTEefj",
+        "bfd" => "etdECSjc",
+        "bdu" => "djEft",
+        _ => "",
+    }
+}
+
+// Whether `arg` may take the argument after it as its value. Every long option without `=` counts, so that
+// one this program does not know hides nothing.
+priv fn may_take_next(name: str, arg: str) -> bool {
+    if arg.starts_with("--") { return arg.len > 2 && !arg.contains("=") }
+    if !arg.starts_with("-") { return false }
+    let taking = value_flags(name)
+    for i in 1u64..arg.len {
+        if contains_byte(taking, arg.byte(i)) { return i + 1 == arg.len }
+    }
+    false
 }
 
 priv fn is_long(arg: str, option: str) -> bool {
