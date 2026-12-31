@@ -365,6 +365,12 @@ pub fn save_mcp_server(path: str, name: str, entry_json: str)
                 if values[i] is .Object { keys: s_keys, values: s_vals } {
                     let replaced = false
                     for j in 0..s_keys.len() {
+                        if s_keys[j] != name
+                            && s_keys[j].replace("-", "_") == name.replace("-", "_") {
+                            fail StoreError {
+                                message: "MCP server \"$name\" clashes with \"${s_keys[j]}\" in $path: names differing only in '-' and '_' count as the same server",
+                            }
+                        }
                         if s_keys[j] == name {
                             servers_obj.push(name, entry_val)
                             replaced = true

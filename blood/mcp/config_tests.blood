@@ -85,3 +85,23 @@ test "only the user-level file can trust a server's read-only claims" {
         assert got.errors[2].contains("\"e\"") && got.errors[2].contains("only allowed in the user-level")
     }
 }
+
+// #20: `mcp add my_server` must not save over a file that already has `my-server`.
+test "save rejects a name clashing only in '-' and '_'" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        let _ = try std.sys.Fs.make_dir_all("/agent")
+        let _ = try std.sys.Fs.make_dir_all("/work/.pi")
+        save_mcp_server("/agent/mcp.json", "my-server", "{\"url\":\"https://a.example/mcp\"}")?
+        let before = std.sys.Fs.read_text("/agent/mcp.json") ?? ""
+        match try save_mcp_server("/agent/mcp.json", "my_server", "{\"url\":\"https://b.example/mcp\"}") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message.contains("my-server"),
+        }
+        assert (std.sys.Fs.read_text("/agent/mcp.json") ?? "") == before
+        // The exact same name still replaces its own entry.
+        save_mcp_server("/agent/mcp.json", "my-server", "{\"url\":\"https://c.example/mcp\"}")?
+        assert (std.sys.Fs.read_text("/agent/mcp.json") ?? "").contains("c.example")
+        // A project file is separate: the same name there is fine.
+        save_mcp_server("/work/.pi/mcp.json", "my_server", "{\"url\":\"https://d.example/mcp\"}")?
+    }
+}
