@@ -322,6 +322,17 @@ test "the session list shows names and resumes the chosen one" {
     assert sent(press(mut ui, enter(), 0)) == ["resume /s/2"]
 }
 
+// Regression for #21.
+test "a quoted directory keeps file completion open" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "@my")
+    ui.set_files(["my dir/", "my dir/a.txt"])
+    let _ = press(mut ui, code_key(terminal.KEY_TAB, 0), 0)
+    assert ui.editor.text == "@\"my dir/"
+    let _ = press(mut ui, enter(), 0)
+    assert ui.editor.text == "@\"my dir/a.txt\" "
+}
+
 test "an at sign lists files once and completes a path" {
     let ui = ready_ui()
     assert sent(keys_in(mut ui, "see @")) == ["files"]

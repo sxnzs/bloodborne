@@ -179,6 +179,8 @@ pub fn file_picker(files: Vec<str>, query: str) -> Picker {
             if ranked.len() >= FILE_MATCHES { break }
             continue
         }
+        // The directory just inserted is already selected. Offer its contents next.
+        if path == query && path.ends_with("/") { continue }
         let found = matcher.match_indices(query, path)
         let .Some(hit) = found else { continue }
         let trimmed = if path.ends_with("/") { path[..path.len() - 1].clone() } else { path.clone() }
@@ -214,8 +216,12 @@ pub fn apply_completion(mut editor: Editor, completion: Completion) {
         .Theme | .Thinking | .Mode | .Trust | .Model => value.clone(),
         // A directory stays open so that its contents can be completed next.
         .File => {
-            let name: str = if value.contains(" ") { "@\"$value\"" } else { "@$value" }
-            if !value.ends_with("/") { name.push(" ") }
+            let quoted = value.contains(" ")
+            let name: str = if quoted { "@\"$value" } else { "@$value" }
+            if !value.ends_with("/") {
+                if quoted { name.push("\"") }
+                name.push(" ")
+            }
             name
         }
     }
