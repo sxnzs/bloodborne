@@ -894,3 +894,38 @@ test "plan, build, mode and tab switch agent mode without breaking completion" {
     assert sent(press(mut ui, code_key(terminal.KEY_TAB, 0), 0)).is_empty()
     assert ui.editor.text == "/plan "
 }
+
+// #34
+test "plan, build and ask send the text after them in the new mode" {
+    let ui = ready_ui()
+    for (command, mode) in [("/plan", "plan"), ("/build", "build"), ("/ask", "ask")] {
+        let _ = keys_in(mut ui, "$command why does the build fail")
+        assert sent(press(mut ui, enter(), 0)) == ["mode $mode", "prompt why does the build fail"]
+        assert ui.editor.text.is_empty()
+        // Without text, or with spaces only, there is nothing to send.
+        let _ = keys_in(mut ui, "$command  ")
+        assert sent(press(mut ui, enter(), 0)) == ["mode $mode"]
+        assert ui.editor.text.is_empty()
+    }
+}
+
+// #34
+test "while the agent works, the text after plan, build or ask goes back into the editor" {
+    let ui = ready_ui()
+    let _ = ui.event(.Status(wire.Status { cwd: "/home/u/p", model: .Some(model_of("alpha", true)), thinking: .Medium, busy: true }))
+    assert ui.view.busy()
+    for (command, mode) in [("/plan", "plan"), ("/build", "build"), ("/ask", "ask")] {
+        ui.editor.clear()
+        let _ = keys_in(mut ui, "$command why does the build fail")
+        let items = ui.view.items.len()
+        assert sent(press(mut ui, enter(), 0)) == ["mode $mode"]
+        assert ui.editor.text == "why does the build fail"
+        assert ui.view.items.len() == items + 1
+        assert ui.view.items[items].entry is .Notice { text, .. } && text.contains("was not sent")
+    }
+    ui.editor.clear()
+    let _ = keys_in(mut ui, "/plan")
+    let items = ui.view.items.len()
+    assert sent(press(mut ui, enter(), 0)) == ["mode plan"]
+    assert ui.editor.text.is_empty() && ui.view.items.len() == items
+}
