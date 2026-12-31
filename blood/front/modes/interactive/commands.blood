@@ -16,9 +16,9 @@ pub fn slash_command(mut ui: Ui, text: str, mut effects: Vec<Effect>) -> bool {
         "model" => model_command(mut ui, argument, mut effects),
         "scoped-models" => open_scoped_models(mut ui, mut effects),
         "thinking" => thinking_command(mut ui, argument, mut effects),
-        "plan" => effects.push(.Send(.SetAgentMode(.Plan))),
-        "build" => effects.push(.Send(.SetAgentMode(.Build))),
-        "ask" => effects.push(.Send(.SetAgentMode(.Ask))),
+        "plan" => switch_mode(mut ui, .Plan, argument, mut effects),
+        "build" => switch_mode(mut ui, .Build, argument, mut effects),
+        "ask" => switch_mode(mut ui, .Ask, argument, mut effects),
         "mode" => mode_command(mut ui, argument, mut effects),
         "resume" => open_sessions(mut ui, mut effects),
         "tree" => open_tree(mut ui, mut effects),
@@ -72,6 +72,18 @@ pub fn slash_command(mut ui: Ui, text: str, mut effects: Vec<Effect>) -> bool {
         _ => return false,
     }
     true
+}
+
+/// Switches the mode, then sends `prompt` in it. While a run is in progress the prompt goes back into the editor.
+priv fn switch_mode(mut ui: Ui, mode: wire.AgentMode, prompt: str, mut effects: Vec<Effect>) {
+    effects.push(.Send(.SetAgentMode(mode)))
+    if prompt.is_empty() { return }
+    if ui.view.busy() {
+        ui.editor.set_text(prompt)
+        ui.view.note("The agent is still working, so your text was not sent. It is back in the editor.", false)
+    } else {
+        effects.push(.Send(.Prompt { text: prompt.clone(), images: [] }))
+    }
 }
 
 priv fn mode_command(mut ui: Ui, argument: str, mut effects: Vec<Effect>) {

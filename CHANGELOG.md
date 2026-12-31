@@ -4,6 +4,10 @@ What changes for you in each release. The format follows [Keep a Changelog](http
 
 ## [Unreleased]
 
+### Fixed
+
+- Send the text after `/plan`, `/ask` and `/build` in the new mode. It was dropped without a word. While the agent is working, the text goes back into the editor and a notice says so. ([#34](https://github.com/sxnzs/bloodborne/issues/34))
+
 ## [0.5.3] - 2026-12-31
 
 ### Fixed
