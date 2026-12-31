@@ -53,6 +53,82 @@ test "mcp list starts a server with the variables its entry names" {
     }
 }
 
+test "mcp list says that an untrusted folder's servers were skipped" {
+    provide { std.sys.Host, wire.Abort.Never, ai.Transport.Curl, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("app-mcp-trust")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let place = Place { cwd: dir.clone(), home: dir.clone(), agent_dir: "$dir/agent" }
+        provide { std.sys.Env.Fixed(outer_environment()?), std.sys.Stdio.Capture } {
+            assert run_mcp_command(["list"], place, false) == 0
+            assert std.sys.Stdio.CaptureControl.stdout_text()? == "No MCP servers configured.\n"
+            assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
+        }
+        put_servers("$dir/.pi")?
+        provide { std.sys.Env.Fixed(outer_environment()?), std.sys.Stdio.Capture } {
+            assert run_mcp_command(["list"], place, false) == 0
+            assert std.sys.Stdio.CaptureControl.stdout_text()? == "No MCP servers configured.\n"
+            let err = std.sys.Stdio.CaptureControl.stderr_text()?
+            assert err.contains(".pi/mcp.json") && err.contains("not trusted") && err.contains("/trust always")
+        }
+        // The servers would have written these files.
+        assert !std.sys.Fs.exists("$dir/.pi/plain.txt")? && !std.sys.Fs.exists("$dir/.pi/keyed.txt")?
+        provide { std.sys.Env.Fixed(outer_environment()?), std.sys.Stdio.Capture } {
+            assert run_mcp_command(["list"], place, true) == 0
+            assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
+        }
+        check_servers("$dir/.pi")?
+    }
+}
+
+test "mcp list does not call a file skipped that it loaded" {
+    provide { std.sys.Host, wire.Abort.Never, ai.Transport.Curl, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("app-mcp-own")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        put_servers("$dir/.pi")?
+        let place = Place { cwd: dir.clone(), home: dir.clone(), agent_dir: "$dir/.pi" }
+        provide { std.sys.Env.Fixed(outer_environment()?), std.sys.Stdio.Capture } {
+            assert run_mcp_command(["list"], place, false) == 0
+            assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
+        }
+        check_servers("$dir/.pi")?
+    }
+}
+
+test "mcp list does not call a file skipped that it loaded through a link" {
+    provide { std.sys.Host, wire.Abort.Never, ai.Transport.Curl, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("app-mcp-link")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        put_servers("$dir/.pi")?
+        std.sys.Fs.symlink("$dir/.pi", "$dir/agent")?
+        let place = Place { cwd: dir.clone(), home: dir.clone(), agent_dir: "$dir/agent" }
+        provide { std.sys.Env.Fixed(outer_environment()?), std.sys.Stdio.Capture } {
+            assert run_mcp_command(["list"], place, false) == 0
+            assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
+        }
+        check_servers("$dir/.pi")?
+    }
+}
+
+test "mcp list names a damaged trust file instead of advising /trust" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.tasks.PoolTasks, ai.Transport.Curl, Detach.Flag, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let temp = std.test.TempDir.with_prefix("app-mcp-damaged")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        put_servers("$dir/.pi")?
+        put("$dir/agent/trust.json", "{ broken")?
+        let place = Place { cwd: dir.clone(), home: dir.clone(), agent_dir: "$dir/agent" }
+        provide { std.sys.Env.Fixed(outer_environment()?), std.sys.Stdio.Capture } {
+            assert run_beside(parse_args(["mcp", "list"]), place) == 1
+            let err = std.sys.Stdio.CaptureControl.stderr_text()?
+            assert err.contains("trust.json") && !err.contains("/trust always")
+        }
+        assert !std.sys.Fs.exists("$dir/.pi/plain.txt")?
+    }
+}
+
 test "a session starts a server with the variables its entry names" {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.tasks.PoolTasks } {
         let temp = std.test.TempDir.with_prefix("app-mcp-run")?

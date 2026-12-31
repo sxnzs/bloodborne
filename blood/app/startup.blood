@@ -121,6 +121,14 @@ pub fn start(a: Args, place: Place, move p: Prepared, all: Vec<wire.Model>) -> R
 /// Whether the command line leaves the `task` subagent tool on.
 pub fn task_enabled(a: Args) -> bool { tool_enabled(a, agent.TASK_TOOL_NAME) }
 
+/// The command line, with `PI_OFFLINE` counted as `--offline`.
+pub fn read_args(words: Vec<str>) -> Args needs { std.sys.Env } {
+    let a = parse_args(words)
+    let value = (std.sys.Env.var("PI_OFFLINE") ?? "").lower()
+    if value == "1" || value == "true" || value == "yes" { a.offline = true }
+    a
+}
+
 /// Whether the model may read web pages. `--offline` takes the web tools away.
 pub fn web_fetch_enabled(a: Args) -> bool { !a.offline && tool_enabled(a, ai.WEBFETCH_TOOL_NAME) }
 

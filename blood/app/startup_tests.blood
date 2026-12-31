@@ -109,6 +109,45 @@ test "the web tools need the network" {
     assert !web_fetch_enabled(offline) && !web_search_enabled(offline) && tool_enabled(offline, agent.TODOREAD_TOOL_NAME)
 }
 
+test "PI_OFFLINE counts as --offline" {
+    for value in ["1", "true", "yes", "TRUE", "Yes"] {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PI_OFFLINE", value.clone())])?) } {
+            let a = read_args(["--tools", "webfetch,websearch,todoread"])
+            assert a.offline && !web_fetch_enabled(a) && !web_search_enabled(a) && tool_enabled(a, agent.TODOREAD_TOOL_NAME)
+        }
+    }
+    for value in ["", "0", "false", "no"] {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PI_OFFLINE", value.clone())])?) } {
+            let a = read_args([])
+            assert !a.offline && web_fetch_enabled(a) && web_search_enabled(a)
+            assert read_args(["--offline"]).offline
+        }
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([])?) } { assert !read_args([]).offline }
+}
+
+test "--list-models says on stderr why models are missing" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("app-list-models")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let place = Place { cwd: dir.clone(), home: dir.clone(), agent_dir: dir.clone() }
+        // No program on PATH, so that no other agent is asked for its models.
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", dir.clone()), ("ANTHROPIC_API_KEY", "made-up")])?), std.sys.Stdio.Capture } {
+            assert run_list_models(parse_args(["--list-models"]), place) == 0
+            assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("anthropic/")
+            assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
+        }
+        put("$dir/models.json", "{ broken")?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", dir.clone()), ("ANTHROPIC_API_KEY", "made-up")])?), std.sys.Stdio.Capture } {
+            assert run_list_models(parse_args(["--list-models"]), place) == 0
+            let out = std.sys.Stdio.CaptureControl.stdout_text()?
+            assert out.contains("anthropic/") && !out.contains("models.json")
+            assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("models.json")
+        }
+    }
+}
+
 test "the engine setup carries the todo choices" {
     provide { std.sys.Stdio.Null, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, TestProvider } {
         std.sys.Fs.make_dir_all("/w")?

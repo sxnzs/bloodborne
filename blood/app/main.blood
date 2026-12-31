@@ -8,8 +8,7 @@ const STDIN_LIMIT: u64 = 64_000_000
 pub fn main() -> u8 needs {
     std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.ProcSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random,
 } {
-    let words = std.os.args()
-    let a = parse_args(words)
+    let a = read_args(std.os.args())
     if a.help {
         say("${help_page(ink_for(1))}\n")
         return 0
@@ -154,6 +153,8 @@ priv fn run_list_models(a: Args, place: Place) -> u8
         let ink = ink_for(1)
         say("${std.text.join(if ink.on { model_page(lines, ink) } else { lines }, "\n")}\n")
     }
+    // After the list, so that a long one does not scroll the reason for a missing model away.
+    for n in notices { std.sys.Stdio.eprintln(front.safe(n)) }
     0
 }
 
@@ -182,7 +183,17 @@ priv fn run_beside(a: Args, place: Place) -> u8
     if a.mcp_args is .Some(sub) {
         let notices: Vec<str> = []
         let loaded = try load_settings(sources_of(a, place), place.cwd, mut notices)
-        let trusted = match loaded { .Ok((_, t)) => t is .Yes, .Err(_) => false }
+        let trusted = match loaded {
+            .Ok((_, t)) => t is .Yes,
+            .Err(e) => {
+                // No session starts with a damaged trust file either.
+                if !sub.is_empty() && sub[0] == "list" {
+                    complain(e.reason)
+                    return 1
+                }
+                false
+            }
+        }
         return run_mcp_command(sub, place, trusted)
     }
     let single = is_single(a)

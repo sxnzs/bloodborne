@@ -4,6 +4,16 @@ What changes for you in each release. The format follows [Keep a Changelog](http
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-31
+
+### Fixed
+
+- Count `PI_OFFLINE` as `--offline` when it is `1`, `true` or `yes`. The help promised it, but the variable did nothing.
+- Say on stderr why models are missing from `--list-models`, such as a mistake in `models.json`.
+- Say in `mcp list` that `.pi/mcp.json` was skipped because the folder is not trusted, and how to turn it on. With a damaged `trust.json` it shows the error and exits with 1.
+- Keep `@` completion open after you pick a folder with a space in its name, so that you can go on to a file in it. ([#21](https://github.com/sxnzs/bloodborne/issues/21), thanks @Ankitkumar1141)
+- Refuse `mcp add` when the name differs from another server's in the same file only in `-` and `_`. The second entry was saved but never loaded. ([#20](https://github.com/sxnzs/bloodborne/issues/20), thanks @Saksham576)
+
 ## [0.5.2] - 2026-12-30
 
 ### Fixed
@@ -167,7 +177,8 @@ First release: Pi v1.9.1 ported to Blood, for Linux ARM64.
 - Read web pages, search the web and keep a todo list.
 - Share a session with `bloodborne serve` and `attach`, and check your setup with `doctor`.
 
-[Unreleased]: https://github.com/sxnzs/bloodborne/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/sxnzs/bloodborne/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/sxnzs/bloodborne/releases/tag/v0.5.3
 [0.5.2]: https://github.com/sxnzs/bloodborne/releases/tag/v0.5.2
 [0.5.1]: https://github.com/sxnzs/bloodborne/releases/tag/v0.5.1
 [0.5.0]: https://github.com/sxnzs/bloodborne/releases/tag/v0.5.0

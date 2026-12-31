@@ -46,6 +46,12 @@ priv fn mcp_list(place: Place, trusted: bool) -> u8
     let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
     let mgr = mcp.Manager.start(loaded.clone(), .None, [], VERSION, tmp, server_environment())
     let report = mgr.status_report()
+    let project = mcp_config_path(place, true)
+    let own = mcp_config_path(place, false)
+    // With the agent directory in the project, also through a link, that file is the user's own and was loaded.
+    if !trusted && (std.sys.Fs.exists(project) ?? false) && (std.sys.Fs.resolve(project) ?? project.clone()) != (std.sys.Fs.resolve(own) ?? own.clone()) {
+        std.sys.Stdio.eprintln("Skipped .pi/mcp.json because this folder is not trusted. Run /trust always in a session here to use it from the next start.")
+    }
     let failed = !loaded.errors.is_empty()
     for err in loaded.errors {
         complain("$err")
