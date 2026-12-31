@@ -99,7 +99,7 @@ bloodborne attach http://127.0.0.1:4096 --token "$SECRET"
 - **Tools:** `read`, `write`, `edit` and `bash`, five Blood CLI tools in place of `grep`, `find` and `ls`, and `blood_scout`, which finds where a symbol is defined, called and tested.
 - **Hunt Mode:** `--tools +blood` lets the model make up to 32 tool calls in one small Blood program and read only the result.
 - **Desktop tools:** `--tools +screenshot,+keyboard` lets the model ask to see the focused monitor on Hyprland and to type into a window there. Both ask you every time, in Build mode too.
-- **Web and todos:** `webfetch` reads one page, `websearch` asks DuckDuckGo, and a todo list shows above the editor. `--offline` turns the web tools off.
+- **Web and todos:** `webfetch` reads one page, `websearch` uses Exa when `EXA_API_KEY` is set (falling back to DuckDuckGo), and a todo list shows above the editor. `--offline` turns the web tools off.
 - **Subagents:** `task` gives a job to a subagent with its own context, for up to 15 turns.
 - **MCP:** Stdio and Streamable HTTP servers, resources and `tool_search`. `--no-mcp` skips them for one run.
 - **Server:** `serve` puts a session on HTTP with a web page, and `attach` joins it from another terminal. Set a token if you serve beyond this machine: without one, anyone who can reach it can run commands.
