@@ -49,10 +49,10 @@ priv struct WebRun {
 }
 
 /// Runs one tool call against `site`. With `stopped`, the user has already asked to stop.
-priv fn web_run(move site: Site, tool: str, args: str, stopped: bool = false, fetch: bool = true, search: bool = true) -> WebRun {
+priv fn web_run(move site: Site, tool: str, args: str, stopped: bool = false, fetch: bool = true, search: bool = true, exa_key: str = "") -> WebRun {
     let shared = std.sync.Shared.new_mutex(site)
     defer std.sync.Shared.release_mutex(move shared)
-    let out = provide { AbortSwitch, ScriptedSite(shared), OnlyRead, Toolbox.Web(fetch, search) } {
+    let out = provide { AbortSwitch, ScriptedSite(shared), OnlyRead, Toolbox.Web(fetch, search, exa_key) } {
         if stopped { Switch.pull() }
         wire.Toolbox.run(wire.ToolCall { id: "c", name: tool.clone(), args: args.clone() }, wire.ToolContext {}) { _ => }
     }
@@ -63,15 +63,24 @@ priv fn web_run(move site: Site, tool: str, args: str, stopped: bool = false, fe
 
 priv fn fetch_from(move site: Site) -> WebRun { web_run(site, "webfetch", "{\"url\":\"https://a.example/page\"}") }
 
-priv fn offered(fetch: bool, search: bool) -> str {
+priv fn offered(fetch: bool, search: bool, exa_key: str = "") -> str {
     let names: Vec<str> = []
-    provide { wire.Abort.Never, NoReach, OnlyRead, Toolbox.Web(fetch, search) } {
+    provide { wire.Abort.Never, NoReach, OnlyRead, Toolbox.Web(fetch, search, exa_key) } {
         for spec in wire.Toolbox.specs() {
             assert spec.access == .Read && spec.mode == .Parallel && (try std.json.Value.parse(spec.schema)).is_ok()
             names.push(spec.name.clone())
         }
     }
     std.text.join(names, " ")
+}
+
+priv fn search_description(exa_key: str = "") -> str {
+    provide { wire.Abort.Never, NoReach, OnlyRead, Toolbox.Web(false, true, exa_key) } {
+        for spec in wire.Toolbox.specs() {
+            if spec.name == WEBSEARCH_TOOL_NAME { return spec.description.clone() }
+        }
+    }
+    ""
 }
 
 priv layer NoReach: Transport {
@@ -219,7 +228,7 @@ test "search results are listed without ads or redirects" {
     assert call.method == "GET" && call.url == "https://html.duckduckgo.com/html/?q=c%2B%2B+%26+%22blood%22"
     assert header_value(call.headers, "user-agent") == .Some("bloodborne/0.1.0") && call.idle_ms == 30_000
     let details = std.json.Value.parse(v.details)?
-    assert details.get("results")?.len() == 3 && word(details, "query", "") == "c++ & \"blood\""
+    assert word(details, "provider", "") == "duckduckgo" && details.get("results")?.len() == 3 && word(details, "query", "") == "c++ & \"blood\""
 }
 
 test "the number of results is limited" {
@@ -251,4 +260,96 @@ test "broken markup takes time in proportion to its length" {
         assert !html_text(piece.repeat(200_000)).contains("<script>")
     }
     assert search_hits("class=\"result__a\"".repeat(50_000), 10).is_empty()
+}
+
+test "exa websearch sends a POST with x-api-key and parses highlights and fallbacks" {
+    let body = r#"{"results":[
+        {"title":"Bad scheme","url":"ftp://bad.example/file","highlights":["skip"]},
+        {"title":"JS scheme","url":"javascript:alert(1)","highlights":["skip"]},
+        {"title":"No url","url":"","highlights":["skip"]},
+        {"title":"  First\n\tTitle  ","url":" https://one.example/doc ","highlights":["  first\nline  ","   ","second\tline"],"summary":"ignored","text":"ignored"},
+        {"title":"","url":"https://two.example/sum","highlights":[],"summary":"  from\nsummary  ","text":"ignored"},
+        {"title":"Three","url":"https://three.example/txt","summary":"   ","text":"  from\ttext  "},
+        {"title":"Four","url":"https://four.example/bare"}
+    ]}"#
+    let v = web_run(Site { kind: "application/json", chunks: [body.clone()] }, "websearch", "{\"query\":\" blood lang \",\"max_results\":5}", false, true, true, "test-exa-key")
+    assert !v.is_error
+    assert v.text == "1. First Title\n   https://one.example/doc\n   first line ... second line\n2. https://two.example/sum\n   https://two.example/sum\n   from summary\n3. Three\n   https://three.example/txt\n   from text\n4. Four\n   https://four.example/bare"
+    let call = v.site.calls[0].clone()
+    assert call.method == "POST" && call.url == "https://api.exa.ai/search" && call.idle_ms == 30_000
+    assert header_value(call.headers, "x-api-key") == .Some("test-exa-key")
+    assert header_value(call.headers, "content-type") == .Some("application/json")
+    assert header_value(call.headers, "accept") == .Some("application/json")
+    assert header_value(call.headers, "accept-encoding") == .Some("identity")
+    assert header_value(call.headers, "user-agent") == .Some("bloodborne/0.1.0")
+    let req = std.json.Value.parse(call.body)?
+    assert word(req, "query", "") == "blood lang" && word(req, "type", "") == "auto" && number(req, "numResults", 0.0) == 5.0
+    assert flag(child(req, "contents"), "highlights", false)
+    let details = std.json.Value.parse(v.details)?
+    assert word(details, "provider", "") == "exa" && word(details, "query", "") == "blood lang" && details.get("results")?.len() == 4
+    let capped = web_run(Site { kind: "application/json", chunks: [body.clone()] }, "websearch", "{\"query\":\"a\",\"max_results\":2}", false, true, true, "test-exa-key")
+    assert !capped.is_error && capped.text.contains("2. ") && !capped.text.contains("3. ")
+    let capped_req = std.json.Value.parse(capped.site.calls[0].body)?
+    assert number(capped_req, "numResults", 0.0) == 2.0
+    let greedy = web_run(Site { kind: "application/json", chunks: [body] }, "websearch", "{\"query\":\"a\",\"max_results\":50}", false, true, true, "test-exa-key")
+    let greedy_req = std.json.Value.parse(greedy.site.calls[0].body)?
+    assert number(greedy_req, "numResults", 0.0) == 10.0
+}
+
+test "exa websearch switches description and provider only when the key is non-blank" {
+    let off = search_description("")
+    assert off.contains("DuckDuckGo") && !off.contains("Exa")
+    let ws = search_description("  \t ")
+    assert ws.contains("DuckDuckGo") && !ws.contains("Exa")
+    let fallback = web_run(Site { chunks: [RESULTS] }, "websearch", "{\"query\":\"a\"}", false, true, true, "  \t ")
+    assert !fallback.is_error && fallback.site.calls[0].url.starts_with("https://html.duckduckgo.com/html/")
+    let on = search_description(" test-exa-key ")
+    assert on.contains("Exa") && !on.contains("DuckDuckGo")
+    let trimmed = web_run(Site { kind: "application/json", chunks: ["{\"results\":[]}"] }, "websearch", "{\"query\":\"a\"}", false, true, true, " test-exa-key ")
+    assert !trimmed.is_error && header_value(trimmed.site.calls[0].headers, "x-api-key") == .Some("test-exa-key")
+}
+
+test "exa websearch handles empty results and truncates long UTF-8 snippets" {
+    let empty = web_run(Site { kind: "application/json", chunks: ["{\"results\":[]}"] }, "websearch", "{\"query\":\"empty\"}", false, true, true, "test-exa-key")
+    assert !empty.is_error && empty.text == "No results for \"empty\""
+    let details = std.json.Value.parse(empty.details)?
+    assert word(details, "provider", "") == "exa" && details.get("results")?.len() == 0
+    let long_utf8 = "é".repeat(500)
+    let resp = "{\"results\":[{\"title\":\"Long\",\"url\":\"https://long.example\",\"highlights\":[\"  ${long_utf8}  \"]}]}"
+    let cut = web_run(Site { kind: "application/json", chunks: [resp] }, "websearch", "{\"query\":\"utf8\"}", false, true, true, "test-exa-key")
+    assert !cut.is_error && cut.text.ends_with("...")
+    let expected = "1. Long\n   https://long.example\n   ${"é".repeat(400)}..."
+    assert cut.text == expected && (try std.text.from_utf8_slice(std.bytes.of_str(cut.text).view_of())).is_ok()
+    let padded = "${"a".repeat(799)}   bbb"
+    let resp_space = "{\"results\":[{\"title\":\"Pad\",\"url\":\"https://pad.example\",\"text\":\"${padded}\"}]}"
+    let cut_space = web_run(Site { kind: "application/json", chunks: [resp_space] }, "websearch", "{\"query\":\"pad\"}", false, true, true, "test-exa-key")
+    assert !cut_space.is_error && cut_space.text == "1. Pad\n   https://pad.example\n   ${"a".repeat(799)}..."
+}
+
+test "exa websearch reports errors without leaking the key" {
+    let statuses: Vec<(u16, str)> = [
+        (401, "rejected the API key (HTTP 401)"),
+        (403, "rejected the API key (HTTP 403)"),
+        (402, "HTTP 402"),
+        (429, "HTTP 429"),
+        (500, "HTTP 500 from https://api.exa.ai/search"),
+    ]
+    for (status, want) in statuses {
+        let v = web_run(Site { status, kind: "application/json", chunks: ["{\"error\":\"secret\"}"] }, "websearch", "{\"query\":\"a\"}", false, true, true, "test-exa-key")
+        assert v.is_error && v.text.contains(want) && !v.text.contains("test-exa-key") && v.site.taken == 0
+    }
+    for bad in ["not json", "[]", ""] {
+        let v = web_run(Site { kind: "application/json", chunks: [bad.clone()] }, "websearch", "{\"query\":\"a\"}", false, true, true, "test-exa-key")
+        assert v.is_error && v.text == "Exa search returned invalid JSON" && !v.text.contains("test-exa-key")
+    }
+    let net = web_run(Site { lost: .Some(.Network { detail: "timeout" }) }, "websearch", "{\"query\":\"a\"}", false, true, true, "test-exa-key")
+    assert net.is_error && net.text == "Could not search with Exa: timeout" && !net.text.contains("test-exa-key")
+    for bad_key in ["test-exa-key\r\nX-Evil: 1", "test-exa-key\nnext", "test-exa-key\0end"] {
+        let v = web_run(Site {}, "websearch", "{\"query\":\"a\"}", false, true, true, bad_key)
+        assert v.is_error && v.text.contains("control characters") && !v.text.contains("test-exa-key") && v.site.calls.is_empty()
+    }
+    let before = web_run(Site {}, "websearch", "{\"query\":\"a\"}", true, true, true, "test-exa-key")
+    assert before.is_error && before.text == "Operation aborted" && before.site.calls.is_empty() && !before.text.contains("test-exa-key")
+    let during = web_run(Site { lost: .Some(.Aborted) }, "websearch", "{\"query\":\"a\"}", false, true, true, "test-exa-key")
+    assert during.is_error && during.text == "Operation aborted" && during.site.calls.len() == 1 && !during.text.contains("test-exa-key")
 }

@@ -1,4 +1,4 @@
-// Web access for the model: `webfetch` reads one page and `websearch` asks DuckDuckGo, both over `Transport`.
+// Web access for the model: `webfetch` reads one page and `websearch` searches with Exa (when `EXA_API_KEY` is set) or DuckDuckGo, both over `Transport`.
 namespace ai
 
 /// Name of the tool that reads one web page.
@@ -16,6 +16,8 @@ const WEB_IDLE_MS: u64 = 30_000
 const WEB_AGENT: str = "bloodborne/0.1.0"
 const WEB_ACCEPT: str = "text/markdown, text/plain, text/html, application/json;q=0.9"
 const SEARCH_URL: str = "https://html.duckduckgo.com/html/"
+const EXA_SEARCH_URL: str = "https://api.exa.ai/search"
+const EXA_SNIPPET_LIMIT: u64 = 800
 const DEFAULT_RESULTS: u64 = 5
 const MAX_RESULTS: u64 = 10
 
@@ -24,17 +26,17 @@ const WEBFETCH_SCHEMA: str = r#"{"type":"object","required":["url"],"properties"
 const WEBSEARCH_SCHEMA: str = r#"{"type":"object","required":["query"],"properties":{"query":{"type":"string","description":"What to search for."},"max_results":{"type":"number","description":"Most results to return. Default: 5, limit: 10."}}}"#
 
 /// Adds the web tools the command line left on to a toolbox. Both only read, so Plan mode and `explore` subagents
-/// keep them.
-pub layer Toolbox.Web(enable_fetch: bool, enable_search: bool): wire.Toolbox needs { wire.Toolbox, Transport, wire.Abort } {
+/// keep them. When `exa_api_key` is non-empty after trimming, `websearch` uses Exa instead of DuckDuckGo.
+pub layer Toolbox.Web(enable_fetch: bool, enable_search: bool, exa_api_key: str): wire.Toolbox needs { wire.Toolbox, Transport, wire.Abort } {
     fn specs() -> Vec<wire.ToolSpec> {
         let out = wire.Toolbox.specs()
         if enable_fetch { out.push(webfetch_spec()) }
-        if enable_search { out.push(websearch_spec()) }
+        if enable_search { out.push(websearch_spec(!exa_api_key.trim().is_empty())) }
         out
     }
     fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome {
         if enable_fetch && call.name == WEBFETCH_TOOL_NAME { return web_fetch(call.args) }
-        if enable_search && call.name == WEBSEARCH_TOOL_NAME { return web_search(call.args) }
+        if enable_search && call.name == WEBSEARCH_TOOL_NAME { return web_search(call.args, exa_api_key.trim()) }
         wire.Toolbox.run(call, context, on)
     }
 }
@@ -51,10 +53,15 @@ priv fn webfetch_spec() -> wire.ToolSpec {
     }
 }
 
-priv fn websearch_spec() -> wire.ToolSpec {
+priv fn websearch_spec(use_exa: bool) -> wire.ToolSpec {
+    let description = if use_exa {
+        "Search the web with Exa. Returns titles, addresses and relevant highlights; read a page with webfetch."
+    } else {
+        "Search the web with DuckDuckGo. Returns titles, addresses and short extracts; read a result with webfetch."
+    }
     wire.ToolSpec {
         name: WEBSEARCH_TOOL_NAME,
-        description: "Search the web with DuckDuckGo. Returns titles, addresses and short extracts; read a result with webfetch.",
+        description,
         schema: WEBSEARCH_SCHEMA,
         access: .Read,
         mode: .Parallel,
@@ -100,7 +107,7 @@ priv fn web_fetch(raw: str) -> wire.ToolOutcome needs { Transport, wire.Abort } 
     wire.ToolOutcome { content: [.Text { text }], details: w.finish() }
 }
 
-priv fn web_search(raw: str) -> wire.ToolOutcome needs { Transport, wire.Abort } {
+priv fn web_search(raw: str, exa_api_key: str) -> wire.ToolOutcome needs { Transport, wire.Abort } {
     let args = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return web_error("websearch requires a valid JSON arguments object") }
     let query = word(args, "query", "").trim()
     if query.is_empty() { return web_error("websearch requires a non-empty \"query\" string") }
@@ -108,16 +115,26 @@ priv fn web_search(raw: str) -> wire.ToolOutcome needs { Transport, wire.Abort }
         .Ok(n) => n,
         .Err(why) => return web_error(why),
     }
-    let reply = match web_get(with_params(SEARCH_URL, [("q", query.clone())])) {
-        .Ok(got) => got,
-        .Err(why) => return web_error(why),
-    }
-    if !reply.is_ok() { return web_error(reply.problem(SEARCH_URL)) }
-    let html = std.text.from_utf8_lossy(reply.body.view_of())
-    let hits = search_hits(html, most)
-    // DuckDuckGo answers a client it takes for a bot with a puzzle, under a status that is no error.
-    if hits.is_empty() && (reply.status == 202 || html.contains("anomaly-modal")) {
-        return web_error("DuckDuckGo asked for proof that a person is searching, so there are no results. Try again later, or read a known address with webfetch.")
+    let use_exa = !exa_api_key.is_empty()
+    let provider = if use_exa { "exa" } else { "duckduckgo" }
+    let hits = if use_exa {
+        match exa_search(query, most, exa_api_key) {
+            .Ok(found) => found,
+            .Err(why) => return web_error(why),
+        }
+    } else {
+        let reply = match web_get(with_params(SEARCH_URL, [("q", query.clone())])) {
+            .Ok(got) => got,
+            .Err(why) => return web_error(why),
+        }
+        if !reply.is_ok() { return web_error(reply.problem(SEARCH_URL)) }
+        let html = std.text.from_utf8_lossy(reply.body.view_of())
+        let found = search_hits(html, most)
+        // DuckDuckGo answers a client it takes for a bot with a puzzle, under a status that is no error.
+        if found.is_empty() && (reply.status == 202 || html.contains("anomaly-modal")) {
+            return web_error("DuckDuckGo asked for proof that a person is searching, so there are no results. Try again later, or read a known address with webfetch.")
+        }
+        found
     }
     let lines: Vec<str> = []
     for i in 0..hits.len() {
@@ -127,6 +144,7 @@ priv fn web_search(raw: str) -> wire.ToolOutcome needs { Transport, wire.Abort }
     let text = if hits.is_empty() { "No results for \"$query\"" } else { std.text.join(lines, "\n") }
     let w = std.json.Writer.new()
     w.object() { mut w =>
+        w.field_str("provider", provider)
         w.field_str("query", query)
         w.field_array("results") { mut w =>
             for hit in hits {
@@ -171,18 +189,12 @@ priv struct WebReply {
     body: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-priv fn web_get(url: str) -> std.Result<WebReply, str> needs { Transport, wire.Abort } {
+priv fn web_send(method: str, url: str, headers: Vec<Header>, body: str, fail_label: str) -> std.Result<WebReply, str> needs { Transport, wire.Abort } {
     if wire.Abort.requested() { return .Err("Operation aborted") }
-    let headers: Vec<Header> = [
-        Header { name: "user-agent", value: WEB_AGENT },
-        Header { name: "accept", value: WEB_ACCEPT },
-        // The transport hands bytes over as they come and unpacks nothing.
-        Header { name: "accept-encoding", value: "identity" },
-    ]
     let reply = WebReply {}
     let lost = ""
     try {
-        Transport.send(HttpCall { method: "GET", url: url.clone(), headers, idle_ms: WEB_IDLE_MS }) { got =>
+        Transport.send(HttpCall { method: method.clone(), url: url.clone(), headers: headers.clone(), body: body.clone(), idle_ms: WEB_IDLE_MS }) { got =>
             match got {
                 .Head { status, headers: sent } => {
                     reply.status = status
@@ -197,9 +209,120 @@ priv fn web_get(url: str) -> std.Result<WebReply, str> needs { Transport, wire.A
         }?
     } catch {
         TransportError.Aborted => { lost = "Operation aborted" }
-        TransportError.Network { detail } => { lost = "Could not read $url: $detail" }
+        TransportError.Network { detail } => { lost = "$fail_label: $detail" }
     }
     if lost.is_empty() { .Ok(reply) } else { .Err(lost) }
+}
+
+priv fn web_get(url: str) -> std.Result<WebReply, str> needs { Transport, wire.Abort } {
+    let headers: Vec<Header> = [
+        Header { name: "user-agent", value: WEB_AGENT },
+        Header { name: "accept", value: WEB_ACCEPT },
+        // The transport hands bytes over as they come and unpacks nothing.
+        Header { name: "accept-encoding", value: "identity" },
+    ]
+    web_send("GET", url, headers, "", "Could not read $url")
+}
+
+priv fn exa_search(query: str, most: u64, api_key: str) -> std.Result<Vec<WebHit>, str> needs { Transport, wire.Abort } {
+    if wire.Abort.requested() { return .Err("Operation aborted") }
+    for i in 0..api_key.len() {
+        if api_key.byte(i) < 32 || api_key.byte(i) == 127 { return .Err("EXA_API_KEY contains control characters") }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("query", query)
+    w.field_str("type", "auto")
+    w.field_u64("numResults", most)
+    w.key("contents")
+    w.begin_object()
+    w.field_bool("highlights", true)
+    w.end_object()
+    w.end_object()
+    let headers: Vec<Header> = [
+        Header { name: "x-api-key", value: api_key.clone() },
+        Header { name: "content-type", value: "application/json" },
+        Header { name: "accept", value: "application/json" },
+        Header { name: "accept-encoding", value: "identity" },
+        Header { name: "user-agent", value: WEB_AGENT },
+    ]
+    let reply = web_send("POST", EXA_SEARCH_URL, headers, w.finish(), "Could not search with Exa")?
+    if !reply.is_ok() {
+        let why = match reply.status {
+            401 | 403 => "Exa search rejected the API key (HTTP ${reply.status}). Check EXA_API_KEY.",
+            402 => "Exa search returned HTTP 402 (insufficient credits or spending limit reached).",
+            429 => "Exa search rate limited (HTTP 429). Try again later.",
+            _ => "HTTP ${reply.status} from $EXA_SEARCH_URL",
+        }
+        return .Err(why)
+    }
+    let text = match try std.text.from_utf8_slice(reply.body.view_of()) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("Exa search returned invalid JSON"),
+    }
+    let parsed = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err("Exa search returned invalid JSON") }
+    if !parsed.is_object() { return .Err("Exa search returned invalid JSON") }
+    let hits: Vec<WebHit> = []
+    let results = child(parsed, "results")
+    if results.is_array() {
+        for i in 0..results.len() {
+            if hits.len() >= most { break }
+            if results.at_view(i) is .Some(raw_item) {
+                let item = raw_item.to_owned()
+                let url = word(item, "url", "").trim()
+                if !(url.starts_with("http://") || url.starts_with("https://")) { continue }
+                let title = clean_snippet(word(item, "title", ""))
+                if title.is_empty() { title = url.clone() }
+                hits.push(WebHit { title, url, snippet: exa_snippet(item) })
+            }
+        }
+    }
+    .Ok(hits)
+}
+
+priv fn exa_snippet(item: std.json.Value) -> str {
+    let highlights = child(item, "highlights")
+    if highlights.is_array() {
+        let parts: Vec<str> = []
+        for i in 0..highlights.len() {
+            if highlights.at_view(i) is .Some(entry) {
+                if entry.as_str() is .Some(text) {
+                    let part = clean_snippet(text)
+                    if !part.is_empty() { parts.push(part) }
+                }
+            }
+        }
+        if !parts.is_empty() { return clip_snippet(std.text.join(parts, " ... ")) }
+    }
+    let summary = clip_snippet(clean_snippet(word(item, "summary", "")))
+    if !summary.is_empty() { return summary }
+    clip_snippet(clean_snippet(word(item, "text", "")))
+}
+
+priv fn clean_snippet(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let space = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if std.text.is_ascii_space(b) {
+            if out.len() > 0 { space = true }
+        } else {
+            if space {
+                out.push_byte(' ')
+                space = false
+            }
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn clip_snippet(text: str) -> str {
+    if text.len() <= EXA_SNIPPET_LIMIT { return text.clone() }
+    let cut = text.floor_char_boundary(EXA_SNIPPET_LIMIT)
+    let out = text[..cut].trim().clone()
+    out.push("...")
+    out
 }
 
 priv fn WebReply.is_ok(r: WebReply) -> bool { r.status >= 200 && r.status < 300 }

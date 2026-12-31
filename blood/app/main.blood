@@ -92,12 +92,13 @@ pub fn main() -> u8 needs {
     let acp_settings = tools.resolve_acp_settings(run.prepared.settings.raw, run.prepared.settings.global)
     let models_store = std.path.join(place.agent_dir, "models-store.json")
     let agy_cache = std.path.join(place.agent_dir, "antigravity-models.json")
+    let exa_api_key = std.sys.Env.var_non_empty("EXA_API_KEY") ?? ""
     provide { std.tasks.PoolTasks, agent.DeskAbort(desk), agent.DeskHost(desk, events) } {
         if native {
             provide {
                 NativeByAddress, ai.Provider.Live(config), tools.Provider.Claude(setup, claude_program), tools.Provider.Antigravity(setup, agy_program, agy_cache), tools.Provider.Acp(setup, acp_settings, models_store), ai.Accounts.Live(config),
                 tools.Toolbox.Live(setup, active),
-                ai.Toolbox.Web(web_fetch_enabled(a), web_search_enabled(a)),
+                ai.Toolbox.Web(web_fetch_enabled(a), web_search_enabled(a), exa_api_key.clone()),
                 tools.Toolbox.HandOff(setup, hand_off.clone()),
                 agent.Pause.Live, agent.Trash.Live, agent.Sharer.Live, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
             } { run_with_mcp(use_mcp, a, place, move run, all, desk, commands, events, mcp_cwd, mcp_trusted, mcp_env, mcp_tmp) }
@@ -105,7 +106,7 @@ pub fn main() -> u8 needs {
             provide {
                 ai.Transport.Curl, ai.Provider.Live(config), tools.Provider.Claude(setup, claude_program), tools.Provider.Antigravity(setup, agy_program, agy_cache), tools.Provider.Acp(setup, acp_settings, models_store), ai.Accounts.Live(config),
                 tools.Toolbox.Live(setup, active),
-                ai.Toolbox.Web(web_fetch_enabled(a), web_search_enabled(a)),
+                ai.Toolbox.Web(web_fetch_enabled(a), web_search_enabled(a), exa_api_key),
                 tools.Toolbox.HandOff(setup, hand_off),
                 agent.Pause.Live, agent.Trash.Live, agent.Sharer.Live, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
             } { run_with_mcp(use_mcp, a, place, move run, all, desk, commands, events, mcp_cwd, mcp_trusted, mcp_env, mcp_tmp) }
