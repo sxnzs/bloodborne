@@ -43,6 +43,19 @@ test "reasoning items, text ids and tool results are replayed as the API stored 
         "#)?
 }
 
+test "ChatGPT sign-in detection accepts a trailing slash on the OpenAI base URL" {
+    let plain = responses_model()
+    assert is_chatgpt_sign_in(plain, "chatgpt-token")
+    let slash = responses_model()
+    slash.base_url = "https://api.openai.com/v1/"
+    assert is_chatgpt_sign_in(slash, "chatgpt-token")
+    assert !is_chatgpt_sign_in(plain, "sk-made-up")
+    assert !is_chatgpt_sign_in(plain, "")
+    let other = responses_model()
+    other.provider = "opencode"
+    assert !is_chatgpt_sign_in(other, "chatgpt-token")
+}
+
 test "thinking off sends the off effort and a ChatGPT token leaves out what it refuses" {
     let model = responses_model()
     let req = wire.Request { model: model.clone(), system: "", messages: [user("a")] }

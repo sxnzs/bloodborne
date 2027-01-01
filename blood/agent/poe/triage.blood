@@ -1,0 +1,220 @@
+// Adapted from Blooduet's triage and approval rules for native Poe job revisions.
+// MIT License
+//
+// Copyright (c) 2026 Santiago Sainz
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+namespace agent
+
+pub fn poe_is_quiet(q: wire.PoeQuietHours, hour: u8) -> bool {
+    if !q.enabled || q.start_hour == q.end_hour { return false }
+    if q.start_hour < q.end_hour { hour >= q.start_hour && hour < q.end_hour }
+    else { hour >= q.start_hour || hour < q.end_hour }
+}
+
+/// Only resolved work drops out. No text in a trigger can confer authority.
+pub fn poe_urgency(job: wire.PoeJob, now_ms: i64) -> wire.PoeUrgency {
+    if job.state == .Done || job.state == .Canceled { return .Drop }
+    if job.state == .OutcomeUnknown || job.state == .WaitingUser || job.pending_effect.is_some() { return .Now }
+    if !poe_time(now_ms) { return .Brief }
+    if !job.state.is_terminal() && job.limits.deadline_ms <= now_ms + 900_000 { return .Now }
+    if job.updated_at_ms <= now_ms - 86_400_000 { return .CanWait }
+    .Brief
+}
+
+priv fn poe_rank(card: wire.PoeInboxItem) -> u8 {
+    if card.state == .OutcomeUnknown { return 0 }
+    match card.urgency { .Now => 1, .Brief => 2, .CanWait => 3, .Drop => 4 }
+}
+
+priv fn poe_advice(j: wire.PoeJob, urgency: wire.PoeUrgency) -> (str, str) {
+    if j.state == .OutcomeUnknown { return ("Outcome unknown", "Reconcile before retrying or canceling") }
+    if j.pending_effect is .Some(effect) { return ("Decision required", "Review ${effect.name()} on ${j.pending_target}") }
+    if j.state == .WaitingUser && j.trigger.source == POE_REMINDER_SOURCE { return ("Reminder due", "Review reminder") }
+    if j.stale && !j.state.is_terminal() { return ("Source changed", "Review the new revision") }
+    match j.state {
+        .WaitingUser => ("Waiting for input", "Review the blocker"),
+        .Failed => ("Job failed", "Inspect it, then cancel to dismiss"),
+        .ReadyForReview => ("Ready for review", "Inspect artifacts and checks"),
+        _ => if urgency == .Now { ("Deadline near", "Review remaining time") } else { (j.state.label(), "Inspect progress") },
+    }
+}
+
+priv fn poe_notified(attention: Vec<wire.PoeAttention>, card: wire.PoeInboxItem) -> bool {
+    for a in attention {
+        if a.job_id == card.job_id && a.notified_revision == .Some(card.job_revision) { return true }
+    }
+    false
+}
+
+pub fn poe_inbox(s: wire.PoeSnapshot, now_ms: i64, hour: u8) -> Vec<wire.PoeInboxItem> {
+    project_poe_inbox(s.jobs, s.timeline, s.attention, s.cap, s.quiet, now_ms, hour)
+}
+
+priv fn project_poe_inbox(
+    jobs: Vec<wire.PoeJob>, timeline: Vec<wire.PoeTimelineEntry>, attention: Vec<wire.PoeAttention>,
+    cap: wire.PoeDailyCap, quiet: wire.PoeQuietHours, now_ms: i64, hour: u8,
+) -> Vec<wire.PoeInboxItem> {
+    let items: Vec<wire.PoeInboxItem> = []
+    let index = Map.new<str, u64>()
+    for j in jobs {
+        let urgency = poe_urgency(j, now_ms)
+        if urgency == .Drop { continue }
+        let (reason, next) = poe_advice(j, urgency)
+        let item = wire.PoeInboxItem {
+            job_id: j.id.clone(), job_revision: j.revision, state: j.state, title: j.title.clone(), urgency,
+            changed: j.trigger.summary.clone(), reason, next, updated_at_ms: j.updated_at_ms,
+        }
+        for art in j.artifacts { item.artifact_ids.push(art.id.clone()) }
+        index.insert(j.id.clone(), items.len())
+        items.push(item)
+    }
+    for entry in timeline {
+        if index.lookup(entry.job_id) is .Some(i) {
+            if entry.job_revision == items[i].job_revision { items[i].changed = entry.summary.clone() }
+            items[i].timeline.push(entry.clone())
+        }
+    }
+    for a in attention {
+        let .Some(i) = index.lookup(a.job_id) else { continue }
+        if items[i].job_revision != a.job_revision || items[i].state == .OutcomeUnknown { continue }
+        if a.snoozed_until_ms is .Some(until) && until > now_ms { items[i].snoozed_until_ms = .Some(until) }
+    }
+    items.sort_by { a, b =>
+        if poe_rank(a) != poe_rank(b) { poe_rank(a).cmp(poe_rank(b)) }
+        else if a.updated_at_ms != b.updated_at_ms { b.updated_at_ms.cmp(a.updated_at_ms) }
+        else { a.job_id.cmp(b.job_id) }
+    }
+    let remaining = cap.limit - std.num.min(cap.used, cap.limit)
+    for card in mut items {
+        if card.urgency != .Now || poe_notified(attention, card) { continue }
+        card.held_for_quiet = hour >= 24 || poe_is_quiet(quiet, hour)
+        card.held_for_cap = remaining == 0
+        if !card.held_for_quiet && !card.held_for_cap && card.snoozed_until_ms.is_none() { remaining -= 1 }
+    }
+    items
+}
+
+priv fn refresh_poe_inbox(mut r: PoeRuntime, now_ms: i64, hour: u8) {
+    r.inbox = project_poe_inbox(r.supervisor.jobs, r.supervisor.timeline, r.attention, r.daily_cap, r.quiet_hours, now_ms, hour)
+}
+
+priv fn poe_attention_index(mut rows: Vec<wire.PoeAttention>, id: str, revision: u64) -> u64 {
+    for i in 0..rows.len() {
+        if rows[i].job_id != id { continue }
+        if rows[i].job_revision != revision { rows[i] = wire.PoeAttention { job_id: id.clone(), job_revision: revision } }
+        return i
+    }
+    rows.push(wire.PoeAttention { job_id: id.clone(), job_revision: revision })
+    rows.len() - 1
+}
+
+pub fn PoeRuntime.snooze(mut r: PoeRuntime, id: str, revision: u64, until_ms: i64, now_ms: i64) -> bool {
+    if !poe_time(now_ms) || !poe_time(until_ms) || until_ms <= now_ms { return false }
+    let .Some(j) = r.supervisor.job(id) else { return false }
+    if j.revision != revision || j.state == .OutcomeUnknown || j.pending_operation_id.is_some() || poe_urgency(j, now_ms) == .Drop { return false }
+    let i = poe_attention_index(mut r.attention, id, revision)
+    r.attention[i].snoozed_until_ms = .Some(until_ms)
+    refresh_poe_inbox(mut r, now_ms, 24)
+    true
+}
+
+/// The allowance on the local date `day`. An empty date means the zone is unknown.
+pub fn poe_cap_on(cap: wire.PoeDailyCap, day: str) -> wire.PoeDailyCap {
+    let out = cap.clone()
+    if day.is_empty() || day == cap.day { return out }
+    // A date before the saved one means the clock was corrected. What was spent stays spent, and later days reset again.
+    if day > cap.day { out.used = 0 }
+    out.day = day.clone()
+    out
+}
+
+/// Caller supplies a sortable local date and hour. A missing zone never spends a slot.
+pub fn PoeRuntime.take_interruptions(mut r: PoeRuntime, now_ms: i64, day: str, hour: u8) -> Vec<wire.PoeInboxItem> {
+    if day.is_empty() || hour >= 24 || r.store_untrusted || !poe_time(now_ms) { return [] }
+    r.daily_cap = poe_cap_on(r.daily_cap, day)
+    refresh_poe_inbox(mut r, now_ms, hour)
+    if r.supervisor.paused { return [] }
+    let selected: Vec<wire.PoeInboxItem> = []
+    for card in r.inbox {
+        if card.urgency != .Now || card.held_for_quiet || card.held_for_cap || card.snoozed_until_ms.is_some() { continue }
+        if poe_notified(r.attention, card) { continue }
+        let i = poe_attention_index(mut r.attention, card.job_id, card.job_revision)
+        r.attention[i].notified_revision = .Some(card.job_revision)
+        r.attention[i].notified_at_ms = .Some(now_ms)
+        r.daily_cap.used += 1
+        selected.push(card.clone())
+    }
+    selected
+}
+
+pub fn poe_brief(s: wire.PoeSnapshot, now_ms: i64, hour: u8) -> wire.PoeBrief {
+    let brief = wire.PoeBrief {
+        at_ms: now_ms, since_ms: s.last_visit_at_ms, sources: s.sources.clone(), paused: s.paused,
+        quiet: s.quiet, quiet_now: hour < 24 && poe_is_quiet(s.quiet, hour), cap: s.cap.clone(),
+    }
+    for src in mut brief.sources {
+        poe_freshness(mut src, now_ms)
+        if src.health != .Healthy { brief.unavailable_or_stale_sources.push(src.clone()) }
+    }
+    let cards = poe_inbox(s, now_ms, hour)
+    for card in cards {
+        if card.state == .ReadyForReview {
+            if brief.ready_for_review.len() < 10 { brief.ready_for_review.push(card.clone()) } else { brief.more_review += 1 }
+        } else if card.urgency == .Now || card.state == .Failed {
+            if card.state == .WaitingUser && (s.paused || card.held_for_quiet || card.held_for_cap || card.snoozed_until_ms.is_some()) {
+                brief.deferred_decisions += 1
+            }
+            if brief.needs_you.len() < 10 { brief.needs_you.push(card.clone()) } else { brief.more_needs_you += 1 }
+        } else if brief.also_open.len() < 10 {
+            brief.also_open.push(card.clone())
+        } else {
+            brief.more_open += 1
+        }
+    }
+    for item in s.reminders {
+        if item.status == .Pending { brief.upcoming_reminders.push(item.clone()) }
+    }
+    brief.upcoming_reminders.sort_by { a, b => if a.due_at_ms == b.due_at_ms { a.id.cmp(b.id) } else { a.due_at_ms.cmp(b.due_at_ms) } }
+    if brief.upcoming_reminders.len() > 10 {
+        brief.more_reminders = brief.upcoming_reminders.len() - 10
+        brief.upcoming_reminders = brief.upcoming_reminders.slice(0, 10)
+    }
+    let lost = s.timeline_base > s.last_visit_seq
+    let first = std.num.max(s.timeline_base, s.last_visit_seq) - s.timeline_base
+    let count = s.timeline.len() - std.num.min(first, s.timeline.len())
+    let shown = std.num.min(count, 10)
+    brief.more_unattended = count - shown + (std.num.max(s.timeline_base, s.last_visit_seq) - s.last_visit_seq)
+    brief.unattended_since_last_visit = s.timeline.slice(s.timeline.len() - shown, s.timeline.len())
+    let gaps = std.num.min(s.gaps.len(), 10)
+    brief.more_gaps = s.gaps.len() - gaps
+    brief.monitoring_gaps = s.gaps.slice(brief.more_gaps, s.gaps.len())
+    // A due reminder that was not delivered: nothing is watching, or there is no room for its job.
+    let overdue = !s.paused && !brief.upcoming_reminders.is_empty() && brief.upcoming_reminders[0].due_at_ms <= now_ms
+    brief.coverage_complete = poe_time(now_ms) && !lost && !overdue && !s.sources.is_empty()
+        && brief.unavailable_or_stale_sources.is_empty() && s.gaps.is_empty()
+    brief.all_clear = brief.coverage_complete && cards.is_empty() && brief.upcoming_reminders.is_empty() && count == 0
+    brief
+}
+
+pub fn build_poe_brief(rt: PoeRuntime, now_ms: i64) -> wire.PoeBrief {
+    let brief = poe_brief(rt.snapshot(), now_ms, 24)
+    if rt.store_untrusted { brief.untrusted = true; brief.coverage_complete = false; brief.all_clear = false }
+    brief
+}

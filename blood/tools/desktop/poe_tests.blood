@@ -1,0 +1,161 @@
+// Only the temporary hyprctl, grim and wtype fixtures in the sibling keyboard and screenshot tests run here.
+namespace tools
+
+priv const POE_OUTPUT: str = r#"[{"id":7,"name":"HDMI-A-1","focused":true,"dpmsStatus":true,"activeWorkspace":{"id":4},"specialWorkspace":{"id":0},"x":-900,"y":0,"width":1800,"height":1200,"scale":2}]"#
+priv const POE_PANEL: str = r#"{"address":"0xa1","workspace":{"id":4},"monitor":7,"class":"foot","title":"Panel","pid":10,"at":[-900,40],"size":[400,500],"mapped":true,"hidden":false}"#
+priv const POE_TILE: str = r#"{"address":"0xb1","workspace":{"id":4},"monitor":7,"class":"editor","title":"Document","pid":11,"at":[-480,40],"size":[2,1],"mapped":true,"hidden":false}"#
+
+priv fn fixture_tiles(tile: str, monitor: str) -> Option<PoeWindows> {
+    let .Ok(clients) = try std.json.Value.parse("[$POE_PANEL,$tile]") else { return .None }
+    let .Ok(outputs) = try std.json.Value.parse(monitor) else { return .None }
+    (try poe_tiles(clients, outputs, "0xa1", [])).ok()
+}
+
+priv fn fixture_target(control: bool) -> PoeTarget fails { Refusal } {
+    let .Some(windows) = fixture_tiles(POE_TILE, POE_OUTPUT) else { fail Refusal { message: "bad window fixture" } }
+    assert windows.choices.len() == 1
+    PoeTarget { panel: windows.panel.clone(), window: windows.choices[0].clone(), layers: ["0xd1"], control }
+}
+
+test "Poe desktop pins a visible, unoccluded tile to the panel workspace, including scaled negative origins" {
+    let target = fixture_target(false)?
+    assert target.window.x == -480 && target.window.id == "0xb1"
+    for bad in [POE_TILE.replace("0xb1", "0xz"), POE_TILE.replace("-480", "-501"), POE_TILE.replace("-480", "-1"),
+                POE_TILE.replace("\"id\":4", "\"id\":3"), POE_TILE.replace("false", "true"), POE_TILE.replace("\"monitor\":7", "\"monitor\":8"),
+                "$POE_TILE,${POE_TILE.replace("0xb1", "0xc2")}"] {
+        assert fixture_tiles(bad, POE_OUTPUT) is .Some(w) && w.choices.is_empty()
+    }
+    for changed in [POE_OUTPUT.replace("\"id\":4", "\"id\":5"), POE_OUTPUT.replace("\"id\":0", "\"id\":-5"), POE_OUTPUT.replace("true", "false")] {
+        assert fixture_tiles(POE_TILE, changed).is_none()
+    }
+}
+
+priv fn desktop_call(tool: str, args: str = "{}") -> wire.ToolCall { wire.ToolCall { name: tool.clone(), args: args.clone(), id: "c" } }
+
+test "Poe desktop rejects model-chosen scope, control characters, malformed buttons, key injection and observe-only input" {
+    let target = fixture_target(true)?
+    let passive = fixture_target(false)?
+    assert poe_specs(false, true).len() == 1 && poe_specs(true, false).len() == 4
+    for spec in poe_specs(true, true) {
+        assert spec.access == .Screen && spec.mode == .Sequential
+        let _ = compile_schema(spec.name, spec.schema)?
+    }
+    let click = desktop_call("desktop_click", r#"{"x":1,"y":0,"button":"left"}"#)
+    assert poe_preview(click, target, false)? == "left click at (1, 0)"
+    assert (try poe_preview(click, passive, true)).is_err()
+    assert (try poe_preview(desktop_call("desktop_type", r#"{"text":"ok"}"#), target, false)).is_err()
+    for args in [r#"{"x":-1,"y":0}"#, r#"{"x":2,"y":0}"#, r#"{"x":0,"y":1}"#, r#"{"x":0.5,"y":0}"#, r#"{"x":"1","y":0}"#, r#"{"x":0,"y":0,"window":"0xa1"}"#] {
+        assert (try poe_preview(desktop_call("desktop_move", args), target, true)).is_err()
+    }
+    for bad in [desktop_call("desktop_click", r#"{"x":1,"y":0,"button":"any"}"#), desktop_call("desktop_key", r#"{"keys":"super+r"}"#),
+                desktop_call("desktop_key", r#"{"keys":"ctrl+a);"}"#), desktop_call("screenshot", r#"{"output":"other"}"#),
+                desktop_call("desktop_type", r#"{"text":"go\n"}"#), desktop_call("desktop_type", r#"{"text":"a\u202eb"}"#), desktop_call("bash")] {
+        assert (try poe_preview(bad, target, true)).is_err()
+    }
+}
+
+priv fn tiled_desktop(dir: str) -> Setup needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } fails { std.sys.IoError, image.Error } {
+    let setup = keyboard_in(dir)?
+    put("$dir/monitors.json", POE_OUTPUT)?
+    put("$dir/clients.json", "[$POE_PANEL,$POE_TILE]")?
+    put("$dir/cursorpos.json", r#"{"x":-479,"y":40}"#)?
+    setup.approved = false
+    setup
+}
+
+priv fn desktop_run(call: wire.ToolCall, reply: str, approved: bool = true) -> wire.ToolOutcome needs { wire.Toolbox } {
+    wire.Toolbox.run(call, wire.ToolContext { approved, images: true, reply_id: reply.clone() }) { _ => {} }
+}
+
+test "Poe desktop sees only the selected crop after approval, and consumes each fresh frame once" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("poe-frame")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let setup = tiled_desktop(dir)?
+        let target = fixture_target(true)?
+        provide { Toolbox.PoeDesktop(setup, target) } {
+            let shot = desktop_call("screenshot")
+            let click = desktop_call("desktop_click", r#"{"x":1,"y":0,"button":"left"}"#)
+            assert desktop_run(shot, "a", false).is_error
+            assert desktop_run(click, "b").is_error
+            assert contents("$dir/ran") == "<missing>"
+            let first = desktop_run(shot, "c")
+            assert !first.is_error && first.content[1] is .Image { mime, .. } && mime == "image/png"
+            assert !said(first).contains("Panel") && !said(first).contains("Document")
+            assert contents("$dir/ran").contains("grim -s 1 -t png -g -480,40 2x1 -")
+            assert desktop_run(click, "c").is_error
+            assert !desktop_run(shot, "d").is_error
+            assert !desktop_run(click, "e").is_error
+            assert desktop_run(click, "f").is_error
+            let log = contents("$dir/ran")
+            assert log.contains("cursor.move({x=-479,y=40})") && log.contains("mouse:272")
+            assert contents("$dir/activewindow.json").contains("0xa1")
+            assert !contents("$dir/env").contains("OPENAI")
+        }
+    }
+}
+
+test "Poe desktop checks workspace again after a screenshot and refuses further input on drift" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("poe-drift")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let setup = tiled_desktop(dir)?
+        let target = fixture_target(true)?
+        provide { Toolbox.PoeDesktop(setup, target) } {
+            assert !desktop_run(desktop_call("screenshot"), "a").is_error
+            put("$dir/monitors.json", POE_OUTPUT.replace("\"id\":4", "\"id\":5"))?
+            let stopped = desktop_run(desktop_call("desktop_key", r#"{"keys":"PageDown"}"#), "b")
+            assert stopped.is_error && stopped.terminate && !contents("$dir/ran").contains("dispatch")
+            put("$dir/monitors.json", POE_OUTPUT)?
+            assert desktop_run(desktop_call("screenshot"), "c").is_error
+        }
+    }
+}
+
+test "Poe desktop blocks a capture on lock, changed layers or a different target and never acts after stop" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("poe-block")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let setup = tiled_desktop(dir)?
+        let target = fixture_target(false)?
+        let shot = desktop_call("screenshot")
+        provide { Stopped, Toolbox.PoeDesktop(setup, target) } {
+            assert desktop_run(shot, "1").is_error
+            assert contents("$dir/ran") == "<missing>"
+        }
+        put("$dir/locked.json", r#"{"locked":true}"#)?
+        provide { Toolbox.PoeDesktop(setup, target) } { assert desktop_run(shot, "2").is_error }
+        put("$dir/locked.json", r#"{"locked":false}"#)?
+        put("$dir/clients.json", "[$POE_PANEL,${POE_TILE.replace("Document", "Password")}]")?
+        provide { Toolbox.PoeDesktop(setup, target) } { assert desktop_run(shot, "3").is_error }
+        put("$dir/clients.json", "[$POE_PANEL,$POE_TILE]")?
+        put("$dir/layers.json", r#"{"m":{"levels":{"2":[{"address":"0xff"}]}}}"#)?
+        provide { Toolbox.PoeDesktop(setup, target) } { assert desktop_run(shot, "4").is_error }
+        assert !contents("$dir/ran").contains("grim") && !contents("$dir/ran").contains("dispatch")
+    }
+}
+
+test "Poe desktop uses Hyprland navigation without wtype; text goes only through stdin" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("poe-keys")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let setup = tiled_desktop(dir)?
+        let target = fixture_target(true)?
+        let no_text = setup.clone()
+        no_text.screen.wtype = .None
+        provide { Toolbox.PoeDesktop(no_text, target) } {
+            assert !desktop_run(desktop_call("screenshot"), "a").is_error
+            assert !desktop_run(desktop_call("desktop_key", r#"{"keys":"Ctrl+PageDown"}"#), "b").is_error
+            assert contents("$dir/ran").contains("mods=\"CTRL\",key=\"Page_Down\"")
+        }
+        provide { Toolbox.PoeDesktop(setup, target) } {
+            assert !desktop_run(desktop_call("screenshot"), "c").is_error
+            assert !desktop_run(desktop_call("desktop_type", r#"{"text":"example text"}"#), "d").is_error
+            assert !contents("$dir/ran").contains("example text") && contents("$dir/typed") == "example text"
+        }
+    }
+}

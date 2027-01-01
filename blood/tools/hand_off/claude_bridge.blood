@@ -43,12 +43,14 @@ pub struct Bridge {
 priv fn open_bridge(setup: Setup, specs: Vec<wire.ToolSpec>, system: str) -> Bridge
     needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
     let dir = "${setup.tmp_dir}/bloodborne-claude-${random_hex(12)}"
+    let created = false
     try {
         std.sys.Fs.create_dir_mode(dir, 448)?
+        created = true
         put_private("$dir/system.md", if specs.is_empty() { system.clone() } else { "$system\n\n$TOOL_NAMES_NOTE" })?
         put_private("$dir/mcp.json", server_config(dir))?
     } catch { std.sys.IoError { path, kind, .. } => {
-        discard_tree(dir)
+        if created { discard_tree(dir) }
         fail Refusal { message: fs_message(kind, "write", path) }
     } }
     let started = try start_piped(setup, "/bin/sh", ["-c", RELAY_SCRIPT, "sh", dir.clone()])
@@ -147,7 +149,12 @@ pub fn Bridge.serve(mut b: Bridge) needs { std.sys.Clock } {
     }
     let waiting: Vec<AskedCall> = []
     for call in std.mem.take(mut b.asked) {
-        if b.results.lookup(call.call_id) is .Some(result) { b.reply(call.request, result) } else { waiting.push(call.clone()) }
+        if b.results.lookup(call.call_id) is .Some(result) {
+            b.reply(call.request, result)
+            let _ = b.results.remove(call.call_id.clone())
+        } else {
+            waiting.push(call.clone())
+        }
     }
     b.asked = waiting
     feed(mut b.relay, mut b.pipes)

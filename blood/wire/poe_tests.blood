@@ -1,0 +1,52 @@
+// Checks for Poe's pure wire types and policy helpers.
+namespace wire
+
+test "poe stage chain is fixed from investigate to report" {
+    assert PoeStage.Investigate.next() == .Some(.Prepare)
+    assert PoeStage.Prepare.next() == .Some(.Verify)
+    assert PoeStage.Verify.next() == .Some(.Report)
+    assert PoeStage.Report.next().is_none()
+}
+
+test "poe external and destructive effects always require a fresh decision" {
+    for k in [PoeEffectKind.SendExternal, .PushBranch, .DeleteData, .DesktopControl] {
+        assert k.requires_fresh_decision()
+    }
+    for k in [PoeEffectKind.ReadInput, .PreparePatch, .RunCheck] {
+        assert !k.requires_fresh_decision()
+    }
+}
+
+test "poe outcome unknown is not terminal so it can be reconciled" {
+    assert PoeState.Done.is_terminal()
+    assert PoeState.Failed.is_terminal()
+    assert PoeState.Canceled.is_terminal()
+    assert !PoeState.OutcomeUnknown.is_terminal()
+    assert !PoeState.Queued.is_terminal()
+    assert !PoeState.Running.is_terminal()
+    assert !PoeState.WaitingUser.is_terminal()
+    assert !PoeState.ReadyForReview.is_terminal()
+}
+
+test "poe worker accounting is separate and artifact defaults confer no path authority" {
+    let s = PoeSnapshot {}
+    s.cap.used = 3
+    assert s.worker_budget.schema_version == 1 && s.worker_budget.used == 0
+    let art = PoeArtifact { id: "old", kind: "trace", revision: "v", summary: "trace" }
+    assert art.sha256.is_empty() && art.path.is_empty()
+}
+
+test "poe decision kind includes complete for done transition" {
+    assert PoeDecisionKind.Complete.name() == "complete"
+}
+
+test "poe snapshot defaults are private to one profile and contain no source" {
+    let s = PoeSnapshot {}
+    assert s.schema_version == 2 && !s.paused && s.sources.is_empty()
+    assert s.previews.is_empty() && s.receipts.is_empty() && s.worker_budget.used == 0
+    assert s.worker_budget.limit == 48
+    assert s.jobs.is_empty() && s.attention.is_empty() && s.reminders.is_empty()
+    assert s.quiet.enabled && s.quiet.start_hour == 22 && s.quiet.end_hour == 7
+    assert s.cap.limit == 4 && s.cap.used == 0 && s.last_wall_ms.is_none()
+    assert !PoeBrief { at_ms: 0 }.all_clear
+}

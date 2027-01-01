@@ -15,6 +15,8 @@ pub struct Sse {
     has_data: bool = false,
     // The last byte was CR, so a following LF belongs to the same line break.
     after_cr: bool = false,
+    // A stream may begin with one UTF-8 BOM, which is ignored.
+    started: bool = false,
 }
 
 /// Takes the next piece of the stream and returns the events it completed.
@@ -78,19 +80,26 @@ pub fn Sse.end_into(mut s: Sse, mut out: Vec<SseEvent>) {
 }
 
 priv fn end_line_bytes(mut s: Sse, raw: [u8], mut out: Vec<SseEvent>) {
-    if raw.len() == 0 {
+    let line = raw
+    if !s.started {
+        s.started = true
+        if line.len >= 3 && line[0] == 0xEFu8 && line[1] == 0xBBu8 && line[2] == 0xBFu8 {
+            line = line[3..line.len]
+        }
+    }
+    if line.len == 0 {
         flush_event(mut s, mut out)
         return
     }
-    if raw[0] == ':' { return }
-    let colon = std.bytes.find_byte(raw, 0, raw.len(), ':')
-    let start = if colon < raw.len() { colon + 1 } else { colon }
-    if start < raw.len() && raw[start] == ' ' { start += 1 }
-    if std.bytes.eq(raw[0..colon], b"event") {
-        s.name = if start == raw.len() { "" } else { std.text.from_utf8_lossy(raw[start..raw.len()]) }
-    } else if std.bytes.eq(raw[0..colon], b"data") {
+    if line[0] == ':' { return }
+    let colon = std.bytes.find_byte(line, 0, line.len, ':')
+    let start = if colon < line.len { colon + 1 } else { colon }
+    if start < line.len && line[start] == ' ' { start += 1 }
+    if std.bytes.eq(line[0..colon], b"event") {
+        s.name = if start == line.len { "" } else { std.text.from_utf8_lossy(line[start..line.len]) }
+    } else if std.bytes.eq(line[0..colon], b"data") {
         if s.has_data { s.data.push("\n") }
-        if start < raw.len() { s.data.push(std.text.from_utf8_lossy(raw[start..raw.len()])) }
+        if start < line.len { s.data.push(std.text.from_utf8_lossy(line[start..line.len])) }
         s.has_data = true
     }
 }

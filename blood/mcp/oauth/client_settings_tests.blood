@@ -39,11 +39,27 @@ test "metadata documents are offered only for listed redirect URIs" {
     assert offers_metadata_document(OAuthSettings {}, documents, url)
     assert !offers_metadata_document(OAuthSettings {}, .None, url)
     assert !offers_metadata_document(OAuthSettings {}, documents, "http://[::1]:9/callback")
+    assert !offers_metadata_document(OAuthSettings {}, documents, "https://evil.example/callback")
+    assert !offers_metadata_document(OAuthSettings {}, documents, "http://127.0.0.2:9/callback")
     assert !offers_metadata_document(OAuthSettings {}, documents, "http://127.0.0.1:9/other")
     assert !offers_metadata_document(OAuthSettings { client_name: "n" }, documents, url)
     assert !offers_metadata_document(OAuthSettings { client_id: "c" }, documents, url)
     assert !offers_metadata_document(OAuthSettings { client_registration: "dcr" }, documents, url)
     assert offers_metadata_document(OAuthSettings { client_registration: "cimd" }, .None, url)
+}
+
+test "non-loopback callback URLs are refused" {
+    let bad = try loopback_settings(OAuthSettings { callback_url: "https://evil.example/callback" })
+    assert bad is .Err(refused) && refused.message.contains("loopback host")
+    let other = try loopback_settings(OAuthSettings { callback_url: "http://127.0.0.2/callback" })
+    assert other is .Err(refused) && refused.message.contains("loopback host")
+}
+
+test "only http loopback callback URLs are accepted" {
+    let secure = try loopback_settings(OAuthSettings { callback_url: "https://localhost/callback" })
+    assert secure is .Err(refused) && refused.message.contains("must use http")
+    let plain = try loopback_settings(OAuthSettings { callback_url: "http://localhost/callback" })
+    assert plain is .Ok(found) && found.url == "http://localhost/callback" && found.redirect_host == "localhost" && found.fixed_redirect_url == .None
 }
 
 test "the callback id is the first nine bytes of the URL's SHA-256" {

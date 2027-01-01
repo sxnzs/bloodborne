@@ -168,11 +168,9 @@ priv fn text_range(bytes: [u8], shown: str, offset: Option<f64>, limit: Option<f
         fail Refusal { message: "Offset $given is beyond end of file ($total lines total)" }
     }
     let end = total
-    let limited: Option<i64> = .None
     if limit is .Some(wanted) {
         let count = clamp_count(wanted)
         let stop = if start + count < total { start + count } else { total }
-        limited = .Some(stop - start)
         // A negative end counts back from the last line, as JavaScript's slice does.
         end = if stop >= 0 { stop } else if total + stop > 0 { total + stop } else { 0i64 }
     }
@@ -188,8 +186,9 @@ priv fn text_range(bytes: [u8], shown: str, offset: Option<f64>, limit: Option<f
         let line_from = starts[start.to_u64()]
         let line_to = if start + 1 < total { starts[(start + 1).to_u64()] - 1 } else { bytes.len() }
         let size = format_size(line_to - line_from)
+        let safe_shown = shown.replace("'", "'\\''")
         let noted = detailed_outcome(
-            "[Line $first is $size, exceeds $limit_text limit. Use bawk: bawk -safe 'NR==$first{print substr($$0,1,$MAX_BYTES)}' '$shown']",
+            "[Line $first is $size, exceeds $limit_text limit. Use bawk: bawk -safe 'NR==$first{print substr($$0,1,$MAX_BYTES)}' '$safe_shown']",
             truncation_details(cut),
         )
         return (noted, .None)
@@ -205,9 +204,10 @@ priv fn text_range(bytes: [u8], shown: str, offset: Option<f64>, limit: Option<f
         )
         return (partial, .None)
     }
-    if limited is .Some(shown_lines) && start + shown_lines < total {
-        let remaining = total - (start + shown_lines)
-        let next = start + shown_lines + 1
+    let shown_end = if end > start { end } else { start }
+    if limit is .Some(_) && shown_end < total {
+        let remaining = total - shown_end
+        let next = shown_end + 1
         let content = cut.content
         let noted = text_outcome("$content\n\n[$remaining more lines in file. Use offset=$next to continue.]")
         return (noted, .Some(content.clone()))

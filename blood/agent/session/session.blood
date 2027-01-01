@@ -292,9 +292,12 @@ pub fn Session.branch(s: Session) -> Vec<u64> {
 /// Positions in `entries` from the root to `id`.
 pub fn Session.path_to(s: Session, id: str) -> Vec<u64> {
     let out: Vec<u64> = []
+    let visited: Set<u64> = Set.new()
     let next = s.position(id)
-    // A damaged file can hold a parent loop, so the walk is bounded by the entry count.
+    // A damaged file can hold a parent loop; stop at the first repeated entry.
     while next is .Some(i) && out.len() < s.entries.len() {
+        if visited.contains(i) { break }
+        visited.insert(i)
         out.push(i)
         next = if s.entries[i].parent is .Some(p) { s.position(p) } else { .None }
     }

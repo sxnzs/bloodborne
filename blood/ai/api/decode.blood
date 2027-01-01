@@ -103,9 +103,13 @@ pub fn Decoder.message(d: Decoder, at_ms: u64) -> wire.AssistantMessage {
 
 // `data` as JSON text, repaired when a provider left raw control characters or bad escapes.
 priv fn event_json(data: str) -> str fails { std.json.Bad } {
-    let first = try std.json.Value.parse(data)
-    if first.is_ok() { return data.clone() }
+    let first = std.json.Pull.new(data)
+    if (try first.skip_value()).is_ok() && first.at_end() { return data.clone() }
     let repaired = repair_json(data)
-    let _ = std.json.Value.parse(repaired)?
+    let check = std.json.Pull.new(repaired)
+    check.skip_value()?
+    if !check.at_end() {
+        fail std.json.Bad { at: check.offset(), field: .None, expected: "end of input", found: .Other }
+    }
     repaired
 }

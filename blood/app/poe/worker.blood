@@ -1,0 +1,495 @@
+// The native worker chain: investigate, prepare, verify on a fresh copy, report. The host decides every
+// outcome from exit codes and saved bytes; the model's words are notes.
+namespace app
+
+priv const POE_HANDOFF: str = "poe:handoff"
+priv const POE_READ_BYTES: u64 = 262_144
+
+/// What the tools of one attempt may touch.
+pub struct PoeToolSession {
+    pub state_dir: str
+    pub host: PoeSandboxHost
+    /// What systemd-run needs; empty when it cannot be reached.
+    pub bus_env: Vec<str>
+    /// The check the tool runs; its `snapshot_dir` is the copy the file tools see.
+    pub check: PoeCheck
+}
+
+priv fn poe_tool(name: str, description: str, properties: str, access: wire.Access) -> wire.ToolSpec {
+    let required: Vec<str> = []
+    for key in ["path", "content", "old_text", "new_text"] {
+        if properties.contains("\"$key\"") && !(name == "poe_list") { required.push("\"$key\"") }
+    }
+    wire.ToolSpec {
+        name: name.clone(), description: description.clone(), access, mode: .Sequential,
+        schema: "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{$properties},\"required\":[${std.text.join(required, ",")}]}",
+    }
+}
+
+priv fn poe_tool_specs(stage: wire.PoeStage) -> Vec<wire.ToolSpec> {
+    if stage == .Report { return [] }
+    let path = "\"path\":{\"type\":\"string\",\"description\":\"Path relative to the project\"}"
+    let tools: Vec<wire.ToolSpec> = [
+        poe_tool("poe_list", "List the files of the isolated project copy.", path, .Read),
+        poe_tool("poe_read", "Read one file of the isolated project copy.", path, .Read),
+        poe_tool("poe_check", "Run the agreed check in the sandbox.", "", .Execute),
+    ]
+    if stage == .Prepare {
+        tools.push(poe_tool("poe_write", "Write a whole file in the isolated copy.", "$path,\"content\":{\"type\":\"string\"}", .Edit))
+        tools.push(poe_tool("poe_edit", "Replace one exact occurrence of old_text in a file.", "$path,\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}", .Edit))
+    }
+    tools
+}
+
+priv fn poe_relative(args: std.json.Value) -> str fails { PoeFault } {
+    let .Some(value) = args.get_view("path") else { fail .Refused { reason: "path is required" } }
+    let path = value.as_str() ?? ""
+    if !agent.poe_snapshot_allows_relpath(path) { fail .Refused { reason: "Not a path Poe allows: use a relative source file path" } }
+    path
+}
+
+priv fn poe_string(args: std.json.Value, key: str) -> str fails { PoeFault } {
+    let .Some(value) = args.get_view(key) else { fail .Refused { reason: "$key is required" } }
+    let .Some(text) = value.as_str() else { fail .Refused { reason: "$key must be a string" } }
+    text.clone()
+}
+
+priv fn poe_read_source_file(dir: str, path: str) -> str needs { std.sys.Fs } fails { PoeFault } {
+    let .Some(stat) = poe_inside(dir, path)? else { fail .Refused { reason: "No such file: $path" } }
+    if stat.len > POE_READ_BYTES { fail .Refused { reason: "$path is over 256 KiB" } }
+    poe_text(poe_bytes(std.path.join(dir, path))?.view_of(), path)?
+}
+
+priv fn poe_write_source_file(s: PoeToolSession, path: str, content: str) needs { std.sys.Fs } fails { PoeFault } {
+    if !agent.poe_prepare_allows_relpath(path, s.check.argv) {
+        fail .Refused { reason: "The patch may not change tests, build files or the check: $path" }
+    }
+    if content.len() > POE_READ_BYTES { fail .Refused { reason: "The content is over 256 KiB" } }
+    let mode: u32 = 0o600u32
+    if poe_inside(s.check.snapshot_dir, path)? is .Some(stat) && (stat.mode & 0o100) != 0 { mode = 0o700u32 }
+    let target = std.path.join(s.check.snapshot_dir, path)
+    try {
+        poe_make_dir(poe_parent(target))?
+        poe_put("$target.poe-tmp", std.bytes.of_str(content).view_of(), mode)?
+        std.sys.Fs.rename("$target.poe-tmp", target)?
+    } catch { e => fail poe_io(e) }
+}
+
+// The stage is checked here again, at execution: what `specs` leaves out can still be asked for.
+priv fn poe_tool_call(s: PoeToolSession, call: wire.ToolCall) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } fails { PoeFault } {
+    let stage = s.check.stage
+    if stage == .Report { fail .Refused { reason: "Report has no tools" } }
+    if (call.name == "poe_write" || call.name == "poe_edit") && stage != .Prepare {
+        fail .Refused { reason: "${call.name} is refused during ${stage.name()}: only prepare may change files" }
+    }
+    let args = std.json.decode<std.json.Value>(if call.args.trim().is_empty() { "{}" } else { call.args.clone() }) catch {
+        std.json.Bad { .. } => fail .Refused { reason: "Arguments are not JSON" }
+    }
+    let dir = s.check.snapshot_dir.clone()
+    match call.name {
+        "poe_list" => {
+            let files: Vec<str> = []
+            poe_tree(dir, "", mut files)?
+            files.sort()
+            std.text.join(files, "\n")
+        }
+        "poe_read" => poe_read_source_file(dir, poe_relative(args)?)?,
+        "poe_write" => {
+            let path = poe_relative(args)?
+            poe_write_source_file(s, path, poe_string(args, "content")?)?
+            "Wrote $path"
+        }
+        "poe_edit" => {
+            let path = poe_relative(args)?
+            let old = poe_string(args, "old_text")?
+            let content = poe_read_source_file(dir, path)?
+            let at = content.find(old) catch { NotFound => fail .Refused { reason: "old_text is not in $path" } }
+            if old.is_empty() || (try content.find_from(old, at + 1)).is_ok() { fail .Refused { reason: "old_text must occur exactly once" } }
+            poe_write_source_file(s, path, "${content[..at]}${poe_string(args, "new_text")?}${content[at + old.len()..]}")?
+            "Edited $path"
+        }
+        "poe_check" => {
+            let nonce = std.sys.Random.bytes(4) catch { _ => fail .Refused { reason: "No randomness" } }
+            let id = "${s.check.job_id}-${s.check.attempt}-t${std.enc.hex_str(nonce.view_of())}"
+            if s.bus_env.is_empty() { fail .Refused { reason: "systemd-run or the user D-Bus is unavailable. Nothing was run." } }
+            let receipt = poe_run_planned(s.host, s.bus_env, PoeCheck { receipt_id: id, ..s.check.clone() })?
+            let _ = save_poe_receipt(s.state_dir, receipt)?
+            "exit ${receipt.exit_code}${if receipt.timed_out { " (timed out)" } else { "" }}\n${receipt.stdout_excerpt}${receipt.stderr_excerpt}"
+        }
+        _ => fail .Refused { reason: "Poe has no tool named ${call.name}" },
+    }
+}
+
+/// The only tools a Poe worker has: no shell, MCP, delegation or credentials.
+pub layer PoeWorkerToolbox(s: PoeToolSession): wire.Toolbox
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } {
+    fn specs() -> Vec<wire.ToolSpec> { poe_tool_specs(s.check.stage) }
+    fn run(call: wire.ToolCall, context: wire.ToolContext, on: str -> ()) -> wire.ToolOutcome {
+        match try poe_tool_call(s, call) {
+            .Ok(text) => wire.ToolOutcome { content: [.Text { text }] },
+            .Err(fault) => wire.ToolOutcome { content: [.Text { text: fault.message() }], is_error: true },
+        }
+    }
+}
+
+/// Aborts once the job is stopped, canceled, past its deadline or no longer readable. Reads the saved state.
+pub layer PoeStopWatch(dir: str, job_id: str): wire.Abort needs { std.sys.Fs, std.sys.Clock } {
+    let stopped: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let looked: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn requested() -> bool {
+        if stopped.load(.SeqCst) { return true }
+        let now = std.sys.Clock.now()
+        if now - looked.load(.SeqCst) < 250_000_000 { return false }
+        looked.store(now, .SeqCst)
+        let gone = poe_job_stopped(dir, job_id, std.sys.Clock.wall().ns / 1_000_000)
+        if gone { stopped.store(true, .SeqCst) }
+        gone
+    }
+}
+
+// Without a readable job there is nothing that still authorizes the work.
+priv fn poe_job_stopped(dir: str, job_id: str, now_ms: i64) -> bool needs { std.sys.Fs } {
+    let .Ok(.Some(snap)) = try load_snapshot_readonly(dir) else { return true }
+    for job in snap.jobs {
+        if job.id == job_id { return (job.state != .Running && job.state != .Queued) || now_ms >= job.limits.deadline_ms }
+    }
+    true
+}
+
+/// Held for a whole chain, so one worker runs at a time and `run` does not recover a live attempt.
+pub fn poe_worker_lock(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { PoeFault } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(dir, ".worker.lock.lock")), .ReadWriteCreate, 0o600u32)?
+        std.sys.Fs.close(move fd)?
+        let .Some(lock) = std.sys.Fs.try_lock_path(std.path.join(dir, "worker.lock"), .Exclusive)? else {
+            fail PoeFault.Refused { reason: "A Poe worker is already running on this state folder" }
+        }
+        lock
+    } catch { std.sys.IoError { path, kind } => fail .Io { path, reason: "$kind" }, e => fail e }
+}
+
+// The writer lock is held only around a save, so `stop` and the read commands work while a stage runs.
+priv fn poe_patient_lock(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { PoeFault } {
+    for _ in 0..50 {
+        match try poe_lock(dir) {
+            .Ok(lock) => return lock,
+            .Err(fault) => {
+                if !(fault is .Locked { .. }) { fail fault }
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+        }
+    }
+    fail .Locked { dir: dir.clone() }
+}
+
+priv struct PoeStep {
+    handoff: Option<wire.PoeHandoff>
+    job: wire.PoeJob
+    /// The saved receipts of this job, for the next stage's notes.
+    receipts: Vec<wire.PoeExecutionReceipt>
+    /// What the user asked to change, if this revision was made by `request-changes`.
+    changes: str
+}
+
+// The attempt is on disk before anything runs.
+priv fn poe_begin(dir: str, job_id: str) -> PoeStep needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { PoeFault } {
+    let lock = poe_patient_lock(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let (store, saved) = PoeStore.open(dir)?
+    let runtime = agent.PoeRuntime.from_snapshot(saved ?? wire.PoeSnapshot {})
+    let next = runtime.clone()
+    let now = poe_wall_ms()
+    let .Some(found) = next.supervisor.job(job_id) else { fail .Refused { reason: "Unknown job $job_id" } }
+    if found.trigger.source != POE_HANDOFF { fail .Refused { reason: "$job_id is not a confirmed handoff" } }
+    // This process holds the worker lock, so a running attempt has no worker left.
+    if found.state == .Running { next.supervisor = next.supervisor.simulate_restart(now) }
+    if found.state == .Running || found.state == .Queued || found.state == .ReadyForReview {
+        let head = poe_git_head(found.project_dir)?
+        if head != found.base_revision { next.supervisor.mark_branch_moved(job_id, head, now) }
+    }
+    let handoff = next.start_handoff(job_id, now) catch { _ => fail .Refused { reason: "Poe state has no room for another attempt" } }
+    let .Some(job) = next.supervisor.job(job_id) else { fail .Refused { reason: "Unknown job $job_id" } }
+    if handoff.is_none() && job.state == .Queued {
+        fail .Refused { reason: if next.supervisor.paused { "Poe is paused; resume first" } else { "$job_id cannot start: a limit is reached or another job is running" } }
+    }
+    let receipts: Vec<wire.PoeExecutionReceipt> = []
+    for receipt in next.receipts { if receipt.job_id == job_id { receipts.push(receipt.clone()) } }
+    let changes: str = ""
+    for entry in next.supervisor.timeline {
+        if entry.job_id == job_id && entry.kind == "changes_requested" && entry.job_revision == job.revision { changes = entry.summary.clone() }
+    }
+    store.commit(mut runtime, next)?
+    PoeStep { handoff, job, receipts, changes }
+}
+
+priv struct PoeStageRun {
+    result: wire.PoeResult
+    receipts: Vec<wire.PoeExecutionReceipt> = []
+    calls: u64 = 0
+}
+
+priv fn poe_finish(dir: str, run: PoeStageRun) needs { std.sys.Fs, std.sys.Clock } fails { PoeFault } {
+    let lock = poe_patient_lock(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let (store, saved) = PoeStore.open(dir)?
+    let .Some(snapshot) = saved else { fail .Refused { reason: "The Poe state at $dir disappeared while a stage ran" } }
+    let runtime = agent.PoeRuntime.from_snapshot(snapshot)
+    if runtime.supervisor.job(run.result.job_id).is_none() { fail .Refused { reason: "${run.result.job_id} is no longer in the saved state" } }
+    let next = runtime.clone()
+    // Stale and rejected results are recorded by the supervisor; the saved state says what happened.
+    let _ = next.apply_handoff_result(run.result, run.receipts, run.calls) catch {
+        _ => fail .Refused { reason: "Poe state has no room for the result of this stage; the job stays as it is" }
+    }
+    store.commit(mut runtime, next)?
+}
+
+priv struct PoeAttemptPlace {
+    state_dir: str
+    scratch: str
+    host: PoeSandboxHost
+    job: wire.PoeJob
+    handoff: wire.PoeHandoff
+}
+
+priv fn poe_copy(place: PoeAttemptPlace, name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PoeFault } {
+    let dir = std.path.join(place.scratch, name)
+    let _ = create_poe_snapshot(place.job.project_dir, place.job.base_revision, dir)?
+    dir
+}
+
+priv fn poe_check_for(place: PoeAttemptPlace, dir: str, label: str, patch_sha256: str) -> PoeCheck {
+    let h = place.handoff
+    PoeCheck {
+        receipt_id: "${h.job_id}-${h.attempt}-$label", job_id: h.job_id.clone(), job_revision: h.job_revision, attempt: h.attempt,
+        stage: h.stage, base_revision: h.base_revision.clone(), argv: place.job.check_argv.clone(), snapshot_dir: dir.clone(),
+        timeout_s: place.job.timeout_s, deadline_ms: h.deadline_ms, patch_sha256: patch_sha256.clone(),
+    }
+}
+
+// A check the host ran itself: the only kind that counts as evidence.
+priv fn poe_evidence(place: PoeAttemptPlace, dir: str, label: str, patch_sha256: str, mut run: PoeStageRun) -> wire.PoeExecutionReceipt
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { PoeFault } {
+    let receipt = run_poe_sandbox_check(place.host, poe_check_for(place, dir, label, patch_sha256))?
+    let _ = save_poe_receipt(place.state_dir, receipt)?
+    run.receipts.push(receipt.clone())
+    run.result.evidence.push(receipt.id.clone())
+    run.result.checks_run = [place.job.check.clone()]
+    receipt
+}
+
+priv fn poe_model_turns(place: PoeAttemptPlace, model: wire.Model, dir: str, notes: str, mut run: PoeStageRun) -> wire.PoeWorkerOutput
+    needs { wire.Provider, wire.Abort, agent.Pause, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let bus_env: Vec<str> = []
+    if (try poe_bus_env(place.host)) is .Ok(found) { bus_env = found }
+    let session = PoeToolSession { state_dir: place.state_dir.clone(), host: place.host.clone(), bus_env, check: poe_check_for(place, dir, "tool", "") }
+    let out = provide { PoeWorkerToolbox(session) } { agent.run_poe_worker_stage(place.handoff, model, notes) }
+    run.calls += out.turns_used
+    out
+}
+
+priv fn poe_model_failure(out: wire.PoeWorkerOutput) -> Option<str> {
+    if out.aborted { return .Some("The worker was stopped or ran out of time") }
+    out.error.clone()
+}
+
+priv const POE_OUT_OF_TURNS: str = "The worker ran out of model turns"
+
+priv fn poe_conclude(mut run: PoeStageRun, outcome: wire.PoeOutcomeKind, summary: str) {
+    run.result.outcome = outcome
+    run.result.summary = summary.clone()
+}
+
+priv fn poe_investigate(place: PoeAttemptPlace, model: wire.Model, step_changes: str, mut run: PoeStageRun)
+    needs { wire.Provider, wire.Abort, agent.Pause, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { PoeFault } {
+    let base = std.path.join(place.scratch, "base")
+    let copied = create_poe_snapshot(place.job.project_dir, place.job.base_revision, base)?
+    let red = poe_evidence(place, base, "base", "", mut run)?
+    if !agent.poe_check_failed(red) {
+        poe_conclude(mut run, .Blocked, "Not reproduced: the agreed check ${if red.timed_out { "timed out" } else { "exited ${red.exit_code}" }} on the base revision, so no model was called.")
+        return
+    }
+    // A failure that names a file the copy lacks may be the copy's fault, not the project's.
+    let output = "${red.stdout_excerpt}\n${red.stderr_excerpt}"
+    for path in copied.skipped {
+        if output.contains(path) {
+            poe_conclude(mut run, .Blocked, "Not reproduced: the check's output names $path, a tracked file that Poe does not copy, so no model was called.")
+            return
+        }
+    }
+    if !copied.skipped.is_empty() {
+        let shown = copied.skipped.slice(0, std.num.min(copied.skipped.len(), 10))
+        run.result.uncertainties.push("${copied.skipped.len()} tracked file(s) were not copied, so the check ran without them: ${std.text.join(shown, ", ")}")
+    }
+    let notes = "${step_changes}The check fails:\n$output"
+    let out = poe_model_turns(place, model, base, notes, mut run)
+    if poe_model_failure(out) is .Some(why) { poe_conclude(mut run, .Failed, why); return }
+    // The reproduction is the host's own evidence; only the model's notes are missing.
+    if out.hit_turn_limit { run.result.uncertainties.push("$POE_OUT_OF_TURNS while investigating, so there are no notes from it.") }
+    poe_conclude(mut run, .Succeeded, if out.summary.is_empty() { "Reproduced the failing check." } else { "Reproduced. ${out.summary}" })
+}
+
+priv fn poe_changes_note(changes: str) -> str {
+    if changes.is_empty() { "" } else { "The user reviewed the work. $changes\n" }
+}
+
+// The requested changes come first: the notes are cut from the end.
+priv fn poe_notes(job: wire.PoeJob, receipts: Vec<wire.PoeExecutionReceipt>, changes: str) -> str {
+    let notes = poe_changes_note(changes)
+    for attempt in job.attempts {
+        if attempt.result is .Some(res) && attempt.stage == .Investigate && attempt.accepted { notes.push("Investigation: ${res.summary}") }
+    }
+    if job.last_error is .Some(error) { notes.push("\nThe last verification failed: $error") }
+    if !receipts.is_empty() {
+        let last = receipts[receipts.len() - 1]
+        notes.push("\nLast check, exit ${last.exit_code}:\n${last.stdout_excerpt}${last.stderr_excerpt}")
+    }
+    notes
+}
+
+priv fn poe_prepare(place: PoeAttemptPlace, model: wire.Model, notes: str, mut run: PoeStageRun)
+    needs { wire.Provider, wire.Abort, agent.Pause, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { PoeFault } {
+    let base = poe_copy(place, "base")?
+    let work = poe_copy(place, "work")?
+    let out = poe_model_turns(place, model, work, notes, mut run)
+    if poe_model_failure(out) is .Some(why) { poe_conclude(mut run, .Failed, why); return }
+    if out.hit_turn_limit { poe_conclude(mut run, .Failed, "$POE_OUT_OF_TURNS before Prepare was finished; its edits were discarded."); return }
+    let text = compute_poe_unified_diff(base, work)?
+    if text.is_empty() { poe_conclude(mut run, .Failed, "Prepare changed no file."); return }
+    let patch = agent.poe_validate_patch(text) catch { e => fail .Refused { reason: poe_patch_reason(e) } }
+    for file in patch.files {
+        if !agent.poe_prepare_allows_relpath(file.path, place.job.check_argv) {
+            fail .Refused { reason: "The patch changes the check or its inputs: ${file.path}" }
+        }
+    }
+    // The saved patch must rebuild exactly what Prepare built.
+    let replay = poe_copy(place, "replay")?
+    apply_poe_patch_to_snapshot(replay, text)?
+    if !compute_poe_unified_diff(replay, work)?.is_empty() { fail .Refused { reason: "The patch does not reproduce the prepared files" } }
+    let id = "${place.handoff.job_id}-${place.handoff.attempt}-patch"
+    let (path, sha256) = save_poe_patch(place.state_dir, PoePatchKey { job_id: place.job.id.clone(), artifact_id: id.clone() }, text)?
+    let stats = patch.stats
+    let w = std.json.Writer.new()
+    w.value(wire.PoeDiffSummary {
+        files_changed: stats.files_changed, added_lines: stats.added_lines, removed_lines: stats.removed_lines,
+        patch_artifact_id: id.clone(), patch_sha256: sha256.clone(), patch_path: path.clone(),
+    })
+    let summary = "${stats.files_changed} file(s) changed, +${stats.added_lines} -${stats.removed_lines}"
+    run.result.artifacts.push(wire.PoeArtifact { id, kind: "patch", revision: place.job.base_revision.clone(), summary: summary.clone(), detail: w.finish(), sha256, path })
+    poe_conclude(mut run, .Succeeded, "Patch prepared: $summary. ${out.summary}")
+}
+
+priv fn poe_accepted_patch(job: wire.PoeJob) -> Option<wire.PoeArtifact> {
+    let found: Option<wire.PoeArtifact> = .None
+    for attempt in job.attempts {
+        if !attempt.accepted || attempt.stage != .Prepare || attempt.handoff.job_revision != job.revision { continue }
+        if attempt.result is .Some(res) {
+            for artifact in res.artifacts { if artifact.kind == "patch" { found = .Some(artifact.clone()) } }
+        }
+    }
+    found
+}
+
+// No model takes part: a fresh copy, the failing check, the saved patch, the same check.
+priv fn poe_verify(place: PoeAttemptPlace, mut run: PoeStageRun)
+    needs { wire.Abort, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PoeFault } {
+    let .Some(artifact) = poe_accepted_patch(place.job) else { fail .Refused { reason: "No accepted patch to verify" } }
+    let text = load_poe_patch(place.state_dir, PoePatchKey { job_id: place.job.id.clone(), artifact_id: artifact.id.clone() }, artifact.sha256)?
+    let fresh = poe_copy(place, "verify")?
+    let red = poe_evidence(place, fresh, "base", "", mut run)?
+    if !agent.poe_check_failed(red) { poe_conclude(mut run, .Blocked, "The check no longer fails on the base revision."); return }
+    apply_poe_patch_to_snapshot(fresh, text)?
+    let green = poe_evidence(place, fresh, "patched", artifact.sha256, mut run)?
+    if agent.poe_check_failed(green) {
+        poe_conclude(mut run, .VerificationFailed, "The check still fails with the patch applied.")
+    } else if agent.poe_check_passed(red, green) {
+        poe_conclude(mut run, .Succeeded, "The check fails on the base revision and exits 0 with the patch.")
+    } else if green.exit_code == 0 && !green.timed_out {
+        poe_conclude(mut run, .Blocked, "The patched check exited 0 but did not report running as many tests, or skipped more, than on the base revision.")
+    } else {
+        poe_conclude(mut run, .Blocked, "The check on the patched copy was inconclusive (${if green.timed_out { "timeout" } else { "exit ${green.exit_code}" }}).")
+    }
+}
+
+priv fn poe_report(place: PoeAttemptPlace, model: wire.Model, mut run: PoeStageRun)
+    needs { wire.Provider, wire.Abort, agent.Pause, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { PoeFault } {
+    let .Some(artifact) = poe_accepted_patch(place.job) else { fail .Refused { reason: "No accepted patch to report" } }
+    let facts = "Reproduced. Fix ready. ${artifact.summary}. The agreed check failed on the base revision and exited 0 with the patch on a fresh copy; only that check was run."
+    let out = poe_model_turns(place, model, place.scratch, facts, mut run)
+    if out.aborted { poe_conclude(mut run, .Failed, "The worker was stopped or ran out of time"); return }
+    run.result.uncertainties = ["Only the agreed check was run, not the full suite."]
+    // The facts are the host's, so a Report stands without the model's words, and says that it does.
+    if out.hit_turn_limit { run.result.uncertainties.push("No model summary: $POE_OUT_OF_TURNS.") }
+    if out.error is .Some(why) { run.result.uncertainties.push("No model summary: $why") }
+    poe_conclude(mut run, .Succeeded, "$facts ${out.summary}".trim())
+}
+
+priv fn poe_stage_body(place: PoeAttemptPlace, model: wire.Model, step: PoeStep, mut run: PoeStageRun)
+    needs { wire.Provider, wire.Abort, agent.Pause, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { PoeFault } {
+    match place.handoff.stage {
+        .Investigate => poe_investigate(place, model, poe_changes_note(step.changes), mut run)?,
+        .Prepare => poe_prepare(place, model, poe_notes(step.job, step.receipts, step.changes), mut run)?,
+        .Verify => poe_verify(place, mut run)?,
+        .Report => poe_report(place, model, mut run)?,
+    }
+}
+
+priv fn poe_stage(dir: str, step: PoeStep, h: wire.PoeHandoff, model: wire.Model, host: PoeSandboxHost) -> PoeStageRun
+    needs { wire.Provider, wire.Abort, agent.Pause, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { PoeFault } {
+    // The sandbox accepts only disposable roots, and no hidden path part.
+    let nonce = std.sys.Random.bytes(8) catch { _ => fail .Refused { reason: "No randomness" } }
+    let scratch = "/tmp/poe-${std.enc.hex_str(nonce.view_of())}"
+    std.sys.Fs.create_dir_mode(scratch, 0o700) catch { std.sys.IoError { path, kind } => fail .Io { path, reason: "$kind" } }
+    defer {
+        if (try std.sys.Fs.remove_tree(scratch)) is .Err(e) { complain("Cannot remove $scratch: ${e.kind}") }
+    }
+    let run = PoeStageRun { result: wire.PoeResult {
+        job_id: h.job_id.clone(), job_revision: h.job_revision, attempt: h.attempt, stage: h.stage,
+        base_revision: h.base_revision.clone(), outcome: .Failed, summary: "", at_ms: 0,
+    } }
+    let place = PoeAttemptPlace { state_dir: dir.clone(), scratch: scratch.clone(), host: host.clone(), job: step.job.clone(), handoff: h.clone() }
+    if (try poe_stage_body(place, model, step, mut run)) is .Err(fault) {
+        poe_conclude(mut run, .Blocked, fault.message())
+    }
+    // A branch that moved during the stage makes its result stale.
+    if (try poe_git_head(step.job.project_dir)) is .Ok(head) { run.result.base_revision = head }
+    else {
+        run.result.artifacts = []
+        poe_conclude(mut run, .Blocked, "Cannot read the project's HEAD")
+    }
+    run.result.at_ms = poe_wall_ms()
+    run
+}
+
+pub struct PoeChainOptions {
+    pub host: PoeSandboxHost = PoeSandboxHost {}
+    /// Leave the chain once this stage is saved, as an interruption would.
+    pub stop_after: Option<wire.PoeStage> = .None
+}
+
+/// Runs the stages a confirmed job still needs and returns the job as saved. Each stage is committed before the
+/// next starts, so a restart resumes where it stopped. Nothing is ever committed to or pushed from the project.
+pub fn run_poe_worker_chain(dir: str, job_id: str, model: wire.Model, options: PoeChainOptions) -> wire.PoeJob
+    needs { wire.Provider, wire.Abort, agent.Pause, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { PoeFault } {
+    let worker = poe_worker_lock(dir)?
+    defer std.sys.Fs.Lock.release(move worker)
+    // The user confirmed which provider receives the project; no other one does.
+    let wanted = "${model.provider}/${model.id}"
+    if load_snapshot_readonly(dir)? is .Some(saved) {
+        for job in saved.jobs {
+            if job.id == job_id && !job.model.is_empty() && job.model != wanted {
+                fail .Refused { reason: "$job_id was confirmed for ${job.model}, not $wanted" }
+            }
+        }
+    }
+    // Four stages, one repair and one retried verification stay well under this.
+    for _ in 0..12 {
+        let step = poe_begin(dir, job_id)?
+        let .Some(h) = step.handoff else { break }
+        poe_finish(dir, poe_stage(dir, step, h, model, options.host)?)?
+        if options.stop_after == .Some(h.stage) { break }
+    }
+    let .Some(snap) = load_snapshot_readonly(dir)? else { fail .Refused { reason: "No Poe state at $dir" } }
+    for job in snap.jobs { if job.id == job_id { return job.clone() } }
+    fail .Refused { reason: "Unknown job $job_id" }
+}

@@ -29,7 +29,8 @@ priv struct BedrockTurn {
 
 /// The JSON body for `req`, or why the transcript cannot be sent.
 pub fn bedrock_body(req: wire.Request, model: wire.Model, flags: BedrockFlags) -> std.Result<str, str> {
-    if bedrock_unknown_image(req.messages) is .Some(mime) { return .Err("Unknown image type: $mime") }
+    let seen = transform_messages(req.messages, model, .Anthropic)
+    if bedrock_unknown_image(seen) is .Some(mime) { return .Err("Unknown image type: $mime") }
     let plan = bedrock_plan(req, model, flags)
     let cached = flags.retention != .Off && bedrock_caches(model, flags.force_cache)
     let cache: Option<str> = if cached { .Some(bedrock_cache_point(flags.retention)) } else { .None }
@@ -38,7 +39,7 @@ pub fn bedrock_body(req: wire.Request, model: wire.Model, flags: BedrockFlags) -
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("messages")
-    put_bedrock_turns(mut w, bedrock_turns(req.messages, model, cache))
+    put_bedrock_turns(mut w, bedrock_turns_seen(seen, model, cache))
     if !system.is_empty() { put_bedrock_system(mut w, system, cache) }
     w.key("inferenceConfig")
     w.begin_object()
@@ -74,7 +75,11 @@ priv fn bedrock_plan(req: wire.Request, model: wire.Model, flags: BedrockFlags) 
     if asked <= budget { budget = std.num.min(budget, above_answer(asked)) }
     let max_tokens = output_limit(bedrock_asking(req, asked), model)
     budget = std.num.min(budget, above_answer(max_tokens))
-    let fields: Option<str> = if model.reasoning { .Some(bedrock_budget_fields(budget, flags)) } else { .None }
+    let fields: Option<str> = if model.reasoning && budget >= 1024 && budget < max_tokens {
+        .Some(bedrock_budget_fields(budget, flags))
+    } else {
+        .None
+    }
     BedrockPlan { max_tokens, fields }
 }
 
@@ -173,8 +178,11 @@ priv fn bedrock_effort_fields(model: wire.Model, level: wire.Thinking) -> Option
 }
 
 priv fn bedrock_turns(messages: Vec<wire.Message>, model: wire.Model, cache: Option<str>) -> Vec<BedrockTurn> {
+    bedrock_turns_seen(transform_messages(messages, model, .Anthropic), model, cache)
+}
+
+priv fn bedrock_turns_seen(seen: Vec<wire.Message>, model: wire.Model, cache: Option<str>) -> Vec<BedrockTurn> {
     let out: Vec<BedrockTurn> = []
-    let seen = transform_messages(messages, model, .Anthropic)
     let i = 0u64
     while i < seen.len() {
         match seen[i] {

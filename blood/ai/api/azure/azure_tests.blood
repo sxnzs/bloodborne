@@ -23,23 +23,47 @@ test "azure hosts get the v1 path and other addresses are kept" {
         ("https://r.services.ai.azure.com/openai/v1/responses", "https://r.services.ai.azure.com/openai/v1"),
         ("https://r.openai.azure.com/openai?api-version=2024-12-01", "https://r.openai.azure.com/openai/v1"),
         ("https://my-proxy.example.com/v1", "https://my-proxy.example.com/v1"),
+        ("https://my-proxy.example.com/v1/", "https://my-proxy.example.com/v1"),
         ("https://my-proxy.example.com/v1?custom=true", "https://my-proxy.example.com/v1?custom=true"),
+        ("https://MyRes.OpenAI.Azure.com/", "https://myres.openai.azure.com/openai/v1"),
     ] {
         let found = resolve_azure_config(azure_model(""), azure_env([("AZURE_OPENAI_BASE_URL", given.clone())]))
         assert found is .Ok(config) && config.base_url == want && config.api_version == "v1"
     }
     let bad = resolve_azure_config(azure_model(""), azure_env([("AZURE_OPENAI_BASE_URL", "not-a-url")]))
-    assert bad is .Err(why) && why == "Invalid Azure OpenAI base URL: not-a-url"
+    assert bad is .Err(why) && why == "Invalid Azure OpenAI base URL: <redacted>"
+}
+
+test "an invalid azure base URL never reveals its value" {
+    for given in [
+        "not-a-url",
+        "not-a-url@secret",
+        "not-a-url?token=secret",
+        "not-a-url#secret",
+    ] {
+        let bad = resolve_azure_config(azure_model(""), azure_env([("AZURE_OPENAI_BASE_URL", given.clone())]))
+        assert bad is .Err(why) && why == "Invalid Azure OpenAI base URL: <redacted>"
+            && !why.contains(given) && !why.contains("secret")
+    }
+    let from_model = resolve_azure_config(azure_model("not-a-url?api-key=secret"), azure_env([]))
+    assert from_model is .Err(why) && why == "Invalid Azure OpenAI base URL: <redacted>" && !why.contains("secret")
 }
 
 test "the azure endpoint comes from the environment, then the model" {
     let model = azure_model("https://model-proxy.example.com/v1")
     let named = resolve_azure_config(model, azure_env([("AZURE_OPENAI_RESOURCE_NAME", "res")]))
     assert named is .Ok(by_name) && by_name.base_url == "https://res.openai.azure.com/openai/v1"
+    let explicit = resolve_azure_config(model, azure_env([
+        ("AZURE_OPENAI_BASE_URL", "https://proxy.example.com/v1/"),
+        ("AZURE_OPENAI_RESOURCE_NAME", "ignored"),
+    ]))
+    assert explicit is .Ok(by_env) && by_env.base_url == "https://proxy.example.com/v1"
     let own = resolve_azure_config(model, azure_env([]))
     assert own is .Ok(by_model) && by_model.base_url == "https://model-proxy.example.com/v1"
     let missing = resolve_azure_config(azure_model(""), azure_env([]))
     assert missing is .Err(why) && why.starts_with("Azure OpenAI base URL is required.")
+    let blank = resolve_azure_config(azure_model(""), azure_env([("AZURE_OPENAI_BASE_URL", "   ")]))
+    assert blank is .Err(why) && why.starts_with("Azure OpenAI base URL is required.")
 }
 
 test "the azure deployment map names the model" {

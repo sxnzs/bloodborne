@@ -50,7 +50,12 @@ priv fn after_run(mut core: Core, end: RunEnd) -> AfterRun
         core.attempt += 1
         let delay_ms = core.retry.wait_ms(core.attempt, message)
         Host.emit(.RetryStart { attempt: core.attempt, max: core.retry.max, delay_ms, error: message.error.clone() ?? "Unknown error" })
-        omit_attempt(mut core, reply)?
+        let omitted = try omit_attempt(mut core, reply)
+        if omitted is .Err(err) {
+            core.attempt = 0
+            Host.emit(.RetryEnd { ok: false })
+            fail err
+        }
         return if Pause.wait(delay_ms) { .Again } else { .Rest }
     }
     if message.stop is .Error && core.attempt > 0 {

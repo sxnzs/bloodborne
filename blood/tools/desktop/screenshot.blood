@@ -51,6 +51,21 @@ priv fn focused_monitor(monitors: std.json.Value) -> (str, f64) fails { Refusal 
     fail Refusal { message: "Hyprland reports no focused monitor." }
 }
 
+// The labels go inside quotes in the answer, so quotes and backslashes are escaped after the control characters are removed.
+priv fn quoted_line(text: str) -> str {
+    let clean = one_line(text)
+    let out = std.bytes.Bytes.new()
+    let raw: [u8] = clean
+    let i: u64 = 0
+    while i < raw.len {
+        let b = raw[i]
+        if b == '"' { out.push_str("\\\""); i += 1 }
+        else if b == '\\' { out.push_str("\\\\"); i += 1 }
+        else { out.push_byte(b); i += 1 }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 // The windows in the picture, with what `keyboard` needs to name one. Those out of sight are not told of.
 priv fn windows_text(clients: std.json.Value, monitor: f64, active: str) -> str {
     let out = ""
@@ -59,7 +74,7 @@ priv fn windows_text(clients: std.json.Value, monitor: f64, active: str) -> str 
             let w = items[i]
             if !bool_arg(w, "visible") || str_arg(w, "address").is_empty() || num_arg(w, "monitor") != .Some(monitor) { continue }
             let mark = if str_arg(w, "address") == active { ", active" } else { "" }
-            out.push("\n- window ${one_line(str_arg(w, "address"))}$mark, app \"${one_line(str_arg(w, "class"))}\", title \"${one_line(str_arg(w, "title"))}\"")
+            out.push("\n- window ${quoted_line(str_arg(w, "address"))}$mark, app \"${quoted_line(str_arg(w, "class"))}\", title \"${quoted_line(str_arg(w, "title"))}\"")
         }
     }
     if out.is_empty() { " No window is in sight." } else { " Windows in sight:$out" }

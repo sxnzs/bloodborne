@@ -1,0 +1,542 @@
+// End to end: a real git project, real bubblewrap and a scripted provider. No model or network.
+namespace app
+
+priv struct PoeScript {
+    /// What Prepare writes into calc.py.
+    fix: str
+    /// Investigate asks for a write before answering.
+    misbehave: bool = false
+    /// Issue `stop` for this state folder while Prepare's model call is open, as another terminal would.
+    stop_dir: str = ""
+    /// This stage asks for a tool on every turn, until it has none left.
+    endless: str = ""
+    /// Report's provider request fails.
+    report_fails: bool = false
+    /// What each Prepare call was told.
+    notes: Vec<str> = []
+    stages: Vec<str> = []
+    refusals: Vec<str> = []
+}
+
+priv fn poe_scripted_reply(req: wire.Request, content: Vec<wire.Block>, stop: wire.StopReason) -> wire.AssistantMessage {
+    wire.AssistantMessage { content: content.clone(), api: req.model.api.clone(), provider: req.model.provider.clone(), model: req.model.id.clone(), stop }
+}
+
+priv layer PoeScripted(script: std.sync.Shared<std.sync.Mutex<PoeScript>>): wire.Provider needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn models() -> Vec<wire.Model> { [] }
+    fn stream(req: wire.Request, on: wire.Delta -> ()) -> wire.AssistantMessage {
+        let stage = if req.system.contains("Poe investigate stage") { "investigate" }
+            else if req.system.contains("Poe prepare stage") { "prepare" }
+            else if req.system.contains("Poe report stage") { "report" }
+            else { "other" }
+        let answered = false
+        for message in req.messages {
+            if stage == "prepare" && message is .User { content, .. } {
+                for block in content {
+                    if block is .Text { text } { std.sync.Shared.with_mutex(script) { mut s => s.notes.push(text.clone()) } }
+                }
+            }
+            if message is .ToolResult(result) {
+                answered = true
+                if result.is_error { std.sync.Shared.with_mutex(script) { mut s => s.refusals.push(result.tool.clone()) } }
+            }
+        }
+        let (fix, misbehave, stop_dir) = std.sync.Shared.with_mutex(script) { mut s =>
+            s.stages.push(stage.clone())
+            (s.fix.clone(), s.misbehave, s.stop_dir.clone())
+        }
+        let (endless, report_fails) = std.sync.Shared.with_mutex(script) { mut s => (s.endless.clone(), s.report_fails) }
+        // Prepare writes first, so the unfinished attempt does have an edit to discard.
+        if stage == endless && (answered || stage != "prepare") {
+            let call = wire.ToolCall { id: "c2", name: "poe_read", args: "{\"path\":\"calc.py\"}" }
+            return poe_scripted_reply(req, [.Call(call)], .ToolUse)
+        }
+        if stage == "report" && report_fails {
+            let failed = poe_scripted_reply(req, [], .Error)
+            failed.error = .Some("provider is down")
+            return failed
+        }
+        if stage == "prepare" && !stop_dir.is_empty() {
+            let stopped = try poe_change(stop_dir, .Stop)
+            assert stopped.is_ok()
+        }
+        if !answered && (stage == "prepare" || (stage == "investigate" && misbehave)) {
+            let w = std.json.Writer.new()
+            w.object() { mut w =>
+                w.field_str("path", "calc.py")
+                w.field_str("content", fix)
+            }
+            let call = wire.ToolCall { id: "c1", name: "poe_write", args: w.finish() }
+            return poe_scripted_reply(req, [.Call(call)], .ToolUse)
+        }
+        poe_scripted_reply(req, [.Text { text: "done" }], .Stop)
+    }
+}
+
+priv struct PoeFixture {
+    root: str
+    project: str
+    state: str
+    job_id: str
+}
+
+// Previews and confirms a handoff the way the commands do.
+priv fn poe_fixture() -> PoeFixture
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, PoeFault } {
+    let root = poe_test_dir()?
+    errdefer poe_test_remove(root)
+    let project = poe_test_project(root)?
+    let state = std.path.join(root, "state")
+    let preview = poe_handoff_preview([
+        "--project", project.clone(), "--goal", "Make add work", "--check", "python3", "--check-arg", "-I", "--check-arg", "-B",
+        "--check-arg", "-m", "--check-arg", "unittest", "--check-arg", "discover", "--check-arg", "-s", "--check-arg", "tests",
+        "--model", "p/m", "--state-dir", state.clone(),
+    ])?
+    assert preview.contains("Not started")
+    let .Some(snap) = load_snapshot_readonly(state)? else { fail .Refused { reason: "no preview saved" } }
+    let id = snap.previews[0].preview_id.clone()
+    assert snap.jobs.is_empty()
+    assert poe_confirm(state, id)?.starts_with("Queued job-")
+    assert poe_confirm(state, id)?.starts_with("Already confirmed")
+    let .Some(after) = load_snapshot_readonly(state)? else { fail .Refused { reason: "no state" } }
+    assert after.jobs.len() == 1
+    PoeFixture { root, project, state, job_id: after.jobs[0].id.clone() }
+}
+
+// Every entry of the project including .git, empty directories, and mode bits, so any write or chmod shows.
+priv fn poe_digest(dir: str, mut into: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    let kinds = Map.new<str, std.sys.FileKind>()
+    for entry in std.sys.Fs.list(dir)? {
+        names.push(entry.name.clone())
+        kinds.insert(entry.name.clone(), entry.kind)
+    }
+    names.sort()
+    for name in names {
+        let path = std.path.join(dir, name)
+        let st = std.sys.Fs.lstat(path)?
+        match kinds.lookup(name) ?? .Other {
+            .Dir => {
+                into.push("dir $path mode=${st.mode}\n")
+                poe_digest(path, mut into)?
+            }
+            .File => into.push("file $path mode=${st.mode} ${std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read_regular_bounded_nofollow(path, 4_194_304)?.view_of()))}\n"),
+            _ => into.push("link $path mode=${st.mode} ${std.sys.Fs.read_link(path)?}\n"),
+        }
+    }
+}
+
+priv fn poe_test_chain(f: PoeFixture, script: std.sync.Shared<std.sync.Mutex<PoeScript>>, stop_after: Option<wire.PoeStage>) -> wire.PoeJob
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { PoeFault } {
+    let model = wire.Model { id: "m", name: "M", api: "x", provider: "p", base_url: "", context_window: 100000, max_tokens: 1000 }
+    provide { PoeScripted(script), PoeStopWatch(f.state.clone(), f.job_id.clone()), agent.Pause.Live } {
+        run_poe_worker_chain(f.state, f.job_id, model, PoeChainOptions { stop_after })?
+    }
+}
+
+priv fn poe_script_copy(script: std.sync.Shared<std.sync.Mutex<PoeScript>>) -> PoeScript {
+    std.sync.Shared.with_mutex(script) { mut s => s.clone() }
+}
+
+priv fn poe_test_env() -> std.sys.EnvMap needs { std.sys.Env } fails { std.Malformed } {
+    std.sys.EnvMap.from(poe_bus_vars())?
+}
+
+test "red before, green after, and the original checkout is byte for byte unchanged" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let vars = poe_test_env()?
+        provide { std.sys.Env.Fixed(vars) } {
+            let f = poe_fixture()?
+            defer poe_test_remove(f.root)
+            let before: str = ""
+            poe_digest(f.project, mut before)?
+            let script = std.sync.Shared.new_mutex(PoeScript { fix: POE_FIXED, misbehave: true })
+            defer std.sync.Shared.release_mutex(move script)
+            let job = poe_test_chain(f, script, .None)?
+            assert job.state == .ReadyForReview && job.attempts.len() == 4 && job.artifacts.len() == 1
+            let run = poe_script_copy(script)
+            // Verify calls no model; the write asked for in Investigate was refused.
+            assert !run.stages.contains("other") && run.refusals == ["poe_write"]
+
+            let diff = poe_job_page(f.state, "diff", f.job_id)?
+            assert diff.contains("-    return a - b") && diff.contains("+    return a + b")
+            let receipts = load_poe_receipts_for_job(f.state, f.job_id)?
+            assert receipts.len() == 3 && receipts[0].exit_code == 1 && receipts[0].patch_sha256.is_empty()
+            assert receipts[1].stage == .Verify && receipts[1].exit_code == 1 && receipts[1].patch_sha256.is_empty()
+            assert receipts[2].stage == .Verify && receipts[2].exit_code == 0 && receipts[2].patch_sha256 == job.artifacts[0].sha256
+            assert poe_job_page(f.state, "receipts", f.job_id)?.contains("base + patch")
+
+            let after: str = ""
+            poe_digest(f.project, mut after)?
+            assert after == before
+            assert !std.sys.Fs.exists(std.path.join(f.root, "ran"))?
+            assert poe_test_git(f.project, ["-c", "core.fsmonitor=false", "-c", "filter.x.clean=cat", "-c", "filter.x.smudge=cat", "status", "--porcelain", "--untracked-files=no"])? == ""
+        }
+    }
+}
+
+test "after a restart behind Prepare, Verify uses the saved patch without another Prepare call" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let vars = poe_test_env()?
+        provide { std.sys.Env.Fixed(vars) } {
+            let f = poe_fixture()?
+            defer poe_test_remove(f.root)
+            let script = std.sync.Shared.new_mutex(PoeScript { fix: POE_FIXED })
+            defer std.sync.Shared.release_mutex(move script)
+            let half = poe_test_chain(f, script, .Some(.Prepare))?
+            assert half.state == .Queued && half.stage == .Verify && half.artifacts.len() == 1
+
+            // Die between committing the start of Verify and finishing it, then recover via production `poe run --once`.
+            let step = poe_begin(f.state, f.job_id)?
+            assert step.handoff is .Some(h) && h.stage == .Verify
+            provide { std.sys.Stdio.Capture } {
+                run_poe_foreground(f.state, PoeRunOptions { once: true })?
+            }
+            let .Some(mid) = load_snapshot_readonly(f.state)? else { assert false; return }
+            assert mid.jobs.len() == 1 && mid.jobs[0].state == .Queued && mid.jobs[0].stage == .Verify && mid.jobs[0].restarted
+
+            let done = poe_test_chain(f, script, .None)?
+            assert done.state == .ReadyForReview && done.restarted
+            let prepares: u64 = 0
+            for stage in poe_script_copy(script).stages { if stage == "prepare" { prepares += 1 } }
+            // One tool call and one final reply.
+            assert prepares == 2
+        }
+    }
+}
+
+test "a wrong fix gets one repair, then the job fails and stays visible" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let vars = poe_test_env()?
+        provide { std.sys.Env.Fixed(vars) } {
+            let f = poe_fixture()?
+            defer poe_test_remove(f.root)
+            let script = std.sync.Shared.new_mutex(PoeScript { fix: "def add(a, b):\n    return a * b\n" })
+            defer std.sync.Shared.release_mutex(move script)
+            let job = poe_test_chain(f, script, .None)?
+            assert job.state == .Failed
+            let verifies: u64 = 0
+            for a in job.attempts { if a.stage == .Verify { verifies += 1 } }
+            assert verifies == 2 && job.artifacts.len() == 2
+            let .Some(snap) = load_snapshot_readonly(f.state)? else { assert false; return }
+            let now = poe_wall_ms()
+            let brief = agent.poe_brief(snap, now, 12)
+            let inbox = front.render_poe_inbox(brief, true)
+            assert inbox.contains(f.job_id) && inbox.contains("[failed]") && !inbox.contains("[ready_for_review]")
+            assert front.render_poe_brief(brief, true).contains(f.job_id)
+            assert load_poe_receipts_for_job(f.state, f.job_id)?.len() == 5
+        }
+    }
+}
+
+test "a commit between Prepare and Verify makes the job stale" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let vars = poe_test_env()?
+        provide { std.sys.Env.Fixed(vars) } {
+            let f = poe_fixture()?
+            defer poe_test_remove(f.root)
+            let script = std.sync.Shared.new_mutex(PoeScript { fix: POE_FIXED })
+            defer std.sync.Shared.release_mutex(move script)
+            let _ = poe_test_chain(f, script, .Some(.Prepare))?
+            let _ = poe_test_git(f.project, ["commit", "-q", "--allow-empty", "--no-verify", "-m", "moved"])?
+            let job = poe_test_chain(f, script, .None)?
+            assert job.state == .WaitingUser && job.stale && job.attempts.len() == 2
+            assert job.needs_user[job.needs_user.len() - 1].contains("Branch moved")
+        }
+    }
+}
+
+test "a changed patch byte blocks Verify, and a stopped job runs nothing more" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let vars = poe_test_env()?
+        provide { std.sys.Env.Fixed(vars) } {
+            let f = poe_fixture()?
+            defer poe_test_remove(f.root)
+            let script = std.sync.Shared.new_mutex(PoeScript { fix: POE_FIXED })
+            defer std.sync.Shared.release_mutex(move script)
+            let half = poe_test_chain(f, script, .Some(.Prepare))?
+            let path = std.path.join(f.state, half.artifacts[0].path)
+            std.sys.write_text(path, std.sys.Fs.read_text(path)?.replace("a + b", "a * b"))?
+            let job = poe_test_chain(f, script, .None)?
+            assert job.state == .WaitingUser && load_poe_receipts_for_job(f.state, f.job_id)?.len() == 1
+            let _ = poe_change(f.state, .Stop)?
+            let calls = poe_script_copy(script).stages.len()
+            let stopped = poe_test_chain(f, script, .None)?
+            assert stopped.state == .Canceled && poe_script_copy(script).stages.len() == calls
+        }
+    }
+}
+
+test "a check that already passes wakes no model" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let vars = poe_test_env()?
+        provide { std.sys.Env.Fixed(vars) } {
+            let root = poe_test_dir()?
+            defer poe_test_remove(root)
+            let project = poe_test_project(root)?
+            poe_test_write(project, "calc.py", POE_FIXED)?
+            let _ = poe_test_git(project, ["-c", "filter.x.clean=cat", "-c", "core.fsmonitor=false", "commit", "-q", "-a", "--no-verify", "-m", "fixed"])?
+            let state = std.path.join(root, "state")
+            let _ = poe_handoff_preview([
+                "--project", project.clone(), "--goal", "Nothing is wrong", "--check", "python3", "--check-arg", "-I", "--check-arg", "-B",
+                "--check-arg", "-m", "--check-arg", "unittest", "--check-arg", "discover", "--check-arg", "-s", "--check-arg", "tests",
+                "--model", "p/m", "--state-dir", state.clone(),
+            ])?
+            let .Some(snap) = load_snapshot_readonly(state)? else { assert false; return }
+            let _ = poe_confirm(state, snap.previews[0].preview_id)?
+            let f = PoeFixture { root: root.clone(), project, state, job_id: "job-${snap.previews[0].preview_id}" }
+            let script = std.sync.Shared.new_mutex(PoeScript { fix: POE_FIXED })
+            defer std.sync.Shared.release_mutex(move script)
+            let job = poe_test_chain(f, script, .None)?
+            assert job.state == .WaitingUser && job.attempts.len() == 1 && poe_script_copy(script).stages.is_empty()
+        }
+    }
+}
+
+priv fn poe_tool_ok(name: str, args: str) -> bool needs { wire.Toolbox } {
+    !wire.Toolbox.run(wire.ToolCall { id: "c", name: name.clone(), args: args.clone() }, wire.ToolContext {}, { _ => {} }).is_error
+}
+
+test "the worker's tools refuse writes outside Prepare, test files, links and unknown names" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let root = poe_test_dir()?
+        defer poe_test_remove(root)
+        poe_test_write(root, "calc.py", "x = 1\n")?
+        poe_test_write(root, "tests/test_calc.py", "keep\n")?
+        std.sys.Fs.symlink("/etc", std.path.join(root, "linked"))?
+        for stage in [wire.PoeStage.Investigate, wire.PoeStage.Prepare, wire.PoeStage.Verify, wire.PoeStage.Report] {
+            poe_test_write(root, "calc.py", "x = 1\n")?
+            let session = PoeToolSession { state_dir: root.clone(), host: PoeSandboxHost {}, bus_env: [], check: poe_probe_check(root, stage, 10) }
+            provide { wire.Abort.Never, PoeWorkerToolbox(session) } {
+                let offered: Vec<str> = []
+                for spec in wire.Toolbox.specs() { offered.push(spec.name.clone()) }
+                assert offered.contains("poe_write") == (stage == .Prepare)
+                assert offered.is_empty() == (stage == .Report)
+                for name in ["bash", "task"] { assert !offered.contains(name) }
+                if stage != .Prepare {
+                    assert !poe_tool_ok("poe_write", "{\"path\":\"calc.py\",\"content\":\"y\"}")
+                    assert !poe_tool_ok("poe_edit", "{\"path\":\"calc.py\",\"old_text\":\"1\",\"new_text\":\"2\"}")
+                    assert poe_test_read(root, "calc.py")? == "x = 1\n"
+                }
+                for path in ["../x.py", "/etc/passwd", "linked/hosts.py", ".env"] {
+                    assert !poe_tool_ok("poe_read", "{\"path\":\"$path\"}")
+                    assert !poe_tool_ok("poe_write", "{\"path\":\"$path\",\"content\":\"y\"}")
+                }
+                assert !poe_tool_ok("bash", "{\"command\":\"true\"}")
+                if stage == .Prepare {
+                    assert !poe_tool_ok("poe_write", "{\"path\":\"tests/test_calc.py\",\"content\":\"pass\"}")
+                    assert poe_tool_ok("poe_edit", "{\"path\":\"calc.py\",\"old_text\":\"1\",\"new_text\":\"2\"}")
+                    assert poe_test_read(root, "calc.py")? == "x = 2\n"
+                }
+            }
+        }
+    }
+}
+
+test "stop during a stage cancels the job and its late result changes nothing" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let vars = poe_test_env()?
+        provide { std.sys.Env.Fixed(vars) } {
+            let f = poe_fixture()?
+            defer poe_test_remove(f.root)
+            let script = std.sync.Shared.new_mutex(PoeScript { fix: POE_FIXED, stop_dir: f.state.clone() })
+            defer std.sync.Shared.release_mutex(move script)
+            let job = poe_test_chain(f, script, .None)?
+            assert job.state == .Canceled && job.artifacts.is_empty() && job.attempts.len() == 2
+            assert !poe_script_copy(script).stages.contains("report")
+        }
+    }
+}
+
+test "run refuses to recover while a worker holds the state, and only one worker runs" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let root = poe_test_dir()?
+        defer poe_test_remove(root)
+        poe_test_holding_worker(root)?
+        provide { std.sys.Stdio.Capture } {
+            run_poe_foreground(root, PoeRunOptions { once: true })?
+        }
+    }
+}
+
+priv fn poe_test_holding_worker(dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { PoeFault } {
+    let worker = poe_worker_lock(dir)?
+    defer std.sys.Fs.Lock.release(move worker)
+    assert (try run_poe_foreground(dir, PoeRunOptions { once: true })) is .Err(.Refused { .. })
+    assert (try poe_worker_lock_probe(dir)) is .Err(.Refused { .. })
+}
+
+priv fn poe_worker_lock_probe(dir: str) needs { std.sys.Fs } fails { PoeFault } {
+    let second = poe_worker_lock(dir)?
+    std.sys.Fs.Lock.release(move second)
+}
+
+test "only the confirmed model may receive the project" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let vars = poe_test_env()?
+        provide { std.sys.Env.Fixed(vars) } {
+            let f = poe_fixture()?
+            defer poe_test_remove(f.root)
+            let script = std.sync.Shared.new_mutex(PoeScript { fix: POE_FIXED })
+            defer std.sync.Shared.release_mutex(move script)
+            let other = wire.Model { id: "m", name: "M", api: "x", provider: "q", base_url: "", context_window: 100000, max_tokens: 1000 }
+            provide { PoeScripted(script), wire.Abort.Never, agent.Pause.Live } {
+                assert (try run_poe_worker_chain(f.state, f.job_id, other, PoeChainOptions {})) is .Err(.Refused { .. })
+            }
+            assert poe_script_copy(script).stages.is_empty()
+            let .Some(snap) = load_snapshot_readonly(f.state)? else { assert false; return }
+            assert snap.jobs[0].attempts.is_empty()
+            provide { std.sys.Stdio.Capture } {
+                assert run_poe(["work", f.job_id, "--model", "q/m", "--state-dir", f.state]) == 1
+                assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("was confirmed for p/m")
+            }
+        }
+    }
+}
+
+test "a commit after Report makes the review stale before it is shown or completed" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let vars = poe_test_env()?
+        provide { std.sys.Env.Fixed(vars) } {
+            for complete in [false, true] {
+                let f = poe_fixture()?
+                defer poe_test_remove(f.root)
+                let script = std.sync.Shared.new_mutex(PoeScript { fix: POE_FIXED })
+                defer std.sync.Shared.release_mutex(move script)
+                assert poe_test_chain(f, script, .None)?.state == .ReadyForReview
+                let _ = poe_test_git(f.project, ["commit", "-q", "--allow-empty", "--no-verify", "-m", "moved"])?
+                if complete {
+                    let done = wire.PoeDecisionKind.Complete
+                    let change = PoeChange.Decide { job_id: f.job_id.clone(), kind: done, id: "d1", revision: .None, effect: .None, target: "", operation_id: "", reason: "" }
+                    assert (try poe_change(f.state, change)) is .Err(.Refused { .. })
+                } else {
+                    let _ = poe_test_chain(f, script, .None)?
+                }
+                let .Some(snap) = load_snapshot_readonly(f.state)? else { assert false; return }
+                assert snap.jobs[0].state == .WaitingUser && snap.jobs[0].stale
+            }
+        }
+    }
+}
+
+test "the reason for request-changes reaches the next Prepare" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let vars = poe_test_env()?
+        provide { std.sys.Env.Fixed(vars) } {
+            let f = poe_fixture()?
+            defer poe_test_remove(f.root)
+            let script = std.sync.Shared.new_mutex(PoeScript { fix: POE_FIXED })
+            defer std.sync.Shared.release_mutex(move script)
+            let _ = poe_test_chain(f, script, .None)?
+            assert !std.text.join(poe_script_copy(script).notes, "").contains("keep the old API")
+            let kind = wire.PoeDecisionKind.RequestChanges
+            let change = PoeChange.Decide { job_id: f.job_id.clone(), kind, id: "d1", revision: .None, effect: .None, target: "", operation_id: "", reason: "keep the old API" }
+            let _ = poe_change(f.state, change)?
+            let _ = poe_test_chain(f, script, .Some(.Prepare))?
+            assert std.text.join(poe_script_copy(script).notes, "").contains("Changes requested: keep the old API")
+        }
+    }
+}
+
+test "an unfinished Prepare publishes nothing, and Report stands on host facts when its model fails" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let vars = poe_test_env()?
+        provide { std.sys.Env.Fixed(vars) } {
+            for report_fails in [false, true] {
+                let f = poe_fixture()?
+                defer poe_test_remove(f.root)
+                let script = std.sync.Shared.new_mutex(PoeScript { fix: POE_FIXED, endless: if report_fails { "" } else { "prepare" }, report_fails })
+                defer std.sync.Shared.release_mutex(move script)
+                let job = poe_test_chain(f, script, .None)?
+                if report_fails {
+                    assert job.state == .ReadyForReview && job.uncertainties.contains("No model summary: provider is down")
+                } else {
+                    assert job.state == .Failed && job.artifacts.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "code that exits or skips its way to exit 0 is not a fix" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let vars = poe_test_env()?
+        provide { std.sys.Env.Fixed(vars) } {
+            for fix in ["import os\nos._exit(0)\n", "import unittest\ndef add(a, b):\n    raise unittest.SkipTest(\"no\")\n"] {
+                let f = poe_fixture()?
+                defer poe_test_remove(f.root)
+                let script = std.sync.Shared.new_mutex(PoeScript { fix: fix.clone() })
+                defer std.sync.Shared.release_mutex(move script)
+                let job = poe_test_chain(f, script, .None)?
+                assert job.state == .WaitingUser && !poe_script_copy(script).stages.contains("report")
+                assert job.needs_user[job.needs_user.len() - 1].contains("did not report running as many tests")
+            }
+        }
+    }
+}
+
+// A project whose one test reads a tracked data file.
+priv fn poe_data_project(name: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, PoeFault } {
+    let root = poe_test_dir()?
+    errdefer poe_test_remove(root)
+    let project = poe_test_project(root)?
+    poe_test_write(project, "calc.py", POE_FIXED)?
+    poe_test_write(project, "tests/$name", "5\n")?
+    poe_test_write(project, "tests/test_calc.py", "import unittest\n\nclass Data(unittest.TestCase):\n    def test_data(self):\n        self.assertEqual(open(\"tests/$name\").read(), \"5\\n\")\n")?
+    let _ = poe_test_git(project, ["-c", "filter.x.clean=cat", "-c", "core.fsmonitor=false", "add", "-A"])?
+    let _ = poe_test_git(project, ["-c", "core.fsmonitor=false", "commit", "-q", "--no-verify", "-m", "data"])?
+    root
+}
+
+test "a healthy project with data files is never reported as reproduced" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let vars = poe_test_env()?
+        provide { std.sys.Env.Fixed(vars) } {
+            // The first is copied, so the check passes; the second is not, and the check names it.
+            for (name, said) in [("data.json", "exited 0 on the base revision"), ("data.bin", "names tests/data.bin")] {
+                let root = poe_data_project(name)?
+                defer poe_test_remove(root)
+                let project = std.path.join(root, "project")
+                let state = std.path.join(root, "state")
+                let _ = poe_handoff_preview([
+                    "--project", project.clone(), "--goal", "Nothing is wrong", "--check", "python3", "--check-arg", "-I", "--check-arg", "-B",
+                    "--check-arg", "-m", "--check-arg", "unittest", "--check-arg", "discover", "--check-arg", "-s", "--check-arg", "tests",
+                    "--model", "p/m", "--state-dir", state.clone(),
+                ])?
+                let .Some(snap) = load_snapshot_readonly(state)? else { assert false; return }
+                let _ = poe_confirm(state, snap.previews[0].preview_id)?
+                let f = PoeFixture { root: root.clone(), project, state, job_id: "job-${snap.previews[0].preview_id}" }
+                let script = std.sync.Shared.new_mutex(PoeScript { fix: POE_FIXED })
+                defer std.sync.Shared.release_mutex(move script)
+                let job = poe_test_chain(f, script, .None)?
+                assert job.state == .WaitingUser && poe_script_copy(script).stages.is_empty()
+                assert job.needs_user[job.needs_user.len() - 1].contains(said)
+            }
+        }
+    }
+}
+
+test "the worker stops at its deadline or without readable state, and saves nothing into a vanished one" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let vars = poe_test_env()?
+        provide { std.sys.Env.Fixed(vars) } {
+            let f = poe_fixture()?
+            defer poe_test_remove(f.root)
+            let step = poe_begin(f.state, f.job_id)?
+            let .Some(h) = step.handoff else { assert false; return }
+            provide { PoeStopWatch(f.state.clone(), f.job_id.clone()) } { assert !wire.Abort.requested() }
+            provide { PoeAt(h.deadline_ms, 1_000_000_000) } {
+                provide { PoeStopWatch(f.state.clone(), f.job_id.clone()) } { assert wire.Abort.requested() }
+            }
+            provide { PoeStopWatch(std.path.join(f.root, "none"), f.job_id.clone()) } { assert wire.Abort.requested() }
+            std.sys.Fs.remove(std.path.join(f.state, "snapshot.json"))?
+            let late = PoeStageRun { result: wire.PoeResult {
+                job_id: h.job_id.clone(), job_revision: h.job_revision, attempt: h.attempt, stage: h.stage,
+                base_revision: h.base_revision.clone(), outcome: .Failed, summary: "late", at_ms: poe_wall_ms(),
+            } }
+            assert (try poe_finish(f.state, late)) is .Err(.Refused { .. })
+            assert !std.sys.Fs.exists(std.path.join(f.state, "snapshot.json"))?
+        }
+    }
+}

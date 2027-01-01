@@ -527,17 +527,30 @@ priv fn generic_acp_call(mut run: GenericAcpRun, method: str, params: str, timeo
     run.next_id += 1
     generic_acp_write(mut run, acp_request_json(id, method, params))
     let deadline = std.sys.Clock.now() + timeout_ns
-    while run.pipes.out_open && std.sys.Clock.now() < deadline {
+    while (run.pipes.out_open || !run.pipes.pending.is_empty()) && std.sys.Clock.now() < deadline {
         if wire.Abort.requested() { return .Err("aborted") }
         feed(mut run.child, mut run.pipes)
         if !run.bridges.is_empty() { run.bridges[0].serve() }
         drain(mut run.child, mut run.pipes, ACP_STEP_NS)
-        for line in take_lines(mut run.pipes) {
+        let lines = take_lines(mut run.pipes)
+        let i: u64 = 0
+        while i < lines.len() {
+            let line = lines[i].clone()
+            i += 1
             let .Some(msg) = acp_parse_line(line) else { continue }
             if num_arg(msg, "id") is .Some(got) && got == id.to_f64() && msg.get_view("method") is .None {
-                if msg.get_view("error") is .Some(_) { return .Err(acp_error_text(msg)) }
-                let .Some(result) = msg.get_view("result") else { return .Err("answered nothing".clone()) }
-                return .Ok(result.to_owned())
+                if msg.get_view("error") is .Some(_) {
+                    let why = acp_error_text(msg)
+                    keep_lines(mut run.pipes, lines, i)
+                    return .Err(why)
+                }
+                let .Some(result) = msg.get_view("result") else {
+                    keep_lines(mut run.pipes, lines, i)
+                    return .Err("answered nothing".clone())
+                }
+                let result = result.to_owned()
+                keep_lines(mut run.pipes, lines, i)
+                return .Ok(result)
             }
             if msg.get_view("method") is .Some(_) && msg.get_view("id") is .Some(_) {
                 generic_acp_answer_request(mut run, msg)

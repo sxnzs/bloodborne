@@ -67,7 +67,7 @@ priv fn normalize_azure_base_url(base_url: str) -> std.Result<str, str> {
     let parsed = try std.url.parse(trimmed)
     let url = match parsed {
         .Ok(found) => found.clone(),
-        .Err(_) => return .Err("Invalid Azure OpenAI base URL: $base_url"),
+        .Err(_) => return .Err("Invalid Azure OpenAI base URL: <redacted>"),
     }
     let href = url.href()
     let sep: Option<u64> = try href.find("://")

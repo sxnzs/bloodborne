@@ -355,7 +355,7 @@ priv fn read_response(link: Link, mut patience: Patience, on: Received -> bool)
 priv fn read_head_of(link: Link, mut pending: std.bytes.Bytes, mut patience: Patience) -> http.ReplyHead
     needs { std.sys.Net, std.sys.Clock, http.Tls, wire.Abort } fails { TransportError } {
     loop {
-        while head_end(pending.view_of()) is .None {
+        while head_end(pending.view_of(), 0) is .None {
             if pending.len() > NATIVE_HEAD_LIMIT { fail .Network { detail: "Response headers are too large" } }
             if !more(link, mut pending, mut patience)? {
                 fail .Network { detail: "The server closed the connection without a response" }

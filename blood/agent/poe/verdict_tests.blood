@@ -1,0 +1,47 @@
+namespace agent
+
+priv fn poe_run(argv: Vec<str>, exit: i32, output: str) -> wire.PoeExecutionReceipt {
+    wire.PoeExecutionReceipt {
+        id: "r", job_id: "j", job_revision: 1, attempt: 1, stage: .Verify, base_revision: "b", argv: argv.clone(), exit_code: exit,
+        timed_out: false, duration_ms: 1, stdout_excerpt: output.clone(), stderr_excerpt: "", patch_sha256: "", created_at_ms: 1,
+    }
+}
+
+test "poe each runner has its own failure code, and a cargo that cannot start reproduces nothing" {
+    let cargo: Vec<str> = ["cargo", "test", "--offline", "--locked"]
+    assert poe_check_failed(poe_run(cargo, 101, "test result: FAILED. 0 passed; 1 failed; 0 ignored"))
+    assert poe_check_failed(poe_run(cargo, 101, "error: could not compile `a` (lib test)"))
+    assert !poe_check_failed(poe_run(cargo, 101, "error: no matching package named `serde` found"))
+    assert !poe_check_failed(poe_run(cargo, 1, "test result: FAILED."))
+    let ctest: Vec<str> = ["ctest", "--test-dir", "tests", "--output-on-failure"]
+    assert poe_check_failed(poe_run(ctest, 8, "")) && !poe_check_failed(poe_run(ctest, 1, ""))
+    assert poe_check_failed(poe_run(["pytest", "tests"], 1, "")) && !poe_check_failed(poe_run(["pytest", "tests"], 2, ""))
+}
+
+test "poe exit 0 is not a pass when fewer tests ran or more were skipped" {
+    let unit: Vec<str> = ["python3", "-I", "-B", "-m", "unittest", "discover", "-s", "tests"]
+    let red = poe_run(unit, 1, "Ran 2 tests in 0.001s\n\nFAILED (failures=1)")
+    assert poe_check_passed(red, poe_run(unit, 0, "Ran 2 tests in 0.001s\n\nOK"))
+    for output in ["", "Ran 1 test in 0.001s\n\nOK", "Ran 2 tests in 0.001s\n\nOK (skipped=1)"] {
+        assert !poe_check_passed(red, poe_run(unit, 0, output))
+    }
+    let pytest: Vec<str> = ["pytest", "-q", "tests"]
+    let failed = poe_run(pytest, 1, "1 failed, 1 passed in 0.02s")
+    assert poe_check_passed(failed, poe_run(pytest, 0, "2 passed in 0.01s"))
+    assert !poe_check_passed(failed, poe_run(pytest, 0, "1 passed, 1 skipped in 0.01s")) && !poe_check_passed(failed, poe_run(pytest, 0, ""))
+    let cargo: Vec<str> = ["cargo", "test", "--offline", "--locked"]
+    let broken = poe_run(cargo, 101, "error: could not compile")
+    assert poe_check_passed(broken, poe_run(cargo, 0, "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"))
+    assert !poe_check_passed(broken, poe_run(cargo, 0, "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"))
+    let node: Vec<str> = ["node", "--test", "a.test.js"]
+    let nred = poe_run(node, 1, "# tests 2\n# skipped 0")
+    assert poe_check_passed(nred, poe_run(node, 0, "ℹ tests 2\nℹ skipped 0")) && !poe_check_passed(nred, poe_run(node, 0, "# tests 2\n# skipped 1"))
+    let ctest: Vec<str> = ["ctest", "--test-dir", "tests", "--output-on-failure"]
+    let cred = poe_run(ctest, 8, "50% tests passed, 1 tests failed out of 2")
+    assert poe_check_passed(cred, poe_run(ctest, 0, "100% tests passed, 0 tests failed out of 2"))
+    assert !poe_check_passed(cred, poe_run(ctest, 0, "100% tests passed, 0 tests failed out of 1"))
+    // A single script may print nothing on success, but it may not lose a summary it had.
+    let script: Vec<str> = ["python3", "-I", "-B", "test_a.py"]
+    assert poe_check_passed(poe_run(script, 1, "AssertionError"), poe_run(script, 0, ""))
+    assert !poe_check_passed(poe_run(script, 1, "Ran 1 test in 0.1s"), poe_run(script, 0, ""))
+}

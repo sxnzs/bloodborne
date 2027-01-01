@@ -1,0 +1,316 @@
+// Poe's private state folder: one writer lock and one snapshot that is replaced atomically.
+namespace app
+
+priv const POE_SNAPSHOT_BYTES: u64 = 16_777_216
+priv const POE_EVENT_BYTES: u64 = 8_388_608
+priv const POE_TEMP: str = "snapshot.json.tmp."
+
+pub enum PoeFault {
+    Locked { dir: str }
+    Unsafe { path: str, reason: str }
+    Io { path: str, reason: str }
+    Unreadable { path: str, cause: wire.PoeStoreError }
+    Changed { path: str }
+    /// The new snapshot is in place, but the folder could not be flushed to disk.
+    Unconfirmed { path: str }
+    /// The command itself cannot be applied. Nothing was saved.
+    Refused { reason: str }
+}
+
+pub fn PoeFault.message(f: PoeFault) -> str {
+    match f {
+        .Locked { dir } => "Poe state at $dir is locked by another writer. Stop it, or use its input.",
+        .Unsafe { path, reason } => "Refusing $path: $reason",
+        .Io { path, reason } => "State unavailable at $path: $reason",
+        .Unreadable { path, cause } => {
+            let why = match cause { .Corrupt => "corrupt", .UnsupportedVersion => "from an unsupported version", .TooLarge => "too large" }
+            "State unavailable: $path is $why. It was left unchanged."
+        }
+        .Changed { path } => "$path changed outside this writer. Nothing was saved.",
+        .Unconfirmed { path } => "$path was replaced, but the folder could not be flushed. Check the disk.",
+        .Refused { reason } => reason.clone(),
+    }
+}
+
+priv fn poe_io(e: std.sys.IoError) -> PoeFault { .Io { path: e.path.clone(), reason: "${e.kind}" } }
+
+// What a tick can change. Polling times alone are not worth a write.
+@derive(Eq)
+priv struct PoeMark {
+    history: u64
+    gaps: u64
+    gap_end: i64
+    pending: u64
+    health: wire.PoeSourceHealth
+    cursor: u64
+    detail: str
+}
+
+priv fn poe_mark(r: agent.PoeRuntime) -> PoeMark {
+    let pending: u64 = 0
+    for item in r.reminders { if item.status == .Pending { pending += 1 } }
+    let gap_end = if r.monitoring_gaps.is_empty() { 0 } else { r.monitoring_gaps[r.monitoring_gaps.len() - 1].to_ms }
+    let mark = PoeMark {
+        history: r.timeline_base + r.supervisor.timeline.len(), gaps: r.monitoring_gaps.len(), gap_end,
+        pending, health: .Unavailable, cursor: 0, detail: "",
+    }
+    if !r.sources.is_empty() {
+        mark.health = r.sources[0].health
+        mark.cursor = r.sources[0].cursor
+        mark.detail = r.sources[0].detail.clone()
+    }
+    mark
+}
+
+/// The writer's view of the store. Hold the lock from `poe_lock` for as long as this lives.
+pub struct PoeStore {
+    pub dir: str
+    /// SHA-256 of the snapshot on disk, or empty when there is none.
+    digest: str = ""
+    seq: u64 = 0
+    mark: PoeMark
+    saved_wall_ms: i64 = 0
+    saved_check_ms: i64 = 0
+}
+
+priv fn poe_checked_ms(r: agent.PoeRuntime) -> i64 {
+    if r.sources.is_empty() { 0 } else { r.sources[0].last_checked_at_ms ?? 0 }
+}
+
+priv fn poe_under(path: str, root: str) -> bool { path == root || path.starts_with("$root/") }
+
+/// The resolved state folder, refused when it is somewhere private state must not go.
+pub fn poe_state_dir(flag: Option<str>, profile: str) -> str needs { std.sys.Env, std.sys.Fs } fails { PoeFault } {
+    let safe = !profile.is_empty() && profile.len() <= 64 && !profile.starts_with(".")
+    if !safe { fail .Unsafe { path: profile.clone(), reason: "a profile name is 1-64 letters, digits, '.', '_' or '-'" } }
+    for c in profile.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-') {
+            fail .Unsafe { path: profile.clone(), reason: "a profile name is 1-64 letters, digits, '.', '_' or '-'" }
+        }
+    }
+    let home = std.sys.Env.var_non_empty("HOME")
+    let chosen = flag ?? std.sys.Env.var_non_empty("BLOODBORNE_POE_STATE_DIR") ?? ""
+    if chosen.is_empty() {
+        let xdg = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? ""
+        if xdg.starts_with("/") {
+            chosen = std.path.join(xdg, "bloodborne/poe/$profile")
+        } else if home is .Some(h) && h.starts_with("/") {
+            chosen = std.path.join(h, ".local/state/bloodborne/poe/$profile")
+        } else {
+            fail .Unsafe { path: "HOME", reason: "no home folder is known; pass --state-dir" }
+        }
+    }
+    try {
+        let dir = std.sys.Fs.resolve(if chosen.starts_with("/") { chosen.clone() } else { std.path.join(std.sys.Fs.resolve(".")?, chosen) })?
+        if home is .Some(h) {
+            for name in [".pi/agent", "Channels"] {
+                if poe_under(dir, std.sys.Fs.resolve(std.path.join(h, name))?) {
+                    fail PoeFault.Unsafe { path: dir.clone(), reason: "Poe state does not go in ~/$name" }
+                }
+            }
+        }
+        let at = dir.clone()
+        loop {
+            if std.sys.Fs.exists(std.path.join(at, ".git"))? {
+                fail PoeFault.Unsafe { path: dir.clone(), reason: "it is inside a Git work tree; pass --state-dir" }
+            }
+            if at == "/" { break }
+            let up = std.path.parent(at) catch { NotFound => "/" }
+            at = up
+        }
+        dir
+    } catch { std.sys.IoError { path, kind } => fail .Io { path, reason: "$kind" }, e => fail e }
+}
+
+priv fn poe_private(path: str, kind: std.sys.FileKind, fix: str) needs { std.sys.Fs } fails { std.sys.IoError, PoeFault } {
+    let stat = std.sys.Fs.stat(path)?
+    if stat.kind != kind { fail PoeFault.Unsafe { path: path.clone(), reason: "it is not the kind of file Poe made" } }
+    // In-memory filesystems report no permission bits.
+    if (stat.mode & 0o077) != 0 { fail PoeFault.Unsafe { path: path.clone(), reason: "others can reach it; run: chmod $fix $path" } }
+}
+
+priv fn poe_make_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? { return }
+    let up = std.path.parent(dir) catch { NotFound => "/" }
+    if up != dir && up != "/" { poe_make_dir(up)? }
+    if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(e) && e.kind != .Exists { fail e }
+}
+
+/// The exclusive writer lock. A second writer fails with `.Locked` and changes nothing.
+pub fn poe_lock(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { PoeFault } {
+    try {
+        poe_make_dir(dir)?
+        poe_private(dir, .Dir, "700")?
+        // `try_lock_path` locks this sibling and takes no mode, so make it first.
+        let sentinel = std.path.join(dir, ".writer.lock.lock")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(sentinel), .ReadWriteCreate, 0o600u32)?
+        std.sys.Fs.close(move fd)?
+        let .Some(lock) = std.sys.Fs.try_lock_path(std.path.join(dir, "writer.lock"), .Exclusive)? else {
+            fail PoeFault.Locked { dir: dir.clone() }
+        }
+        lock
+    } catch { std.sys.IoError { path, kind } => fail .Io { path, reason: "$kind" }, e => fail e }
+}
+
+priv struct PoeImage {
+    snapshot: wire.PoeSnapshot
+    digest: str
+}
+
+// Only a missing file means a new store. Everything else refuses and leaves the bytes alone.
+priv fn poe_read_image(dir: str) -> Option<PoeImage> needs { std.sys.Fs } fails { PoeFault } {
+    let path = std.path.join(dir, "snapshot.json")
+    try {
+        if !std.sys.Fs.exists(path)? { return .None }
+        poe_private(dir, .Dir, "700")?
+        poe_private(path, .File, "600")?
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, POE_SNAPSHOT_BYTES)?
+        let digest = std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+        let text = bytes.to_str() catch { std.Malformed { .. } => fail PoeFault.Unreadable { path: path.clone(), cause: .Corrupt } }
+        let snapshot = agent.decode_poe_snapshot(text) catch {
+            e => fail PoeFault.Unreadable { path: path.clone(), cause: e }
+        }
+        .Some(PoeImage { snapshot, digest })
+    } catch { std.sys.IoError { path, kind } => fail .Io { path, reason: "$kind" }, e => fail e }
+}
+
+/// Reads without the writer lock and without creating anything.
+pub fn load_snapshot_readonly(dir: str) -> Option<wire.PoeSnapshot> needs { std.sys.Fs } fails { PoeFault } {
+    match poe_read_image(dir)? {
+        .Some(image) => .Some(image.snapshot),
+        .None => .None,
+    }
+}
+
+// Only the names `write` makes: the prefix and a sequence number.
+priv fn poe_is_temp(name: str) -> bool {
+    if !name.starts_with(POE_TEMP) || name.len() == POE_TEMP.len() { return false }
+    for i in POE_TEMP.len()..name.len() {
+        let b = name.byte(i)
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+/// Loads the store for writing. The caller holds the lock. `.None` means there is no snapshot yet.
+pub fn PoeStore.open(dir: str) -> (PoeStore, Option<wire.PoeSnapshot>) needs { std.sys.Fs } fails { PoeFault } {
+    try {
+        // A killed writer can leave a temporary file. Only the lock holder may remove it.
+        for entry in std.sys.Fs.list(dir)? {
+            if poe_is_temp(entry.name) { std.sys.Fs.remove(std.path.join(dir, entry.name))? }
+        }
+    } catch { e => fail poe_io(e) }
+    let image = poe_read_image(dir)?
+    let digest: str = ""
+    let snapshot: Option<wire.PoeSnapshot> = .None
+    if image is .Some(found) {
+        digest = found.digest.clone()
+        snapshot = .Some(found.snapshot.clone())
+    }
+    let runtime = agent.PoeRuntime.from_snapshot(snapshot ?? wire.PoeSnapshot {})
+    let store = PoeStore { dir: dir.clone(), digest, mark: poe_mark(runtime), saved_wall_ms: runtime.last_wall_ms ?? 0, saved_check_ms: poe_checked_ms(runtime) }
+    (store, snapshot)
+}
+
+// Fills a file this writer has just created.
+priv fn poe_fill(move fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let written = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    let closed = try std.sys.Fs.close(move fd)
+    written?
+    closed?
+}
+
+priv fn PoeStore.write(mut s: PoeStore, snap: wire.PoeSnapshot) needs { std.sys.Fs } fails { PoeFault } {
+    let path = std.path.join(s.dir, "snapshot.json")
+    let text = agent.encode_poe_snapshot(snap) catch { e => fail PoeFault.Unreadable { path: path.clone(), cause: e } }
+    let found: str = ""
+    if poe_read_image(s.dir)? is .Some(image) { found = image.digest.clone() }
+    if found != s.digest { fail .Changed { path } }
+    s.seq += 1
+    let temp = std.path.join(s.dir, "$POE_TEMP${s.seq}")
+    let bytes = std.bytes.of_str(text)
+    // A failed exclusive create leaves a file that is not this writer's to remove.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600u32) catch {
+        std.sys.IoError { path, kind } => fail .Io { path, reason: "$kind" }
+    }
+    try {
+        poe_fill(move fd, bytes)?
+        std.sys.Fs.rename(temp, path)?
+    } catch {
+        e => {
+            if std.sys.Fs.exists(temp) ?? false {
+                std.sys.Fs.remove(temp) catch { std.sys.IoError { path, kind } => fail .Io { path, reason: "$kind" } }
+            }
+            fail poe_io(e)
+        }
+    }
+    s.digest = std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(s.dir)) catch { _ => fail PoeFault.Unconfirmed { path } }
+}
+
+/// Saves `next` and only then makes it current. After a failure the runtime stops dispatching.
+pub fn PoeStore.commit(mut s: PoeStore, mut current: agent.PoeRuntime, next: agent.PoeRuntime) needs { std.sys.Fs } fails { PoeFault } {
+    match try s.write(next.snapshot()) {
+        .Ok(_) => {
+            s.mark = poe_mark(next)
+            s.saved_wall_ms = next.last_wall_ms ?? 0
+            s.saved_check_ms = poe_checked_ms(next)
+            current = next.clone()
+        }
+        .Err(fault) => {
+            // The file already holds `next`, so going back would repeat its work.
+            if fault is .Unconfirmed { .. } { current = next.clone() }
+            current.store_untrusted = true
+            current.supervisor.paused = true
+            fail fault
+        }
+    }
+}
+
+/// `commit` for a tick: writes only on a real change or when a saved time grows old.
+pub fn PoeStore.settle(mut s: PoeStore, mut current: agent.PoeRuntime, next: agent.PoeRuntime) needs { std.sys.Fs } fails { PoeFault } {
+    let heartbeat: i64 = 60_000
+    if !next.sources.is_empty() { heartbeat = std.num.min(heartbeat, next.sources[0].stale_after_ms / 2) }
+    let age = (next.last_wall_ms ?? 0) - s.saved_wall_ms
+    let unchecked = poe_checked_ms(next) - s.saved_check_ms
+    if poe_mark(next) != s.mark || age >= heartbeat || age < 0 || unchecked >= heartbeat {
+        s.commit(mut current, next)?
+    } else {
+        current = next.clone()
+    }
+}
+
+// A problem with the source becomes its health; it never stops the runtime.
+priv fn poe_read_source(mut r: agent.PoeRuntime, now_ms: i64) needs { std.sys.Fs } {
+    let path = r.sources[0].path.clone()
+    let stat = match try std.sys.Fs.stat(path) {
+        .Ok(found) => found,
+        .Err(e) => {
+            r.set_source_health(.Unavailable, now_ms, if e.kind == .NotFound { "Event file is missing" } else { "Event file is unreadable" })
+            return
+        }
+    }
+    if stat.kind == .File && stat.len > POE_EVENT_BYTES {
+        r.set_source_health(.Corrupt, now_ms, "Event file exceeds 8 MiB")
+        return
+    }
+    match try std.sys.Fs.read_regular_bounded_nofollow(path, POE_EVENT_BYTES) {
+        // A rejected batch records why on the source. Never leave it looking healthy.
+        .Ok(bytes) => {
+            let rejected = (try r.ingest_events(bytes.view_of(), now_ms)).is_err()
+            if rejected && r.sources[0].health == .Healthy { r.set_source_health(.Corrupt, now_ms, "Events were rejected") }
+        }
+        .Err(_) => r.set_source_health(.Unavailable, now_ms, "Event file is unreadable or not a regular file"),
+    }
+}
+
+/// Reads the configured source and saves what it yields. The cursor moves only if the save works.
+pub fn poll_local_event_source(mut s: PoeStore, mut r: agent.PoeRuntime, now_ms: i64) needs { std.sys.Fs } fails { PoeFault } {
+    if r.store_untrusted || r.sources.is_empty() || r.source_needs_reset() { return }
+    let next = r.clone()
+    poe_read_source(mut next, now_ms)
+    s.settle(mut r, next)?
+}

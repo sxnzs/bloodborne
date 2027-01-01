@@ -72,6 +72,62 @@ priv fn answer(move fd: std.os.Fd) -> str needs { std.sys.Net } {
     std.text.from_utf8_lossy(seen.view_of())
 }
 
+priv fn sent_reply(status: u16, body: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    let opened = try std.sim.SimNet.pair()
+    let pair = match move opened {
+        .Ok(pair) => pair,
+        .Err(_) => return "",
+    }
+    let (client, peer) = pair
+    let armed = try std.sys.Net.set_nonblocking(client, true)
+    if armed.is_err() {
+        std.sys.Net.close_quiet(move client)
+        std.sys.Net.close_quiet(move peer)
+        return ""
+    }
+    send_reply(client, status, body.clone())
+    std.sys.Net.close_quiet(move client)
+    let seen = std.bytes.Bytes.new()
+    loop {
+        let read = try std.sys.Net.recv_upto(peer, mut seen, 4096)
+        match read {
+            .Ok(0) => break,
+            .Ok(_) => {},
+            .Err(_) => break,
+        }
+    }
+    std.sys.Net.close_quiet(move peer)
+    std.text.from_utf8_lossy(seen.view_of())
+}
+
+test "a partial and blocked reply is sent in full" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.TapeCtrl.seed(42u64)
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 3u64 })
+        let reply = sent_reply(200, "ok")
+        assert reply == "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncache-control: no-store\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+    }
+}
+
+test "a closed peer does not break the reply" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let opened = try std.sim.SimNet.pair()
+        let pair = match move opened {
+            .Ok(pair) => pair,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let (client, peer) = pair
+        let armed = try std.sys.Net.set_nonblocking(client, true)
+        assert armed.is_ok()
+        std.sys.Net.close_quiet(move peer)
+        send_reply(client, 200, "gone")
+        std.sys.Net.close_quiet(move client)
+    }
+}
+
 test "a listening server answers over loopback and skips a silent connection" {
     provide { std.sys.Host } {
         let done = try {

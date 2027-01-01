@@ -19,9 +19,14 @@ const READ_BYTES: u64 = 262_144
 // How long an idle server sleeps between two looks at its sockets.
 const PAUSE_NS: u64 = 10_000_000
 const SILENCE_NS: u64 = 30_000_000_000
+// A connection has at most this long to finish sending its request, even while trickling bytes.
+const READ_DEADLINE_NS: u64 = 30_000_000_000
 const LINGER_NS: u64 = 2_000_000_000
 const KEEPALIVE_NS: u64 = 15_000_000_000
 const FAREWELL_NS: u64 = 1_000_000_000
+// One turn of the loop handles a bounded batch so sockets and keepalives never starve.
+const CATCH_UP_EVENTS: u64 = 256
+const CATCH_UP_BYTES: u64 = 65_536
 
 /// Runs the engine behind a server until a client sends `quit`. The address goes to stdout, for a script to read.
 pub fn run_serve(
@@ -188,7 +193,7 @@ priv fn accept_waiting(server: Server, mut clients: Vec<Client>, now: u64) -> bo
             std.sys.Net.close_quiet(move fd)
             continue
         }
-        clients.push_linear(Client { fd: move fd, touched: now })
+        clients.push_linear(Client { fd: move fd, touched: now, opened: now })
         any = true
     }
     any
@@ -250,10 +255,11 @@ struct Hub {
 fn Hub.new() -> Hub { Hub { stream: front.RecordStream.new() } }
 
 // Takes what the engine reported, waiting up to `wait_ns` for the first event, and returns it as SSE frames.
-priv fn Hub.catch_up(mut hub: Hub, events: std.sync.Channel<wire.Event>, wait_ns: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Stdio } {
+fn Hub.catch_up(mut hub: Hub, events: std.sync.Channel<wire.Event>, wait_ns: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Stdio } {
     let frames = std.bytes.Bytes.new()
     let wait = wait_ns
-    while !hub.closed {
+    let count: u64 = 0
+    while !hub.closed && count < CATCH_UP_EVENTS && frames.len() < CATCH_UP_BYTES {
         let next = events.recv_timeout(wait)
         wait = 0
         if next is .Err(.Timeout) { break }
@@ -262,6 +268,7 @@ priv fn Hub.catch_up(mut hub: Hub, events: std.sync.Channel<wire.Event>, wait_ns
             break
         }
         hub.take(mut frames, move event)
+        count += 1
     }
     frames
 }
@@ -399,11 +406,13 @@ priv enum Phase {
 
 priv enum Step { Idle, Worked, Over }
 
-priv struct Client {
+struct Client {
     fd: std.os.Fd
     phase: Phase = .Reading
     /// When something last arrived or left.
     touched: u64
+    /// When the connection was accepted.
+    opened: u64
     rx: std.bytes.Bytes = std.bytes.Bytes.new()
     /// How far the end of the head was searched.
     scanned: u64 = 0
@@ -414,7 +423,7 @@ priv struct Client {
     encouraged: bool = false
 }
 
-priv fn Client.step(
+fn Client.step(
     mut c: Client, hub: Hub, commands: std.sync.Channel<wire.Command>, token: str, now: u64,
     max_backlog_bytes: u64,
 ) -> Step needs { std.sys.Net } {
@@ -452,7 +461,7 @@ priv fn Client.step(
     }
     let quiet = now - c.touched
     match c.phase {
-        .Reading => if quiet >= SILENCE_NS { return .Over },
+        .Reading => if quiet >= SILENCE_NS || now - c.opened >= READ_DEADLINE_NS { return .Over },
         .Streaming => if c.tx.len() - c.sent > max_backlog_bytes { return .Over },
         .Answered => {
             if quiet >= SILENCE_NS { return .Over }
@@ -590,8 +599,18 @@ priv fn admitted(head: http.RequestHead, rx: [u8], token: str) -> Route fails { 
 
 priv fn has_token(request: http.WireRequest, rx: [u8], token: str) -> bool {
     if http.bearer_token(request, rx) is .Some(given) && std.crypto.ct_eq(given, token) { return true }
-    let pairs = http.parse_query_pairs(http.query_text(rx, request.head)) catch { _ => return false }
-    for (name, value) in pairs { if name == "token" && std.crypto.ct_eq(value, token) { return true } }
+    // Tokens may hold `+`, so read the query without form decoding that would turn it into a space.
+    for pair in http.query_text(rx, request.head).split("&") {
+        let found: Option<u64> = try pair.find("=")
+        let equals = found ?? pair.len()
+        if equals >= pair.len() { continue }
+        let name = ""
+        std.url.decode_segment(pair[0..equals], mut name) catch { std.Malformed { .. } => return false }
+        if name != "token" { continue }
+        let value = ""
+        std.url.decode_segment(pair[equals + 1..pair.len()], mut value) catch { std.Malformed { .. } => return false }
+        if std.crypto.ct_eq(value, token) { return true }
+    }
     false
 }
 

@@ -15,6 +15,10 @@ pub struct Pipes {
     pub out_open: bool = true
     pub err_open: bool = true
     pub scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How many bytes of `out` `take_lines` already checked for a newline.
+    pub scan: u64 = 0
+    /// Lines taken by `take_lines` and kept back for the next call.
+    pub pending: Vec<str> = []
 }
 
 /// Whether a failed pipe read is transient (`TimedOut`, `WouldBlock`/`EAGAIN`, or `EINTR`).
@@ -109,24 +113,41 @@ pub fn drain(mut child: std.sys.IoChild, mut pipes: Pipes, wait_ns: u64) needs {
     pipes.scratch = chunk
 }
 
+/// Puts lines from `from` on back for the next `take_lines`.
+pub fn keep_lines(mut pipes: Pipes, lines: Vec<str>, from: u64) {
+    let kept: Vec<str> = []
+    for i in from..lines.len() { kept.push(lines[i].clone()) }
+    pipes.pending = kept
+}
+
 /// Takes the complete lines out of the output, and the last one once the output has ended.
 pub fn take_lines(mut pipes: Pipes) -> Vec<str> {
-    let out: Vec<str> = []
+    let out: Vec<str> = std.mem.replace(mut pipes.pending, [])
     let data = pipes.out.view_of()
+    let len = data.len()
     let from: u64 = 0
-    for i in 0u64..data.len() {
-        if data[i] != '\n' { continue }
+    let i = pipes.scan
+    while i < len {
+        if data[i] != '\n' {
+            i += 1
+            continue
+        }
         out.push(std.text.from_utf8_lossy(data[from..i]))
         from = i + 1
+        i += 1
     }
-    if !pipes.out_open && from < data.len() {
-        out.push(std.text.from_utf8_lossy(data[from..data.len()]))
-        from = data.len()
+    if !pipes.out_open && from < len {
+        out.push(std.text.from_utf8_lossy(data[from..len]))
+        from = len
     }
-    if from == 0 { return out }
+    if from == 0 {
+        pipes.scan = len
+        return out
+    }
     let rest = std.bytes.Bytes.new()
-    rest.push_bytes(data[from..data.len()])
+    rest.push_bytes(data[from..len])
     pipes.out = rest
+    pipes.scan = len - from
     out
 }
 

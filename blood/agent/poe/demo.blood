@@ -1,0 +1,610 @@
+// Replayable offline failed-build walkthrough for Poe.
+// Uses a deterministic clock layer, a scripted `wire.Provider` layer, and an in-memory fake host.
+// Touches no credentials, display, profile, filesystem, or network.
+namespace agent
+
+const DEMO_JOB_ID: str = "job-failed-build-001"
+const DEMO_BASE_REV: str = "abc1234"
+const DEMO_CHECK: str = "blood test -k \"parser handles empty header\""
+const DEMO_START_MS: i64 = 1798596840000
+const DEMO_DEADLINE_MS: i64 = 1798625640000
+const DEMO_BUGGY_PARSER: str = "fn parse_header(line: str) -> str { line.slice(0, 1) }"
+const DEMO_FIXED_PARSER: str = "fn parse_header(line: str) -> str { if line.is_empty() { return \"malformed\" } line.slice(0, 1) }"
+
+@derive(Copy)
+priv struct PoeDemoClockState {
+    now_ms: i64
+}
+
+priv layer PoeDemoClock(state: std.sync.Shared<std.sync.Mutex<PoeDemoClockState>>): std.sys.Clock {
+    fn now() -> u64 {
+        std.sync.Shared.with_mutex(state) { mut s => (s.now_ms * 1_000_000).to_u64() }
+    }
+    fn wall() -> std.time.Timestamp {
+        let ms = std.sync.Shared.with_mutex(state) { mut s => s.now_ms }
+        std.time.Timestamp { ns: ms * 1_000_000 }
+    }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let _ = t
+        0
+    }
+    fn sleep(d: std.time.Duration) {
+        std.sync.Shared.with_mutex(state) { mut s => s.now_ms += d.ns / 1_000_000 }
+    }
+}
+
+priv fn advance_ms(delta_ms: i64) -> i64 needs { std.sys.Clock } {
+    if delta_ms > 0 { std.sys.Clock.sleep(std.time.millis(delta_ms)) }
+    now_ms().to_i64()
+}
+
+priv struct PoeDemoStage {
+    replies: Vec<str> = []
+    calls: u64 = 0
+}
+
+priv layer PoeDemoProvider(stage: std.sync.Shared<std.sync.Mutex<PoeDemoStage>>): wire.Provider {
+    fn stream(req: wire.Request, on: wire.Delta -> ()) -> wire.AssistantMessage {
+        let text = std.sync.Shared.with_mutex(stage) { mut s =>
+            s.calls += 1
+            s.replies.remove(0) ?? "No scripted reply left."
+        }
+        on(.Start)
+        on(.Text { index: 0, text: text.clone() })
+        wire.AssistantMessage {
+            content: [.Text { text }],
+            api: "poe-demo",
+            provider: "fixture",
+            model: req.model.id.clone(),
+        }
+    }
+    fn models() -> Vec<wire.Model> {
+        [wire.Model { id: "poe-fixture", name: "Poe Fixture Model", api: "poe-demo", provider: "fixture", base_url: "" }]
+    }
+}
+
+/// Result of running a check command inside an isolated `PoeFakeHost` checkout.
+pub struct PoeFakeCheckResult {
+    pub passed: bool
+    pub summary: str
+    pub evidence: str
+}
+
+/// One isolated checkout copied from `PoeFakeHost`'s clean base revision.
+pub struct PoeFakeCheckout {
+    pub label: str
+    pub base_revision: str
+    pub parser_source: str
+    pub test_source: str
+}
+
+/// In-memory fake host simulating isolated checkouts, patch storage, clean-base patching, and check execution.
+pub struct PoeFakeHost {
+    pub base_revision: str
+    pub base_parser_source: str
+    pub base_test_source: str
+    pub checkouts: Vec<str> = []
+    pub saved_patches: Vec<wire.PoeArtifact> = []
+}
+
+/// Returns a fake host seeded with the failing empty-header fixture at `base_revision`.
+pub fn PoeFakeHost.new(base_revision: str) -> PoeFakeHost {
+    PoeFakeHost {
+        base_revision: base_revision.clone(),
+        base_parser_source: DEMO_BUGGY_PARSER,
+        base_test_source: "test \"parser handles empty header\" { assert parse_header(\"\") == \"malformed\" }",
+    }
+}
+
+/// Returns a fresh isolated copy of the clean base checkout without mutating the base revision.
+pub fn PoeFakeHost.checkout_isolated(mut h: PoeFakeHost, label: str, revision: str) -> Option<PoeFakeCheckout> {
+    if revision != h.base_revision { return .None }
+    h.checkouts.push(label.clone())
+    .Some(PoeFakeCheckout {
+        label: label.clone(),
+        base_revision: h.base_revision.clone(),
+        parser_source: h.base_parser_source.clone(),
+        test_source: h.base_test_source.clone(),
+    })
+}
+
+/// Records an immutable patch artifact against `revision` and returns it.
+pub fn PoeFakeHost.save_patch(mut h: PoeFakeHost, patch: wire.PoeArtifact) -> Option<wire.PoeArtifact> {
+    if patch.kind != "patch" || patch.revision != h.base_revision || patch.detail.is_empty() {
+        return .None
+    }
+    h.saved_patches.push(patch.clone())
+    .Some(patch.clone())
+}
+
+/// Applies an immutable patch onto a brand-new checkout of `expected_base` (never reusing Prepare's workspace).
+pub fn PoeFakeHost.apply_patch_on_clean_base(
+    mut h: PoeFakeHost,
+    patch: wire.PoeArtifact,
+    expected_base: str,
+    label: str,
+) -> Option<PoeFakeCheckout> {
+    if patch.kind != "patch" || patch.revision != expected_base || expected_base != h.base_revision {
+        return .None
+    }
+    if patch.detail.is_empty() { return .None }
+    let .Some(checkout) = h.checkout_isolated(label, expected_base) else { return .None }
+    checkout.parser_source = patch.detail.clone()
+    .Some(checkout)
+}
+
+/// Runs the agreed check against an isolated checkout and reports real pass/fail output.
+pub fn PoeFakeHost.run_check(checkout: PoeFakeCheckout, check: str) -> PoeFakeCheckResult {
+    let fixed = checkout.parser_source.contains("line.is_empty()") && checkout.parser_source.contains("malformed")
+    if fixed {
+        PoeFakeCheckResult {
+            passed: true,
+            summary: "PASS: $check (1 passed, 0 failed)",
+            evidence: "Isolated checkout ${checkout.label} (${checkout.base_revision}): 1 passed, 0 failed",
+        }
+    } else {
+        PoeFakeCheckResult {
+            passed: false,
+            summary: "FAIL: $check (empty header panic)",
+            evidence: "Isolated checkout ${checkout.label} (${checkout.base_revision}): empty header panicked instead of returning malformed",
+        }
+    }
+}
+
+priv fn demo_model() -> wire.Model {
+    wire.Model { id: "poe-fixture", name: "Poe Fixture Model", api: "poe-demo", provider: "fixture", base_url: "" }
+}
+
+priv fn ask_fixture_provider(stage_name: str, goal: str, at_ms: u64) -> str needs { wire.Provider } {
+    let req = wire.Request {
+        model: demo_model(),
+        system: "Poe offline fixture worker for stage $stage_name.",
+        messages: [.User { content: [.Text { text: goal.clone() }], at_ms }],
+    }
+    let reply = wire.Provider.stream(req) { _ => {} }
+    let out: str = ""
+    for block in reply.content {
+        if block is .Text { text, .. } { out.push(text) }
+    }
+    out
+}
+
+priv fn find_patch_artifact(job: wire.PoeJob, base_revision: str) -> Option<wire.PoeArtifact> {
+    let found: Option<wire.PoeArtifact> = .None
+    for art in job.artifacts {
+        if art.kind == "patch" && art.revision == base_revision {
+            found = .Some(art.clone())
+        }
+    }
+    found
+}
+
+priv fn record_demo_error(mut sup: PoeSupervisor, job_id: str, at_ms: i64, msg: str) {
+    for i in 0..sup.jobs.len() {
+        if sup.jobs[i].id == job_id {
+            sup.jobs[i].needs_user.push(msg.clone())
+            sup.jobs[i].last_error = .Some(msg.clone())
+            sup.timeline.push(wire.PoeTimelineEntry {
+                at_ms,
+                job_id: job_id.clone(),
+                job_revision: sup.jobs[i].revision,
+                attempt: 0,
+                kind: "demo_assertion_failed",
+                summary: msg.clone(),
+            })
+            return
+        }
+    }
+    sup.timeline.push(wire.PoeTimelineEntry {
+        at_ms,
+        job_id: job_id.clone(),
+        job_revision: 0,
+        attempt: 0,
+        kind: "demo_assertion_failed",
+        summary: msg.clone(),
+    })
+}
+
+priv fn push_unique(mut items: Vec<str>, text: str) {
+    if !items.contains(text) { items.push(text.clone()) }
+}
+
+/// Builds a `wire.PoeDemoReport` strictly from actual supervisor timeline entries and recorded `PoeJob` state.
+pub fn build_poe_demo_report(
+    sup: PoeSupervisor,
+    job: wire.PoeJob,
+    provider_calls: u64,
+    restarted_at_stage: Option<wire.PoeStage>,
+) -> wire.PoeDemoReport {
+    let did: Vec<str> = []
+    let dup_count: u64 = 0
+    let stale_count: u64 = 0
+
+    let timeline: Vec<wire.PoeTimelineEntry> = []
+    for entry in sup.timeline { if entry.job_id == job.id { timeline.push(entry.clone()) } }
+
+    for entry in timeline {
+        match entry.kind {
+            "trigger_accepted" => { did.push(entry.summary.clone()) }
+            "duplicate_trigger" => { dup_count += 1 }
+            "result_ignored_stale" => { stale_count += 1 }
+            "restart_resumed" | "restart_outcome_unknown" | "restart_waiting_stale" |
+            "branch_moved" | "source_changed" | "base_mismatch" | "changes_requested" |
+            "job_canceled" | "job_done" | "limit_reached" | "deadline_expired" |
+            "operation_started" | "operation_receipt" | "demo_assertion_failed" => {
+                did.push(entry.summary.clone())
+            }
+            _ => {}
+        }
+    }
+    if dup_count > 0 {
+        did.push("Ignored $dup_count duplicate trigger delivery(ies) for ${job.trigger.id}.")
+    }
+    for att in job.attempts {
+        match att.result {
+            .Some(res) => {
+                let art_note = if res.artifacts.is_empty() {
+                    ""
+                } else {
+                    let ids: str = ""
+                    for i in 0..res.artifacts.len() {
+                        if i > 0 { ids.push(", ") }
+                        ids.push(res.artifacts[i].id.clone())
+                    }
+                    " [artifacts: $ids]"
+                }
+                did.push("${att.stage.name()} (attempt ${att.number}, ${res.outcome.name()}): ${res.summary}$art_note")
+            }
+            .None => {
+                did.push("${att.stage.name()} (attempt ${att.number}): did not return a result.")
+            }
+        }
+    }
+    if stale_count > 0 {
+        did.push("Ignored $stale_count late or stale worker result(s).")
+    }
+
+    let verified: Vec<str> = []
+    // `Complete` bumps job.revision once after review to invalidate old grants; keep showing the verified revision.
+    let verified_revision = if job.state == .Done && job.revision > 0 { job.revision - 1 } else { job.revision }
+    if !job.stale {
+        for att in job.attempts {
+            if att.stage != .Verify || !att.accepted { continue }
+            let .Some(res) = att.result else { continue }
+            if res.job_revision != verified_revision || res.base_revision != job.base_revision { continue }
+            if res.outcome != .Succeeded || res.checks_run.is_empty() || res.evidence.is_empty() { continue }
+            for art in res.artifacts {
+                verified.push("Artifact ${art.id} (${art.kind} @ ${art.revision}): ${art.summary}")
+            }
+            for chk in res.checks_run {
+                verified.push("Check passed: $chk")
+            }
+            for ev in res.evidence {
+                verified.push("Evidence: $ev")
+            }
+        }
+    }
+
+    let uncertain: Vec<str> = job.uncertainties.clone()
+    if job.pending_operation_id is .Some(op_id) {
+        let already = false
+        for u in uncertain {
+            if u.contains(op_id) { already = true }
+        }
+        if !already {
+            uncertain.push("Operation $op_id is in flight without a recorded receipt.")
+        }
+    }
+
+    let needs_me: Vec<str> = []
+    for item in job.needs_user {
+        push_unique(mut needs_me, item)
+    }
+    if job.state == .WaitingUser && job.pending_effect is .Some(eff) {
+        let op_note = match job.pending_approval_op_id {
+            .Some(op) => " (op $op)",
+            .None => "",
+        }
+        let line = "Approval required before ${eff.name()} on ${job.pending_target}$op_note."
+        let covered = false
+        for item in needs_me {
+            if item.contains(eff.name()) && item.contains(job.pending_target) { covered = true }
+        }
+        if !covered { needs_me.push(line) }
+    }
+    if job.state == .ReadyForReview && !job.stale {
+        if job.approved_grant is .Some(grant) {
+            push_unique(mut needs_me, "Approved one-use ${grant.effect.name()} on ${grant.target} (op ${grant.operation_id}) awaits dispatch.")
+        }
+        if needs_me.is_empty() {
+            let patch_note = match find_patch_artifact(job, job.base_revision) {
+                .Some(p) => " (patch ${p.id})",
+                .None => "",
+            }
+            needs_me.push("Review ${job.id}$patch_note on ${job.base_revision}; mark done or request changes.")
+        }
+    }
+    if job.state == .Failed && job.last_error is .Some(err) {
+        let covered = false
+        for item in needs_me {
+            if item.contains(err) { covered = true }
+        }
+        if !covered { needs_me.push(err.clone()) }
+    }
+    if job.state == .OutcomeUnknown && needs_me.is_empty() {
+        needs_me.push("Reconcile unknown outcome before retrying or canceling.")
+    }
+
+    wire.PoeDemoReport {
+        job: job.clone(),
+        did,
+        verified,
+        uncertain,
+        needs_me,
+        timeline,
+        provider_calls,
+        restarted_at_stage,
+    }
+}
+
+/// Runs Poe's offline failed-build demo with a deterministic clock, scripted provider, and in-memory fake host.
+/// Zero network, credentials, filesystem, or display access.
+pub fn run_poe_demo() -> wire.PoeDemoReport {
+    let clock = std.sync.Shared.new_mutex(PoeDemoClockState { now_ms: DEMO_START_MS })
+    let fixture = std.sync.Shared.new_mutex(PoeDemoStage {
+        replies: [
+            "Reproduced failure in isolated fixture checkout: empty header panicked instead of returning malformed.",
+            "Prepared immutable patch fix-empty-header.patch (2 files changed) against $DEMO_BASE_REV.",
+            "Applied fix-empty-header.patch to clean $DEMO_BASE_REV; original failure now passes; full suite not run.",
+            "Reproduced. Fix ready. 2 files changed. Original failure now passes; full suite not run.",
+        ],
+    })
+    let report = provide { PoeDemoClock(clock), PoeDemoProvider(fixture) } {
+        run_demo_with_layers(fixture)
+    }
+    std.sync.Shared.release_mutex(move fixture)
+    std.sync.Shared.release_mutex(move clock)
+    report
+}
+
+priv fn run_demo_with_layers(fixture: std.sync.Shared<std.sync.Mutex<PoeDemoStage>>) -> wire.PoeDemoReport
+    needs { std.sys.Clock, wire.Provider } {
+    let start_ms = now_ms().to_i64()
+    let host = PoeFakeHost.new(DEMO_BASE_REV)
+    let sup = PoeSupervisor.new()
+    let spec = PoeJobSpec {
+        id: DEMO_JOB_ID,
+        title: "Investigate nightly build failure",
+        project: "bloodborne",
+        base_revision: DEMO_BASE_REV,
+        goal: "Reproduce the build failure, prepare a minimal fix, verify it independently on the same base, and report the diff without pushing.",
+        check: DEMO_CHECK,
+        never_do: [
+            "Commit, push, or open a pull request",
+            "Read personal notes, credentials, or unrelated chats",
+            "Touch the desktop or real browser profile",
+        ],
+        limits: wire.PoeLimits { max_attempts: 2, max_turns: 12, deadline_ms: start_ms + (DEMO_DEADLINE_MS - DEMO_START_MS) },
+        allowed_effects: [.ReadInput, .PreparePatch, .RunCheck],
+    }
+    let trigger = wire.PoeTrigger {
+        id: "ci-nightly-2026-12-30",
+        source: "ci/nightly",
+        revision: DEMO_BASE_REV,
+        summary: "FAIL: parser handles empty header",
+        at_ms: start_ms,
+    }
+    // 1. Trigger arrives once and is duplicated; only one job may exist.
+    match sup.ingest_trigger(spec, trigger) {
+        .Created { .. } => {}
+        _ => { record_demo_error(mut sup, DEMO_JOB_ID, start_ms, "Expected first trigger delivery to create job.") }
+    }
+    let dup_at = advance_ms(500)
+    let dup_trigger = wire.PoeTrigger {
+        id: trigger.id.clone(),
+        source: trigger.source.clone(),
+        revision: trigger.revision.clone(),
+        summary: trigger.summary.clone(),
+        at_ms: dup_at,
+    }
+    match sup.ingest_trigger(spec, dup_trigger) {
+        .Duplicate { .. } => {}
+        _ => { record_demo_error(mut sup, DEMO_JOB_ID, dup_at, "Expected duplicate trigger delivery to be ignored.") }
+    }
+
+    // 2. Investigate stage reproduces the failure in an isolated fixture checkout.
+    let inv_at = advance_ms(500)
+    match sup.start_next(DEMO_JOB_ID, inv_at) {
+        .Some(handoff) => {
+            let summary = ask_fixture_provider(handoff.stage.name(), handoff.goal, inv_at.to_u64())
+            let inv_done = advance_ms(24_000)
+            match host.checkout_isolated("investigate-1", handoff.base_revision) {
+                .Some(checkout) => {
+                    let check = PoeFakeHost.run_check(checkout, DEMO_CHECK)
+                    let outcome = if !check.passed { wire.PoeOutcomeKind.Succeeded } else { wire.PoeOutcomeKind.Failed }
+                    match sup.apply_result(wire.PoeResult {
+                        job_id: handoff.job_id,
+                        job_revision: handoff.job_revision,
+                        attempt: handoff.attempt,
+                        stage: handoff.stage,
+                        base_revision: handoff.base_revision,
+                        outcome,
+                        summary: if !check.passed { summary } else { "Fixture failed to reproduce the bug." },
+                        evidence: [check.evidence.clone()],
+                        artifacts: [wire.PoeArtifact {
+                            id: "repro-001",
+                            kind: "log",
+                            revision: DEMO_BASE_REV,
+                            summary: check.summary,
+                            detail: check.evidence,
+                        }],
+                        checks_run: [DEMO_CHECK],
+                        at_ms: inv_done,
+                    }) {
+                        .Accepted => {}
+                        _ => { record_demo_error(mut sup, DEMO_JOB_ID, inv_done, "Investigate result was not accepted.") }
+                    }
+                }
+                .None => { record_demo_error(mut sup, DEMO_JOB_ID, inv_done, "Failed to create isolated Investigate checkout.") }
+            }
+        }
+        .None => { record_demo_error(mut sup, DEMO_JOB_ID, inv_at, "Expected Investigate handoff.") }
+    }
+
+    // 3. Prepare stage creates an immutable patch against the starting base revision.
+    let prepare_attempt: u64 = 0
+    let prep_at = advance_ms(1_000)
+    match sup.start_next(DEMO_JOB_ID, prep_at) {
+        .Some(handoff) => {
+            prepare_attempt = handoff.attempt
+            let summary = ask_fixture_provider(handoff.stage.name(), handoff.goal, prep_at.to_u64())
+            let prep_done = advance_ms(36_000)
+            match host.checkout_isolated("prepare-1", handoff.base_revision) {
+                .Some(checkout) => {
+                    checkout.parser_source = DEMO_FIXED_PARSER
+                    let candidate = wire.PoeArtifact {
+                        id: "patch-001",
+                        kind: "patch",
+                        revision: DEMO_BASE_REV,
+                        summary: "fix-empty-header.patch (2 files changed)",
+                        detail: checkout.parser_source,
+                    }
+                    match host.save_patch(candidate) {
+                        .Some(patch_art) => {
+                            match sup.apply_result(wire.PoeResult {
+                                job_id: handoff.job_id,
+                                job_revision: handoff.job_revision,
+                                attempt: handoff.attempt,
+                                stage: handoff.stage,
+                                base_revision: handoff.base_revision,
+                                outcome: .Succeeded,
+                                summary,
+                                evidence: ["Saved immutable patch ${patch_art.id} against $DEMO_BASE_REV"],
+                                artifacts: [patch_art],
+                                at_ms: prep_done,
+                            }) {
+                                .Accepted => {}
+                                _ => { record_demo_error(mut sup, DEMO_JOB_ID, prep_done, "Prepare result was not accepted.") }
+                            }
+                        }
+                        .None => { record_demo_error(mut sup, DEMO_JOB_ID, prep_done, "Failed to save immutable patch.") }
+                    }
+                }
+                .None => { record_demo_error(mut sup, DEMO_JOB_ID, prep_done, "Failed to create isolated Prepare checkout.") }
+            }
+        }
+        .None => { record_demo_error(mut sup, DEMO_JOB_ID, prep_at, "Expected Prepare handoff.") }
+    }
+
+    // 4. Simulated restart occurs right after Prepare saves the patch.
+    let restart_at = advance_ms(28_000)
+    let sup = sup.simulate_restart(restart_at)
+    let restarted_at = sup.job(DEMO_JOB_ID).map { move j => j.stage }
+
+    // 5. Verify stage resumes from the saved patch on a clean base checkout.
+    let ver_at = advance_ms(5_000)
+    match sup.start_next(DEMO_JOB_ID, ver_at) {
+        .Some(handoff) => {
+            let summary = ask_fixture_provider(handoff.stage.name(), handoff.goal, ver_at.to_u64())
+            let ver_done = advance_ms(25_000)
+            let saved_patch = sup.job(DEMO_JOB_ID).and_then { move j => find_patch_artifact(j, handoff.base_revision) }
+            match saved_patch {
+                .Some(patch) => {
+                    match host.apply_patch_on_clean_base(patch, handoff.base_revision, "verify-clean-1") {
+                        .Some(clean_checkout) => {
+                            let check = PoeFakeHost.run_check(clean_checkout, DEMO_CHECK)
+                            let outcome = if check.passed { wire.PoeOutcomeKind.Succeeded } else { wire.PoeOutcomeKind.VerificationFailed }
+                            match sup.apply_result(wire.PoeResult {
+                                job_id: handoff.job_id,
+                                job_revision: handoff.job_revision,
+                                attempt: handoff.attempt,
+                                stage: handoff.stage,
+                                base_revision: handoff.base_revision,
+                                outcome,
+                                summary: if check.passed { summary } else { check.summary.clone() },
+                                evidence: [check.evidence.clone()],
+                                artifacts: [wire.PoeArtifact {
+                                    id: "receipt-001",
+                                    kind: "receipt",
+                                    revision: DEMO_BASE_REV,
+                                    summary: check.summary,
+                                    detail: check.evidence,
+                                }],
+                                checks_run: [DEMO_CHECK],
+                                uncertainties: ["Full test suite was not run in this targeted check."],
+                                at_ms: ver_done,
+                            }) {
+                                .Accepted => {}
+                                _ => { record_demo_error(mut sup, DEMO_JOB_ID, ver_done, "Verify result was not accepted.") }
+                            }
+                        }
+                        .None => { record_demo_error(mut sup, DEMO_JOB_ID, ver_done, "Failed to apply patch on clean base checkout.") }
+                    }
+                }
+                .None => { record_demo_error(mut sup, DEMO_JOB_ID, ver_done, "No saved patch found for Verify.") }
+            }
+        }
+        .None => { record_demo_error(mut sup, DEMO_JOB_ID, ver_at, "Expected Verify handoff.") }
+    }
+
+    // 6. Report stage builds the single review card.
+    let rep_at = advance_ms(1_000)
+    match sup.start_next(DEMO_JOB_ID, rep_at) {
+        .Some(handoff) => {
+            let summary = ask_fixture_provider(handoff.stage.name(), handoff.goal, rep_at.to_u64())
+            let rep_done = advance_ms(4_000)
+            match sup.apply_result(wire.PoeResult {
+                job_id: handoff.job_id,
+                job_revision: handoff.job_revision,
+                attempt: handoff.attempt,
+                stage: handoff.stage,
+                base_revision: handoff.base_revision,
+                outcome: .Succeeded,
+                summary,
+                evidence: ["Artifact patch-001 verified by receipt-001 on $DEMO_BASE_REV"],
+                at_ms: rep_done,
+            }) {
+                .Accepted => {}
+                _ => { record_demo_error(mut sup, DEMO_JOB_ID, rep_done, "Report result was not accepted.") }
+            }
+        }
+        .None => { record_demo_error(mut sup, DEMO_JOB_ID, rep_at, "Expected Report handoff.") }
+    }
+
+    // 7. A late stale result from the earlier Prepare attempt must be ignored.
+    let stale_at = advance_ms(1_000)
+    match sup.apply_result(wire.PoeResult {
+        job_id: DEMO_JOB_ID,
+        job_revision: 1,
+        attempt: prepare_attempt,
+        stage: .Prepare,
+        base_revision: DEMO_BASE_REV,
+        outcome: .Failed,
+        summary: "Late duplicate timeout from prior Prepare worker",
+        at_ms: stale_at,
+    }) {
+        .Stale { .. } => {}
+        _ => { record_demo_error(mut sup, DEMO_JOB_ID, stale_at, "Expected late Prepare result to be rejected as stale.") }
+    }
+
+    // 8. Pushing always stops for a fresh one-use decision and never runs automatically.
+    let push_at = advance_ms(1_000)
+    match sup.request_effect(DEMO_JOB_ID, 1, .PushBranch, "origin/main", "op-push-001", push_at) {
+        .NeedsDecision { .. } => {}
+        _ => { record_demo_error(mut sup, DEMO_JOB_ID, push_at, "Expected PushBranch to stop for a fresh decision.") }
+    }
+
+    let job = sup.job(DEMO_JOB_ID) ?? wire.PoeJob {
+        id: DEMO_JOB_ID,
+        title: spec.title,
+        project: spec.project,
+        base_revision: DEMO_BASE_REV,
+        goal: spec.goal,
+        check: DEMO_CHECK,
+        limits: spec.limits,
+        trigger: trigger.clone(),
+        updated_at_ms: push_at,
+    }
+    let provider_calls = std.sync.Shared.with_mutex(fixture) { mut s => s.calls }
+    build_poe_demo_report(sup, job, provider_calls, restarted_at)
+}

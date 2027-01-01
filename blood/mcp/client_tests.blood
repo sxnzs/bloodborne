@@ -25,6 +25,15 @@ priv layer ClientNoAbort: wire.Abort {
     fn requested() -> bool { false }
 }
 
+priv fn tools_page(id: u64, count: u64, cursor: str) -> str {
+    let tools: Vec<str> = []
+    for i in 0..count {
+        tools.push("{\"name\":\"tool${i}\",\"inputSchema\":{\"type\":\"object\"}}")
+    }
+    let next = if cursor.is_empty() { "" } else { ",\"nextCursor\":\"${cursor}\"" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[${std.text.join(tools, ",")}]$next}}"
+}
+
 test "connect initializes, lists tools and calls a tool" {
     let replies: Vec<str> = [
         r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","instructions":"Demo tools.\nMore.","capabilities":{"resources":{}}}}"#,
@@ -49,6 +58,76 @@ test "connect initializes, lists tools and calls a tool" {
         assert !out.is_error
         assert out.content[0] is .Text { text: "pong" }
         c2.close()
+    }
+}
+
+test "a server repeating a tools cursor stops instead of duplicating pages" {
+    let replies: Vec<str> = [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#,
+        "",
+        r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","inputSchema":{"type":"object"}}],"nextCursor":"loop"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"ping","inputSchema":{"type":"object"}}],"nextCursor":"loop"}}"#,
+    ]
+    let state = std.sync.Shared.new_mutex(MockHttp { replies })
+    defer std.sync.Shared.release_mutex(move state)
+    provide { MockTransport(state), ClientNoAbort, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        let cfg = ServerConfig {
+            name: "demo",
+            exposures: Exposures { server: .Deferred },
+            transport: .Http { url: "https://demo.example/mcp", headers: [], auth_provider: .None },
+        }
+        let client = connect_server(cfg, "0.1.0", [])
+        assert client.connected && client.tools.len() == 1 && client.tools[0].raw_name == "ping"
+        let calls = std.sync.Shared.with_mutex(state) { mut s => s.calls.len() }
+        assert calls == 4
+        client.close()
+    }
+}
+
+test "duplicate tool names are listed once" {
+    let replies: Vec<str> = [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#,
+        "",
+        r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","inputSchema":{"type":"object"}},{"name":"ping","inputSchema":{"type":"object"}},{"name":"pong","inputSchema":{"type":"object"}},{"name":"ping","inputSchema":{"type":"object"}}]}}"#,
+    ]
+    let state = std.sync.Shared.new_mutex(MockHttp { replies })
+    defer std.sync.Shared.release_mutex(move state)
+    provide { MockTransport(state), ClientNoAbort, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        let cfg = ServerConfig {
+            name: "demo",
+            exposures: Exposures { server: .Deferred },
+            transport: .Http { url: "https://demo.example/mcp", headers: [], auth_provider: .None },
+        }
+        let client = connect_server(cfg, "0.1.0", [])
+        assert client.connected && client.tools.len() == 2
+        assert client.tools[0].raw_name == "ping" && client.tools[1].raw_name == "pong"
+        let calls = std.sync.Shared.with_mutex(state) { mut s => s.calls.len() }
+        assert calls == 3
+        client.close()
+    }
+}
+
+test "tool listing stops at the tool limit and does not fetch the next page" {
+    let replies: Vec<str> = [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#,
+        "",
+        tools_page(2, MAX_LIST_TOOLS + 1, "more"),
+        tools_page(3, 1, ""),
+    ]
+    let state = std.sync.Shared.new_mutex(MockHttp { replies })
+    defer std.sync.Shared.release_mutex(move state)
+    provide { MockTransport(state), ClientNoAbort, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        let cfg = ServerConfig {
+            name: "demo",
+            exposures: Exposures { server: .Deferred },
+            transport: .Http { url: "https://demo.example/mcp", headers: [], auth_provider: .None },
+        }
+        let client = connect_server(cfg, "0.1.0", [])
+        assert client.connected && client.tools.len() == MAX_LIST_TOOLS
+        assert client.tools[MAX_LIST_TOOLS - 1].raw_name == "tool4095"
+        let calls = std.sync.Shared.with_mutex(state) { mut s => s.calls.len() }
+        assert calls == 3
+        client.close()
     }
 }
 

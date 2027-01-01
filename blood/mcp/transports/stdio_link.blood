@@ -3,6 +3,7 @@ namespace mcp
 
 const MAX_STDERR_TAIL: u64 = 4_096
 const READ_POLL_NS: u64 = 20_000_000
+const NOTIFY_TIMEOUT_MS: u64 = 5_000
 
 /// Why a stdio MCP exchange did not finish.
 pub enum StdioFailure {
@@ -90,7 +91,8 @@ pub fn StdioLink.request(
 }
 
 /// Sends a notification line without waiting for a reply.
-pub fn StdioLink.notify(move link: StdioLink, message: str) -> (StdioLink, std.Result<(), StdioFailure>) {
+pub fn StdioLink.notify(move link: StdioLink, message: str) -> (StdioLink, std.Result<(), StdioFailure>)
+    needs { std.sys.Clock, wire.Abort } {
     let StdioLink { child, stdout_buf, stderr_tail, max_bytes, closed } = move link
     if closed {
         let stderr = stderr_of(stderr_tail)
@@ -102,7 +104,8 @@ pub fn StdioLink.notify(move link: StdioLink, message: str) -> (StdioLink, std.R
             (Option.None<std.sys.IoChild>, .Some(.Closed { stderr }))
         }
         .Some(c) => {
-            let e = child_write_line(mut c, message, stderr_of(stderr_tail))
+            let deadline = stdio_deadline(NOTIFY_TIMEOUT_MS)
+            let e = child_write_line(mut c, message, stderr_of(stderr_tail), deadline)
             if e.is_some() { closed = true }
             (.Some(move c), e)
         }
@@ -140,7 +143,7 @@ priv fn child_request(
 ) -> (std.sys.IoChild, std.Result<(), StdioFailure>) needs { std.sys.Clock, wire.Abort } {
     if wire.Abort.requested() { return (move child, .Err(.Aborted)) }
     let deadline = stdio_deadline(timeout_ms)
-    if child_write_line(mut child, message, stderr_of(stderr_tail)) is .Some(err) {
+    if child_write_line(mut child, message, stderr_of(stderr_tail), deadline) is .Some(err) {
         closed = true
         return (move child, .Err(err))
     }
@@ -178,12 +181,15 @@ priv fn child_request(
     }
 }
 
-priv fn child_write_line(mut child: std.sys.IoChild, message: str, stderr: str) -> Option<StdioFailure> {
+priv fn child_write_line(mut child: std.sys.IoChild, message: str, stderr: str, deadline: u64) -> Option<StdioFailure>
+    needs { std.sys.Clock, wire.Abort } {
     let line = message.clone()
     line.push("\n")
     let data = std.bytes.of_str(line)
     let sent = 0u64
     while sent < data.len() {
+        if wire.Abort.requested() { return .Some(.Aborted) }
+        if std.sys.Clock.now() >= deadline { return .Some(.TimedOut) }
         let wrote = try child.write_some(data.view_of()[sent..data.len()])
         match wrote {
             .Ok(n) => {
@@ -191,7 +197,10 @@ priv fn child_write_line(mut child: std.sys.IoChild, message: str, stderr: str) 
                 sent += n
             }
             .Err(e) => {
-                if e.kind is .WouldBlock { continue }
+                if e.kind is .WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    continue
+                }
                 return .Some(.Closed { stderr: stderr.clone() })
             }
         }
@@ -235,7 +244,7 @@ priv fn child_drain_stderr(mut child: std.sys.IoChild, mut stderr_tail: std.byte
 priv fn deliver_buffered_lines(
     mut child: std.sys.IoChild, mut stdout_buf: std.bytes.Bytes, stderr_tail: std.bytes.Bytes,
     max_bytes: u64, mut deadline: u64, timeout_ms: u64, mut answered: bool, on: str -> Heard,
-) -> bool needs { std.sys.Clock } fails { StdioFailure } {
+) -> bool needs { std.sys.Clock, wire.Abort } fails { StdioFailure } {
     if stdout_buf.len() > max_bytes {
         fail .Broken { message: "MCP stdio message exceeds $max_bytes bytes" }
     }
@@ -254,7 +263,7 @@ priv fn deliver_buffered_lines(
             .Answered => { answered = true }
             .Progressed => { deadline = stdio_deadline(timeout_ms) }
             .Ignored => {}
-            .Respond { message } => { let _ = child_write_line(mut child, message, stderr_of(stderr_tail)) }
+            .Respond { message } => { let _ = child_write_line(mut child, message, stderr_of(stderr_tail), deadline) }
         }
         if answered { return true }
     }

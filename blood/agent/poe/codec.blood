@@ -1,0 +1,397 @@
+// Strict v1 reader, v2 reader/writer. The typed reader denies unknown/duplicate keys and checks integer widths.
+// The cursor pass also requires fields with constructor defaults, including explicit nulls.
+namespace agent
+
+priv const POE_SNAPSHOT_LIMIT: u64 = 16_777_216
+priv const POE_HISTORY_LIMIT: u64 = 8192
+// Far above any real history, and low enough that adding to it cannot overflow.
+priv const POE_SEQUENCE_LIMIT: u64 = 4_611_686_018_427_387_904
+
+priv fn poe_field_count(key: str, version: u64) -> u64 {
+    match key {
+        "snapshot" => if version == 1 { 16 } else { 19 },
+        "jobs" => if version == 1 { 29 } else { 34 },
+        "artifacts" => if version == 1 { 5 } else { 7 },
+        "previews" | "receipts" => 14,
+        "worker_budget" => 4,
+        "attempts" => 7,
+        "handoff" => 13,
+        "result" => 14,
+        "trigger" | "attention" => 5,
+        "approved_grant" | "timeline" => 6,
+        "limits" | "quiet" | "cap" | "gaps" => 3,
+        "seen_triggers" => 4,
+        "sources" => 9,
+        "reminders" => 10,
+        _ => 0,
+    }
+}
+
+priv fn poe_array_bound(key: str) -> u64 {
+    match key {
+        "jobs" | "reminders" | "attention" => 1024,
+        "attempts" | "receipt_ids" => 64,
+        "artifacts" | "previews" => 256,
+        "receipts" => 512,
+        "check_argv" | "argv" => 32,
+        "sources" => 1,
+        "gaps" => 128,
+        _ => POE_HISTORY_LIMIT,
+    }
+}
+
+priv fn poe_shape(c: std.json.Cursor, key: str, depth: u64, version: u64) fails { std.json.Bad, wire.PoeStoreError } {
+    if depth > 32 { fail wire.PoeStoreError.TooLarge }
+    let fields = c
+    let count: u64 = 0
+    match c.kind()? {
+        .Object => {
+            let required = poe_field_count(key, version)
+            if required == 0 { fail wire.PoeStoreError.Corrupt }
+            while fields.next_field()? is .Some(f) {
+                count += 1
+                if count > required { fail wire.PoeStoreError.Corrupt }
+                let name = f.key_str()?
+                // Counts alone cannot distinguish an omitted defaulted v1 field replaced by a v2 field.
+                if version == 1 {
+                    match name {
+                        "previews" | "receipts" | "worker_budget" | "project_dir" | "check_argv" | "model" | "timeout_s" | "receipt_ids" | "sha256" => fail wire.PoeStoreError.Corrupt,
+                        "path" => if key == "artifacts" { fail wire.PoeStoreError.Corrupt },
+                        _ => {}
+                    }
+                }
+                poe_shape(f.value, name, depth + 1, version)?
+            }
+            if count != required { fail wire.PoeStoreError.Corrupt }
+        }
+        .Array => {
+            let limit = poe_array_bound(key)
+            while fields.next_elem()? is .Some(v) {
+                count += 1
+                if count > limit { fail wire.PoeStoreError.TooLarge }
+                poe_shape(v, key, depth + 1, version)?
+            }
+        }
+        .Str => if c.as_str()?.len() > 65_536 { fail wire.PoeStoreError.TooLarge },
+        _ => {}
+    }
+}
+
+priv fn poe_check_json(text: str) fails { wire.PoeStoreError } {
+    if text.len() > POE_SNAPSHOT_LIMIT { fail .TooLarge }
+    let docs = std.json.Cursor.new(text)
+    try {
+        let .Some(root) = docs.next_doc()? else { fail wire.PoeStoreError.Corrupt }
+        if !docs.at_end() { fail wire.PoeStoreError.Corrupt }
+        let version = root.field("schema_version")?.as_u64()?
+        if version != 1 && version != 2 { fail wire.PoeStoreError.UnsupportedVersion }
+        poe_shape(root, "snapshot", 0, version)?
+    } catch { std.json.Bad { .. } => fail .Corrupt, _ => ? }
+}
+
+priv fn poe_unique_artifacts(artifacts: Vec<wire.PoeArtifact>) -> bool {
+    let ids = Set.new<str>()
+    for a in artifacts {
+        if a.id.is_empty() || !ids.insert(a.id.clone()) { return false }
+    }
+    true
+}
+
+priv fn poe_valid_attempts(j: wire.PoeJob) -> bool {
+    let previous: u64 = 0
+    for a in j.attempts {
+        let h = a.handoff
+        if a.number <= previous || a.number >= j.next_attempt || a.number != h.attempt || a.stage != h.stage { return false }
+        if h.job_id != j.id || h.job_revision == 0 || h.job_revision > j.revision || h.base_revision != j.base_revision { return false }
+        if !poe_time(a.started_at_ms) || !poe_time(h.deadline_ms) { return false }
+        if a.finished_at_ms is .Some(end) && !poe_time(end) { return false }
+        if a.finished_at_ms.is_none() && (j.state != .Running || h.job_revision != j.revision || a.number != j.attempts[j.attempts.len() - 1].number) { return false }
+        for e in h.allowed_effects { if e.requires_fresh_decision() { return false } }
+        if a.result is .Some(res) {
+            if res.job_id != j.id || res.job_revision != h.job_revision || res.attempt != a.number || res.stage != a.stage { return false }
+            if !poe_time(res.at_ms) || a.finished_at_ms != .Some(res.at_ms) || !poe_unique_artifacts(res.artifacts) { return false }
+            if a.accepted && (res.outcome != .Succeeded || res.base_revision != h.base_revision) { return false }
+        } else if a.accepted { return false }
+        previous = a.number
+    }
+    true
+}
+
+// A running job has exactly one open attempt: the latest, for its current stage and revision.
+priv fn poe_valid_running(j: wire.PoeJob) -> bool {
+    if j.state != .Running { return true }
+    if j.attempts.is_empty() { return false }
+    let last = j.attempts[j.attempts.len() - 1]
+    last.finished_at_ms.is_none() && last.result.is_none() && last.stage == j.stage && last.handoff.job_revision == j.revision
+}
+
+priv fn poe_valid_operation(j: wire.PoeJob, decisions: Set<str>) -> bool {
+    if j.pending_operation_id is .Some(id) {
+        if id.is_empty() || j.state.is_terminal() || j.pending_effect.is_some() || j.approved_grant.is_some() { return false }
+    }
+    if j.pending_effect is .Some(e) {
+        if j.state != .WaitingUser || !e.requires_fresh_decision() || j.stale || j.approved_grant.is_some() { return false }
+        if j.pending_target.is_empty() || (j.pending_approval_op_id ?? "").is_empty() { return false }
+        if j.pending_return_state != .Some(.Queued) && j.pending_return_state != .Some(.ReadyForReview) { return false }
+    } else if !j.pending_target.is_empty() || j.pending_approval_op_id.is_some() || j.pending_return_state.is_some() { return false }
+    if j.approved_grant is .Some(g) {
+        if j.state != .Queued && j.state != .Running && j.state != .ReadyForReview { return false }
+        if j.stale || g.job_revision != j.revision || !g.effect.requires_fresh_decision() || !decisions.contains(g.decision_id) { return false }
+        if g.operation_id.is_empty() || g.target.is_empty() || !poe_time(g.approved_at_ms) || g.approved_at_ms >= j.limits.deadline_ms { return false }
+    }
+    true
+}
+
+priv fn poe_matches_preview(j: wire.PoeJob, p: wire.PoeHandoffPreview) -> bool {
+    j.id == "job-${p.preview_id}" && j.trigger.source == POE_HANDOFF_SOURCE && j.trigger.id == p.preview_id
+        && j.trigger.revision == p.base_revision && j.base_revision == p.base_revision && j.trigger.summary == p.title
+        && j.trigger.at_ms >= p.created_at_ms && j.trigger.at_ms < p.limits.deadline_ms
+        && j.title == p.title && j.goal == p.goal && j.project == p.destination_label && j.project_dir == p.project_dir
+        && j.check_argv == p.check_argv && j.check == std.text.join(p.check_argv, " ") && j.model == p.model
+        && j.timeout_s == p.timeout_s && j.allowed_effects == p.allowed_effects && j.never_do == p.never_do
+        && j.limits.max_turns == p.limits.max_turns && j.limits.max_attempts == p.limits.max_attempts && j.limits.deadline_ms == p.limits.deadline_ms
+}
+
+priv fn poe_valid_artifact(a: wire.PoeArtifact) -> bool {
+    if !poe_safe_id(a.id) || !poe_word(a.kind) || !poe_preview_text(a.summary, 4096) || poe_redact_text(a.detail) != a.detail { return false }
+    if poe_redact_text(a.path) != a.path || poe_redact_text(a.id) != a.id || poe_redact_text(a.kind) != a.kind { return false }
+    if !a.path.is_empty() {
+        if !poe_hex(a.sha256, 64) || a.path.len() > 4096 { return false }
+        for part in a.path.split("/") { if !poe_word(part) { return false } }
+    } else if !a.sha256.is_empty() { return false }
+    if a.kind != "patch" { return true }
+    let d = std.json.decode<wire.PoeDiffSummary>(a.detail) catch { std.json.Bad { .. } => return false }
+    !a.path.is_empty() && d.patch_sha256 == a.sha256 && d.patch_path == a.path && d.patch_artifact_id == a.id
+        && d.files_changed > 0 && d.files_changed <= 128 && d.added_lines <= 1_048_576 && d.removed_lines <= 1_048_576
+        && d.added_lines + d.removed_lines >= d.files_changed
+}
+
+priv fn poe_valid_receipt(j: wire.PoeJob, rec: wire.PoeExecutionReceipt) -> bool {
+    if !poe_safe_id(rec.id) || rec.argv != j.check_argv || rec.base_revision != j.base_revision || !poe_time(rec.duration_ms) || !poe_time(rec.created_at_ms) { return false }
+    if rec.stdout_excerpt.len() > 4096 || rec.stderr_excerpt.len() > 4096 { return false }
+    if rec.stdout_excerpt != poe_redact_text(rec.stdout_excerpt) || rec.stderr_excerpt != poe_redact_text(rec.stderr_excerpt) { return false }
+    if !rec.patch_sha256.is_empty() && (!poe_hex(rec.patch_sha256, 64) || rec.stage != .Verify || rec.patch_sha256 != poe_patch_digest(j, rec.job_revision, rec.attempt)) { return false }
+    for a in j.attempts {
+        if a.number != rec.attempt { continue }
+        if a.finished_at_ms is .Some(end) && rec.created_at_ms > end { return false }
+        return rec.stage == a.stage && a.stage != .Report && rec.job_revision == a.handoff.job_revision && rec.created_at_ms >= a.started_at_ms
+    }
+    false
+}
+
+priv fn poe_valid_worker(j: wire.PoeJob, receipts: Vec<wire.PoeExecutionReceipt>) -> bool {
+    if j.pending_effect.is_some() || j.approved_grant.is_some() || j.turns_used > j.limits.max_turns { return false }
+    let index: u64 = 0
+    let reproduced = false
+    let expected = wire.PoeStage.Investigate
+    let revision: u64 = 1
+    let turns: u64 = 0
+    for a in j.attempts {
+        let h = a.handoff
+        if h.job_revision < revision { return false }
+        if h.job_revision != revision {
+            expected = if reproduced { .Prepare } else { .Investigate }
+            revision = h.job_revision
+        }
+        if h.stage != expected || h.remaining_turns > j.limits.max_turns - turns { return false }
+        if h.goal != j.goal || h.check != j.check || h.deadline_ms != j.limits.deadline_ms || (h.remaining_turns == 0) != (h.stage == .Verify) || h.remaining_turns > poe_stage_cap(h.stage) { return false }
+        if h.allowed_effects != poe_stage_effects(h.stage, j.allowed_effects) || a.started_at_ms < j.trigger.at_ms || a.started_at_ms >= h.deadline_ms { return false }
+        if h.stage != .Investigate && !reproduced { return false }
+        if a.result is .Some(res) {
+            if res.at_ms < a.started_at_ms || res.turns_used > h.remaining_turns || res.summary != poe_redact_output(res.summary) { return false }
+            if !res.checks_run.is_empty() && res.checks_run != [j.check.clone()] { return false }
+            for text in res.evidence { if text != poe_redact_output(text) { return false } }
+            for text in res.uncertainties { if text != poe_redact_output(text) { return false } }
+            turns += res.turns_used
+            if !res.artifacts.is_empty() && (a.stage != .Prepare || res.outcome != .Succeeded) { return false }
+            if a.accepted {
+                // A Report's own verification is judged against the current revision below; older ones keep these.
+                if a.stage == .Report {
+                    if res.turns_used == 0 || res.at_ms >= j.limits.deadline_ms { return false }
+                } else if !poe_stage_evidence(j, res, receipts) { return false }
+                if a.stage == .Investigate { reproduced = true }
+                expected = a.stage.next() ?? .Report
+            } else if res.outcome == .VerificationFailed {
+                if !poe_stage_evidence(j, res, receipts) { return false }
+                expected = .Prepare
+            }
+            for art in res.artifacts {
+                if index >= j.artifacts.len() || !poe_valid_artifact(art) || art.revision != j.base_revision { return false }
+                let saved = j.artifacts[index]
+                if saved.id != art.id || saved.kind != art.kind || saved.revision != art.revision || saved.detail != art.detail
+                    || saved.summary != art.summary || saved.sha256 != art.sha256 || saved.path != art.path { return false }
+                index += 1
+            }
+        } else if a.finished_at_ms.is_some() { turns += h.remaining_turns }
+    }
+    if turns != j.turns_used || (j.stage != .Investigate && !reproduced) { return false }
+    if j.revision != revision { expected = if reproduced { .Prepare } else { .Investigate } }
+    if (j.state == .Queued || j.state == .Running) && j.stage != expected { return false }
+    if j.state == .ReadyForReview || j.state == .Done {
+        if j.attempts.is_empty() || j.stage != .Report { return false }
+        let last = j.attempts[j.attempts.len() - 1]
+        if !last.accepted || last.stage != .Report { return false }
+        if j.state == .ReadyForReview && (j.stale || last.handoff.job_revision != j.revision || !has_verified_artifact(j)) { return false }
+    }
+    index == j.artifacts.len()
+}
+
+priv fn validate_poe_handoffs(s: wire.PoeSnapshot, jobs: Map<str, u64>) fails { wire.PoeStoreError } {
+    if s.worker_budget.schema_version != 1 { fail .UnsupportedVersion }
+    if s.worker_budget.day < 0 || s.worker_budget.day > POE_MAX_MS / 86_400_000 || s.worker_budget.used > s.worker_budget.limit { fail .Corrupt }
+    let ids = Set.new<str>()
+    let confirmed = Set.new<str>()
+    for p in s.previews {
+        if !poe_valid_preview(p) || !ids.insert(p.preview_id.clone()) { fail .Corrupt }
+        if p.confirmed_job_id is .Some(id) {
+            let .Some(i) = jobs.lookup(id) else { fail .Corrupt }
+            if !confirmed.insert(id.clone()) || !poe_matches_preview(s.jobs[i], p) { fail .Corrupt }
+        }
+    }
+    let pending = Map.new<str, str>()
+    for j in s.jobs {
+        if j.trigger.source != POE_HANDOFF_SOURCE {
+            if !j.project_dir.is_empty() || !j.check_argv.is_empty() || !j.model.is_empty() || j.timeout_s != 60 || !j.receipt_ids.is_empty() { fail .Corrupt }
+            for art in j.artifacts { if !art.path.is_empty() || !art.sha256.is_empty() { fail .Corrupt } }
+            for attempt in j.attempts {
+                if attempt.result is .Some(res) {
+                    for art in res.artifacts { if !art.path.is_empty() || !art.sha256.is_empty() { fail .Corrupt } }
+                }
+            }
+            continue
+        }
+        if !confirmed.contains(j.id) || !poe_valid_worker(j, s.receipts) { fail .Corrupt }
+        for id in j.receipt_ids {
+            if pending.contains(id) { fail .Corrupt }
+            pending.insert(id.clone(), j.id.clone())
+        }
+    }
+    for rec in s.receipts {
+        let .Some(i) = jobs.lookup(rec.job_id) else { fail .Corrupt }
+        if pending.remove(rec.id) != .Some(rec.job_id.clone()) || !poe_valid_receipt(s.jobs[i], rec) { fail .Corrupt }
+    }
+    if pending.len() != 0 { fail .Corrupt }
+}
+
+priv fn validate_poe_snapshot(s: wire.PoeSnapshot) fails { wire.PoeStoreError } {
+    if s.schema_version != 2 { fail .UnsupportedVersion }
+    if s.quiet.start_hour >= 24 || s.quiet.end_hour >= 24 || s.cap.used > s.cap.limit { fail .Corrupt }
+    if s.timeline_base > POE_SEQUENCE_LIMIT || s.last_visit_seq > s.timeline_base + s.timeline.len() { fail .Corrupt }
+    if s.last_wall_ms is .Some(ms) && !poe_time(ms) { fail .Corrupt }
+    if s.last_visit_at_ms is .Some(ms) && !poe_time(ms) { fail .Corrupt }
+    let decisions = Set.new<str>()
+    for d in s.used_decisions { if d.is_empty() || !decisions.insert(d.clone()) { fail .Corrupt } }
+    let jobs = Map.new<str, u64>()
+    let granted = Set.new<str>()
+    let known = Set.new<str>()
+    let running = false
+    for i in 0..s.jobs.len() {
+        let j = s.jobs[i]
+        if j.id.is_empty() || jobs.contains(j.id) || j.revision == 0 || j.next_attempt == 0 || j.base_revision.is_empty() { fail .Corrupt }
+        if !poe_time(j.updated_at_ms) || !poe_time(j.trigger.at_ms) || !poe_time(j.limits.deadline_ms) { fail .Corrupt }
+        if j.limits.max_attempts == 0 || j.limits.max_turns == 0 || !poe_unique_artifacts(j.artifacts) { fail .Corrupt }
+        if j.state == .Running { if running { fail .Corrupt }; running = true }
+        for e in j.allowed_effects { if e.requires_fresh_decision() { fail .Corrupt } }
+        if !poe_valid_attempts(j) || !poe_valid_running(j) || !poe_valid_operation(j, decisions) { fail .Corrupt }
+        // One decision approves one effect on one job.
+        if j.approved_grant is .Some(g) && !granted.insert(g.decision_id.clone()) { fail .Corrupt }
+        jobs.insert(j.id.clone(), i)
+    }
+    validate_poe_handoffs(s, jobs)?
+    let deliveries = Set.new<str>()
+    let current = Set.new<str>()
+    let owners = Map.new<str, str>()
+    for t in s.seen_triggers {
+        if t.job_id.is_empty() || t.id.is_empty() || t.source.is_empty() || t.revision.is_empty() { fail .Corrupt }
+        let key = "${t.source.len()}:${t.source}${t.id.len()}:${t.id}"
+        if owners.lookup(key) is .Some(id) && id != t.job_id { fail .Corrupt }
+        owners.insert(key.clone(), t.job_id.clone())
+        if !deliveries.insert("$key:${t.revision}") { fail .Corrupt }
+        let _ = known.insert(t.job_id.clone())
+        if t.source == POE_HANDOFF_SOURCE {
+            let .Some(i) = jobs.lookup(t.job_id) else { fail .Corrupt }
+            if s.jobs[i].base_revision != t.revision { fail .Corrupt }
+        }
+        // A retired job leaves its replay keys behind.
+        let .Some(i) = jobs.lookup(t.job_id) else { continue }
+        let active = s.jobs[i].trigger
+        if active.id != t.id || active.source != t.source { fail .Corrupt }
+        if active.revision == t.revision { let _ = current.insert(t.job_id.clone()) }
+    }
+    if current.len() != jobs.len() { fail .Corrupt }
+    for e in s.timeline {
+        if !poe_time(e.at_ms) || (!e.job_id.is_empty() && !jobs.contains(e.job_id) && !known.contains(e.job_id)) { fail .Corrupt }
+    }
+    let attention = Set.new<str>()
+    for a in s.attention {
+        let .Some(i) = jobs.lookup(a.job_id) else { fail .Corrupt }
+        if !attention.insert(a.job_id.clone()) || a.job_revision != s.jobs[i].revision { fail .Corrupt }
+        if a.notified_revision.is_some() != a.notified_at_ms.is_some() { fail .Corrupt }
+        if a.notified_revision is .Some(rev) && rev != a.job_revision { fail .Corrupt }
+        if a.snoozed_until_ms is .Some(ms) && !poe_time(ms) { fail .Corrupt }
+        if a.notified_at_ms is .Some(ms) && !poe_time(ms) { fail .Corrupt }
+    }
+    let reminders = Set.new<str>()
+    for item in s.reminders {
+        if !poe_valid_reminder(item) || !reminders.insert(item.id.clone()) { fail .Corrupt }
+    }
+    for src in s.sources { if !poe_valid_source(src) { fail .Corrupt } }
+    for gap in s.gaps {
+        if !poe_time(gap.from_ms) || !poe_time(gap.to_ms) || gap.to_ms < gap.from_ms { fail .Corrupt }
+    }
+}
+
+priv fn trim_poe_timeline(mut timeline: Vec<wire.PoeTimelineEntry>, mut base: u64) fails { wire.PoeStoreError } {
+    if base > std.u64.MAX - timeline.len() { fail .TooLarge }
+    if timeline.len() <= POE_HISTORY_LIMIT { return }
+    let removed = timeline.len() - POE_HISTORY_LIMIT
+    base += removed
+    timeline = timeline.slice(removed, timeline.len())
+}
+
+// Only internal occurrences have a separate, non-rewindable high-water mark. Never evict a local
+// event delivery: replaying an old revision would otherwise invalidate a newer job.
+priv fn trim_poe_history(mut s: wire.PoeSnapshot) fails { wire.PoeStoreError } {
+    trim_poe_timeline(mut s.timeline, mut s.timeline_base)?
+    trim_poe_gaps(mut s.gaps)
+    if s.seen_triggers.len() <= POE_HISTORY_LIMIT { return }
+    let remove = s.seen_triggers.len() - POE_HISTORY_LIMIT
+    let kept: Vec<wire.PoeTriggerRef> = []
+    for t in s.seen_triggers {
+        let obsolete = false
+        if remove > 0 && t.source == POE_REMINDER_SOURCE {
+            let n = std.num.parse_u64(t.revision) ?? 0
+            for item in s.reminders {
+                if item.id == t.id && n > 0 && n < item.occurrence { obsolete = true; break }
+            }
+        }
+        if obsolete { remove -= 1 } else { kept.push(t.clone()) }
+    }
+    if remove > 0 { fail .TooLarge }
+    s.seen_triggers = kept
+}
+
+pub fn encode_poe_snapshot(s: wire.PoeSnapshot) -> str fails { wire.PoeStoreError } {
+    if s.schema_version != 2 { fail .UnsupportedVersion }
+    if s.jobs.len() > 1024 || s.reminders.len() > 1024 || s.sources.len() > 1 || s.used_decisions.len() > POE_HISTORY_LIMIT { fail .TooLarge }
+    if s.timeline.len() > POE_HISTORY_LIMIT || s.seen_triggers.len() > POE_HISTORY_LIMIT || s.gaps.len() > 128 {
+        let bounded = s.clone()
+        trim_poe_history(mut bounded)?
+        return encode_poe_snapshot(bounded)?
+    }
+    let w = std.json.Writer.new()
+    w.value(s)
+    let text = w.finish()
+    poe_check_json(text)?
+    validate_poe_snapshot(s)?
+    text
+}
+
+pub fn decode_poe_snapshot(text: str) -> wire.PoeSnapshot fails { wire.PoeStoreError } {
+    poe_check_json(text)?
+    let s = std.json.decode<wire.PoeSnapshot>(text) catch { std.json.Bad { .. } => fail .Corrupt }
+    // Constructor defaults supply only the fields excluded by the v1 shape pass. No I/O on read.
+    s.schema_version = 2
+    validate_poe_snapshot(s)?
+    s
+}

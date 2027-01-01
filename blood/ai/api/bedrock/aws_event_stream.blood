@@ -34,13 +34,24 @@ pub fn AwsEventStream.cut_short(s: AwsEventStream) -> bool {
     s.buf.len() > 0
 }
 
-/// The next whole message, or None until more bytes arrive.
+/// The next whole message, or None until more bytes arrive. A malformed frame is discarded so it
+/// cannot be reported again on later reads.
 pub fn AwsEventStream.next(mut s: AwsEventStream) -> Option<AwsFrame> fails { AwsFrameError } {
     let have = s.buf.len()
     if have < AWS_PRELUDE { return .None }
-    let total = aws_frame_length(s.buf.view_of()[0..AWS_PRELUDE])?
+    let total = aws_frame_length(s.buf.view_of()[0..AWS_PRELUDE]) catch {
+        AwsFrameError { detail } => {
+            s.buf.clear()
+            fail AwsFrameError { detail: detail.clone() }
+        }
+    }
     if have < total { return .None }
-    let frame = aws_read_frame(s.buf.view_of()[0..total])?
+    let frame = aws_read_frame(s.buf.view_of()[0..total]) catch {
+        AwsFrameError { detail } => {
+            s.buf.consume(total)
+            fail AwsFrameError { detail: detail.clone() }
+        }
+    }
     s.buf.consume(total)
     .Some(frame)
 }

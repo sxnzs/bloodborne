@@ -1,0 +1,121 @@
+// What a check's own output proves. A test runner reports how many tests it ran; an exit code alone does not.
+// Code under test can still forge this output, so a pass means only that the check exited 0 and reported as much.
+namespace agent
+
+@derive(Copy)
+priv struct PoeTally {
+    ran: u64 = 0
+    skipped: u64 = 0
+}
+
+priv fn poe_runner(argv: Vec<str>) -> str {
+    if argv.is_empty() { return "" }
+    poe_check_name(argv[0])
+}
+
+priv fn poe_receipt_text(r: wire.PoeExecutionReceipt) -> str { "${r.stdout_excerpt}\n${r.stderr_excerpt}" }
+
+// The number written before `word`, as in "3 passed", or after it, as in "# tests 3".
+priv fn poe_count(words: Vec<str>, word: str, after: bool) -> Option<u64> {
+    for i in 0..words.len() {
+        if words[i] != word { continue }
+        if !after && i == 0 { continue }
+        let at = if after { i + 1 } else { i - 1 }
+        if at >= words.len() { continue }
+        let n = std.num.parse_u64(words[at]) catch { std.Malformed { .. } => continue, std.Overflow => continue }
+        return .Some(n)
+    }
+    .None
+}
+
+priv fn poe_words_of(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    for word in line.replace(",", " ").replace(";", " ").replace("=", " ").replace("(", " ").replace(")", " ").split_whitespace() {
+        words.push(word.clone())
+    }
+    words
+}
+
+priv fn poe_tally(runner: str, text: str) -> Option<PoeTally> {
+    let total = PoeTally {}
+    let found = false
+    for line in text.split("\n") {
+        let words = poe_words_of(line)
+        if words.is_empty() { continue }
+        match runner {
+            "python3" => {
+                if words[0] == "Ran" && words.len() > 2 {
+                    if poe_count(words, "Ran", true) is .Some(n) { total.ran = n; found = true }
+                }
+                if words[0] == "OK" || words[0] == "FAILED" { total.skipped = poe_count(words, "skipped", true) ?? 0 }
+            }
+            "pytest" => {
+                if !words.contains("in") { continue }
+                let ran: u64 = 0
+                let any = false
+                for word in ["passed", "failed", "error", "errors", "skipped", "xfailed", "xpassed"] {
+                    if poe_count(words, word, false) is .Some(n) { ran = ran.saturating_add(n); any = true }
+                }
+                if any {
+                    total = PoeTally { ran, skipped: (poe_count(words, "skipped", false) ?? 0).saturating_add(poe_count(words, "xfailed", false) ?? 0) }
+                    found = true
+                }
+            }
+            "cargo" => {
+                if !line.starts_with("test result:") { continue }
+                let ignored = (poe_count(words, "ignored", false) ?? 0)
+                total.ran = total.ran.saturating_add(poe_count(words, "passed", false) ?? 0).saturating_add(poe_count(words, "failed", false) ?? 0)
+                total.skipped = total.skipped.saturating_add(ignored)
+                found = true
+            }
+            "node" => {
+                if words.len() != 3 || (words[0] != "#" && words[0] != "ℹ") { continue }
+                if words[1] == "tests" { if poe_count(words, "tests", true) is .Some(n) { total.ran = n; found = true } }
+                if words[1] == "skipped" || words[1] == "todo" { total.skipped = total.skipped.saturating_add(poe_count(words, words[1], true) ?? 0) }
+            }
+            "ctest" => {
+                if line.contains("***Skipped") || line.contains("***Not Run") { total.skipped += 1 }
+                if line.contains("tests failed out of") {
+                    if poe_count(words, "of", true) is .Some(n) { total.ran = n; found = true }
+                }
+            }
+            _ => {}
+        }
+    }
+    if found { .Some(total) } else { .None }
+}
+
+// Runners that always print a summary when they succeed. A single test script may print nothing.
+priv fn poe_reports(argv: Vec<str>) -> bool {
+    match poe_runner(argv) {
+        "pytest" | "cargo" | "node" | "ctest" => true,
+        "python3" => argv.contains("unittest"),
+        _ => false,
+    }
+}
+
+/// True when the run is a failure of the check, not a failure to run it. Each runner has its own exit code.
+pub fn poe_check_failed(r: wire.PoeExecutionReceipt) -> bool {
+    if r.timed_out { return false }
+    match poe_runner(r.argv) {
+        // cargo also exits 101 when it cannot start at all, for example without its dependencies.
+        "cargo" => {
+            let text = poe_receipt_text(r)
+            r.exit_code == 101 && (text.contains("test result: FAILED") || text.contains("could not compile"))
+        }
+        "ctest" => r.exit_code == 8,
+        _ => r.exit_code == 1,
+    }
+}
+
+/// True when the patched run exited 0 and ran at least as many tests as the failing run, skipping no more.
+pub fn poe_check_passed(before: wire.PoeExecutionReceipt, after: wire.PoeExecutionReceipt) -> bool {
+    if after.timed_out || after.exit_code != 0 { return false }
+    let runner = poe_runner(after.argv)
+    let old = poe_tally(runner, poe_receipt_text(before))
+    let fresh = poe_tally(runner, poe_receipt_text(after))
+    let .Some(new) = fresh else { return old.is_none() && !poe_reports(after.argv) }
+    if poe_reports(after.argv) && new.ran <= new.skipped { return false }
+    let .Some(prior) = old else { return true }
+    new.ran >= prior.ran && new.skipped <= prior.skipped
+}

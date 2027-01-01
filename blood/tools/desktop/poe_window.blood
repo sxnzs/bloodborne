@@ -1,0 +1,140 @@
+// The human picks a tile, not a monitor number or a rectangle supplied by a model.
+namespace tools
+
+/// A window on the terminal's current Hyprland workspace. Coordinates are logical pixels.
+@derive(Eq)
+pub struct PoeWindow {
+    pub id: str
+    pub app: str
+    pub title: str
+    pub pid: i64
+    pub workspace: i64
+    pub monitor: i64
+    pub x: i64
+    pub y: i64
+    pub width: i64
+    pub height: i64
+}
+
+/// Only the local picker sees the list. The model cannot select or change its target.
+pub struct PoeWindows {
+    pub panel: PoeWindow
+    pub choices: Vec<PoeWindow>
+    pub layers: Vec<str>
+}
+
+/// The binding for one foreground run. No serializable or reusable desktop grant.
+pub struct PoeTarget {
+    pub panel: PoeWindow
+    pub window: PoeWindow
+    pub layers: Vec<str>
+    pub control: bool
+}
+
+priv fn integer_field(v: std.json.Value, key: str) -> Option<i64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_i64()
+}
+
+priv fn window_pair(v: std.json.Value, field: str) -> Option<(i64, i64)> {
+    let .Some(.List { items }) = v.get_view(field) else { return .None }
+    if items.len() != 2 { return .None }
+    let .Some(x) = items[0].as_i64() else { return .None }
+    let .Some(y) = items[1].as_i64() else { return .None }
+    if x < -32768 || x > 32767 || y < -32768 || y > 32767 { return .None }
+    .Some((x, y))
+}
+
+priv fn poe_visible(v: std.json.Value) -> bool {
+    opt_bool(v, "visible") != .Some(false) && opt_bool(v, "hidden") != .Some(true)
+        && opt_bool(v, "mapped") != .Some(false) && (bool_arg(v, "mapped") || bool_arg(v, "visible"))
+}
+
+priv fn poe_window(v: std.json.Value) -> Option<PoeWindow> {
+    let id = str_arg(v, "address")
+    let app = str_arg(v, "class")
+    let .Some(title) = opt_str_arg(v, "title") else { return .None }
+    let .Some(ws) = v.get_view("workspace") else { return .None }
+    let .Some(workspace) = integer_field(ws, "id") else { return .None }
+    let .Some(monitor) = integer_field(v, "monitor") else { return .None }
+    let .Some(pid) = integer_field(v, "pid") else { return .None }
+    let .Some((x, y)) = window_pair(v, "at") else { return .None }
+    let .Some((width, height)) = window_pair(v, "size") else { return .None }
+    if !is_window_id(id) || id == "0x0" || app.is_empty() || !poe_visible(v) || workspace <= 0 || monitor < 0 || pid <= 0
+        || width <= 0 || height <= 0 || width > 8192 || height > 8192 || bool_arg(v, "pinned") { return .None }
+    .Some(PoeWindow { id, app, title, pid, monitor, workspace, x, y, width, height })
+}
+
+priv fn same_output(monitors: std.json.Value, tile: PoeWindow) -> bool {
+    let .List { items } = monitors else { return false }
+    for i in 0..items.len() {
+        let m = items[i]
+        if integer_field(m, "id") != .Some(tile.monitor) || !bool_arg(m, "focused") { continue }
+        let .Some(ws) = m.get_view("activeWorkspace") else { return false }
+        if integer_field(ws, "id") != .Some(tile.workspace) || opt_bool(m, "dpmsStatus") != .Some(true) { return false }
+        if m.get_view("specialWorkspace") is .Some(s) && integer_field(s, "id") != .Some(0) { return false }
+        let .Some(x) = integer_field(m, "x") else { return false }
+        let .Some(y) = integer_field(m, "y") else { return false }
+        let .Some(w) = integer_field(m, "width") else { return false }
+        let .Some(h) = integer_field(m, "height") else { return false }
+        let scale = num_arg(m, "scale") ?? 0.0
+        let rotated = (integer_field(m, "transform") ?? 0) % 2 != 0
+        return scale > 0.0 && tile.x >= x && tile.y >= y
+            && (tile.x + tile.width).to_f64() <= x.to_f64() + (if rotated { h } else { w }).to_f64() / scale
+            && (tile.y + tile.height).to_f64() <= y.to_f64() + (if rotated { w } else { h }).to_f64() / scale
+    }
+    false
+}
+
+// A crop is not a private window surface. Refuse ambiguous geometry and other overlapping clients.
+priv fn unobstructed(w: PoeWindow, clients: std.json.Value) -> bool {
+    let .List { items } = clients else { return false }
+    for i in 0..items.len() {
+        let v = items[i]
+        if !poe_visible(v) || str_arg(v, "address") == w.id { continue }
+        if integer_field(v, "monitor") != .Some(w.monitor) { continue }
+        let .Some(ws) = v.get_view("workspace") else { return false }
+        if integer_field(ws, "id") != .Some(w.workspace) && !bool_arg(v, "pinned") { continue }
+        let .Some((x, y)) = window_pair(v, "at") else { return false }
+        let .Some((width, height)) = window_pair(v, "size") else { return false }
+        if x < w.x + w.width && x + width > w.x && y < w.y + w.height && y + height > w.y { return false }
+    }
+    true
+}
+
+priv fn poe_tiles(clients: std.json.Value, monitors: std.json.Value, panel: str, layers: Vec<str>) -> PoeWindows fails { Refusal } {
+    let missing = Refusal { message: "Keep the Poe terminal visible and focused on a regular, unlocked workspace." }
+    let .List { items } = clients else { fail missing }
+    let owner: Option<PoeWindow> = .None
+    for i in 0..items.len() {
+        if str_arg(items[i], "address") == panel { owner = poe_window(items[i]) }
+    }
+    let .Some(host) = owner else { fail missing }
+    if !same_output(monitors, host) { fail missing }
+    let choices: Vec<PoeWindow> = []
+    for i in 0..items.len() {
+        let .Some(w) = poe_window(items[i]) else { continue }
+        if w.id == panel || w.workspace != host.workspace || w.monitor != host.monitor { continue }
+        if same_output(monitors, w) && unobstructed(w, clients) { choices.push(w.clone()) }
+    }
+    PoeWindows { panel: host.clone(), choices, layers: layers.clone() }
+}
+
+/// The only window enumeration shown to a human. Never return these titles as a tool result.
+pub fn poe_windows(setup: Setup) -> PoeWindows needs { std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
+    let panel = active_window(setup)?
+    let windows = poe_tiles(hyprland_json(setup, "clients")?, hyprland_json(setup, "monitors")?, panel, open_layers(setup)?)?
+    if active_window(setup)? != panel { fail Refusal { message: "Focus changed during selection." } }
+    windows
+}
+
+priv fn recheck(setup: Setup, target: PoeTarget, focused: str) needs { std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
+    check_abort()?
+    let tiles = poe_tiles(hyprland_json(setup, "clients")?, hyprland_json(setup, "monitors")?, target.panel.id, open_layers(setup)?)?
+    // The shell may update the terminal title while working. Its address, PID and workspace must not change.
+    if tiles.panel.pid != target.panel.pid || tiles.panel.app != target.panel.app || tiles.panel.workspace != target.panel.workspace
+        || tiles.panel.monitor != target.panel.monitor || !tiles.choices.contains(target.window) || tiles.layers != target.layers
+        || active_window(setup)? != focused {
+        fail Refusal { message: "Workspace, focus, layer or window changed. Reopen Poe desktop to choose again." }
+    }
+}

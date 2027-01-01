@@ -5,6 +5,8 @@ const CURL: str = "/usr/bin/curl"
 
 // curl refuses a config line over 10 MiB, so a larger body goes through a private file.
 const INLINE_BODY_LIMIT: u64 = 8_000_000
+// A response head longer than this is treated as broken instead of buffered without bound.
+const MAX_RESPONSE_HEAD: u64 = 262_144
 
 // How often a silent response is checked for abort.
 const POLL_NS: u64 = 50_000_000
@@ -28,7 +30,7 @@ priv fn curl_send(call: HttpCall, on: Received -> bool)
     needs { std.sys.Process, std.sys.Fs, std.sys.Random, wire.Abort } fails { TransportError } {
     if wire.Abort.requested() { fail .Aborted }
     check_headers(call.headers)?
-    if call.body.len() <= INLINE_BODY_LIMIT {
+    if call.body.len() <= INLINE_BODY_LIMIT && escaped_len(call.body) <= INLINE_BODY_LIMIT {
         return curl_run(curl_config(call, .None), call.idle_ms, on)?
     }
     let dir = spill_body(call.body)?
@@ -50,11 +52,16 @@ priv fn spill_body(body: str) -> str needs { std.sys.Fs, std.sys.Random } fails 
     let drawn = try std.sys.Random.bytes(12)
     let .Ok(random) = drawn else { fail .Network { detail: "Cannot draw random bytes for the request body" } }
     let dir = "/tmp/blood-ai-${std.enc.hex_str(random.view_of())}"
+    let created = false
     try {
         std.sys.Fs.create_dir_mode(dir, 0o700)?
+        created = true
         std.sys.write_text("$dir/body.json", body)?
     } catch {
-        std.sys.IoError { path, .. } => fail .Network { detail: "Cannot write request body to $path" }
+        std.sys.IoError { path, .. } => {
+            if created { discard_spill(dir) }
+            fail .Network { detail: "Cannot write request body to $path" }
+        }
     }
     dir
 }
@@ -80,6 +87,16 @@ priv fn curl_config(call: HttpCall, body_file: Option<str>) -> str {
         put_option(mut c, "data-raw", call.body)
     }
     c.into_str_lossy()
+}
+
+// The size `value` takes inside a quoted curl config line once special bytes are escaped.
+priv fn escaped_len(value: str) -> u64 {
+    let extra: u64 = 0
+    for i in 0..value.len {
+        let b = value.byte(i)
+        if b == '\\' || b == '"' || b == '\n' || b == '\r' { extra += 1 }
+    }
+    value.len + extra
 }
 
 // curl reads a quoted value with backslash escapes.
@@ -155,6 +172,7 @@ priv fn curl_pump(
         std.sys.IoError { .. } => return .Broken { detail: "curl did not accept the request" }
     }
     let pending = std.bytes.Bytes.new()
+    let scanned: u64 = 0
     let silent_ns = 0u64
     loop {
         if wire.Abort.requested() { return .Aborted }
@@ -163,7 +181,8 @@ priv fn curl_pump(
             .Ok(n) => {
                 if n == 0 { return .Eof }
                 silent_ns = 0
-                if !deliver(mut pending, mut got_head, on) { return .Stopped }
+                if !got_head && pending.len() > MAX_RESPONSE_HEAD { return .Broken { detail: "Response head is too large" } }
+                if !deliver(mut pending, mut got_head, mut scanned, on) { return .Stopped }
             }
             .Err(e) => {
                 if !(e.kind is .TimedOut) { return .Broken { detail: "Lost the connection to curl" } }
@@ -176,11 +195,18 @@ priv fn curl_pump(
 }
 
 // Hands over what has arrived: the head once it is whole, then body bytes as they are.
-priv fn deliver(mut pending: std.bytes.Bytes, mut got_head: bool, on: Received -> bool) -> bool {
+priv fn deliver(mut pending: std.bytes.Bytes, mut got_head: bool, mut scanned: u64, on: Received -> bool) -> bool {
     while !got_head {
-        let .Some(end) = head_end(pending.view_of()) else { return true }
+        let end = match head_end(pending.view_of(), scanned) {
+            .Some(value) => value,
+            .None => {
+                scanned = if pending.len() > 3 { pending.len() - 3 } else { 0 }
+                return true
+            }
+        }
         let block = std.text.from_utf8_lossy(pending.view_of()[0..end])
         pending.consume(end)
+        scanned = 0
         let (status, headers) = parse_head(block)
         // Interim responses such as "100 Continue" are not the answer.
         if status < 200 { continue }
@@ -193,12 +219,16 @@ priv fn deliver(mut pending: std.bytes.Bytes, mut got_head: bool, on: Received -
     on(.Chunk { bytes })
 }
 
-priv fn head_end(bytes: [u8]) -> Option<u64> {
+priv fn head_end(bytes: [u8], from: u64) -> Option<u64> {
     if bytes.len < 4 { return .None }
-    for i in 0..bytes.len - 3 {
+    let start = if from > 3 { from - 3 } else { 0 }
+    let limit = bytes.len - 3
+    let i = start
+    while i < limit {
         if bytes[i] == '\r' && bytes[i + 1] == '\n' && bytes[i + 2] == '\r' && bytes[i + 3] == '\n' {
             return .Some(i + 4)
         }
+        i += 1
     }
     .None
 }

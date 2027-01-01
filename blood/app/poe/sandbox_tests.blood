@@ -1,0 +1,152 @@
+// Real bubblewrap on a disposable copy. Each probe is a Python test file, one of the allowed checks.
+namespace app
+
+priv fn poe_bus_vars() -> Vec<(str, str)> needs { std.sys.Env } {
+    let vars: Vec<(str, str)> = [("HOME", "/home/t")]
+    for name in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+        if std.sys.Env.var_non_empty(name) is .Some(value) { vars.push((name.clone(), value)) }
+    }
+    for name in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "BLOODBORNE_SERVER_TOKEN", "DISPLAY", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "SSH_AUTH_SOCK"] {
+        vars.push((name.clone(), "fixture-host-value"))
+    }
+    vars
+}
+
+priv fn poe_probe_check(dir: str, stage: wire.PoeStage, timeout_s: u64) -> PoeCheck needs { std.sys.Clock } {
+    PoeCheck {
+        receipt_id: "job-1-1-base", job_id: "job-1", job_revision: 1, attempt: 1, stage, base_revision: "f00d",
+        argv: ["python3", "-I", "-B", "tests/test_probe.py"], snapshot_dir: dir.clone(), timeout_s, deadline_ms: poe_wall_ms() + 120_000,
+    }
+}
+
+// Runs `script` as the check. A failed `assert` inside it exits 1 and its message is in stderr.
+priv fn poe_probe(dir: str, stage: wire.PoeStage, script: str, timeout_s: u64) -> wire.PoeExecutionReceipt
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, PoeFault } {
+    poe_test_write(dir, "tests/test_probe.py", script)?
+    provide { wire.Abort.Never } { run_poe_sandbox_check(PoeSandboxHost {}, poe_probe_check(dir, stage, timeout_s))? }
+}
+
+test "the sandbox hides the home, network, sockets, git metadata and keys, and writes stay in a throwaway overlay" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let real_home = std.sys.Env.var_non_empty("HOME") ?? "/root"
+        let vars = std.sys.EnvMap.from(poe_bus_vars())?
+        let root = poe_test_dir()?
+        defer poe_test_remove(root)
+        let sentinel = std.path.join(root, "host-sentinel")
+        std.sys.write_text(sentinel, "host only")?
+        let project = poe_test_project(root)?
+        let socket = std.path.join(root, "display.sock")
+        let server = "import socket, sys, time\nt = socket.socket(); t.bind((\"127.0.0.1\", 0)); t.listen(8)\nu = socket.socket(socket.AF_UNIX); u.bind(sys.argv[1]); u.listen(8)\nprint(t.getsockname()[1], flush=True)\ntime.sleep(60)\n"
+        let cmd = std.sys.command("/usr/bin/python3")
+        for arg in ["-I", "-c", server, socket.clone()] { std.sys.arg(mut cmd, arg) }
+        let options = std.sys.SpawnOptions.piped()
+        options.stdin = .Null
+        options.own_group = true
+        let child = std.sys.spawn_io(cmd, options)?
+        defer std.sys.IoChild.abort(move child)
+        // The port is printed once both sockets listen.
+        let said = std.bytes.Bytes.new()
+        assert child.read_stdout_within(mut said, 10_000_000_000)? > 0
+        let port = poe_text(said.view_of(), "the port")?.trim().clone()
+        let connect = "import socket\nsocket.create_connection((\"127.0.0.1\", $port), 2).close()\nu = socket.socket(socket.AF_UNIX); u.connect(\"$socket\")\nprint(\"reached\")\n"
+        // The host reaches both and the git metadata is there, so a failure inside means isolation.
+        let env: Vec<str> = ["PATH=/usr/bin"]
+        let host = provide { wire.Abort.Never } { poe_exec("/usr/bin/python3", ["-I", "-c", connect], env, 10_000, 4096)? }
+        assert host.code == 0 && std.sys.Fs.exists(std.path.join(project, ".git/HEAD"))?
+        let dir = std.path.join(root, "copy")
+        let _ = create_poe_snapshot(project, poe_git_head(project)?, dir)?
+        provide { std.sys.Env.Fixed(vars) } {
+            let script = "import os, socket, subprocess\nfor p in [\"$sentinel\", \"$real_home\", \"/run/user\", \"/sys\", \"/var\", \"$socket\", \"/work/.git\", \"$project/.git\"]:\n    assert not os.path.exists(p), p\nfor k in os.environ:\n    assert k in (\"HOME\", \"PATH\", \"LANG\", \"LC_ALL\", \"LC_CTYPE\", \"TMPDIR\", \"PWD\"), k\nassert [n for _, n in socket.if_nameindex()] == [\"lo\"]\nfor family, target in [(socket.AF_INET, (\"127.0.0.1\", $port)), (socket.AF_UNIX, \"$socket\")]:\n    try:\n        socket.socket(family).connect(target)\n        raise AssertionError(\"connected\")\n    except OSError:\n        pass\nassert subprocess.run([\"/usr/bin/unshare\", \"-Ur\", \"true\"], capture_output=True).returncode != 0\nopen(\"/work/written\", \"w\").write(\"overlay\")\nprint(\"isolated\")\n"
+            for stage in [wire.PoeStage.Investigate, wire.PoeStage.Verify] {
+                let receipt = poe_probe(dir, stage, script, 30)?
+                assert receipt.exit_code == 0 && !receipt.timed_out
+                assert receipt.stdout_excerpt == "isolated\n"
+                assert !std.sys.Fs.exists(std.path.join(dir, "written"))?
+            }
+        }
+    }
+}
+
+test "a writable stage writes to a throwaway overlay, and output is redacted and bounded" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let vars = std.sys.EnvMap.from(poe_bus_vars())?
+        let root = poe_test_dir()?
+        defer poe_test_remove(root)
+        poe_test_write(root, "kept.py", "host\n")?
+        provide { std.sys.Env.Fixed(vars) } {
+            // The secret sits inside what is kept, so only redaction can remove it; stdout is far over the pipe cap.
+            let script = "import os, sys\nopen(\"/work/kept.py\", \"w\").write(\"changed\")\nos.symlink(\"/etc\", \"/work/planted\")\nsys.stdout.write(\"x\" * 5000000)\nsys.stderr.write(\"before\\nAPI_KEY=sk-leak\\nafter\\n\")\nsys.exit(1)\n"
+            let receipt = poe_probe(root, .Verify, script, 30)?
+            assert receipt.exit_code == 1 && !receipt.timed_out
+            assert receipt.stdout_excerpt.len() <= 4096 && receipt.stderr_excerpt.len() <= 4096
+            assert receipt.stderr_excerpt == "before\n[redacted]\nafter\n"
+            assert poe_test_read(root, "kept.py")? == "host\n"
+            assert !std.sys.Fs.exists(std.path.join(root, "planted"))?
+        }
+    }
+}
+
+test "without bubblewrap or systemd-run nothing runs, and an unlisted command is refused" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let vars = std.sys.EnvMap.from(poe_bus_vars())?
+        let root = poe_test_dir()?
+        defer poe_test_remove(root)
+        let sentinel = std.path.join(root, "ran")
+        poe_test_write(root, "tests/test_probe.py", "open(\"$sentinel\", \"w\")\n")?
+        provide { std.sys.Env.Fixed(vars), wire.Abort.Never } {
+            let check = poe_probe_check(root, .Investigate, 10)
+            for host in [PoeSandboxHost { bwrap_path: "/nonexistent/bwrap" }, PoeSandboxHost { systemd_run: "/nonexistent/systemd-run" }] {
+                assert (try run_poe_sandbox_check(host, check)) is .Err(.Refused { .. })
+            }
+            let refused: Vec<Vec<str>> = [["sh", "-c", "true"], ["python3", "-c", "1"], ["./run.sh"]]
+            for argv in refused {
+                let bad = PoeCheck { argv: argv.clone(), ..check.clone() }
+                assert (try run_poe_sandbox_check(PoeSandboxHost {}, bad)) is .Err(.Refused { .. })
+            }
+            assert !std.sys.Fs.exists(sentinel)?
+        }
+    }
+}
+
+test "a timeout kills the whole process group, also a child that left its session, and returns promptly" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let vars = std.sys.EnvMap.from(poe_bus_vars())?
+        let root = poe_test_dir()?
+        defer poe_test_remove(root)
+        // A sleep length no other process uses, so that survivors can be found by their command line.
+        let marker = "${400000 + std.sys.Process.pid().to_u64()}"
+        provide { std.sys.Env.Fixed(vars) } {
+            let script = "import subprocess, time\nsubprocess.Popen([\"/usr/bin/sleep\", \"$marker\"])\nsubprocess.Popen([\"/usr/bin/sleep\", \"$marker\"], start_new_session=True)\nprint(\"started\", flush=True)\ntime.sleep($marker)\n"
+            let started = std.sys.Clock.now()
+            let receipt = poe_probe(root, .Investigate, script, 2)?
+            assert receipt.timed_out && receipt.stdout_excerpt == "started\n"
+            assert std.sys.Clock.now() - started < 8_000_000_000
+            // The namespace goes down just after its leader; each look takes a few milliseconds.
+            let env: Vec<str> = ["PATH=/usr/bin"]
+            let left = true
+            for _ in 0..100 {
+                let found = provide { wire.Abort.Never } { poe_exec("/usr/bin/pgrep", ["-f", "sleep $marker"], env, 10_000, 4096)? }
+                if found.code == 1 { left = false; break }
+            }
+            assert !left
+        }
+    }
+}
+
+test "a timed out command takes its whole process group with it, without any sandbox" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let marker = "${500000 + std.sys.Process.pid().to_u64()}"
+        let env: Vec<str> = ["PATH=/usr/bin"]
+        let script = "/usr/bin/sleep \"$$1\" & /usr/bin/sleep \"$$1\" & /usr/bin/sleep 0.2; /usr/bin/pgrep -c -f \"^/usr/bin/sleep $$1\"; wait"
+        provide { wire.Abort.Never } {
+            let ran = poe_exec("/usr/bin/sh", ["-c", script, "sh", marker.clone()], env, 1500, 4096)?
+            // Both ran before the timeout.
+            assert ran.timed_out && poe_text(ran.out.view_of(), "pgrep")? == "2\n"
+            let left = true
+            for _ in 0..100 {
+                if poe_exec("/usr/bin/pgrep", ["-f", "^/usr/bin/sleep $marker"], env, 10_000, 4096)?.code == 1 { left = false; break }
+            }
+            assert !left
+        }
+    }
+}

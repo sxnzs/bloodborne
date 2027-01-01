@@ -1,5 +1,5 @@
-// The `antigravity` tool: hands a task to Google's own Antigravity program, `agy`. Google allows an unmodified `agy`
-// to be called as a tool, and forbids using its sign-in anywhere else.
+// The `antigravity` tool: hands a task to Google's own Antigravity program, `agy`, which runs unmodified on the
+// user's own Google sign-in and permission settings. Nothing here reads that sign-in.
 namespace tools
 
 pub const ANTIGRAVITY_TOOL_NAME: str = "antigravity"
@@ -18,7 +18,7 @@ priv fn antigravity_spec() -> wire.ToolSpec {
         // Two agents editing one directory at once would undo each other's work.
         mode: .Sequential,
         snippet: "Hand a task to Google's Antigravity agent",
-        guidelines: ["Use antigravity only when the user asks for Antigravity, Gemini or their Google plan: it spends that plan's quota."],
+        guidelines: ["The antigravity tool uses the user's Google plan quota."],
     }
 }
 

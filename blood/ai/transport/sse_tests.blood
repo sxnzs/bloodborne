@@ -95,6 +95,13 @@ test "comments, blank lines, and ignored fields allocate zero heap memory" {
     assert count == 0 && out.is_empty()
 }
 
+test "a single leading UTF-8 BOM is ignored" {
+    for size in 1u64..12 {
+        assert parse_in_pieces("\u{FEFF}data: hi\n\n", size) == "[|hi]"
+        assert parse_in_pieces("\u{FEFF}event: a\ndata: x\n\n", size) == "[a|x]"
+    }
+}
+
 test "streaming 100 SSE events into a reserved vector stays within allocation budget" {
     let parser = Sse {}
     let out: Vec<SseEvent> = Vec.new()

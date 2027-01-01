@@ -1,0 +1,191 @@
+// An attended desktop session owns no server, agent directory, persistent conversation or reusable grant.
+namespace app
+
+const DESKTOP_USAGE: str = """
+Usage: bloodborne poe desktop [--model provider/id] [--control]
+       bloodborne poe desktop status
+
+Tile the terminal beside the target on one unlocked Hyprland workspace.
+Choose an image model, a window and a goal in the terminal. Nothing runs
+until you confirm. Observe only by default; --control also permits asking
+for pointer and keyboard input. Literal text needs wtype. No SSH, pipes,
+MCP or remote approvals. Ctrl+C stops. Access ends after five minutes.
+
+status checks local prerequisites without taking a screenshot or calling a model.
+"""
+
+priv struct DesktopOptions {
+    model: str = ""
+    control: bool = false
+}
+
+priv fn desktop_options(words: Vec<str>) -> Option<DesktopOptions> {
+    let opts = DesktopOptions {}
+    let i: u64 = 1
+    while i < words.len() {
+        if words[i] == "--control" && !opts.control {
+            opts.control = true
+        } else if words[i] == "--model" && opts.model.is_empty() && i + 1 < words.len() {
+            i += 1
+            if words[i].starts_with("-") || !words[i].contains("/") { return .None }
+            opts.model = words[i].clone()
+        } else { return .None }
+        i += 1
+    }
+    .Some(opts)
+}
+
+priv fn desktop_dependencies() -> str needs { std.sys.Env, std.sys.Fs } {
+    let out = "Poe desktop · attended only · 5 min maximum\n"
+    for name in ["hyprctl", "grim", "wtype"] {
+        let ready = std.sys.which(name, .BinaryOnly).is_some()
+        let status = if ready { "found" } else if name == "wtype" { "missing (typing disabled)" } else { "missing" }
+        out.push("  $name: $status\n")
+    }
+    out.push("No desktop access requested. Run poe desktop in a local terminal to start.\n")
+    out
+}
+
+priv fn poe_desktop_command(args: Vec<str>) -> u8
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll } {
+    if args == ["desktop", "--help"] || args == ["desktop", "-h"] { say("$DESKTOP_USAGE\n"); return 0 }
+    if args == ["desktop", "status"] { say(desktop_dependencies()); return 0 }
+    let .Some(opts) = desktop_options(args) else { complain(DESKTOP_USAGE); return 1 }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || std.sys.Env.var_non_empty("SSH_CONNECTION").is_some()
+        || std.sys.Env.var_non_empty("SSH_TTY").is_some() {
+        complain("Poe desktop needs a local interactive terminal, not SSH or redirected input/output.")
+        return 1
+    }
+    let place = here(Args {})
+    let settings = agent.settings_from("{}", "{}")
+    let setup = tool_setup(place, "/", settings)
+    if setup.screen.hyprctl.is_none() || setup.screen.grim.is_none() || std.sys.Env.var_non_empty("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+        complain("Poe desktop needs Hyprland, hyprctl and grim. Check `bloodborne poe desktop status`.")
+        return 1
+    }
+    let notices: Vec<str> = []
+    let .Ok(config) = try provider_config(Args {}, place, settings, mut notices) else { complain("Cannot load the model catalog."); return 1 }
+    config.max_retries = 0
+    let lease = agent.PoeDesktopLease { started: std.sys.Clock.now(), wall: std.sys.Clock.wall().ns }
+    provide { DesktopClock(lease), ai.Transport.Curl, DesktopTransport, ai.Provider.Live(config), agent.Pause.Live } {
+        let ran = try { attended_session(setup, opts, lease)? }
+        match ran {
+            .Ok(_) => { say("Poe desktop stopped.\n"); 0 }
+            .Err(e) => { complain("Poe desktop stopped. ${front.safe_one(e.reason)}"); 1 }
+        }
+    }
+}
+
+// Refuse large requests rather than allowing curl's normal temporary-file fallback for large bodies.
+priv layer DesktopTransport: ai.Transport needs { ai.Transport, wire.Abort } {
+    fn send(call: ai.HttpCall, on: ai.Received -> bool) fails { ai.TransportError } {
+        if wire.Abort.requested() { fail .Aborted }
+        if call.body.len() > 8_000_000 { fail .Network { detail: "Desktop request exceeds the in-memory limit." } }
+        ai.Transport.send(call, on)?
+    }
+}
+
+priv fn left_ns(lease: agent.PoeDesktopLease) -> u64 needs { std.sys.Clock } {
+    lease.remaining_ns(std.sys.Clock.now(), std.sys.Clock.wall().ns)
+}
+
+// Both the provider and screen subprocesses already poll wire.Abort between reads.
+priv layer DesktopClock(lease: agent.PoeDesktopLease): wire.Abort, Detach needs { std.sys.Clock, std.sys.Stdio } {
+    let stopped: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn requested() -> bool {
+        stopped.load(.SeqCst) || left_ns(lease) == 0 || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1)
+    }
+    fn now() { stopped.store(true, .SeqCst) }
+}
+
+// Use the existing polled terminal reader, not stdin consumed by the agent or a remote approval event.
+priv fn desktop_answer(question: str) -> str needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, wire.Abort } {
+    if wire.Abort.requested() || (try std.sys.Stdio.write_out(question)).is_err() { return "" }
+    while !wire.Abort.requested() {
+        match typed_reply() {
+            .Waiting => { std.sys.Clock.sleep(std.time.millis(50)) }
+            .Cancelled => { return "" }
+            .Input { value } => {
+                if !value.ends_with("\n") || value.len() > 4096 || value.trim().contains("\n") || wire.Abort.requested() { return "" }
+                return value.trim().clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn confirm_local(lease: agent.PoeDesktopLease, window: str, action: str) -> bool
+    needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll, wire.Abort } {
+    let .Ok(nonce) = try std.sys.Random.bytes(2) else { return false }
+    let challenge = std.enc.hex_str(nonce.view_of())
+    let seconds = left_ns(lease) / 1_000_000_000
+    let answer = desktop_answer(front.poe_desktop_question(window, action, seconds, challenge))
+    answer == challenge && !wire.Abort.requested()
+}
+
+priv fn window_label(w: tools.PoeWindow) -> str {
+    "${w.app} · ${w.title}  [${w.id} · workspace ${w.workspace}]"
+}
+
+priv layer AttendedPanel(lease: agent.PoeDesktopLease, target: tools.PoeTarget, typing: bool): agent.Host, agent.Approver
+    needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll, wire.Abort, Detach } {
+    fn emit(move event: wire.Event) {
+        if event is .ToolEnd(result) && result.is_error {
+            say("Desktop action refused or interrupted. Check the window before trying again.\n")
+            Detach.now()
+        }
+    }
+    fn take_steering() -> Vec<agent.Queued> { [] }
+    fn take_follow_up() -> Vec<agent.Queued> { [] }
+    fn ask(call: wire.ToolCall, access: wire.Access) -> Option<str> {
+        if access != .Screen || wire.Abort.requested() { return .None }
+        let .Ok(preview) = try tools.poe_preview(call, target, typing) else { return .None }
+        if confirm_local(lease, window_label(target.window), preview) { return .Some(call.id.clone()) }
+        Detach.now()
+        .None
+    }
+    fn done(ticket: str) {}
+}
+
+priv fn desktop_model(models: Vec<wire.Model>, requested: str) -> Option<wire.Model> {
+    for m in models {
+        if m.images && ai.is_ported(m.api) && "${m.provider}/${m.id}" == requested { return .Some(m.clone()) }
+    }
+    .None
+}
+
+priv fn attended_session(setup: tools.Setup, options: DesktopOptions, lease: agent.PoeDesktopLease)
+    needs {
+        wire.Provider, wire.Abort, Detach, agent.Pause, std.tasks.Tasks, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process,
+    } fails { Refused } {
+    let requested = if options.model.is_empty() { desktop_answer("Image model (provider/id, see --list-models) > ") } else { options.model.clone() }
+    let .Some(model) = desktop_model(wire.Provider.models(), requested) else {
+        fail Refused { reason: "Choose an available native image model by its exact provider/id. No external agents." }
+    }
+    let consent = desktop_answer("List visible windows locally on this workspace? Type list or press Enter to stop > ")
+    if consent != "list" { return }
+    let windows = try { tools.poe_windows(setup)? } catch { tools.Refusal { message } => fail Refused { reason: message.clone() } }
+    if windows.choices.is_empty() { fail Refused { reason: "Tile a separate, unobstructed window beside this terminal." } }
+    for i in 0..windows.choices.len() { say("  ${i + 1}. ${front.safe_one(window_label(windows.choices[i]))}\n") }
+    let chosen = desktop_answer("Window number > ")
+    if chosen.is_empty() { return }
+    let n = std.text.parse_u64(chosen) ?? 0
+    if n == 0 || n > windows.choices.len() { fail Refused { reason: "No such window." } }
+    let target = tools.PoeTarget { panel: windows.panel.clone(), window: windows.choices[n - 1].clone(), layers: windows.layers.clone(), control: options.control }
+    let typing = setup.screen.wtype.is_some()
+    let label = window_label(target.window)
+    let access: front.PoeDesktopMode = if !options.control { .Observe } else if typing { .ControlWithText } else { .Control }
+    say(front.poe_desktop_panel(requested, label, access))
+    let goal = desktop_answer("What should Poe do? > ")
+    if goal.is_empty() || !confirm_local(lease, label, "Send this goal to $requested and start once") { return }
+    say("Poe is working. Keep this window focused. Ctrl+C stops.\n")
+    let result = provide { AttendedPanel(lease, target, typing), tools.Toolbox.PoeDesktop(setup, target) } {
+        try agent.run_poe_desktop(model, goal)
+    }
+    if wire.Abort.requested() { fail Refused { reason: "Access ended or the action was declined." } }
+    let .Ok(end) = result else { fail Refused { reason: "Could not finish the request." } }
+    if end.hit_turn_limit { fail Refused { reason: "Reached the 12-turn limit." } }
+    let .Some(reply) = end.last else { fail Refused { reason: "No reply." } }
+    if reply.stop != .Stop { fail Refused { reason: "The model did not complete the request." } }
+    for b in reply.content { if b is .Text { text, .. } { say("${front.safe(text)}\n") } }
+}

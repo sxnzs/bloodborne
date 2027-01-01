@@ -1,0 +1,154 @@
+namespace agent
+
+priv const POE_EVENT_FIXTURE: str = "{\"id\":\"build-42\",\"source\":\"local\",\"revision\":\"r1\",\"summary\":\"Build failed\",\"at_ms\":1800000000000}"
+
+priv fn poe_event_runtime() -> PoeRuntime {
+    let r = PoeRuntime.new()
+    let _ = r.register_source(wire.PoeSourceStatus { id: "local", path: "/events" })
+    r
+}
+
+test "poe event sources cannot claim any internal trigger" {
+    let r = PoeRuntime.new()
+    for id in ["poe:handoff", "poe:reminder", "poe:other"] {
+        assert !r.register_source(wire.PoeSourceStatus { id: id.clone(), path: "/events" })
+        assert (try parse_poe_event(POE_EVENT_FIXTURE.replace("local", id), id)) is .Err(.InvalidSource)
+    }
+}
+
+test "poe local and ryoku event parsers bind approved sources and refuse body fields" {
+    let crash = """
+        {"seq":7,"type":"crash.detected","source":"ryoku-events","key":"1800000000000000000","ts":123,"data":{"id":"1800000000000000000","at":1800000000000,"kind":"crash","subject":"editor","signal":"SEGV","fingerprint":"0123456789abcdef"}}
+        """
+    let t = parse_poe_event(crash, "ryoku-events")?
+    assert t.id == "1800000000000000000" && t.revision == "0123456789abcdef"
+    assert t.summary == "crash: editor (SEGV)" && t.at_ms == 1_800_000_000_000
+    assert (try parse_poe_event(crash.replace("\"key\":\"1", "\"key\":\"2"), "ryoku-events")) is .Err(.Malformed)
+    assert (try parse_poe_event(crash.replace("\"signal\"", "\"body\":\"not allowed\",\"signal\""), "ryoku-events")) is .Err(.Malformed)
+    assert (try parse_poe_event(POE_EVENT_FIXTURE, "other")) is .Err(.InvalidSource)
+    assert (try parse_poe_event(POE_EVENT_FIXTURE.replace("1800000000000", "-1"), "local")) is .Err(.Malformed)
+    assert (try parse_poe_event(POE_EVENT_FIXTURE.replace("\"id\"", "\"id\":1,\"id\""), "local")) is .Err(.Malformed)
+    assert (try parse_poe_event("$POE_EVENT_FIXTURE{}", "local")) is .Err(.Malformed)
+}
+
+test "poe replay, partial tail and changed source revision use a single card and durable cursor" {
+    let r = poe_event_runtime()
+    let raw = "$POE_EVENT_FIXTURE\r\n$POE_EVENT_FIXTURE\n"
+    let cursor = ingest_local_events_batch(mut r, "local", "$raw{", 0, 1)?
+    assert cursor == raw.len() && r.supervisor.jobs.len() == 1 && r.supervisor.timeline.len() == 1
+    assert r.supervisor.jobs[0].allowed_effects.is_empty() && r.supervisor.jobs[0].state == .Queued
+    let reopened = PoeRuntime.restore(decode_poe_snapshot(encode_poe_snapshot(r.snapshot())?)?)
+    let changed = POE_EVENT_FIXTURE.replace("r1", "r2")
+    let full = "$raw$changed\n"
+    assert reopened.ingest_events(full, 2)? == full.len()
+    assert reopened.supervisor.seen_triggers.len() == 2 && reopened.inbox.len() == 1
+    assert reopened.inbox[0].job_revision == 2 && reopened.supervisor.jobs[0].stale
+    reopened.sources[0].cursor = 0
+    reopened.sources[0].prefix_digest = ""
+    assert reopened.ingest_events(full, 3)? == full.len() && reopened.supervisor.timeline.len() == 2
+}
+
+test "poe malformed batch is atomic and a replaced prefix requires deliberate reset" {
+    let r = poe_event_runtime()
+    let raw = "$POE_EVENT_FIXTURE\n"
+    assert (try r.ingest_events("${raw}bad\n$raw", 1)) is .Err(.Malformed)
+    assert r.sources[0].health == .Corrupt && r.sources[0].cursor == 0 && r.supervisor.jobs.is_empty()
+    assert !build_poe_brief(r, 1).all_clear && !r.sources[0].detail.contains("bad")
+    assert r.ingest_events(raw, 2)? == raw.len()
+    assert (try r.ingest_events(raw.replace("r1", "r2"), 3)) is .Err(.CursorMismatch)
+    assert (try r.ingest_events(raw, 4)) is .Err(.CursorMismatch)
+    assert r.sources[0].cursor == raw.len() && r.monitoring_gaps.len() == 1 && r.sources[0].health == .Corrupt
+    r.set_source_health(.Unavailable, 5, "unreadable")
+    assert (try r.ingest_events(raw, 6)) is .Err(.CursorMismatch)
+    assert !r.reset_source("other") && r.reset_source("local")
+    assert r.ingest_events(raw, 7)? == raw.len() && r.supervisor.jobs.len() == 1 && r.monitoring_gaps.len() == 1
+    let truncated = poe_event_runtime()
+    assert truncated.ingest_events(raw, 2)? == raw.len()
+    assert (try truncated.ingest_events("", 3)) is .Err(.CursorMismatch)
+}
+
+test "poe events bound bytes, lines, batch size and reject invalid UTF-8" {
+    let r = poe_event_runtime()
+    let invalid: Vec<u8> = [255, 10]
+    assert (try r.ingest_events(invalid, 1)) is .Err(.Malformed)
+    let file = Vec.filled<u8>(8_388_609, 97)
+    assert (try r.ingest_events(file, 1)) is .Err(.TooLarge)
+    let big = Vec.filled<u8>(16_385, 97)
+    assert (try r.ingest_events(big, 1)) is .Err(.TooLarge)
+    let line = "$POE_EVENT_FIXTURE\n"
+    let raw = ""
+    for _ in 0..129 { raw.push(line) }
+    assert r.ingest_events(raw, 1)? == 128 * line.len()
+    assert r.sources[0].health == .Stale && r.supervisor.jobs.len() == 1
+    assert r.ingest_events(raw, 2)? == raw.len() && r.sources[0].health == .Healthy
+    assert r.next_wake_ms(2) == .Some(5002)
+    r.advance_clock(300_003, 100)
+    assert r.sources[0].health == .Stale
+    r.set_source_health(.Unavailable, 300_004, "missing")
+    r.advance_clock(700_000, 200)
+    assert r.sources[0].health == .Unavailable && r.sources[0].last_ok_at_ms == .Some(2)
+}
+
+test "poe a new revision of a finished event is recorded and does not block later events" {
+    let r = poe_event_runtime()
+    let first = "$POE_EVENT_FIXTURE\n"
+    assert r.ingest_events(first, 1)? == first.len()
+    assert r.supervisor.apply_decision(wire.PoeDecision { id: "d", job_id: "event:build-42", job_revision: 1, kind: .Cancel, at_ms: 2 }) is .Applied
+    let full = "$first${POE_EVENT_FIXTURE.replace("r1", "r2")}\n${POE_EVENT_FIXTURE.replace("build-42", "build-43")}\n"
+    assert r.ingest_events(full, 3)? == full.len() && r.sources[0].health == .Healthy
+    assert r.supervisor.jobs.len() == 2 && r.supervisor.jobs[0].state == .Canceled && r.supervisor.jobs[0].revision == 2
+    assert r.supervisor.seen_triggers.len() == 3
+    let _ = decode_poe_snapshot(encode_poe_snapshot(r.snapshot())?)?
+}
+
+test "poe a new revision of an expired event surfaces it again" {
+    let r = poe_event_runtime()
+    let first = "$POE_EVENT_FIXTURE\n"
+    assert r.ingest_events(first, 1)? == first.len()
+    r.advance_clock(90_000_000, 0)
+    assert r.supervisor.jobs[0].state == .Failed
+    let full = "$first${POE_EVENT_FIXTURE.replace("r1", "r2")}\n"
+    assert r.ingest_events(full, 90_000_001)? == full.len()
+    let job = r.supervisor.jobs[0]
+    assert job.state == .WaitingUser && job.stale && job.last_error.is_none() && job.limits.deadline_ms == 176_400_001
+    r.advance_clock(90_000_002, 1)
+    assert r.supervisor.jobs[0].state == .WaitingUser
+    let _ = decode_poe_snapshot(encode_poe_snapshot(r.snapshot())?)?
+}
+
+test "poe an unterminated event line never reads as clear" {
+    let r = poe_event_runtime()
+    for raw in ["{", POE_EVENT_FIXTURE] {
+        assert r.ingest_events(raw, 1)? == 0
+        assert r.sources[0].health == .Stale && r.sources[0].detail == "Incomplete line at byte 0"
+        assert !build_poe_brief(r, 1).all_clear && !build_poe_brief(r, 1).coverage_complete
+    }
+    let whole = "$POE_EVENT_FIXTURE\n"
+    assert r.ingest_events(whole, 2)? == whole.len() && r.sources[0].health == .Healthy
+}
+
+test "poe long summaries are cut and input leaves room for later writes" {
+    let long = POE_EVENT_FIXTURE.replace("Build failed", std.text.from_utf8(Vec.filled<u8>(15_000, 97))?)
+    let r = poe_event_runtime()
+    let line = "$long\n"
+    assert r.ingest_events(line, 1)? == line.len()
+    assert r.supervisor.jobs[0].title.len() == 1024 && r.supervisor.jobs[0].trigger.summary.len() == 1024
+    assert r.supervisor.timeline[0].summary.len() == 512
+    let full = r.snapshot()
+    for i in 0..8000 {
+        full.timeline.push(wire.PoeTimelineEntry {
+            at_ms: 1, job_revision: 0, attempt: 0, kind: "paused", summary: std.text.from_utf8(Vec.filled<u8>(1_850, 97))?,
+        })
+    }
+    assert (try check_poe_room(full)) is .Err(.TooLarge)
+    assert (try encode_poe_snapshot(full)) is .Ok(_)
+}
+
+test "poe a source that needs a reset schedules no more reads" {
+    let r = poe_event_runtime()
+    let raw = "$POE_EVENT_FIXTURE\n"
+    assert r.ingest_events(raw, 1)? == raw.len() && r.next_wake_ms(1).is_some() && !r.source_needs_reset()
+    assert (try r.ingest_events("", 2)) is .Err(.CursorMismatch)
+    r.supervisor.jobs[0].state = .Canceled
+    assert r.source_needs_reset() && r.next_wake_ms(2).is_none()
+}

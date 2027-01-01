@@ -13,6 +13,7 @@ pub struct RunEnd {
 
 /// Runs turns until the policy ends them. `prompts` are new user messages; with none, the run
 /// continues from the context. `poll_first` is false when the caller already took the steering queue.
+/// After an abort the queues are left alone: a message taken then would be saved and never answered.
 pub fn run_agent(mut core: Core, prompts: Vec<wire.Message>, poll_first: bool) -> RunEnd
     needs { Host, wire.Provider, wire.Toolbox, wire.Abort, Pause, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { SessionError } {
@@ -20,7 +21,7 @@ pub fn run_agent(mut core: Core, prompts: Vec<wire.Message>, poll_first: bool) -
     Host.emit(.AgentStart)
     Host.emit(.TurnStart)
     put_in(mut core, prompts)?
-    let pending: Vec<Queued> = if poll_first { Host.take_steering() } else { [] }
+    let pending: Vec<Queued> = if poll_first { steering_unless_aborted() } else { [] }
     let turn: u64 = 0
     let more = true
     while more || !pending.is_empty() {
@@ -31,7 +32,7 @@ pub fn run_agent(mut core: Core, prompts: Vec<wire.Message>, poll_first: bool) -
         if turn > 0 {
             compact_if_full(mut core)
             // The queue was read after the last turn. Look again only if it was empty then.
-            if pending.is_empty() { pending = Host.take_steering() }
+            if pending.is_empty() { pending = steering_unless_aborted() }
             Host.emit(.TurnStart)
         }
         put_in(mut core, as_users(pending))?
@@ -84,7 +85,8 @@ priv struct Step {
 }
 
 // Reading a queue empties it, so a queue is read only when the policy asks for it.
-priv fn after_turn(more: bool) -> Step needs { Host } {
+priv fn after_turn(more: bool) -> Step needs { Host, wire.Abort } {
+    if wire.Abort.requested() { return Step { done: !more } }
     let steering: Vec<Queued> = []
     let next = schedule(.NoHook, more, .Unread, .Unread)
     if next is .Steering {
@@ -98,6 +100,10 @@ priv fn after_turn(more: bool) -> Step needs { Host } {
         if !later.is_empty() { return Step { messages: later } }
     }
     Step { done: next is .End }
+}
+
+priv fn steering_unless_aborted() -> Vec<Queued> needs { Host, wire.Abort } {
+    if wire.Abort.requested() { [] } else { Host.take_steering() }
 }
 
 priv fn queue_state(queue: Vec<Queued>) -> Seen { if queue.is_empty() { .Empty } else { .Waiting } }

@@ -1,0 +1,11 @@
+namespace front
+
+test "Poe desktop panel names the scope, escapes terminal titles and shows the full action" {
+    let panel = poe_desktop_panel("provider/model", "editor\n\u{1b}[31mtrick", .Observe)
+    assert panel.contains("Observe only") && panel.contains("provider/model") && panel.contains("Ctrl+C")
+    assert !panel.contains("\u{1b}") && !panel.contains("editor\n")
+    assert poe_desktop_panel("m", "w", .Control).contains("typing unavailable")
+    let full = "x".repeat(80)
+    let question = poe_desktop_question("app", "Type exactly: [$full]", 42, "abcd")
+    assert question.contains("[$full]") && question.contains("42s left") && question.contains("type abcd")
+}

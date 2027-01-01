@@ -1,0 +1,123 @@
+namespace agent
+
+test "poe sandbox validates unnormalized roots and filters every component before extensions" {
+    for path in ["", "/", "repo", "/home", "/home/me", "/home/me/Channels", "/home/me/Channels/src", "/home/me/.config/x", "/a/../b", "/a//b", "/a/", "/bad\nname"] {
+        assert (try poe_validate_project_dir(path, "/home/me")) is .Err(.Path)
+    }
+    poe_validate_project_dir("/home/me/Channels2", "/home/me")?
+    for name in [".Git", ".githooks", ".opencode", ".claude", ".pi", ".blood", ".ssh", ".gnupg", ".config", ".env", ".ENV.dev", "AUTH.JSON", "a.pem", "b.key", "c.p12", "d.pfx", "id_rsa.pub", "id_ed25519", "mySecret", "Credentials", "node_modules", "target", "__pycache__", "..", ".", ""] {
+        assert !poe_snapshot_allows_relpath("src/$name/main.py")
+    }
+    for path in ["/main.py", "src\\test.py", "x\ny.rs", "bin.dat", "../test.js", "test.py/"] { assert !poe_snapshot_allows_relpath(path) }
+    for path in ["agent/poe/poe.blood", "src/main.rs", "README.md", "Cargo.toml", "tests/test_a.py"] { assert poe_snapshot_allows_relpath(path) }
+    assert !poe_prepare_allows_relpath("tests/test_a.py", []) && !poe_prepare_allows_relpath("a.py", ["diff", "a.py", "b.py"])
+}
+
+test "poe sandbox accepts exact check profiles not interpreters or execution flags" {
+    let good: Vec<Vec<str>> = [["python3", "-I", "-B", "test_a.py"], ["pytest", "-q", "tests"], ["cargo", "test", "--offline", "--locked"],
+        ["node", "--test", "a.test.js"], ["blood", "test", "-k", "poe"], ["bfd", "main"], ["bgrep", "-F", "main", "a.py"],
+        ["ctest", "--test-dir", "tests", "--output-on-failure"], ["/usr/bin/true"], ["false"], ["diff", "a.py", "b.py"]]
+    for argv in good { poe_validate_check_argv(argv)? }
+    let nul = std.text.from_utf8([0])?
+    let bad: Vec<Vec<str>> = [[], ["bash"], ["env", "true"], ["/usr/bin/sh"], ["/usr/bin/env"], ["./run.sh"], ["python3", "-c", "pass"],
+        ["node", "-e", "x"], ["python3", "-I", "-B", "../test_a.py"], ["pytest", "@args"], ["bfd", "--exec"], ["cargo", "test"], ["blood", "test", "--help"],
+        ["blood", "test", "key=bad"], ["bfd", "ghp_fixture"], ["bfd", "a;true"], ["bfd", "a${nul}b"], ["bfd", "x".repeat(2048)], Vec.filled<str>(33, "true")]
+    for argv in bad { assert (try poe_validate_check_argv(argv)) is .Err(.Command) }
+}
+
+test "poe sandbox argv has a closed environment, fixed mounts and no fallback" {
+    let r = wire.PoeSandboxRequest { bwrap_path: "/usr/bin/bwrap", snapshot_dir: "/tmp/snap", check_argv: ["true"] }
+    let argv = plan_poe_sandbox_argv(r)?.argv
+    assert argv[0] == r.bwrap_path && argv[argv.len() - 1] == "/usr/bin/true"
+    for flag in ["--die-with-parent", "--new-session", "--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL", "--clearenv", "--chdir", "/tmp/home", "/etc/passwd"] { assert argv.contains(flag) }
+    assert !argv.contains("--share-net") && !argv.contains("--bind") && !argv.contains("/etc/resolv.conf")
+    assert std.text.join(argv, " ").contains("--ro-bind /tmp/snap /work --clearenv")
+    r.writable = true
+    r.use_systemd = true
+    r.tool_binds = [("/opt/blood", "/opt/poe-tools")]
+    r.check_argv = ["blood", "check"]
+    let wrapped = std.text.join(plan_poe_sandbox_argv(r)?.argv, " ")
+    assert wrapped.starts_with("/usr/bin/systemd-run --user --scope --quiet --collect --expand-environment=no --slice=agent.slice")
+    assert wrapped.contains("--bind /tmp/snap /work") && wrapped.contains("--ro-bind /opt/blood /opt/poe-tools")
+    assert wrapped.ends_with("-- /opt/poe-tools/bin/blood --db /tmp/blood-db check")
+    r.etc_files = ["resolv.conf"]
+    assert (try plan_poe_sandbox_argv(r)) is .Err(.Isolation)
+    r.etc_files = []
+    r.tool_binds = [("/home/me", "/work")]
+    assert (try plan_poe_sandbox_argv(r)) is .Err(.Isolation)
+    r.tool_binds = []
+    for bin in ["", "bwrap", "/usr/bin/bash"] { r.bwrap_path = bin.clone(); assert (try plan_poe_sandbox_argv(r)) is .Err(.Isolation) }
+    r.bwrap_path = "/usr/bin/bwrap"
+    for path in ["/", "/home/test", "/tmp", "/tmp/../etc", "/tmp/.git"] {
+        r.snapshot_dir = path.clone()
+        assert (try plan_poe_sandbox_argv(r)) is .Err(.Isolation)
+    }
+    let spec = wire.PoeSandboxSpec { stage: .Prepare, snapshot_dir: "/tmp/snap", check_argv: ["true"], use_systemd: true }
+    // Investigate too runs on a throwaway overlay, so a runner can create its build folder.
+    for stage in [wire.PoeStage.Investigate, wire.PoeStage.Prepare, wire.PoeStage.Verify] {
+        spec.stage = stage
+        let argv = poe_sandbox_argv(spec)?
+        assert argv.contains("--tmp-overlay") && !argv.contains("--bind")
+        assert argv.contains("--property=MemorySwapMax=0")
+        let joined = std.text.join(argv, " ")
+        for mount in ["--size 268435456 --tmpfs /dev/shm", "--remount-ro /dev", "--size 16777216 --tmpfs /run"] { assert joined.contains(mount) }
+    }
+    spec.stage = .Report
+    assert (try poe_sandbox_argv(spec)) is .Err(.Isolation)
+}
+
+test "poe sandbox redacts complete buffers before cutting on a UTF-8 boundary" {
+    for sample in ["Authorization: Basic hidden", "Bearer hidden", "MY_KEY=hidden", "TOKEN = hidden", "my_secret=hidden", "Password: hidden", "https://me:hidden@host/", "sk-hidden", "ghp_hidden", "AIzahidden", "xoxb-hidden", "-----BEGIN RSA PRIVATE KEY-----\nhidden\n-----END RSA PRIVATE KEY-----", "-----BEGIN PRIVATE KEY-----\nhidden", "API_KEY=\nhidden"] {
+        assert !poe_redact_text("before\n$sample\nafter").contains("hidden")
+    }
+    assert poe_redact_text("safe\nnext\n") == "safe\nnext\n"
+    assert !poe_redact_output("Bearer\nhidden").contains("hidden")
+    assert !poe_redact_text("https://user:hidden").contains("hidden")
+    let prefix = "x".repeat(4095)
+    assert poe_redact_output("${prefix}é") == prefix
+    assert !poe_redact_output("${prefix}sk-hidden").contains("sk-")
+}
+
+test "poe sandbox parses paired targets and exact hunk ranges once for stats and application" {
+    let one = "--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,3 @@\n same\n-old\n+new\n+extra\n@@ -5 +6 @@\n-more\n+less\n"
+    let two = "--- a/b.md\n+++ b/b.md\n@@ -0,0 +1 @@\n+first\n"
+    let patch = poe_validate_patch("$one$two")?
+    assert patch.files[0].hunks[1].old_offset == 4 && patch.files[0].hunks[1].new_offset == 5
+    let stats = poe_patch_stats("$one$two")?
+    assert stats.files_changed == 2 && stats.added_lines == 4 && stats.removed_lines == 2
+    for path in ["../a.py", "/a.py", ".git/a.py", "src/.env", "secrets.py", "src/b.bin"] {
+        assert (try poe_validate_patch(one.replace("a.py", path))).is_err()
+    }
+    for bad in ["", "$one$one", "${one}old mode 100644\n", "GIT binary patch\n", one.replace("b/a.py", "b/z.py"), one.replace("+6", "+7"), one.replace("+1,3", "+1,4"),
+        one.replace("+new", "+API_KEY=fake"), one.replace("-1,2", "-0,2"), "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n same\n"] {
+        assert (try poe_validate_patch(bad)).is_err()
+    }
+    assert (try poe_validate_patch("--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-same\n+same\n")) is .Err(.Patch)
+    assert (try poe_validate_patch("x".repeat(1_048_577))) is .Err(.TooLarge)
+    let many = ""
+    for n in 0..129 { many.push(two.replace("b.md", "$n.md")) }
+    assert (try poe_validate_patch(many)) is .Err(.TooLarge)
+}
+
+test "poe patches refuse added credential values but not ordinary code, context or removed lines" {
+    for line in ["sorted(items, key=len)", "if not key:", "token = next(tokens)", "# task-queue", "url = \"http://localhost:8080/\"",
+        "key = \"name\"", "def lookup(key: str) -> str:", "password = read_password()"] {
+        let added = "--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n same\n+$line\n"
+        assert (try poe_validate_patch(added)).is_ok()
+    }
+    for line in ["token = 'sk-abc'", "API_KEY=fake", "password = \"hunter2hunter2\"", "u = \"https://me:pw@host/\"", "x = \"ghp_abcdef\"",
+        "h = \"Bearer abcdefgh12345\"", "-----BEGIN RSA PRIVATE KEY-----", "{\"client_secret\": \"abcdefgh1234\"}"] {
+        let added = "--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n same\n+$line\n"
+        assert (try poe_validate_patch(added)) is .Err(.Secret)
+        let kept = "--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,2 @@\n $line\n-old\n+new\n"
+        let removed = "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-$line\n+new\n"
+        assert (try poe_validate_patch(kept)).is_ok() && (try poe_validate_patch(removed)).is_ok()
+    }
+}
+
+test "poe copies data files but never writes build scripts or runner settings" {
+    for path in ["tests/data.json", "a/b.yaml", "x.yml", "schema.sql", "rows.csv", "c.toml", "d.xml", "e.ini"] { assert poe_snapshot_allows_relpath(path) }
+    for path in ["auth.json", "token.json", "conf/passwords.yaml", "service-account.json", "secrets.toml", ".npmrc"] { assert !poe_snapshot_allows_relpath(path) }
+    for path in ["build.rs", "crates/a/build.rs", "setup.cfg", "tox.ini", "Cargo.toml"] { assert !poe_prepare_allows_relpath(path, []) }
+    assert poe_prepare_allows_relpath("src/build_info.rs", [])
+}

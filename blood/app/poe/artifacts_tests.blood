@@ -1,0 +1,70 @@
+// Private, immutable patch and receipt records.
+namespace app
+
+priv const POE_TEST_PATCH: str = "--- a/calc.py\n+++ b/calc.py\n@@ -1 +1 @@\n-a\n+b\n"
+
+test "a saved patch is private, never overwritten and refused after one flipped byte" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let dir = poe_test_dir()?
+        defer poe_test_remove(dir)
+        let key = PoePatchKey { job_id: "job-1", artifact_id: "job-1-2-patch" }
+        let (path, sha) = save_poe_patch(dir, key, POE_TEST_PATCH)?
+        assert path == "artifacts/job-1/job-1-2-patch.patch" && sha.len() == 64
+        let full = std.path.join(dir, path)
+        assert (std.sys.Fs.stat(full)?.mode & 0o777) == 0o600
+        assert (std.sys.Fs.stat(std.path.join(dir, "artifacts/job-1"))?.mode & 0o777) == 0o700
+        assert load_poe_patch(dir, key, sha)? == POE_TEST_PATCH
+        assert (try save_poe_patch(dir, key, POE_TEST_PATCH)) is .Err(.Changed { .. })
+        std.sys.write_text(full, POE_TEST_PATCH.replace("+b", "+c"))?
+        assert (try load_poe_patch(dir, key, sha)) is .Err(.Changed { .. })
+    }
+}
+
+test "record ids cannot leave the state folder, a planted link is refused and hostile patches are not saved" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let dir = poe_test_dir()?
+        defer poe_test_remove(dir)
+        for bad in ["../../x", "a/b", "", "Job", "a.b"] {
+            assert (try save_poe_patch(dir, PoePatchKey { job_id: bad.clone(), artifact_id: "p" }, POE_TEST_PATCH)) is .Err(.Unsafe { .. })
+            assert (try save_poe_patch(dir, PoePatchKey { job_id: "job", artifact_id: bad.clone() }, POE_TEST_PATCH)) is .Err(.Unsafe { .. })
+        }
+        assert (try save_poe_patch(dir, PoePatchKey { job_id: "job", artifact_id: "p" }, "--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-a\n+b\n")) is .Err(.Refused { .. })
+        std.sys.Fs.symlink("/tmp", std.path.join(dir, "artifacts"))?
+        assert (try save_poe_patch(dir, PoePatchKey { job_id: "job", artifact_id: "p" }, POE_TEST_PATCH)) is .Err(.Unsafe { .. })
+    }
+}
+
+test "receipts round trip and are selected by job" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let dir = poe_test_dir()?
+        defer poe_test_remove(dir)
+        let receipt = wire.PoeExecutionReceipt {
+            id: "job-1-1-base", job_id: "job-1", job_revision: 1, attempt: 1, stage: .Investigate, base_revision: "f00d",
+            argv: ["true"], exit_code: 1, timed_out: false, duration_ms: 3, stdout_excerpt: "out", stderr_excerpt: "",
+            patch_sha256: "", created_at_ms: 5,
+        }
+        let path = save_poe_receipt(dir, receipt)?
+        assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o600
+        let _ = save_poe_receipt(dir, wire.PoeExecutionReceipt { id: "job-10-1-base", job_id: "job-10", ..receipt.clone() })?
+        let found = load_poe_receipts_for_job(dir, "job-1")?
+        assert found.len() == 1 && found[0].id == "job-1-1-base" && found[0].stdout_excerpt == "out"
+    }
+}
+
+priv layer PoeNoRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let _ = from
+        fail std.sys.IoError { path: to.clone(), kind: .Denied }
+    }
+    ..
+}
+
+test "a record that cannot be put in place leaves no temporary file" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let dir = poe_test_dir()?
+        defer poe_test_remove(dir)
+        let key = PoePatchKey { job_id: "job-1", artifact_id: "p" }
+        provide { PoeNoRename } { assert (try save_poe_patch(dir, key, POE_TEST_PATCH)) is .Err(.Io { .. }) }
+        assert std.sys.Fs.list(std.path.join(dir, "artifacts/job-1"))?.is_empty()
+    }
+}

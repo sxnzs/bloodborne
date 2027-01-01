@@ -4,6 +4,7 @@ namespace mcp
 const PROTOCOL_VERSION: str = "2025-11-25"
 const MAX_TOOL_TEXT_BYTES: u64 = 20_480
 const MAX_LIST_PAGES: u64 = 64
+const MAX_LIST_TOOLS: u64 = 4_096
 
 /// One tool discovered from a connected MCP server.
 pub struct DiscoveredTool {
@@ -345,6 +346,8 @@ priv fn list_tools(move client: McpClient) -> (McpClient, std.Result<Vec<Discove
     let raw_items: Vec<std.json.Value> = []
     let raw_names: Vec<str> = []
     let cursor: Option<str> = .None
+    let seen_cursors: Set<str> = Set.new()
+    let seen_names: Set<str> = Set.new()
     for _page in 0..MAX_LIST_PAGES {
         let params = std.json.object()
         if cursor.clone() is .Some(c) { params.push("cursor", .Str(c)) }
@@ -360,15 +363,21 @@ priv fn list_tools(move client: McpClient) -> (McpClient, std.Result<Vec<Discove
         let root = reply.result ?? .Null
         if cli_member(root, "tools") is .List { items } {
             for i in 0..items.len() {
+                if raw_names.len() >= MAX_LIST_TOOLS { break }
                 let item = items[i].clone()
                 let name = cli_member(item, "name").as_str() ?? ""
-                if name.is_empty() { continue }
+                if name.is_empty() || seen_names.contains(name) { continue }
+                seen_names.insert(name.clone())
                 raw_names.push(name)
                 raw_items.push(item)
             }
         }
+        if raw_names.len() >= MAX_LIST_TOOLS { break }
         let next = cli_member(root, "nextCursor").as_str()
         if next is .Some(c) && !c.is_empty() {
+            // A server repeating a cursor would otherwise duplicate pages until the page cap.
+            if seen_cursors.contains(c) { break }
+            seen_cursors.insert(c.clone())
             cursor = .Some(c)
         } else {
             break

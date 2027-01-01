@@ -60,19 +60,20 @@ priv fn Session.edited_chars(s: Session, p: Projected) -> Option<u64> {
 @derive(Copy, Eq)
 pub struct Estimate {
     pub tokens: u64
-    /// The assistant entry whose count was used.
+    /// The assistant entry whose count was used as it is. A lower bound (see `Session.estimate`) does not set it.
     pub counted_at: Option<u64> = .None
 }
 
-/// The context size now. A provider's count is used only if no edit or compaction came after it.
+/// The context size now. A provider's count is used only if no edit or compaction came after it. After a prompt
+/// change it is a lower bound for the estimate.
 pub fn Session.estimate(s: Session) -> Estimate {
     // Most of the time a counted response is near the end, and nothing before it has to be read.
     if s.on_path() { if s.counted_near_end() is .Some(found) { return found } }
     s.estimate_of(s.project())
 }
 
-// Walks back from the leaf to the last counted response, as `estimate_of` would. Gives up at a compaction or an
-// edit, which make the older counts useless, and when an edit named an entry that had not been written yet.
+// Walks back from the leaf to the last counted response, as `estimate_of` would. Gives up at a compaction, an edit
+// or a prompt change, after which a count is not enough, and when an edit named an entry that had not been written yet.
 priv fn Session.counted_near_end(s: Session) -> Option<Estimate> {
     if s.early_edit { return .None }
     let trailing: u64 = 0
@@ -81,7 +82,7 @@ priv fn Session.counted_near_end(s: Session) -> Option<Estimate> {
         i -= 1
         let at = s.path_kept[i]
         match s.entries[at].kind {
-            .Compaction(_) | .ContextEdit { .. } => return .None,
+            .Compaction(_) | .ContextEdit { .. } | .System => return .None,
             .Chat(.Assistant(a)) if has_count(a) => return .Some(Estimate { tokens: context_tokens(a.usage) + trailing, counted_at: .Some(at) }),
             _ => {}
         }
@@ -93,21 +94,28 @@ priv fn Session.counted_near_end(s: Session) -> Option<Estimate> {
 /// The context size for a projection of the session.
 pub fn Session.estimate_of(s: Session, view_of: Vec<Projected>) -> Estimate {
     let trailing: u64 = 0
+    let at_least: u64 = 0
     let i = view_of.len()
     while i > 0 {
         i -= 1
         let p = view_of[i]
         if p.adds && s.entries[p.index].kind is .Chat(.Assistant(a)) {
             if has_count(a) {
-                if s.changed_after(p.index) { break }
-                return Estimate { tokens: context_tokens(a.usage) + trailing, counted_at: .Some(p.index) }
+                let counted = context_tokens(a.usage) + trailing
+                match s.changed_after(p.index) {
+                    .Nothing => return Estimate { tokens: counted, counted_at: .Some(p.index) },
+                    // The estimate can be far too low, and a compaction that is needed would then be skipped.
+                    .Prompt => { at_least = counted }
+                    .Messages => {}
+                }
+                break
             }
         }
         trailing += s.projected_tokens(p)
     }
     let tokens = s.prompt_state().tokens()
     for p in view_of { tokens += s.projected_tokens(p) }
-    Estimate { tokens }
+    Estimate { tokens: std.num.max(tokens, at_least) }
 }
 
 /// Whether a response carries a usable token count.
@@ -115,13 +123,28 @@ pub fn has_count(a: wire.AssistantMessage) -> bool {
     !(a.stop is .Aborted) && !(a.stop is .Error) && context_tokens(a.usage) > 0
 }
 
-priv fn Session.changed_after(s: Session, index: u64) -> bool {
+// What changed in the context after a response, apart from what was added to it.
+@derive(Copy, Eq)
+priv enum ChangedAfter {
+    Nothing
+    /// Only the instructions or tools. The counted messages are all still there.
+    Prompt
+    /// An edit or a compaction took counted messages away.
+    Messages
+}
+
+priv fn Session.changed_after(s: Session, index: u64) -> ChangedAfter {
+    let out: ChangedAfter = .Nothing
     let branch = s.branch()
     let i = branch.len()
     while i > 0 {
         i -= 1
-        if branch[i] == index { return false }
-        if s.entries[branch[i]].kind is .ContextEdit { .. } || s.entries[branch[i]].kind is .Compaction(_) { return true }
+        if branch[i] == index { return out }
+        match s.entries[branch[i]].kind {
+            .ContextEdit { .. } | .Compaction(_) => return .Messages,
+            .System => { out = .Prompt }
+            _ => {}
+        }
     }
-    true
+    .Messages
 }

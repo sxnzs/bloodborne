@@ -3,6 +3,7 @@
 namespace app
 
 const SEND_PATIENCE_MS: u64 = 10_000
+const MAX_ANSWER_BYTES: u64 = 65_536
 const NOT_REMOTE: str = "This is not available while attached to a server"
 
 /// Lets go of the server: its event stream ends, and a request that is under way.
@@ -192,17 +193,30 @@ pub fn send_commands(remote: Remote, single: bool, commands: std.sync.Channel<wi
 priv fn deliver(remote: Remote, body: str) -> Option<str> needs { ai.Transport } {
     let status: u16 = 0
     let answer = ""
+    let cut_short = false
     let call = ai.HttpCall { method: "POST", url: "${remote.url}/command", headers: remote.headers(), body: body.clone(), idle_ms: SEND_PATIENCE_MS }
     let sent = try ai.Transport.send(call) { got =>
         match got {
             .Head { status: s, .. } => status = s,
-            .Chunk { bytes } => answer.push(std.text.from_utf8_lossy(bytes.view_of())),
+            .Chunk { bytes } => {
+                let room = if answer.len() < MAX_ANSWER_BYTES { MAX_ANSWER_BYTES - answer.len() } else { 0 }
+                if bytes.len() > room {
+                    cut_short = true
+                    answer.push(std.text.from_utf8_lossy(bytes.view_of()[0..room]))
+                } else {
+                    answer.push(std.text.from_utf8_lossy(bytes.view_of()))
+                }
+            }
         }
         true
     }
     match sent {
         .Err(.Aborted) => .None,
         .Err(.Network { detail }) => .Some("Could not reach ${remote.url}: $detail"),
-        .Ok(_) => if status == 200 { .None } else { .Some(refused(remote, status, answer)) },
+        .Ok(_) => {
+            if status == 200 { .None }
+            else if cut_short { .Some(refused(remote, status, "")) }
+            else { .Some(refused(remote, status, answer)) }
+        },
     }
 }

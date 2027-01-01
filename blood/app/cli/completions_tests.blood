@@ -2,10 +2,20 @@
 namespace app
 
 test "completions emits valid scripts for bash, zsh and fish and rejects unknown shells" {
-    assert completion_script("bash") is .Some(b) && b.contains("complete -F _bloodborne bloodborne") && b.contains("claude-go")
-    assert completion_script("zsh") is .Some(z) && z.contains("#compdef bloodborne") && z.contains("yharnam")
-    assert completion_script("fish") is .Some(f) && f.contains("complete -c bloodborne") && f.contains("completions")
+    assert completion_script("bash") is .Some(b) && b.contains("complete -F _bloodborne bloodborne") && b.contains("claude-go") && b.contains("poe") && b.contains("demo")
+    assert completion_script("zsh") is .Some(z) && z.contains("#compdef bloodborne") && z.contains("yharnam") && z.contains("poe") && z.contains("demo")
+    assert completion_script("fish") is .Some(f) && f.contains("complete -c bloodborne") && f.contains("completions") && f.contains("poe") && f.contains("demo")
     assert completion_script("powershell") is .None && completion_script("") is .None
+    for shell in ["bash", "zsh", "fish"] {
+        let .Some(script) = completion_script(shell) else { assert false; return }
+        assert script.contains("demo desktop run inbox brief status pause resume stop remind source decide snooze handoff work diff receipts")
+        for verbs in ["add reschedule cancel", "add list", "status", "preview confirm", "approve deny cancel request-changes reconcile complete"] {
+            assert script.contains(verbs)
+        }
+        for flag in ["once", "events", "poll-ms", "mark-visited", "due", "every", "deadline", "title", "notes", "path", "stale-ms", "id", "revision", "effect", "target", "op", "reason", "until", "state-dir", "profile", "model", "control", "project", "goal", "check", "check-arg", "title", "max-turns", "timeout-s"] {
+            assert script.contains(if shell == "fish" { "-l $flag" } else { "--$flag" })
+        }
+    }
 }
 
 test "parse_args routes completions subcommand words untouched" {
@@ -42,4 +52,18 @@ test "run_completions writes scripts to stdout and usage errors to stderr" {
             }
         }
     }
+}
+
+test "preview flags are offered to handoff preview only" {
+    assert completion_script("bash") is .Some(bash) && bash.contains("if [[ \"$${COMP_WORDS[3]}\" == preview ]]; then flags=")
+    assert completion_script("zsh") is .Some(zsh) && zsh.contains("[[ \"$${words[4]}\" == preview ]] && flags+=(--project")
+    let .Some(fish) = completion_script("fish") else { assert false; return }
+    let offered: u64 = 0
+    for line in fish.split("\n") {
+        if line.contains("__fish_seen_subcommand_from handoff") && line.contains(" -l ") {
+            assert line.contains("__fish_seen_subcommand_from preview\"")
+            offered += 1
+        }
+    }
+    assert offered == 9
 }

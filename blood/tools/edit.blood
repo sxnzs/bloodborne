@@ -157,6 +157,12 @@ priv fn check_editable(path: str, shown: str) needs { std.sys.Fs } fails { Refus
         .Err(error) => { fail edit_refused(shown, error.kind) }
     }
     if kind is .Dir { return }
+    // A pipe or device could block forever or never end. Follow links before reading.
+    if kind is .Symlink {
+        let _ = resolve_target(path)?
+    } else if !(kind is .File) {
+        fail Refusal { message: "Cannot edit a non-regular file: $shown" }
+    }
     let opened = try std.sys.Fs.open(path, .ReadWrite)
     match opened {
         .Ok(fd) => std.sys.Fs.close_quiet(move fd),

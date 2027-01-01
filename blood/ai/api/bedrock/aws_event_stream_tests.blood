@@ -92,6 +92,33 @@ test "a length no message can have is refused before the body arrives" {
     assert frame_read(huge, 12) == "error: Event stream message of 17825792 bytes is too large"
 }
 
+test "a malformed binary frame is discarded instead of failing again on every read" {
+    let payload = frame_bytes(FRAME_START)
+    let at = payload.len() - 6
+    payload[at] = payload[at] ^ 1
+    let frames = Frames.of("bedrock-converse-stream")
+    let first = frames.push(payload.view_of())
+    assert first.len() == 1 && first[0].name == "error"
+    assert frames.push([]).is_empty()
+    assert frames.end().is_empty()
+}
+
+test "a bad frame does not discard the valid frames after it" {
+    let bad = frame_bytes(FRAME_START)
+    let at = bad.len() - 6
+    bad[at] = bad[at] ^ 1
+    bad.append_move(frame_bytes(FRAME_START))
+    let stream = AwsEventStream {}
+    stream.push(bad.view_of())
+    let failed = try { let _ = stream.next()?; false } catch {
+        AwsFrameError { detail } => detail.starts_with("The message checksum (")
+    }
+    assert failed
+    let next = stream.next()?
+    assert next is .Some(frame) && frame.payload == "{\"role\":\"assistant\"}"
+    assert !stream.cut_short()
+}
+
 test "a header that runs past its block is refused" {
     let frame = std.bytes.Bytes.new()
     frame.push_u32_be(20)

@@ -1,0 +1,81 @@
+// Hyprland Lua dispatchers take only validated window ids, integers and allowlisted key names.
+namespace tools
+
+priv fn execute_desktop(setup: Setup, target: PoeTarget, action: DesktopAction) -> wire.ToolOutcome
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
+    recheck(setup, target, target.panel.id)?
+    let w = target.window
+    if action is .Capture {
+        let grim = desktop_program(setup.screen.grim, "grim")?
+        let capture = run_screen_program(setup, grim, ["-s", "1", "-t", "png", "-g", "${w.x},${w.y} ${w.width}x${w.height}", "-"], "")?
+        recheck(setup, target, target.panel.id)?
+        if !capture.ok || capture.out.len() > 3_500_000 { fail Refusal { message: "No inline picture." } }
+        let .Ok(decoded) = try image.decode(capture.out.view_of(), image.Caps { max_pixels: 16000000 }) else {
+            fail Refusal { message: "Invalid picture." }
+        }
+        if decoded.w.to_i64() != w.width || decoded.h.to_i64() != w.height { fail Refusal { message: "Unexpected crop size." } }
+        let png = prepare_image(capture.out.view_of(), "image/png", false)?
+        check_abort()?
+        return wire.ToolOutcome { content: [
+            .Text { text: "Selected region: ${w.width} x ${w.height}. Use pixel positions relative to its top left." },
+            .Image { data: png.data.clone(), mime: png.mime.clone() },
+        ] }
+    }
+    if !target.control { fail Refusal { message: "Observe only." } }
+    wait_or_stop(KEY_RELEASE_NS)?
+    recheck(setup, target, target.panel.id)?
+    focus_window(setup, w.id)?
+    let result = try { desktop_input(setup, target, action)? }
+    // Never pull the user back from another workspace or another application.
+    recheck(setup, target, w.id)?
+    focus_window(setup, target.panel.id)?
+    if result.is_err() { fail Refusal { message: "Input interrupted." } }
+    text_outcome("Input dispatched, not verified. Ask for a fresh screenshot to check the result.")
+}
+
+priv fn poe_dispatch(setup: Setup, lua: str) needs { std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
+    let ran = run_screen_program(setup, desktop_program(setup.screen.hyprctl, "hyprctl")?, ["dispatch", lua.clone()], "")?
+    if !ran.ok || std.text.from_utf8_lossy(ran.out.view_of()).trim() != "ok" { fail Refusal { message: "Dispatcher refused." } }
+}
+
+priv fn desktop_input(setup: Setup, target: PoeTarget, action: DesktopAction)
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
+    let w = target.window
+    let refused = Refusal { message: "Input unavailable." }
+    recheck(setup, target, w.id)?
+    match action {
+        .Point { x, y, button } => {
+            let px = w.x + x
+            let py = w.y + y
+            poe_dispatch(setup, "hl.dsp.cursor.move({x=$px,y=$py})")?
+            if button.is_empty() { return }
+            let code: u64 = match button { "left" => 272, "right" => 273, "middle" => 274, _ => { fail refused } }
+            recheck(setup, target, w.id)?
+            let pos = hyprland_json(setup, "cursorpos")?
+            if integer_field(pos, "x") != .Some(px) || integer_field(pos, "y") != .Some(py) { fail refused }
+            poe_dispatch(setup, "hl.dsp.send_shortcut({window=\"address:${w.id}\",mods=\"\",key=\"mouse:$code\"})")?
+        }
+        .Key { keys } => {
+            // Reuse keyboard's allowlist; only the canonical XKB name ever reaches Lua.
+            let args = key_args(keys)?
+            let mods: Vec<str> = []
+            let key = ""
+            for i in 0..args.len() - 1 {
+                if args[i] == "-M" { mods.push(args[i + 1].upper()) }
+                if args[i] == "-k" { key = args[i + 1].clone() }
+            }
+            if key.is_empty() { fail refused }
+            poe_dispatch(setup, "hl.dsp.send_shortcut({window=\"address:${w.id}\",mods=\"${std.text.join(mods, " ")}\",key=\"$key\"})")?
+        }
+        .Type { text } => {
+            let wtype = desktop_program(setup.screen.wtype, "wtype")?
+            for piece in text_pieces(text)? {
+                if !has_keyboard(hyprland_json(setup, "devices")?) { fail refused }
+                recheck(setup, target, w.id)?
+                let ran = run_screen_program(setup, wtype, piece.args, piece.input)?
+                if !ran.ok { fail refused }
+            }
+        }
+        .Capture => { fail refused }
+    }
+}

@@ -1,0 +1,632 @@
+// Pure types for Poe (Bloodborne's companion): jobs, attempts, handoffs, results, decisions, and timeline records.
+// No I/O or OS capabilities belong in `wire`.
+namespace wire
+
+/// Lifecycle state of a Poe job.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PoeState {
+    Queued
+    Running
+    WaitingEvent
+    WaitingUser
+    ReadyForReview
+    Done
+    Failed
+    Canceled
+    OutcomeUnknown
+}
+
+/// Canonical lowercase name of a job state.
+pub fn PoeState.name(s: PoeState) -> str {
+    match s {
+        .Queued => "queued",
+        .Running => "running",
+        .WaitingEvent => "waiting_event",
+        .WaitingUser => "waiting_user",
+        .ReadyForReview => "ready_for_review",
+        .Done => "done",
+        .Failed => "failed",
+        .Canceled => "canceled",
+        .OutcomeUnknown => "outcome_unknown",
+    }
+}
+
+/// Human-readable label for a job state.
+pub fn PoeState.label(s: PoeState) -> str {
+    match s {
+        .Queued => "Queued",
+        .Running => "Running",
+        .WaitingEvent => "Waiting for event",
+        .WaitingUser => "Waiting for me",
+        .ReadyForReview => "Ready for review",
+        .Done => "Done",
+        .Failed => "Failed",
+        .Canceled => "Canceled",
+        .OutcomeUnknown => "Outcome unknown",
+    }
+}
+
+/// True for states that accept no further work. `OutcomeUnknown` is excluded so reconciliation can proceed.
+pub fn PoeState.is_terminal(s: PoeState) -> bool {
+    match s {
+        .Done | .Failed | .Canceled => true,
+        _ => false,
+    }
+}
+
+/// Fixed supervisor-owned handoff chain: investigate -> prepare -> verify -> report.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PoeStage {
+    Investigate
+    Prepare
+    Verify
+    Report
+}
+
+/// Canonical lowercase name of a stage.
+pub fn PoeStage.name(s: PoeStage) -> str {
+    match s {
+        .Investigate => "investigate",
+        .Prepare => "prepare",
+        .Verify => "verify",
+        .Report => "report",
+    }
+}
+
+/// The next stage in the fixed chain, or `None` after `Report`.
+pub fn PoeStage.next(s: PoeStage) -> Option<PoeStage> {
+    match s {
+        .Investigate => .Some(.Prepare),
+        .Prepare => .Some(.Verify),
+        .Verify => .Some(.Report),
+        .Report => .None,
+    }
+}
+
+/// What kind of side effect a worker step requests.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PoeEffectKind {
+    ReadInput
+    PreparePatch
+    RunCheck
+    SendExternal
+    PushBranch
+    DeleteData
+    DesktopControl
+}
+
+/// Canonical lowercase name of an effect kind.
+pub fn PoeEffectKind.name(k: PoeEffectKind) -> str {
+    match k {
+        .ReadInput => "read_input",
+        .PreparePatch => "prepare_patch",
+        .RunCheck => "run_check",
+        .SendExternal => "send_external",
+        .PushBranch => "push_branch",
+        .DeleteData => "delete_data",
+        .DesktopControl => "desktop_control",
+    }
+}
+
+/// External and destructive actions always stop for a fresh, one-use user decision.
+pub fn PoeEffectKind.requires_fresh_decision(k: PoeEffectKind) -> bool {
+    match k {
+        .SendExternal | .PushBranch | .DeleteData | .DesktopControl => true,
+        .ReadInput | .PreparePatch | .RunCheck => false,
+    }
+}
+
+/// An event delivery that wakes or updates a Poe job.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeTrigger {
+    pub id: str
+    pub source: str
+    pub revision: str
+    pub summary: str
+    pub at_ms: i64
+}
+
+/// Execution bounds enforced by the supervisor.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeLimits {
+    /// Maximum attempts per stage (2 permits one retry).
+    pub max_attempts: u64 = 2
+    /// Maximum model turns across a single job.
+    pub max_turns: u64 = 12
+    /// Absolute deadline in Unix epoch milliseconds.
+    pub deadline_ms: i64
+}
+
+/// User decision actions bound to a specific job revision and, for approvals, exact effect and target.
+@derive(Copy, Eq)
+pub enum PoeDecisionKind {
+    Approve
+    Deny
+    Cancel
+    RequestChanges
+    ReconcileUnknown
+    Complete
+}
+
+/// Canonical lowercase name of a decision kind.
+pub fn PoeDecisionKind.name(k: PoeDecisionKind) -> str {
+    match k {
+        .Approve => "approve",
+        .Deny => "deny",
+        .Cancel => "cancel",
+        .RequestChanges => "request_changes",
+        .ReconcileUnknown => "reconcile_unknown",
+        .Complete => "complete",
+    }
+}
+
+/// A fresh one-use decision from the user.
+pub struct PoeDecision {
+    pub id: str
+    pub job_id: str
+    pub job_revision: u64
+    pub effect: Option<PoeEffectKind> = .None
+    pub target: str = ""
+    pub operation_id: str = ""
+    pub kind: PoeDecisionKind
+    pub reason: str = ""
+    pub at_ms: i64
+}
+
+/// One-use approval grant bound to a job revision, effect, target, and operation ID.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeGrant {
+    pub decision_id: str
+    pub job_revision: u64
+    pub effect: PoeEffectKind
+    pub target: str
+    pub operation_id: str
+    pub approved_at_ms: i64
+}
+
+/// An immutable artifact saved between stages (trace, patch, receipt, or draft).
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeArtifact {
+    pub id: str
+    pub kind: str
+    pub revision: str
+    pub summary: str
+    pub detail: str = ""
+    pub sha256: str = ""
+    /// Display metadata, never authority to open a file.
+    pub path: str = ""
+}
+
+/// Bounded context handed to a worker for a single attempt.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeHandoff {
+    pub job_id: str
+    pub job_revision: u64
+    pub attempt: u64
+    pub stage: PoeStage
+    pub goal: str
+    pub base_revision: str
+    pub inputs: Vec<str> = []
+    pub deliverable: str
+    pub check: str
+    pub allowed_effects: Vec<PoeEffectKind> = []
+    pub remaining_attempts: u64
+    pub remaining_turns: u64
+    pub deadline_ms: i64
+}
+
+/// Terminal outcome reported by one worker attempt.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PoeOutcomeKind {
+    Succeeded
+    Blocked
+    Failed
+    VerificationFailed
+    EffectDenied
+    Uncertain
+}
+
+/// Canonical lowercase name of an attempt outcome.
+pub fn PoeOutcomeKind.name(k: PoeOutcomeKind) -> str {
+    match k {
+        .Succeeded => "succeeded",
+        .Blocked => "blocked",
+        .Failed => "failed",
+        .VerificationFailed => "verification_failed",
+        .EffectDenied => "effect_denied",
+        .Uncertain => "uncertain",
+    }
+}
+
+/// Result returned by a worker. It carries `job_revision` and `attempt` so late results cannot overwrite newer state.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeResult {
+    pub job_id: str
+    pub job_revision: u64
+    pub attempt: u64
+    pub stage: PoeStage
+    pub base_revision: str
+    pub outcome: PoeOutcomeKind
+    pub summary: str
+    pub evidence: Vec<str> = []
+    pub artifacts: Vec<PoeArtifact> = []
+    pub checks_run: Vec<str> = []
+    pub uncertainties: Vec<str> = []
+    /// Advisory suggestion only; the supervisor owns stage transitions.
+    pub proposed_next: Option<PoeStage> = .None
+    /// Number of model turns consumed by this attempt.
+    pub turns_used: u64 = 1
+    pub at_ms: i64
+}
+
+/// One recorded attempt of a job.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeAttempt {
+    pub number: u64
+    pub stage: PoeStage
+    pub started_at_ms: i64
+    pub finished_at_ms: Option<i64> = .None
+    pub handoff: PoeHandoff
+    pub result: Option<PoeResult> = .None
+    /// True only when the supervisor accepted a `Succeeded` result for this attempt.
+    pub accepted: bool = false
+}
+
+/// A Poe job owned by the supervisor.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeJob {
+    pub id: str
+    pub title: str
+    pub project: str
+    pub base_revision: str
+    pub goal: str
+    pub check: str
+    pub never_do: Vec<str> = []
+    pub revision: u64 = 1
+    pub state: PoeState = .Queued
+    pub stage: PoeStage = .Investigate
+    pub next_attempt: u64 = 1
+    pub turns_used: u64 = 0
+    pub limits: PoeLimits
+    pub trigger: PoeTrigger
+    pub allowed_effects: Vec<PoeEffectKind> = []
+    pub attempts: Vec<PoeAttempt> = []
+    pub artifacts: Vec<PoeArtifact> = []
+    pub pending_effect: Option<PoeEffectKind> = .None
+    pub pending_target: str = ""
+    /// Operation ID awaiting a fresh user approval decision (not yet started).
+    pub pending_approval_op_id: Option<str> = .None
+    /// State to restore once a pending approval is granted.
+    pub pending_return_state: Option<PoeState> = .None
+    /// One-use grant created by `Approve` and consumed by `begin_granted_operation`.
+    pub approved_grant: Option<PoeGrant> = .None
+    /// Operation ID currently in flight and awaiting its receipt.
+    pub pending_operation_id: Option<str> = .None
+    pub last_error: Option<str> = .None
+    pub uncertainties: Vec<str> = []
+    pub needs_user: Vec<str> = []
+    pub stale: bool = false
+    pub restarted: bool = false
+    pub updated_at_ms: i64
+    pub project_dir: str = ""
+    pub check_argv: Vec<str> = []
+    pub model: str = ""
+    pub timeout_s: u64 = 60
+    pub receipt_ids: Vec<str> = []
+}
+
+/// One entry in Poe's audit timeline.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeTimelineEntry {
+    /// Empty for supervisor-wide activity.
+    pub job_id: str = ""
+    pub at_ms: i64
+    pub job_revision: u64
+    pub attempt: u64
+    pub kind: str
+    pub summary: str
+}
+
+/// Output of Poe's offline walkthrough, rendered by `front`.
+pub struct PoeDemoReport {
+    pub job: PoeJob
+    pub did: Vec<str> = []
+    pub verified: Vec<str> = []
+    pub uncertain: Vec<str> = []
+    pub needs_me: Vec<str> = []
+    pub timeline: Vec<PoeTimelineEntry> = []
+    pub provider_calls: u64 = 0
+    pub restarted_at_stage: Option<PoeStage> = .None
+}
+
+@derive(Copy, Eq)
+pub enum PoeStoreError { Corrupt, UnsupportedVersion, TooLarge }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PoeReminderStatus { Pending, Fired, Canceled, Expired }
+
+@derive(Copy, Eq)
+pub enum PoeUrgency { Now, Brief, CanWait, Drop }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PoeSourceHealth { Healthy, Unavailable, Stale, Corrupt }
+
+/// Generic local JSONL header. It carries no authority or execution parameters.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeLocalEvent {
+    pub id: str
+    pub source: str
+    pub revision: str
+    pub summary: str
+    pub at_ms: i64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeReminder {
+    pub id: str
+    pub title: str
+    pub revision: u64 = 1
+    pub due_at_ms: i64
+    /// Zero denotes a one-shot reminder.
+    pub interval_ms: i64 = 0
+    pub deadline_ms: Option<i64> = .None
+    pub status: PoeReminderStatus = .Pending
+    pub last_fired_at_ms: Option<i64> = .None
+    pub occurrence: u64 = 0
+    pub notes: str = ""
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeQuietHours {
+    pub enabled: bool = true
+    pub start_hour: u8 = 22
+    pub end_hour: u8 = 7
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeDailyCap {
+    pub day: str = ""
+    pub limit: u32 = 4
+    pub used: u32 = 0
+}
+
+pub struct PoeInboxItem {
+    pub job_id: str
+    pub job_revision: u64
+    pub state: PoeState
+    pub title: str
+    pub urgency: PoeUrgency
+    pub changed: str
+    pub reason: str
+    pub next: str
+    pub artifact_ids: Vec<str> = []
+    pub timeline: Vec<PoeTimelineEntry> = []
+    pub updated_at_ms: i64
+    pub snoozed_until_ms: Option<i64> = .None
+    pub held_for_quiet: bool = false
+    pub held_for_cap: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeSourceStatus {
+    pub id: str
+    pub path: str
+    pub health: PoeSourceHealth = .Unavailable
+    pub last_checked_at_ms: Option<i64> = .None
+    pub last_ok_at_ms: Option<i64> = .None
+    pub stale_after_ms: i64 = 300_000
+    pub cursor: u64 = 0
+    pub prefix_digest: str = ""
+    pub detail: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeMonitoringGap {
+    pub from_ms: i64
+    pub to_ms: i64
+    pub reason: str
+}
+
+pub struct PoeBrief {
+    pub at_ms: i64
+    pub since_ms: Option<i64> = .None
+    pub needs_you: Vec<PoeInboxItem> = []
+    pub ready_for_review: Vec<PoeInboxItem> = []
+    pub upcoming_reminders: Vec<PoeReminder> = []
+    pub unattended_since_last_visit: Vec<PoeTimelineEntry> = []
+    pub sources: Vec<PoeSourceStatus> = []
+    pub unavailable_or_stale_sources: Vec<PoeSourceStatus> = []
+    pub monitoring_gaps: Vec<PoeMonitoringGap> = []
+    pub more_needs_you: u64 = 0
+    pub more_review: u64 = 0
+    pub more_reminders: u64 = 0
+    pub more_unattended: u64 = 0
+    pub more_gaps: u64 = 0
+    pub deferred_decisions: u64 = 0
+    /// Open cards in neither list above, such as event notices with no worker.
+    pub also_open: Vec<PoeInboxItem> = []
+    pub more_open: u64 = 0
+    pub paused: bool = false
+    pub untrusted: bool = false
+    pub quiet: PoeQuietHours = PoeQuietHours {}
+    pub quiet_now: bool = false
+    pub cap: PoeDailyCap = PoeDailyCap {}
+    pub coverage_complete: bool = false
+    pub all_clear: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeTriggerRef {
+    pub id: str
+    pub source: str
+    pub revision: str
+    pub job_id: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeAttention {
+    pub job_id: str
+    pub job_revision: u64
+    pub snoozed_until_ms: Option<i64> = .None
+    pub notified_revision: Option<u64> = .None
+    pub notified_at_ms: Option<i64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeHandoffPreview {
+    pub preview_id: str
+    pub project_dir: str
+    pub destination_label: str
+    pub base_revision: str
+    pub title: str
+    pub goal: str
+    pub check_argv: Vec<str>
+    pub allowed_effects: Vec<PoeEffectKind>
+    pub never_do: Vec<str> = []
+    pub model: str
+    pub limits: PoeLimits
+    pub timeout_s: u64 = 60
+    pub created_at_ms: i64
+    pub confirmed_job_id: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeExecutionReceipt {
+    pub id: str
+    pub job_id: str
+    pub job_revision: u64
+    pub attempt: u64
+    pub stage: PoeStage
+    pub base_revision: str
+    pub argv: Vec<str>
+    pub exit_code: i32
+    pub timed_out: bool
+    pub duration_ms: i64
+    pub stdout_excerpt: str
+    pub stderr_excerpt: str
+    pub patch_sha256: str
+    pub created_at_ms: i64
+}
+
+/// UTC day and provider requests, independent of the local interruption cap.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeWorkerBudget {
+    /// Accounting v1 counts reserved requests, not tokens or successful turns.
+    pub schema_version: u32 = 1
+    pub day: i64 = 0
+    pub limit: u64 = 48
+    pub used: u64 = 0
+}
+
+pub struct PoeSandboxSpec {
+    pub stage: PoeStage
+    pub snapshot_dir: str
+    pub check_argv: Vec<str>
+    pub timeout_s: u64 = 60
+    pub use_systemd: bool = false
+    pub etc_files: Vec<str> = []
+    pub tool_binds: Vec<(str, str)> = []
+}
+
+/// Low-level mount request. Writable binds require a throwaway tree never read back by the host.
+pub struct PoeSandboxRequest {
+    pub bwrap_path: str
+    pub snapshot_dir: str
+    pub check_argv: Vec<str>
+    pub writable: bool = false
+    pub overlay: bool = false
+    pub use_systemd: bool = false
+    pub etc_files: Vec<str> = ["ld.so.cache", "nsswitch.conf", "passwd", "group"]
+    pub tool_binds: Vec<(str, str)> = []
+}
+
+/// Complete argv including the absolute executable at index zero.
+pub struct PoeSandboxPlan {
+    pub argv: Vec<str>
+}
+
+pub struct PoeSandboxResult {
+    pub exit_code: i32
+    pub timed_out: bool
+    pub aborted: bool
+    pub duration_ms: i64
+    pub stdout_excerpt: str
+    pub stderr_excerpt: str
+}
+
+@derive(Copy)
+pub struct PoeDiffStats {
+    pub files_changed: u64 = 0
+    pub added_lines: u64 = 0
+    pub removed_lines: u64 = 0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeDiffSummary {
+    pub files_changed: u64
+    pub added_lines: u64
+    pub removed_lines: u64
+    pub patch_artifact_id: str
+    pub patch_sha256: str
+    pub patch_path: str
+}
+
+pub struct PoeWorkerOutput {
+    pub summary: str = ""
+    pub turns_used: u64 = 0
+    pub hit_turn_limit: bool = false
+    pub aborted: bool = false
+    pub error: Option<str> = .None
+}
+
+/// Attention is metadata, never a second authoritative inbox.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PoeSnapshot {
+    pub schema_version: u32 = 2
+    pub previews: Vec<PoeHandoffPreview> = []
+    pub receipts: Vec<PoeExecutionReceipt> = []
+    pub worker_budget: PoeWorkerBudget = PoeWorkerBudget {}
+    pub jobs: Vec<PoeJob> = []
+    pub seen_triggers: Vec<PoeTriggerRef> = []
+    pub used_decisions: Vec<str> = []
+    pub timeline: Vec<PoeTimelineEntry> = []
+    pub paused: bool = false
+    pub reminders: Vec<PoeReminder> = []
+    pub attention: Vec<PoeAttention> = []
+    pub quiet: PoeQuietHours = PoeQuietHours {}
+    pub cap: PoeDailyCap = PoeDailyCap {}
+    pub sources: Vec<PoeSourceStatus> = []
+    pub gaps: Vec<PoeMonitoringGap> = []
+    pub last_wall_ms: Option<i64> = .None
+    pub last_visit_at_ms: Option<i64> = .None
+    pub timeline_base: u64 = 0
+    pub last_visit_seq: u64 = 0
+}

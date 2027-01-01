@@ -1,0 +1,412 @@
+// Syntax and policy only. Ownership, no-follow opens, trusted toolchains and namespace probes belong to app.
+namespace agent
+
+@derive(Copy, Eq)
+pub enum PoeSandboxError { Path, Command, Isolation, Patch, Secret, TooLarge }
+
+priv fn poe_clean_text(s: str) -> bool {
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 8234 && c <= 8238) || (c >= 8294 && c <= 8297) { return false }
+    }
+    true
+}
+
+priv fn poe_absolute(path: str) -> bool {
+    if !path.starts_with("/") || path.len() > 4096 || path.contains("\\") || !poe_clean_text(path) { return false }
+    for part in path[1..].clone().split("/") {
+        if part.is_empty() || part.starts_with(".") || part.len() > 255 { return false }
+    }
+    true
+}
+
+pub fn poe_validate_project_dir(path: str, home: str) fails { PoeSandboxError } {
+    if !poe_absolute(path) || !poe_absolute(home) || path == home || home.starts_with("$path/") { fail .Path }
+    if path == "$home/Channels" || path.starts_with("$home/Channels/") { fail .Path }
+}
+
+pub fn poe_validate_project_path(path: str, home: str) fails { PoeSandboxError } {
+    poe_validate_project_dir(path, home)?
+}
+
+priv fn poe_allowed_part(part: str) -> bool {
+    if part.is_empty() || part.len() > 255 || part.starts_with(".") || part.starts_with("-") { return false }
+    let p = part.lower()
+    if p.contains("secret") || p.contains("credential") || p.starts_with("id_rsa") || p.starts_with("id_ed25519") { return false }
+    for suffix in [".pem", ".key", ".p12", ".pfx"] { if p.ends_with(suffix) { return false } }
+    match p {
+        "auth.json" | "node_modules" | "target" | "__pycache__" | "build" | "dist" | "vendor" | "coverage" => false,
+        _ => true,
+    }
+}
+
+pub fn poe_snapshot_allows_relpath(path: str) -> bool {
+    if path.len() > 4096 || path.contains("\\") || path.contains(":") || !poe_clean_text(path) { return false }
+    let parts = path.split("/")
+    if parts.is_empty() { return false }
+    for part in parts { if !poe_allowed_part(part) { return false } }
+    let file = parts[parts.len() - 1].lower()
+    // Data files are where access tokens usually sit, so their names are held to a stricter rule.
+    if poe_data_file(file) && (file.contains("token") || file.contains("passw") || file.contains("service-account") || file.contains("serviceaccount")) { return false }
+    if poe_data_file(file) { return true }
+    match file {
+        "makefile" | "cmakelists.txt" | "cargo.toml" | "cargo.lock" | "go.mod" | "go.sum" | "package.json" | "package-lock.json"
+        | "pyproject.toml" | "requirements.txt" | "pytest.ini" | "readme" | "license" => return true,
+        _ => {}
+    }
+    for ext in [".blood", ".rs", ".go", ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".java", ".c", ".h", ".cpp", ".hpp", ".cmake", ".md", ".rst", ".txt", ".html", ".css"] {
+        if file.ends_with(ext) { return true }
+    }
+    false
+}
+
+/// Ordinary data a check may read. A copy of one is also scanned for credential values.
+pub fn poe_data_file(path: str) -> bool {
+    let p = path.lower()
+    for ext in [".json", ".yaml", ".yml", ".toml", ".sql", ".csv", ".xml", ".ini", ".cfg"] {
+        if p.ends_with(ext) { return true }
+    }
+    false
+}
+
+priv fn poe_test_path(path: str) -> bool {
+    let p = "/${path.lower()}"
+    p.contains("/tests/") || p.contains("/test/") || p.contains("/test_") || p.contains("/tests.") || p.contains("/test.")
+        || p.contains(".test.") || p.contains(".spec.") || p.contains("_test.") || p.contains("_tests.") || p.ends_with("/conftest.py")
+}
+
+/// Apply this before any Prepare write and again to every host-generated patch target.
+pub fn poe_prepare_allows_relpath(path: str, argv: Vec<str>) -> bool {
+    if !poe_snapshot_allows_relpath(path) || poe_test_path(path) || argv.contains(path) { return false }
+    let lower = path.lower()
+    for config in ["pytest.ini", "pyproject.toml", "cmakelists.txt", "package.json", "package-lock.json", "cargo.toml", "cargo.lock", "package.blood", "workspace.blood", "build.rs", "setup.cfg", "tox.ini"] {
+        if lower == config || lower.ends_with("/$config") { return false }
+    }
+    true
+}
+
+priv fn poe_word(s: str) -> bool {
+    if s.is_empty() || s.starts_with("-") || s.starts_with(".") || s.contains("..") { return false }
+    for c in s.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') { return false }
+    }
+    true
+}
+
+priv fn poe_check_name(bin: str) -> str {
+    if bin.starts_with("/usr/bin/") { bin[9..].clone() } else { bin.clone() }
+}
+
+priv fn poe_profile(name: str, args: Vec<str>) -> bool {
+    match name {
+        "true" | "false" => args.is_empty(),
+        "cargo" => args == ["test", "--offline", "--locked"],
+        "pytest" => args == ["tests"] || args == ["-q", "tests"] || args == ["tests", "-q"],
+        "ctest" => args == ["--test-dir", "tests", "--output-on-failure"],
+        "python3" => args == ["-I", "-B", "-m", "unittest", "discover", "-s", "tests"]
+            || (args.len() == 3 && args[0] == "-I" && args[1] == "-B" && args[2].ends_with(".py") && poe_snapshot_allows_relpath(args[2]) && poe_test_path(args[2])),
+        "node" => args.len() == 2 && args[0] == "--test" && poe_snapshot_allows_relpath(args[1]) && poe_test_path(args[1])
+            && (args[1].ends_with(".js") || args[1].ends_with(".mjs") || args[1].ends_with(".cjs")),
+        "blood" => !args.is_empty() && (args[0] == "check" || args[0] == "test") && (args.len() == 1
+            || args.len() == 2 && poe_word(args[1]) || args.len() == 3 && args[0] == "test" && args[1] == "-k" && poe_word(args[2])),
+        "bfd" => args.len() == 1 && poe_word(args[0]),
+        "bgrep" => args.len() == 3 && args[0] == "-F" && poe_word(args[1]) && poe_snapshot_allows_relpath(args[2]),
+        "diff" => args.len() == 2 && poe_snapshot_allows_relpath(args[0]) && poe_snapshot_allows_relpath(args[1]),
+        _ => false,
+    }
+}
+
+pub fn poe_validate_check_argv(argv: Vec<str>) fails { PoeSandboxError } {
+    if argv.is_empty() || argv.len() > 32 { fail .Command }
+    let bytes: u64 = 0
+    for arg in argv {
+        if arg.len() > 2048 - bytes || poe_redact_text(arg) != arg { fail .Command }
+        bytes += arg.len()
+        for part in arg.split("/") {
+            if part.is_empty() && arg.starts_with("/usr/bin/") { continue }
+            if part.starts_with("-") {
+                if part.len() > 1 && poe_word(part[1..]) { continue }
+                if part.starts_with("--") && poe_word(part[2..]) { continue }
+            }
+            if !poe_word(part) { fail .Command }
+        }
+    }
+    if !poe_profile(poe_check_name(argv[0]), argv.slice(1, argv.len())) { fail .Command }
+}
+
+priv fn poe_args(mut argv: Vec<str>, args: [str]) {
+    for arg in args { argv.push(arg.clone()) }
+}
+
+pub fn plan_poe_sandbox_argv(req: wire.PoeSandboxRequest) -> wire.PoeSandboxPlan fails { PoeSandboxError } {
+    if req.bwrap_path != "/usr/bin/bwrap" || !poe_absolute(req.snapshot_dir) || (req.overlay && !req.writable) { fail .Isolation }
+    // Only disposable scratch roots. The app must also verify ownership, disjointness and no symlinks.
+    if !req.snapshot_dir.starts_with("/tmp/") && !req.snapshot_dir.starts_with("/var/tmp/") { fail .Isolation }
+    if poe_redact_text(req.snapshot_dir) != req.snapshot_dir { fail .Isolation }
+    poe_validate_check_argv(req.check_argv)?
+    let argv: Vec<str> = []
+    if req.use_systemd {
+        poe_args(mut argv, ["/usr/bin/systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no", "--slice=agent.slice",
+            "--property=MemoryMax=1G", "--property=MemorySwapMax=0", "--property=TasksMax=128", "--"])
+    }
+    poe_args(mut argv, [req.bwrap_path.clone(), "--die-with-parent", "--new-session", "--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL",
+        "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/bin", "/sbin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64",
+        "--proc", "/proc", "--dev", "/dev", "--size", "268435456", "--tmpfs", "/dev/shm", "--remount-ro", "/dev",
+        "--size", "268435456", "--tmpfs", "/tmp", "--size", "16777216", "--tmpfs", "/run", "--dir", "/tmp/home", "--dir", "/etc"])
+    let mounts = Set.new<str>()
+    for name in req.etc_files {
+        match name {
+            "passwd" | "group" | "ld.so.cache" | "nsswitch.conf" => {},
+            _ => fail .Isolation,
+        }
+        if !mounts.insert(name.clone()) { fail .Isolation }
+        poe_args(mut argv, ["--ro-bind", "/etc/$name", "/etc/$name"])
+    }
+    let path = "/usr/bin"
+    for (src, dest) in req.tool_binds {
+        if !poe_absolute(src) || !src.starts_with("/opt/") || poe_redact_text(src) != src || dest != "/opt/poe-tools" || !mounts.insert(dest.clone()) { fail .Isolation }
+        poe_args(mut argv, ["--ro-bind", src.clone(), dest.clone()])
+        path = "/usr/bin:/opt/poe-tools/bin"
+    }
+    if req.overlay {
+        poe_args(mut argv, ["--overlay-src", req.snapshot_dir.clone(), "--tmp-overlay", "/work"])
+    } else {
+        poe_args(mut argv, [if req.writable { "--bind" } else { "--ro-bind" }, req.snapshot_dir.clone(), "/work"])
+    }
+    let name = poe_check_name(req.check_argv[0])
+    let tool = mounts.contains("/opt/poe-tools") && (name == "blood" || name == "bfd" || name == "bgrep") && req.check_argv[0] == name
+    let binary = if tool { "/opt/poe-tools/bin/$name" } else { "/usr/bin/$name" }
+    poe_args(mut argv, ["--clearenv", "--setenv", "HOME", "/tmp/home", "--setenv", "PATH", path, "--setenv", "LANG", "C.UTF-8",
+        "--setenv", "LC_ALL", "C.UTF-8", "--setenv", "TMPDIR", "/tmp", "--chdir", "/work", "--", binary])
+    if name == "blood" { poe_args(mut argv, ["--db", "/tmp/blood-db"]) }
+    for i in 1..req.check_argv.len() { argv.push(req.check_argv[i].clone()) }
+    wire.PoeSandboxPlan { argv }
+}
+
+/// Stage planner never lets untrusted checks change a host-visible tree.
+pub fn poe_sandbox_argv(spec: wire.PoeSandboxSpec) -> Vec<str> fails { PoeSandboxError } {
+    if spec.stage == .Report || spec.timeout_s == 0 || spec.timeout_s > 3600 { fail .Isolation }
+    let plan = plan_poe_sandbox_argv(wire.PoeSandboxRequest {
+        bwrap_path: "/usr/bin/bwrap", snapshot_dir: spec.snapshot_dir.clone(), check_argv: spec.check_argv.clone(),
+        writable: true, overlay: true, use_systemd: spec.use_systemd, etc_files: spec.etc_files.clone(), tool_binds: spec.tool_binds.clone(),
+    })?
+    plan.argv
+}
+
+// A truncated URL can end in the password, before the @. Suppress ambiguous ports as well.
+priv fn poe_url_credentials(line: str) -> bool {
+    if !line.contains("://") { return false }
+    if line.contains("@") { return true }
+    let pieces = line.split("://")
+    for i in 1..pieces.len() {
+        let host = pieces[i].split("/")
+        if !host.is_empty() && host[0].contains(":") { return true }
+    }
+    false
+}
+
+// Suppress whole sensitive lines, not just a token prefix. Never call this on individual pipe chunks.
+priv fn poe_sensitive_line(line: str) -> bool {
+    for prefix in ["authorization:", "bearer ", "bearer\t", "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "aiza", "xox"] {
+        if line.contains(prefix) { return true }
+    }
+    if line.trim().ends_with("bearer") { return true }
+    if poe_url_credentials(line) { return true }
+    if !line.contains("=") && !line.contains(":") { return false }
+    let flat = line.replace(" ", "").replace("\t", "").replace("\"", "").replace("'", "")
+    for key in ["authorization", "key", "token", "secret", "password", "passwd"] {
+        if flat.contains("$key=") || flat.contains("$key:") { return true }
+    }
+    false
+}
+
+pub fn poe_redact_text(text: str) -> str {
+    let out: Vec<str> = []
+    let pem = false
+    let continuation = false
+    for line in text.split("\n") {
+        let lower = line.lower()
+        if lower.contains("-----begin") && lower.contains("private key") { pem = true }
+        if pem || continuation || poe_sensitive_line(lower) {
+            out.push("[redacted]")
+            continuation = !pem && (lower.trim().ends_with("=") || lower.trim().ends_with(":") || lower.trim().ends_with("bearer"))
+            if lower.contains("-----end") && lower.contains("private key") { pem = false }
+        } else { out.push(line.clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn poe_redact_output(text: str) -> str {
+    let safe = poe_redact_text(text)
+    safe[..safe.floor_char_boundary(std.num.min(safe.len(), 4096))].clone()
+}
+
+priv fn poe_token_byte(c: u8) -> bool {
+    c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '-'
+}
+
+// A known token prefix at the start of a word, followed by at least `tail` token characters.
+priv fn poe_has_token(line: str, prefix: str, tail: u64) -> bool {
+    let at: u64 = 0
+    loop {
+        let found = line.find_from(prefix, at) catch { NotFound => return false }
+        let end = found + prefix.len()
+        let count: u64 = 0
+        while end + count < line.len() && poe_token_byte(line.byte(end + count)) { count += 1 }
+        if count >= tail && (found == 0 || !poe_token_byte(line.byte(found - 1))) { return true }
+        at = found + 1
+    }
+}
+
+// `name = "literal"`, `"name": "literal"` or `NAME=literal`, where the name says it holds a credential.
+priv fn poe_literal_assignment(line: str) -> bool {
+    for i in 0..line.len() {
+        let mark = line.byte(i)
+        if mark != '=' && mark != ':' { continue }
+        let end = i
+        while end > 0 && (line.byte(end - 1) == ' ' || line.byte(end - 1) == '"' || line.byte(end - 1) == '\'') { end -= 1 }
+        let start = end
+        while start > 0 && poe_token_byte(line.byte(start - 1)) { start -= 1 }
+        if start == end { continue }
+        let name = line[start..end].clone()
+        let lower = name.lower()
+        if !(lower.contains("key") || lower.contains("token") || lower.contains("secret") || lower.contains("passw")) { continue }
+        let value = line[i + 1..].trim()
+        if value.is_empty() { continue }
+        if value.starts_with("\"") || value.starts_with("'") {
+            let inner = value[1..].clone()
+            let close = inner.find(value[..1].clone()) catch { NotFound => continue }
+            if close >= 8 && !inner[..close].contains(" ") { return true }
+        } else if name == name.upper() && !value.contains("(") && !value.contains(" ") && !value.starts_with("=") {
+            return true
+        }
+    }
+    false
+}
+
+// The user name and password part of a URL.
+priv fn poe_url_userinfo(line: str) -> bool {
+    let pieces = line.split("://")
+    for i in 1..pieces.len() {
+        for c in pieces[i].chars() {
+            if c == '@' { return true }
+            if c == '/' || c == ' ' || c == '"' || c == '\'' || c == '?' || c == '#' { break }
+        }
+    }
+    false
+}
+
+// A value that looks like a credential itself. Log redaction is broader and hides whole lines.
+priv fn poe_secret_value(line: str) -> bool {
+    if line.contains("-----BEGIN") && line.contains("PRIVATE KEY") { return true }
+    for prefix in ["sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-", "xoxa-"] {
+        if poe_has_token(line, prefix, 3) { return true }
+    }
+    if poe_has_token(line, "AIza", 6) || poe_has_token(line, "AKIA", 12) || poe_has_token(line, "Bearer ", 8) { return true }
+    poe_url_userinfo(line) || poe_literal_assignment(line)
+}
+
+/// True when some line holds a credential-shaped value.
+pub fn poe_holds_secret_value(text: str) -> bool {
+    for line in text.split("\n") { if poe_secret_value(line) { return true } }
+    false
+}
+
+/// Offsets are zero-based. Lines retain the unified prefix and any CR, but not the terminating LF.
+pub struct PoePatchHunk {
+    pub old_offset: u64
+    pub new_offset: u64
+    pub lines: Vec<str> = []
+}
+
+pub struct PoePatchFile {
+    pub path: str
+    pub hunks: Vec<PoePatchHunk> = []
+}
+
+pub struct PoePatch {
+    pub files: Vec<PoePatchFile> = []
+    pub stats: wire.PoeDiffStats = wire.PoeDiffStats {}
+}
+
+priv fn poe_range(token: str, sign: str) -> (u64, u64) fails { PoeSandboxError } {
+    if !token.starts_with(sign) { fail .Patch }
+    let parts = token[1..].clone().split(",")
+    if parts.is_empty() || parts.len() > 2 { fail .Patch }
+    let values: Vec<u64> = []
+    for part in parts {
+        let n = std.num.parse_u64(part) ?? std.u64.MAX
+        if n > 2_097_152 || "$n" != part { fail .Patch }
+        values.push(n)
+    }
+    let count = if values.len() == 2 { values[1] } else { 1 }
+    if values[0] == 0 && count != 0 { fail .Patch }
+    (if count == 0 { values[0] } else { values[0] - 1 }, count)
+}
+
+priv fn poe_hunk(lines: Vec<str>, mut i: u64, mut old_end: u64, mut new_end: u64, mut stats: wire.PoeDiffStats) -> PoePatchHunk fails { PoeSandboxError } {
+    let header = lines[i].split(" ")
+    if header.len() != 4 || header[0] != "@@" || header[3] != "@@" { fail .Patch }
+    let (old_offset, old_count) = poe_range(header[1], "-")?
+    let (new_offset, new_count) = poe_range(header[2], "+")?
+    if old_offset < old_end || new_offset < new_end || old_offset - old_end != new_offset - new_end { fail .Patch }
+    old_end = old_offset + old_count
+    new_end = new_offset + new_count
+    i += 1
+    let h = PoePatchHunk { old_offset, new_offset }
+    let old: u64 = 0
+    let fresh: u64 = 0
+    let before = ""
+    let after = ""
+    while old < old_count || fresh < new_count {
+        if i >= lines.len() || lines[i].is_empty() { fail .Patch }
+        match lines[i].byte(0) {
+            '+' => { fresh += 1; stats.added_lines += 1 },
+            '-' => { old += 1; stats.removed_lines += 1 },
+            ' ' => { old += 1; fresh += 1 },
+            _ => fail .Patch,
+        }
+        if old > old_count || fresh > new_count { fail .Patch }
+        if !lines[i].starts_with("+") { before.push(lines[i][1..]); before.push("\n") }
+        if !lines[i].starts_with("-") { after.push(lines[i][1..]); after.push("\n") }
+        h.lines.push(lines[i].clone())
+        i += 1
+    }
+    if before == after { fail .Patch }
+    h
+}
+
+/// Only the native paired-header format. No git metadata, /dev/null, binary or fuzzy patches.
+pub fn poe_validate_patch(text: str) -> PoePatch fails { PoeSandboxError } {
+    if text.len() > 1_048_576 { fail .TooLarge }
+    if !text.starts_with("--- a/") || !text.ends_with("\n") { fail .Patch }
+    for c in text.chars() { if c < 32 && c != '\n' && c != '\t' && c != '\r' { fail .Patch } }
+    // Only what the patch adds is scanned: context and removed lines are the project's own code.
+    for line in text.split("\n") {
+        if line.starts_with("+") && !line.starts_with("+++ b/") && poe_secret_value(line[1..].clone()) { fail .Secret }
+    }
+    let lines = text[..text.len() - 1].clone().split("\n")
+    let patch = PoePatch {}
+    let seen = Set.new<str>()
+    let i: u64 = 0
+    while i < lines.len() {
+        if patch.files.len() >= 128 { fail .TooLarge }
+        if !lines[i].starts_with("--- a/") || i + 1 >= lines.len() { fail .Patch }
+        let path = lines[i][6..].clone()
+        if lines[i + 1] != "+++ b/$path" || !poe_snapshot_allows_relpath(path) || !seen.insert(path.clone()) { fail .Path }
+        let file = PoePatchFile { path }
+        i += 2
+        let old_end: u64 = 0
+        let new_end: u64 = 0
+        while i < lines.len() && lines[i].starts_with("@@ ") {
+            file.hunks.push(poe_hunk(lines, mut i, mut old_end, mut new_end, mut patch.stats)?)
+        }
+        if file.hunks.is_empty() { fail .Patch }
+        patch.files.push(file)
+        patch.stats.files_changed += 1
+    }
+    patch
+}
+
+pub fn poe_patch_stats(text: str) -> wire.PoeDiffStats fails { PoeSandboxError } {
+    poe_validate_patch(text)?.stats
+}

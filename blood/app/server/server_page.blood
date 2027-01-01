@@ -188,7 +188,15 @@ const make = (tag, name, text) => {
   if (text !== undefined) node.textContent = text;
   return node;
 };
-const token = new URLSearchParams(location.search).get('token');
+const rawQuery = location.search.replace(/^\?/, '').split('&');
+let token = null;
+for (const part of rawQuery) {
+  if (part === 'token' || part.startsWith('token=')) {
+    const value = part.slice(6);
+    try { token = decodeURIComponent(value); } catch (_) { token = value; }
+    break;
+  }
+}
 const path = name => token ? name + '?token=' + encodeURIComponent(token) : name;
 const main = at('main'), log = at('log'), prompt = at('prompt');
 const modelSelect = at('model-select'), thinkingSelect = at('thinking-select');

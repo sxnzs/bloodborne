@@ -1,0 +1,317 @@
+namespace app
+
+priv layer PoeFullDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.IoError { path: "disk", kind: .Other { code: 28 } }
+    }
+    ..
+}
+
+priv layer PoeSyncFails: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.IoError { path: "disk", kind: .Other { code: 28 } }
+    }
+    ..
+}
+
+priv layer PoeRenameFails: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let _ = from
+        fail std.sys.IoError { path: to.clone(), kind: .Denied }
+    }
+    ..
+}
+
+priv layer PoeFlushFails: std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let _ = dir
+        fail std.sys.IoError { path: "disk", kind: .Other { code: 5 } }
+    }
+    ..
+}
+
+priv const POE_STATE: str = "/state"
+
+priv fn poe_fixture_line(revision: str) -> str {
+    "{\"id\":\"build-42\",\"source\":\"local-events\",\"revision\":\"$revision\",\"summary\":\"Build failed\",\"at_ms\":1000}\n"
+}
+
+priv fn poe_fixture_runtime() -> agent.PoeRuntime {
+    let r = agent.PoeRuntime.new()
+    let _ = r.register_source(wire.PoeSourceStatus { id: "local-events", path: "/events" })
+    r
+}
+
+priv fn poe_save(dir: str, next: agent.PoeRuntime) needs { std.sys.Fs } fails { PoeFault } {
+    let lock = poe_lock(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let (store, saved) = PoeStore.open(dir)?
+    let current = agent.PoeRuntime.from_snapshot(saved ?? wire.PoeSnapshot {})
+    store.commit(mut current, next)?
+}
+
+priv fn poe_loaded(dir: str) -> agent.PoeRuntime needs { std.sys.Fs } fails { PoeFault } {
+    agent.PoeRuntime.from_snapshot(load_snapshot_readonly(dir)? ?? wire.PoeSnapshot {})
+}
+
+priv fn poe_names(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? { names.push(entry.name.clone()) }
+    names.sort()
+    std.text.join(names, " ")
+}
+
+priv fn poe_job_runtime(operation: bool) -> agent.PoeRuntime {
+    let r = agent.PoeRuntime.new()
+    let spec = agent.PoeJobSpec {
+        id: "j", title: "Fix", project: "p", base_revision: "abc", goal: "fix", check: "test",
+        limits: wire.PoeLimits { deadline_ms: 100_000 },
+    }
+    let _ = r.supervisor.ingest_trigger(spec, wire.PoeTrigger { id: "t", source: "ci", revision: "r1", summary: "failed", at_ms: 1 })
+    let _ = r.supervisor.start_next("j", 2)
+    if operation { let _ = r.supervisor.begin_operation("j", 1, "op-1", 3) }
+    r
+}
+
+test "poe store close and reconnect keeps paused state, reminders and replay keys" {
+    provide { std.sys.MemFs } {
+        assert load_snapshot_readonly(POE_STATE)?.is_none() && !std.sys.Fs.exists(POE_STATE)?
+        let r = poe_job_runtime(false)
+        assert r.add_reminder(wire.PoeReminder { id: "tea", title: "Tea", due_at_ms: 50, notes: "green" })
+        r.supervisor.pause(4)
+        poe_save(POE_STATE, r)?
+        let back = poe_loaded(POE_STATE)?
+        assert back.supervisor.paused && back.supervisor.seen_triggers.len() == 1
+        assert back.reminders[0].notes == "green" && back.supervisor.jobs[0].id == "j"
+        assert back.supervisor.timeline.len() == r.supervisor.timeline.len()
+        let seen = back.supervisor.seen_triggers[0]
+        assert seen.source == "ci" && seen.id == "t" && seen.revision == "r1" && seen.job_id == "j"
+        for i in 0..back.supervisor.timeline.len() {
+            let a = back.supervisor.timeline[i]
+            let b = r.supervisor.timeline[i]
+            assert a.job_id == b.job_id && a.at_ms == b.at_ms && a.kind == b.kind && a.summary == b.summary
+            assert a.job_revision == b.job_revision && a.attempt == b.attempt
+        }
+        let spec = agent.PoeJobSpec { id: "j", title: "Fix", project: "p", base_revision: "abc", goal: "fix", check: "test", limits: wire.PoeLimits { deadline_ms: 100_000 } }
+        assert back.supervisor.ingest_trigger(spec, wire.PoeTrigger { id: "t", source: "ci", revision: "r1", summary: "failed", at_ms: 9 }) is .Duplicate { job_id: "j" }
+        assert back.supervisor.jobs.len() == 1
+    }
+}
+
+test "poe kill and restart marks an in-flight operation unknown and requeues the rest" {
+    provide { std.sys.MemFs } {
+        for operation in [true, false] {
+            let dir = "/state-$operation"
+            poe_save(dir, poe_job_runtime(operation))?
+            let back = poe_loaded(dir)?
+            back.recover_after_restart(10, 1)
+            poe_save(dir, back)?
+            let job = poe_loaded(dir)?.supervisor.jobs[0].clone()
+            assert job.state == if operation { wire.PoeState.OutcomeUnknown } else { wire.PoeState.Queued }
+            assert job.attempts[0].finished_at_ms == .Some(10)
+        }
+    }
+}
+
+test "poe full disk keeps the old snapshot, removes the temp file and stops dispatch" {
+    provide { std.sys.MemFs } {
+        poe_save(POE_STATE, poe_job_runtime(false))?
+        let before = std.sys.Fs.read_text("$POE_STATE/snapshot.json")?
+        let files = poe_names(POE_STATE)?
+        let lock = poe_lock(POE_STATE)?
+        defer std.sys.Fs.Lock.release(move lock)
+        let (store, saved) = PoeStore.open(POE_STATE)?
+        let current = agent.PoeRuntime.from_snapshot(saved ?? wire.PoeSnapshot {})
+        let next = current.clone()
+        assert next.add_reminder(wire.PoeReminder { id: "new", title: "New", due_at_ms: 9 })
+        for fault in 0..3 {
+            current.store_untrusted = false
+            current.supervisor.paused = false
+            let failed = match fault {
+                0 => provide { PoeFullDisk } { try store.commit(mut current, next) },
+                1 => provide { PoeSyncFails } { try store.commit(mut current, next) },
+                _ => provide { PoeRenameFails } { try store.commit(mut current, next) },
+            }
+            assert failed is .Err(.Io { .. })
+            assert current.store_untrusted && current.supervisor.paused && current.reminders.is_empty()
+            assert std.sys.Fs.read_text("$POE_STATE/snapshot.json")? == before && poe_names(POE_STATE)? == files
+        }
+    }
+}
+
+test "poe unflushed folder keeps the replaced state and stops dispatch" {
+    provide { std.sys.MemFs } {
+        poe_save(POE_STATE, poe_job_runtime(false))?
+        let lock = poe_lock(POE_STATE)?
+        defer std.sys.Fs.Lock.release(move lock)
+        let (store, saved) = PoeStore.open(POE_STATE)?
+        let current = agent.PoeRuntime.from_snapshot(saved ?? wire.PoeSnapshot {})
+        let next = current.clone()
+        assert next.add_reminder(wire.PoeReminder { id: "new", title: "New", due_at_ms: 9 })
+        let failed = provide { PoeFlushFails } { try store.commit(mut current, next) }
+        assert failed is .Err(.Unconfirmed { .. })
+        assert current.store_untrusted && current.reminders.len() == 1
+        assert poe_loaded(POE_STATE)?.reminders.len() == 1
+    }
+}
+
+test "poe corrupt and unsupported state is refused and never overwritten" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        poe_save(POE_STATE, poe_job_runtime(false))?
+        let path = "$POE_STATE/snapshot.json"
+        let good = std.sys.Fs.read_text(path)?
+        let bad: Vec<str> = ["", "{", good[..good.len() / 2].clone(), good.replace("\"schema_version\":1", "\"schema_version\":2")]
+        for text in bad {
+            std.sys.write_text(path, text)?
+            assert (try load_snapshot_readonly(POE_STATE)) is .Err(.Unreadable { .. })
+            assert (try poe_save(POE_STATE, agent.PoeRuntime.new())) is .Err(.Unreadable { .. })
+            assert (try poe_change(POE_STATE, .Pause)) is .Err(.Unreadable { .. })
+            assert std.sys.Fs.read_text(path)? == text
+        }
+    }
+}
+}
+
+test "poe source that is missing, stale or corrupt never reads as clear" {
+    provide { std.sys.MemFs } {
+        let lock = poe_lock(POE_STATE)?
+        defer std.sys.Fs.Lock.release(move lock)
+        let (store, _) = PoeStore.open(POE_STATE)?
+        let r = agent.PoeRuntime.new()
+        store.commit(mut r, poe_fixture_runtime())?
+        poll_local_event_source(mut store, mut r, 1_000)?
+        assert r.sources[0].health == .Unavailable && !agent.build_poe_brief(r, 1_000).all_clear
+        std.sys.write_text("/events", "")?
+        poll_local_event_source(mut store, mut r, 2_000)?
+        assert r.sources[0].health == .Healthy && agent.build_poe_brief(r, 2_000).all_clear
+        let later = agent.poe_brief(r.snapshot(), 900_000, 12)
+        assert !later.all_clear && later.unavailable_or_stale_sources[0].health == .Stale
+        std.sys.write_text("/events", "not json\n")?
+        poll_local_event_source(mut store, mut r, 3_000)?
+        let saved = poe_loaded(POE_STATE)?
+        assert saved.sources[0].health == .Corrupt && saved.sources[0].cursor == 0
+        assert !front.render_poe_brief(agent.build_poe_brief(saved, 3_000), true).contains("Nothing needs you")
+    }
+}
+
+test "poe event, job and cursor are saved together or not at all" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/events", poe_fixture_line("r1"))?
+        let lock = poe_lock(POE_STATE)?
+        defer std.sys.Fs.Lock.release(move lock)
+        let (store, _) = PoeStore.open(POE_STATE)?
+        let r = agent.PoeRuntime.new()
+        store.commit(mut r, poe_fixture_runtime())?
+        let failed = provide { PoeFullDisk } { try poll_local_event_source(mut store, mut r, 1_000) }
+        assert failed is .Err(.Io { .. })
+        assert r.sources[0].cursor == 0 && r.supervisor.jobs.is_empty() && poe_loaded(POE_STATE)?.supervisor.jobs.is_empty()
+        r.store_untrusted = false
+        poll_local_event_source(mut store, mut r, 2_000)?
+        let saved = poe_loaded(POE_STATE)?
+        assert saved.supervisor.jobs.len() == 1 && saved.sources[0].cursor == poe_fixture_line("r1").len()
+    }
+}
+
+test "poe idle poll writes nothing until the saved time grows old" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/events", "")?
+        let lock = poe_lock(POE_STATE)?
+        defer std.sys.Fs.Lock.release(move lock)
+        let (store, _) = PoeStore.open(POE_STATE)?
+        let r = agent.PoeRuntime.new()
+        store.commit(mut r, poe_fixture_runtime())?
+        r.last_wall_ms = .Some(1_000)
+        poll_local_event_source(mut store, mut r, 1_000)?
+        provide { PoeFullDisk } {
+            r.last_wall_ms = .Some(2_000)
+            poll_local_event_source(mut store, mut r, 2_000)?
+            r.last_wall_ms = .Some(120_000)
+            assert (try poll_local_event_source(mut store, mut r, 120_000)) is .Err(.Io { .. })
+        }
+    }
+}
+
+test "poe state folder follows the flag, the variables and the refusals" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/t"), ("XDG_STATE_HOME", "relative")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env) } {
+        std.sys.Fs.make_dir_all("/home/t/repo/.git")?
+        assert poe_state_dir(.None, "default")? == "/home/t/.local/state/bloodborne/poe/default"
+        assert poe_state_dir(.Some("/elsewhere"), "work")? == "/elsewhere"
+        for bad in ["", "..", "a/b", ".hidden"] {
+            assert (try poe_state_dir(.None, bad)) is .Err(.Unsafe { .. })
+        }
+        for bad in ["/home/t/repo/state", "/home/t/.pi/agent/poe", "/home/t/Channels"] {
+            assert (try poe_state_dir(.Some(bad.clone()), "default")) is .Err(.Unsafe { .. })
+        }
+    }
+    let set = std.sys.EnvMap.from([("HOME", "/home/t"), ("XDG_STATE_HOME", "/xdg"), ("BLOODBORNE_POE_STATE_DIR", "/from-env")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(set) } {
+        assert poe_state_dir(.None, "default")? == "/from-env" && poe_state_dir(.Some("/flag"), "default")? == "/flag"
+    }
+}
+
+test "poe real files are private and a second writer is refused while readers work" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let root = std.r#test.TempDir.with_prefix("poe-store")?.keep()
+            let dir = std.path.join(root, "state/poe")
+            let path = std.path.join(dir, "snapshot.json")
+            {
+                let lock = poe_lock(dir)?
+                defer std.sys.Fs.Lock.release(move lock)
+                let (store, _) = PoeStore.open(dir)?
+                let r = agent.PoeRuntime.new()
+                store.commit(mut r, poe_job_runtime(false))?
+                for private in [dir.clone(), std.path.join(root, "state")] {
+                    assert (std.sys.Fs.stat(private)?.mode & 0o777) == 0o700
+                }
+                for private in [path.clone(), std.path.join(dir, ".writer.lock.lock")] {
+                    assert (std.sys.Fs.stat(private)?.mode & 0o777) == 0o600
+                }
+                assert poe_names(dir)? == ".writer.lock.lock snapshot.json"
+                let before = std.sys.Fs.read_text(path)?
+                assert (try poe_change(dir, .Stop)) is .Err(.Locked { .. })
+                assert std.sys.Fs.read_text(path)? == before
+                assert load_snapshot_readonly(dir)? is .Some(snap) && snap.jobs.len() == 1
+            }
+            assert poe_change(dir, .Pause)?.contains("Paused.")
+            std.sys.Fs.remove_tree(root)?
+        }
+    }
+}
+
+priv layer PoeRemoveFails: std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        fail std.sys.IoError { path: path.clone(), kind: .Denied }
+    }
+    ..
+}
+
+priv layer PoeCreateTaken: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, perm: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if how == .CreateNew { fail std.sys.IoError { path: "taken", kind: .Exists } }
+        std.sys.Fs.open_mode_os(path, how, perm)?
+    }
+    ..
+}
+
+test "poe writer cleanup removes only its own temporary files" {
+    provide { std.sys.MemFs } {
+        poe_save(POE_STATE, poe_job_runtime(false))?
+        for name in ["snapshot.json.tmp.7", "snapshot.json.tmp.backup", "snapshot.json.tmp.", "snapshot.json.tmp.1x"] {
+            std.sys.write_text("$POE_STATE/$name", "x")?
+        }
+        let (store, saved) = PoeStore.open(POE_STATE)?
+        assert !std.sys.Fs.exists("$POE_STATE/snapshot.json.tmp.7")?
+        for name in ["snapshot.json.tmp.backup", "snapshot.json.tmp.", "snapshot.json.tmp.1x"] {
+            assert std.sys.Fs.exists("$POE_STATE/$name")?
+        }
+        // A file that appears under the next name is someone else's: the failed create leaves it alone.
+        std.sys.write_text("$POE_STATE/snapshot.json.tmp.1", "theirs")?
+        let current = agent.PoeRuntime.from_snapshot(saved ?? wire.PoeSnapshot {})
+        let failed = provide { PoeCreateTaken } { try store.commit(mut current, current.clone()) }
+        assert failed is .Err(.Io { .. })
+        assert std.sys.Fs.read_text("$POE_STATE/snapshot.json.tmp.1")? == "theirs"
+    }
+}

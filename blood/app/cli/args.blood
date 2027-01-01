@@ -56,6 +56,8 @@ pub struct Args {
     pub claude_go_args: Option<Vec<str>> = .None
     /// The words after `completions`.
     pub completions_args: Option<Vec<str>> = .None
+    /// The words after `poe`.
+    pub poe_args: Option<Vec<str>> = .None
     /// Check what the program needs to run, and exit.
     pub doctor: bool = false
     /// Serve the agent over HTTP instead of talking to a person.
@@ -101,13 +103,14 @@ const ATTACH_OPTIONS: [str; 13] = [
 /// Parses the words after the program name.
 pub fn parse_args(words: Vec<str>) -> Args {
     let a = Args {}
-    if !words.is_empty() && (words[0] == "mcp" || words[0] == "auth" || words[0] == "claude-go" || words[0] == "completions") {
+    if !words.is_empty() && (words[0] == "mcp" || words[0] == "auth" || words[0] == "claude-go" || words[0] == "completions" || words[0] == "poe") {
         let rest: Vec<str> = []
         for w in words[1..words.len()] { rest.push(w.clone()) }
         match words[0] {
             "mcp" => { a.mcp_args = .Some(rest) }
             "auth" => { a.auth_args = .Some(rest) }
             "claude-go" => { a.claude_go_args = .Some(rest) }
+            "poe" => { a.poe_args = .Some(rest) }
             _ => { a.completions_args = .Some(rest) }
         }
         return a
@@ -362,6 +365,14 @@ Commands:
   claude-go                      Run Claude Code on your OpenCode Go plan. Everything after it goes
                                  to claude, like --model kimi-k3. Plain claude is not changed
   doctor                         Check what bloodborne needs to run
+  poe demo                       Run Poe's offline failed-build walkthrough
+  poe run|inbox|brief|status     Watch local events and reminders without model calls. See poe --help
+  poe pause|resume|stop          Control saved Poe work
+  poe remind|source|decide       Manage reminders, the event source and decisions
+  poe snooze                     Deprioritize a card until a time
+  poe handoff preview|confirm    Hand a failing check to a sandboxed worker. See poe --help
+  poe work|diff|receipts         Run a confirmed handoff and inspect its patch and checks
+  poe desktop                    Five-minute attended window session. See poe desktop --help
   completions <bash|zsh|fish>    Print a shell completion script to stdout
 
 Model:

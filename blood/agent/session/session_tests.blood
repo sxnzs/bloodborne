@@ -72,6 +72,11 @@ test "a parent loop in a damaged file ends the walk" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         std.sys.write_text("/s", "$HEAD\n{\"type\":\"custom\",\"id\":\"a\",\"parentId\":\"b\"}\n{\"type\":\"custom\",\"id\":\"b\",\"parentId\":\"a\"}\n")?
         assert Session.load("/s")?.branch().len() == 2
+        // A loop shorter than the entry list must not duplicate entries along the branch.
+        std.sys.write_text("/loop", "$HEAD\n{\"type\":\"custom\",\"id\":\"a\",\"parentId\":\"b\"}\n{\"type\":\"custom\",\"id\":\"b\",\"parentId\":\"a\"}\n{\"type\":\"custom\",\"id\":\"x\",\"parentId\":null}\n{\"type\":\"custom\",\"id\":\"c\",\"parentId\":\"b\"}\n")?
+        let looped = Session.load("/loop")?
+        assert looped.branch().len() == 3
+        assert looped.branch()[0] == 0 && looped.branch()[1] == 1 && looped.branch()[2] == 3
     }
 }
 

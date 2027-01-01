@@ -104,3 +104,30 @@ test "a command that makes no sense says why" {
         assert read is .Err(e) && e.reason == reason
     }
 }
+
+priv layer BigAnswer(status: u16, body: str): ai.Transport {
+    fn send(call: ai.HttpCall, on: ai.Received -> bool) fails { ai.TransportError } {
+        if !on(.Head { status, headers: [] }) { return }
+        let at = 0
+        while at < body.len() {
+            let end = if at + 8_192 < body.len() { at + 8_192 } else { body.len() }
+            if !on(.Chunk { bytes: std.bytes.of_str(body[at..end].clone()) }) { return }
+            at = end
+        }
+    }
+}
+
+test "an oversized attach answer is cut at 64 KiB" {
+    let x = std.text.repeat("x", 65_524)
+    let exact = "{\"error\":\"$x\"}"
+    let reason = provide { BigAnswer(500, exact.clone()) } {
+        deliver(Remote { url: "http://remote" }, "{}")
+    }
+    assert reason == .Some("The server at http://remote answered: $x")
+    let y = std.text.repeat("x", 65_525)
+    let over = "{\"error\":\"$y\"}"
+    let cut = provide { BigAnswer(500, over.clone()) } {
+        deliver(Remote { url: "http://remote" }, "{}")
+    }
+    assert cut == .Some("The server at http://remote answered with status 500")
+}

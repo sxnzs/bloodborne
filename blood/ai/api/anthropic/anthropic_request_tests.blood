@@ -71,6 +71,31 @@ test "a tool round trip with thinking, images in an error result and long retent
         """)?
 }
 
+test "a tiny output limit never asks for an invalid thinking budget" {
+    let model = test_model("anthropic-messages", "anthropic", "claude-test")
+    model.reasoning = true
+    model.max_tokens = 1024
+    let req = wire.Request {
+        model: model.clone(),
+        system: "",
+        messages: [user("hi")],
+        thinking: .Low,
+        max_tokens: .Some(1024),
+    }
+    let call = anthropic_request(req, model, Options { api_key: "k" })
+    assert !call.body.contains("budget_tokens")
+    model.max_tokens = 1500
+    let req2 = wire.Request {
+        model: model.clone(),
+        system: "",
+        messages: [user("hi")],
+        thinking: .Low,
+        max_tokens: .Some(1500),
+    }
+    let call2 = anthropic_request(req2, model, Options { api_key: "k" })
+    assert !call2.body.contains("budget_tokens")
+}
+
 test "the request carries the key and no other identity" {
     let model = test_model("anthropic-messages", "anthropic", "claude-test")
     model.compat = "{\"forceAdaptiveThinking\":true}"

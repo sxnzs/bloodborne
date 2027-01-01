@@ -24,11 +24,12 @@ pub struct MetadataDocuments {
 /// Redirect URI when the settings name none and no client is stored.
 pub const DEFAULT_REDIRECT_URL: str = "http://127.0.0.1/callback"
 
-/// Whether the published documents list `redirect_url`: any loopback port, IPv4 only, path `/callback`.
+/// Whether the published documents list `redirect_url`: any loopback port, IPv4 loopback only, path `/callback`.
 pub fn lists_redirect_url(redirect_url: str) -> bool {
     let parsed = try std.url.parse(redirect_url)
     let .Ok(url) = move parsed else { return false }
-    bare_host(url.host) != "::1" && url.path == "/callback"
+    let host = bare_host(url.host)
+    (host == "127.0.0.1" || host == "localhost") && url.path == "/callback"
 }
 
 /// Where the loopback server listens and which redirect URI it serves.
@@ -56,6 +57,12 @@ pub fn loopback_settings(settings: OAuthSettings) -> LoopbackSettings fails { Si
     let parsed = try std.url.parse(configured)
     let .Ok(url) = move parsed else { fail SignInRefused { message: "Invalid oauth.callbackUrl $configured" } }
     let address = bare_host(url.host)
+    if !(address == "127.0.0.1" || address == "localhost" || address == "::1") {
+        fail SignInRefused { message: "oauth.callbackUrl must use a loopback host, not $address" }
+    }
+    if url.scheme != "http" {
+        fail SignInRefused { message: "oauth.callbackUrl must use http, not ${url.scheme}" }
+    }
     let port: Option<u16> = if url.port.is_some() { url.port } else { settings.callback_port }
     let fixed: Option<str> = if url.port.is_some() {
         // Servers compare the URI as a string, so a configured one is sent as written.

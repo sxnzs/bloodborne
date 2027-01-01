@@ -186,11 +186,20 @@ priv fn target_of(head: str) -> Option<str> {
     .Some(parts[1].clone())
 }
 
-priv fn send_reply(client: std.os.Fd, status: u16, body: str) needs { std.sys.Net } {
+priv fn send_reply(client: std.os.Fd, status: u16, body: str) needs { std.sys.Net, std.sys.Clock } {
     let reason = if status == 200 { "OK" } else if status == 404 { "Not Found" } else { "Bad Request" }
     let text = "HTTP/1.1 $status $reason\r\ncontent-type: text/plain; charset=utf-8\r\ncache-control: no-store\r\n"
     text.push("content-length: ${body.len()}\r\nconnection: close\r\n\r\n$body")
     // The browser may have left already; the sign-in does not depend on it reading the page.
-    let sent = try std.sys.Net.send(client, std.bytes.of_str(text).view_of())
-    if sent.is_err() { return }
+    let data = std.bytes.Bytes.new()
+    data.push_str(text)
+    let sent = 0u64
+    let deadline = std.sys.Clock.now() + 100_000_000
+    while sent < data.len() && std.sys.Clock.now() < deadline {
+        let wrote = try std.sys.Net.send_from(client, data, sent)
+        match wrote {
+            .Ok(n) => if n > 0 { sent += n } else { return },
+            .Err(e) => if e.kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(1)) } else { return },
+        }
+    }
 }

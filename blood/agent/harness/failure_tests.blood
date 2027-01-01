@@ -44,6 +44,8 @@ test "usage alone can show an overflow" {
     assert is_overflow(m, 111)
     m.usage.output = 1
     assert !is_overflow(m, 100) && is_recoverable_length(m, 2) && !is_recoverable_length(m, 1)
+    let cached = wire.AssistantMessage { api: "x", provider: "p", model: "m", stop: .Stop, usage: wire.Usage { input: 1000, cache_write: 120000, total: 121000 } }
+    assert is_overflow(cached, 100000)
 }
 
 test "retryable texts" {

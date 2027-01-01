@@ -16,8 +16,10 @@ pub fn google_request(req: wire.Request, model: wire.Model, opts: Options) -> Ht
     for h in opts.identity { set_header(mut headers, h.name, h.value) }
     if !opts.api_key.is_empty() { set_header(mut headers, "x-goog-api-key", opts.api_key) }
     for h in opts.headers { set_header(mut headers, h.name, h.value) }
+    let encoded_id = ""
+    std.url.encode_component(mut encoded_id, model.id)
     HttpCall {
-        url: "${without_trailing_slash(model.base_url)}/models/${model.id}:streamGenerateContent?alt=sse",
+        url: "${without_trailing_slash(model.base_url)}/models/$encoded_id:streamGenerateContent?alt=sse",
         headers,
         body: google_body(req, model, opts),
     }

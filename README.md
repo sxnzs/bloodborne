@@ -79,6 +79,8 @@ Run `bloodborne` in a project, then `/login` to connect a provider.
 bloodborne                               # start a session
 bloodborne --continue                    # go on with the latest session here
 bloodborne --plan                        # start in Plan mode
+bloodborne poe desktop status           # check local screen helpers, no capture
+bloodborne poe desktop                  # ask Poe about one visible Hyprland window
 bloodborne --ask                         # start in Ask mode
 bloodborne -p "Summarize this repo"      # print the reply and exit
 bloodborne --mode json "List the TODOs"  # print one JSON event per line
@@ -98,6 +100,7 @@ bloodborne attach http://127.0.0.1:4096 --token "$SECRET"
 - **Plan, Ask and Build modes:** Plan mode turns off `edit`, `write`, `bash`, hand-offs and, by default, MCP tools. Ask mode waits for your yes before them. `Tab` switches to Plan mode and back. Both are checks at run time, not a sandbox.
 - **Tools:** `read`, `write`, `edit` and `bash`, five Blood CLI tools in place of `grep`, `find` and `ls`, and `blood_scout`, which finds where a symbol is defined, called and tested.
 - **Hunt Mode:** `--tools +blood` lets the model make up to 32 tool calls in one small Blood program and read only the result.
+- **Poe desktop:** `bloodborne poe desktop` starts an attended, observe-only session for one tile. `--control` adds per-action pointer and keyboard requests. No Deskpilot daemon or MCP setup. See [Poe desktop](blood/README.md#poe-desktop) for access limits.
 - **Desktop tools:** `--tools +screenshot,+keyboard` lets the model ask to see the focused monitor on Hyprland and to type into a window there. Both ask you every time, in Build mode too.
 - **Web and todos:** `webfetch` reads one page, `websearch` asks DuckDuckGo, and a todo list shows above the editor. `--offline` turns the web tools off.
 - **Subagents:** `task` gives a job to a subagent with its own context, for up to 15 turns.
