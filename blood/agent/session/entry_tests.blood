@@ -42,6 +42,16 @@ test "compactions keep their file lists" {
     }
 }
 
+// #39: the cost of a summary must not decide whether the summary can be read.
+test "a summary with broken usage is still a summary that cost nothing" {
+    for usage in ["null", "\"none\"", "[1]", r#"{"input":"bad","cost":0.5}"#] {
+        let c = parsed("{\"type\":\"compaction\",\"id\":\"c\",\"summary\":\"S\",\"firstKeptEntryId\":\"a\",\"usage\":$usage}")?
+        assert c.kind is .Compaction(info) && info.first_kept == "a" && info.usage.total == 0 && info.usage.input == 0
+        let b = parsed("{\"type\":\"branch_summary\",\"id\":\"b\",\"summary\":\"S\",\"fromId\":\"a\",\"usage\":$usage}")?
+        assert b.kind is .BranchSummary { summary, usage: used, .. } && summary == "S" && used.total == 0 && used.input == 0
+    }
+}
+
 test "context edits tell omission from replacement" {
     let omit = parsed(r#"{"type":"context_edit","id":"g","parentId":"f","targetId":"c","replacement":null}"#)?
     assert omit.kind is .ContextEdit { content: .None, .. }

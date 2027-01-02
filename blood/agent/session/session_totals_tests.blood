@@ -5,8 +5,10 @@ namespace agent
 priv fn wrong_total(s: Session) -> str {
     let usage = wire.Usage {}
     let name: Option<str> = .None
-    for e in s.entries {
+    for i in 0..s.entries.len() {
+        let e = s.entries[i].clone()
         if e.kind is .Chat(.Assistant(a)) { usage = add_usage(usage, a.usage) }
+        if e.kind is .Compaction(_) || e.kind is .BranchSummary { .. } { usage = add_usage(usage, saved_usage(s.line(i))) }
         if e.kind is .Name { name: said } { name = said.clone() }
     }
     let (kept, fresh) = (s.usage.cost, usage.cost)
@@ -22,6 +24,30 @@ priv fn wrong_total(s: Session) -> str {
     if quick != whole { return "context size ${quick.tokens}, not ${whole.tokens}" }
     ""
 }
+
+// The usage a summary's line holds, read without the code under test.
+priv fn saved_usage(line: str) -> wire.Usage {
+    let c = std.json.Cursor.new(line)
+    let .Some(u) = c.opt_field("usage") ?? .None else { return wire.Usage {} }
+    let .Some(cost) = u.opt_field("cost") ?? .None else { return wire.Usage {} }
+    wire.Usage {
+        input: u.u64_or("input", 0) ?? 0,
+        output: u.u64_or("output", 0) ?? 0,
+        cache_read: u.u64_or("cacheRead", 0) ?? 0,
+        cache_write: u.u64_or("cacheWrite", 0) ?? 0,
+        total: u.u64_or("totalTokens", 0) ?? 0,
+        cost: wire.Cost {
+            input: cost.f64_or("input", 0.0) ?? 0.0,
+            output: cost.f64_or("output", 0.0) ?? 0.0,
+            cache_read: cost.f64_or("cacheRead", 0.0) ?? 0.0,
+            cache_write: cost.f64_or("cacheWrite", 0.0) ?? 0.0,
+            total: cost.f64_or("total", 0.0) ?? 0.0,
+        },
+    }
+}
+
+const COMPACTION_USAGE: str = r#"{"input":1000,"output":20,"cacheRead":300,"cacheWrite":4,"totalTokens":1324,"cost":{"input":0.5,"output":0.25,"cacheRead":0.125,"cacheWrite":0.0625,"total":0.9375}}"#
+const BRANCH_USAGE: str = r#"{"input":50000,"output":600,"cacheRead":7000,"cacheWrite":80,"totalTokens":57680,"cost":{"input":2,"output":1,"cacheRead":0.5,"cacheWrite":0.25,"total":3.75}}"#
 
 priv fn say(mut s: Session, message: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { SessionError } {
     s.append("message") { mut w => w.field_raw("message", message) ?? w.null() }?
@@ -72,6 +98,36 @@ test "what a session keeps agrees with a full look after every kind of change" {
         assert wrong_total(s) == "" // compaction
         let _ = say(mut s, user_text("go on", 8).to_json())?
         assert wrong_total(s) == "" // text after a compaction
+
+        // #39: a summary costs tokens too.
+        let before = s.usage
+        let _ = s.append("compaction") { mut w =>
+            w.field_str("summary", "shorter")
+            w.field_str("firstKeptEntryId", asked)
+            w.field_raw("usage", COMPACTION_USAGE) ?? w.null()
+        }?
+        assert s.usage.total == before.total + 1324
+        assert wrong_total(s) == "" // compaction with usage
+        provide { NoOpen } {
+            assert (try s.append("compaction") { mut w =>
+                w.field_str("summary", "lost")
+                w.field_raw("usage", COMPACTION_USAGE) ?? w.null()
+            }) is .Err(.Io { .. })
+        }
+        assert wrong_total(s) == "" // failed compaction
+        let _ = s.append("branch_summary") { mut w =>
+            w.field_str("fromId", asked)
+            w.field_str("summary", "tried it")
+            w.field_raw("usage", BRANCH_USAGE) ?? w.null()
+        }?
+        assert s.usage.total == before.total + 1324 + 57680
+        assert wrong_total(s) == "" // branch summary with usage
+        let _ = s.append("branch_summary") { mut w =>
+            w.field_str("fromId", asked)
+            w.field_str("summary", "an old one")
+        }?
+        assert s.usage.total == before.total + 1324 + 57680
+        assert wrong_total(s) == "" // branch summary without usage
         let last = say(mut s, answer_json("four", 400))?
         assert wrong_total(s) == "" // answer after a compaction
 
