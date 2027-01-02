@@ -14,10 +14,19 @@ pub fn blood_version_matches(output: str, expected: str) -> bool {
 
 /// Extracts `version: "X.Y.Z"` from a `package.blood` file.
 pub fn parse_version_from_package(text: str) -> Option<str> {
+    parse_quoted_field(text, "version:")
+}
+
+/// Extracts `toolchain: "X.Y.Z"` from a `workspace.blood` file.
+pub fn parse_toolchain_from_workspace(text: str) -> Option<str> {
+    parse_quoted_field(text, "toolchain:")
+}
+
+priv fn parse_quoted_field(text: str, key: str) -> Option<str> {
     for raw_line in text.lines() {
         let line = raw_line.trim()
-        if line.starts_with("version:") {
-            let rest = line[8..line.len()].trim()
+        if line.starts_with(key) {
+            let rest = line[key.len()..line.len()].trim()
             if rest.len() >= 2 && rest.starts_with("\"") && rest.ends_with("\"") {
                 return .Some(rest[1..rest.len() - 1].clone())
             }

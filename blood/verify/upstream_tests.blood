@@ -109,3 +109,79 @@ test "analyze_upstream skips unrelated blood app releases and emits JSON/Markdow
     let cur = std.json.Cursor.new(std.bytes.of_str(js).view_of())
     assert((cur.bool_or("has_updates", false) catch { std.json.Bad { .. } => false }))
 }
+
+test "format_release_issue_body escapes pipes in all table cells" {
+    let rel = RepoRelease {
+        repo: "earendil-works/pi",
+        component: "pi",
+        tag: "v1.13.0",
+        url: "https://example.com/pi/v1.13.0",
+        published_at: "2027-01-05T00:00:00Z",
+    }
+    let items: [ClassifiedItem] = [
+        ClassifiedItem {
+            repo: "earendil-works/pi",
+            tag: "v1.13.0",
+            kind: "port|fix",
+            target: "blood/a|b",
+            summary: "fix x|y\nnext",
+            reason: "because p|q",
+            url: "https://example.com/pi/v1.13.0",
+        },
+        ClassifiedItem {
+            repo: "other/repo",
+            tag: "v9.9.9",
+            kind: "skip",
+            target: "ignored",
+            summary: "should not appear",
+            reason: "wrong release",
+            url: "",
+        },
+    ]
+    let title = format_release_issue_title(rel)
+    assert(title == "upstream: earendil-works/pi v1.13.0")
+    let body = format_release_issue_body(rel, items)
+    assert(body.contains("`pi`: `earendil-works/pi` `v1.13.0`"))
+    assert(body.contains("- Release: https://example.com/pi/v1.13.0"))
+    assert(body.contains("- Published: 2027-01-05T00:00:00Z"))
+    assert(body.contains("| `port\\|fix` | `blood/a\\|b` | fix x\\|y next | because p\\|q |"))
+    assert(!body.contains("should not appear"))
+    assert(body.contains("Update `blood/upstream.json` once triaged or ported."))
+
+    let no_items_rel = RepoRelease {
+        repo: "anomalyco/blood",
+        component: "blood",
+        tag: "v0.0.31",
+        url: "",
+        published_at: "",
+    }
+    let short_body = format_release_issue_body(no_items_rel, items)
+    assert(short_body.contains("- Release: `v0.0.31`"))
+    assert(short_body.contains("- Published: unknown"))
+    assert(!short_body.contains("| Kind |"))
+}
+
+test "parse_existing_issues_json and decide_issue_sync deduplicate accurately" {
+    let raw = """
+        [
+          {"number":12,"title":"upstream: earendil-works/pi v1.13.0 extra","state":"OPEN"},
+          {"number":42,"title":"upstream: earendil-works/pi v1.13.0","state":"OPEN"},
+          {"number":7,"title":"upstream: anomalyco/blood v0.0.31","state":"CLOSED"}
+        ]
+        """
+    let parsed = parse_existing_issues_json(raw) catch { std.json.Bad { .. } => return assert(false) }
+    assert(parsed.len() == 3)
+
+    match decide_issue_sync("upstream: earendil-works/pi v1.13.0", parsed.view_of()) {
+        .Update { number } => assert(number == 42),
+        _ => assert(false),
+    }
+    match decide_issue_sync("upstream: anomalyco/blood v0.0.31", parsed.view_of()) {
+        .SkipClosed { number } => assert(number == 7),
+        _ => assert(false),
+    }
+    match decide_issue_sync("upstream: anomalyco/blood blood-tools-v0.4.0", parsed.view_of()) {
+        .Create => {}
+        _ => assert(false),
+    }
+}

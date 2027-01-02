@@ -1,12 +1,50 @@
-// Full native verification pipeline replacing scripts/verify-native.sh.
+// Full native verification pipeline with agentic CI output and GITHUB_STEP_SUMMARY.
 namespace verify
 
 priv const SCALING_JOBS: u64 = 200
 priv const SCALING_SMALL_TURNS: u64 = 400
 priv const SCALING_LARGE_TURNS: u64 = 4000
 
-priv fn die_msg(msg: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("verify: $msg")
+priv struct StepCmdResult {
+    ok: bool
+    elapsed_ms: u64
+    stdout: str
+    stderr: str
+}
+
+priv fn record_step_ok(
+    mut steps: Vec<StepResult>,
+    ci: bool,
+    name: str,
+    elapsed_ms: u64,
+    detail: str,
+    repro: str,
+) needs { std.sys.Stdio } {
+    let step = StepResult { name: name.clone(), ok: true, elapsed_ms, detail: detail.clone(), repro: repro.clone() }
+    if ci {
+        stdout_ln(format_step_ok(step)) catch {
+            std.sys.IoError { path, kind, .. } => {
+                std.sys.Stdio.eprintln("verify: stdout write failed (${kind.message()} at $path)")
+            }
+        }
+    }
+    steps.push(step)
+}
+
+priv fn record_step_fail(
+    mut steps: Vec<StepResult>,
+    name: str,
+    elapsed_ms: u64,
+    detail: str,
+    repro: str,
+    diag: str,
+    total_ms: u64,
+    bin_bytes: Option<u64>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let step = StepResult { name: name.clone(), ok: false, elapsed_ms, detail: detail.clone(), repro: repro.clone() }
+    std.sys.Stdio.eprintln(format_step_fail(step, diag))
+    steps.push(step)
+    write_github_step_summary(steps.view_of(), false, total_ms, bin_bytes)
     1
 }
 
@@ -52,30 +90,51 @@ priv fn make_blood_cmd(blood_dir: str, sub_args: [str], db_override: Option<str>
     cmd
 }
 
-priv fn run_checked(cmd: std.sys.Command, label: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+priv fn run_step_cmd(cmd: std.sys.Command, label: str, ci: bool) -> StepCmdResult needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let timer = std.time.Timer.start()
     let out = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { path, kind, .. } => {
-            std.sys.Stdio.eprintln("verify: $label failed to start (${kind.message()} at $path)")
-            return false
-        }
-    }
-    if !out.stdout.is_empty() {
-        stdout_str(out.stdout) catch {
-            std.sys.IoError { path, kind, .. } => {
-                std.sys.Stdio.eprintln("verify: stdout write failed (${kind.message()} at $path)")
+            return StepCmdResult {
+                ok: false,
+                elapsed_ms: timer.elapsed_ms(),
+                stdout: "",
+                stderr: "$label failed to start (${kind.message()} at $path)",
             }
         }
     }
-    if !out.stderr.is_empty() {
-        std.sys.Stdio.eprintln(out.stderr.trim())
-    }
-    match out.status {
+    let elapsed_ms = timer.elapsed_ms()
+    let ok = match out.status {
         .Code { code } => code == 0,
         _ => false,
     }
+    if !ci {
+        if !out.stdout.is_empty() {
+            stdout_str(out.stdout) catch {
+                std.sys.IoError { path, kind, .. } => {
+                    std.sys.Stdio.eprintln("verify: stdout write failed (${kind.message()} at $path)")
+                }
+            }
+        }
+        if !out.stderr.is_empty() {
+            std.sys.Stdio.eprintln(out.stderr.trim())
+        }
+    }
+    StepCmdResult { ok, elapsed_ms, stdout: out.stdout, stderr: out.stderr }
 }
 
-priv fn run_isolated_smoke(bin_path: str, home: str, args: [str], label: str) -> str needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn combine_diag(stdout_s: str, stderr_s: str) -> str {
+    let s1 = stdout_s.trim()
+    let s2 = stderr_s.trim()
+    if s1.is_empty() {
+        s2.clone()
+    } else if s2.is_empty() {
+        s1.clone()
+    } else {
+        "$s1\n$s2"
+    }
+}
+
+pub fn run_isolated_smoke(bin_path: str, home: str, args: [str], label: str) -> str needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let cmd = std.sys.command(bin_path)
     for a in args {
         std.sys.arg(mut cmd, a)
@@ -194,70 +253,121 @@ priv fn drive_scaling_child(mut child: std.sys.IoChild, session_path: str) -> (u
     (peak_kb, took_ms)
 }
 
+priv fn expected_blood_version(blood_dir: str) -> str needs { std.sys.Fs } {
+    let ws: Option<str> = try std.sys.Fs.read_text(join_rel(blood_dir, "workspace.blood"))
+    if ws is .Some(text) {
+        if parse_toolchain_from_workspace(text) is .Some(ver) {
+            return ver
+        }
+    }
+    EXPECTED_BLOOD_VERSION
+}
+
 /// Runs the full native Blood verification sequence.
 pub fn run_verify(opts: VerifyOptions) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let total_timer = std.time.Timer.start()
     let blood_dir = resolve_blood_dir()
     let env_vars = current_env_pairs()
     let parallel = opts.parallel || (std.sys.Env.var("VERIFY_PARALLEL") ?? "") == "1"
+    let ci = opts.ci || is_ci_env(std.sys.Env.var("CI"))
     let db_override: Option<str> = std.sys.Env.var("BLOOD_DB")
     let jobs_cap = detect_low_mem_jobs()
+    let steps: Vec<StepResult> = []
+    let expected_blood = expected_blood_version(blood_dir)
 
     // 1. Check Blood version
+    let t_ver = std.time.Timer.start()
     let ver_cmd = std.sys.command("blood")
     std.sys.arg(mut ver_cmd, "--version")
     let ver_out = std.sys.Process.run_status(ver_cmd) catch {
-        std.sys.IoError { .. } => return die_msg("blood is not on PATH; install v$EXPECTED_BLOOD_VERSION from https://github.com/anomalyco/blood/releases"),
+        std.sys.IoError { .. } => {
+            return record_step_fail(
+                mut steps,
+                "blood-version",
+                t_ver.elapsed_ms(),
+                "blood is not on PATH",
+                "blood --version",
+                "install v$expected_blood from https://github.com/anomalyco/blood/releases",
+                total_timer.elapsed_ms(),
+                .None,
+            )
+        }
     }
     let found_ver = ver_out.stdout.trim()
-    if !blood_version_matches(found_ver, EXPECTED_BLOOD_VERSION) {
-        return die_msg("needs blood $EXPECTED_BLOOD_VERSION, found: $found_ver")
+    if !blood_version_matches(found_ver, expected_blood) {
+        return record_step_fail(
+            mut steps,
+            "blood-version",
+            t_ver.elapsed_ms(),
+            "needs blood $expected_blood, found: $found_ver",
+            "blood --version",
+            "",
+            total_timer.elapsed_ms(),
+            .None,
+        )
     }
+    record_step_ok(mut steps, ci, "blood-version", t_ver.elapsed_ms(), "blood $expected_blood", "blood --version")
 
     // 2. Fetch locked dependencies & type-check
-    if !run_checked(make_blood_cmd(blood_dir, ["pkg", "fetch"], db_override, env_vars, jobs_cap), "blood pkg fetch") {
-        return die_msg("blood pkg fetch failed")
+    let fetch_res = run_step_cmd(make_blood_cmd(blood_dir, ["pkg", "fetch"], db_override, env_vars, jobs_cap), "blood pkg fetch", ci)
+    if !fetch_res.ok {
+        return record_step_fail(mut steps, "pkg-fetch", fetch_res.elapsed_ms, "blood pkg fetch failed", "cd blood && blood pkg fetch", combine_diag(fetch_res.stdout, fetch_res.stderr), total_timer.elapsed_ms(), .None)
     }
-    if !run_checked(make_blood_cmd(blood_dir, ["check"], db_override, env_vars, jobs_cap), "blood check") {
-        return die_msg("blood check failed")
+    record_step_ok(mut steps, ci, "pkg-fetch", fetch_res.elapsed_ms, "", "cd blood && blood pkg fetch")
+
+    let check_res = run_step_cmd(make_blood_cmd(blood_dir, ["check"], db_override, env_vars, jobs_cap), "blood check", ci)
+    if !check_res.ok {
+        return record_step_fail(mut steps, "check", check_res.elapsed_ms, "blood check failed", "cd blood && blood check", combine_diag(check_res.stdout, check_res.stderr), total_timer.elapsed_ms(), .None)
     }
+    record_step_ok(mut steps, ci, "check", check_res.elapsed_ms, "", "cd blood && blood check")
 
     // 3. vm/ capability isolation checks
+    let t_vm = std.time.Timer.start()
     let map_cmd = make_blood_cmd(blood_dir, ["map", "--sig", "--in", "vm", "*"], db_override, env_vars, jobs_cap)
     let map_out = std.sys.Process.run_status(map_cmd) catch {
-        std.sys.IoError { path, kind, .. } => return die_msg("blood map failed (${kind.message()} at $path)"),
+        std.sys.IoError { path, kind, .. } => {
+            return record_step_fail(mut steps, "vm-isolation", t_vm.elapsed_ms(), "blood map failed", "cd blood && blood map --sig --in vm '*'", "${kind.message()} at $path", total_timer.elapsed_ms(), .None)
+        }
     }
     if check_vm_map_sig(map_out.stdout) is .Some(offending) {
-        return die_msg("vm must stay capability-free (found needs clause: $offending)")
+        return record_step_fail(mut steps, "vm-isolation", t_vm.elapsed_ms(), "vm must stay capability-free", "cd blood && blood map --sig --in vm '*'", offending, total_timer.elapsed_ms(), .None)
     }
     let vm_refs = scan_vm_dir(join_rel(blood_dir, "vm")) catch {
-        std.sys.IoError { path, kind, .. } => return die_msg("vm scan failed (${kind.message()} at $path)"),
-        std.Malformed { .. } => return die_msg("vm scan encountered invalid UTF-8"),
+        std.sys.IoError { path, kind, .. } => {
+            return record_step_fail(mut steps, "vm-isolation", t_vm.elapsed_ms(), "vm scan failed", "scripts/verify-native.sh", "${kind.message()} at $path", total_timer.elapsed_ms(), .None)
+        }
+        std.Malformed { .. } => {
+            return record_step_fail(mut steps, "vm-isolation", t_vm.elapsed_ms(), "vm scan encountered invalid UTF-8", "scripts/verify-native.sh", "", total_timer.elapsed_ms(), .None)
+        }
     }
     if !vm_refs.is_empty() {
-        for r in vm_refs {
-            std.sys.Stdio.eprintln(r)
-        }
-        return die_msg("vm must not reference std.sys or std.os")
+        return record_step_fail(mut steps, "vm-isolation", t_vm.elapsed_ms(), "vm must not reference std.sys or std.os", "scripts/verify-native.sh", std.text.join(vm_refs, "\n"), total_timer.elapsed_ms(), .None)
     }
+    record_step_ok(mut steps, ci, "vm-isolation", t_vm.elapsed_ms(), "", "cd blood && blood map --sig --in vm '*'")
 
     // 4. Emoji hygiene check across non-test .blood files
+    let t_emoji = std.time.Timer.start()
     let emoji_hits = scan_emojis_dir(blood_dir) catch {
-        std.sys.IoError { path, kind, .. } => return die_msg("emoji scan failed (${kind.message()} at $path)"),
-        std.Malformed { .. } => return die_msg("emoji scan encountered invalid UTF-8"),
+        std.sys.IoError { path, kind, .. } => {
+            return record_step_fail(mut steps, "emoji-hygiene", t_emoji.elapsed_ms(), "emoji scan failed", "scripts/verify-native.sh", "${kind.message()} at $path", total_timer.elapsed_ms(), .None)
+        }
+        std.Malformed { .. } => {
+            return record_step_fail(mut steps, "emoji-hygiene", t_emoji.elapsed_ms(), "emoji scan encountered invalid UTF-8", "scripts/verify-native.sh", "", total_timer.elapsed_ms(), .None)
+        }
     }
     if !emoji_hits.is_empty() {
-        for h in emoji_hits {
-            std.sys.Stdio.eprintln(h)
-        }
-        return die_msg("found emoji codepoint(s) in .blood source files")
+        return record_step_fail(mut steps, "emoji-hygiene", t_emoji.elapsed_ms(), "found emoji codepoint(s) in .blood source files", "scripts/verify-native.sh", std.text.join(emoji_hits, "\n"), total_timer.elapsed_ms(), .None)
     }
+    record_step_ok(mut steps, ci, "emoji-hygiene", t_emoji.elapsed_ms(), "", "scripts/verify-native.sh")
 
     // 5. Temp workspace for build logs, smoke home, scaling sessions, and front harness binary
     let tmp = std.r#test.TempDir.with_prefix("bloodborne-verify-") catch {
-        std.sys.IoError { path, kind, .. } => return die_msg("failed to create temp dir (${kind.message()} at $path)"),
+        std.sys.IoError { path, kind, .. } => {
+            return record_step_fail(mut steps, "tempdir", 0, "failed to create temp dir", "scripts/verify-native.sh", "${kind.message()} at $path", total_timer.elapsed_ms(), .None)
+        }
     }
     let tmp_path = tmp.path().clone()
-    let code = run_verify_with_tmp(blood_dir, tmp_path, parallel, db_override, env_vars, jobs_cap)
+    let code = run_verify_with_tmp(blood_dir, tmp_path, parallel, ci, db_override, env_vars, jobs_cap, mut steps, total_timer)
     close_temp_dir(move tmp)
     code
 }
@@ -266,152 +376,204 @@ priv fn run_verify_with_tmp(
     blood_dir: str,
     tmp: str,
     parallel: bool,
+    ci: bool,
     db_override: Option<str>,
     env_vars: [(str, str)],
     jobs_cap: Option<str>,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    mut steps: Vec<StepResult>,
+    total_timer: std.time.Timer,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let bin = join_rel(blood_dir, "out/bloodborne")
+
     // Tests + release build
+    let build_ms: u64 = 0
     if parallel {
         let build_log = "$tmp/build.log"
+        let t_build = std.time.Timer.start()
         let build_cmd = make_blood_cmd(blood_dir, ["build", "app", "--release", "-o", "out/bloodborne"], .Some(".blood/store-release"), env_vars, jobs_cap)
         let build_opts = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: build_log.clone(), append: false }, stderr: .MergeStdout, own_group: false, reset_sigpipe: true }
         let build_child = std.sys.spawn_io(build_cmd, build_opts) catch {
-            std.sys.IoError { path, kind, .. } => return die_msg("failed to spawn release build (${kind.message()} at $path)"),
+            std.sys.IoError { path, kind, .. } => {
+                return record_step_fail(mut steps, "build-release", t_build.elapsed_ms(), "failed to spawn release build", "cd blood && blood build app --release -o out/bloodborne", "${kind.message()} at $path", total_timer.elapsed_ms(), .None)
+            }
         }
-        let tests_ok = run_checked(make_blood_cmd(blood_dir, ["test"], db_override, env_vars, jobs_cap), "blood test")
+        let test_res = run_step_cmd(make_blood_cmd(blood_dir, ["test"], db_override, env_vars, jobs_cap), "blood test", ci)
         let built = build_child.wait() catch {
             std.sys.IoError { .. } => std.sys.Exit.Unknown,
         }
+        build_ms = t_build.elapsed_ms()
         let log_bytes = std.sys.Fs.read(build_log) catch {
-            std.sys.IoError { path, kind, .. } => {
-                std.sys.Stdio.eprintln("verify: could not read build log $path (${kind.message()})")
-                []
-            }
+            std.sys.IoError { .. } => [],
         }
-        if !log_bytes.is_empty() {
-            stdout_str(str.from_utf8_lossy(log_bytes.view_of())) catch {
+        let build_diag = str.from_utf8_lossy(log_bytes.view_of()).clone()
+        if !ci && !build_diag.is_empty() {
+            stdout_str(build_diag) catch {
                 std.sys.IoError { path, kind, .. } => {
                     std.sys.Stdio.eprintln("verify: stdout write failed (${kind.message()} at $path)")
                 }
             }
         }
-        if !tests_ok {
-            return die_msg("blood test failed")
+        if !test_res.ok {
+            return record_step_fail(mut steps, "test", test_res.elapsed_ms, "blood test failed", "cd blood && blood test", combine_diag(test_res.stdout, test_res.stderr), total_timer.elapsed_ms(), .None)
         }
-        match built {
-            .Code { code } => {
-                if code != 0 { return die_msg("the release build failed") }
-            }
-            _ => return die_msg("the release build failed"),
+        record_step_ok(mut steps, ci, "test", test_res.elapsed_ms, parse_blood_test_summary(test_res.stdout), "cd blood && blood test")
+        let built_ok = match built {
+            .Code { code } => code == 0,
+            _ => false,
+        }
+        if !built_ok {
+            return record_step_fail(mut steps, "build-release", build_ms, "release build failed", "cd blood && blood build app --release -o out/bloodborne", build_diag, total_timer.elapsed_ms(), .None)
         }
     } else {
-        if !run_checked(make_blood_cmd(blood_dir, ["test"], db_override, env_vars, jobs_cap), "blood test") {
-            return die_msg("blood test failed")
+        let test_res = run_step_cmd(make_blood_cmd(blood_dir, ["test"], db_override, env_vars, jobs_cap), "blood test", ci)
+        if !test_res.ok {
+            return record_step_fail(mut steps, "test", test_res.elapsed_ms, "blood test failed", "cd blood && blood test", combine_diag(test_res.stdout, test_res.stderr), total_timer.elapsed_ms(), .None)
         }
-        if !run_checked(make_blood_cmd(blood_dir, ["build", "app", "--release", "-o", "out/bloodborne"], db_override, env_vars, jobs_cap), "blood build app --release") {
-            return die_msg("the release build failed")
+        record_step_ok(mut steps, ci, "test", test_res.elapsed_ms, parse_blood_test_summary(test_res.stdout), "cd blood && blood test")
+
+        let build_res = run_step_cmd(make_blood_cmd(blood_dir, ["build", "app", "--release", "-o", "out/bloodborne"], db_override, env_vars, jobs_cap), "blood build app --release", ci)
+        build_ms = build_res.elapsed_ms
+        if !build_res.ok {
+            return record_step_fail(mut steps, "build-release", build_ms, "release build failed", "cd blood && blood build app --release -o out/bloodborne", combine_diag(build_res.stdout, build_res.stderr), total_timer.elapsed_ms(), .None)
         }
-    }
-
-    // Smoke checks in an isolated empty HOME
-    let home = "$tmp/home"
-    std.sys.Fs.create_dir(home) catch {
-        std.sys.IoError { path, kind, .. } => return die_msg("mkdir failed (${kind.message()} at $path)"),
-    }
-    let bin = join_rel(blood_dir, "out/bloodborne")
-    let pkg_text = std.sys.Fs.read_text(join_rel(blood_dir, "app/package.blood")) catch {
-        std.sys.IoError { path, kind, .. } => return die_msg("read app/package.blood failed (${kind.message()} at $path)"),
-        std.Malformed { .. } => return die_msg("app/package.blood is not valid UTF-8"),
-    }
-    let expected_ver = parse_version_from_package(pkg_text) ?? ""
-    if expected_ver.is_empty() {
-        return die_msg("could not parse version from app/package.blood")
-    }
-
-    let got_ver = (run_isolated_smoke(bin, home, ["--version"], "--version") catch {
-        std.sys.IoError { .. } => return 1,
-    }).trim()
-    if got_ver != expected_ver {
-        return die_msg("the binary reports version '$got_ver', which is not '$expected_ver' in app/package.blood")
-    }
-
-    let help = run_isolated_smoke(bin, home, ["--help"], "--help") catch {
-        std.sys.IoError { .. } => return 1,
-    }
-    if !help.contains("Usage: bloodborne ") {
-        return die_msg("bloodborne --help prints no usage")
-    }
-
-    let doctor = run_isolated_smoke(bin, home, ["doctor"], "doctor") catch {
-        std.sys.IoError { .. } => return 1,
-    }
-    if !doctor.contains("[ok] bloodborne $got_ver") || !doctor.contains("claude-go:") {
-        return die_msg("bloodborne doctor output looks wrong")
-    }
-
-    let bash_comp = run_isolated_smoke(bin, home, ["completions", "bash"], "completions bash") catch {
-        std.sys.IoError { .. } => return 1,
-    }
-    if !bash_comp.contains("complete -F _bloodborne bloodborne") {
-        return die_msg("bloodborne completions bash failed")
-    }
-
-    let zsh_comp = run_isolated_smoke(bin, home, ["completions", "zsh"], "completions zsh") catch {
-        std.sys.IoError { .. } => return 1,
-    }
-    if !zsh_comp.contains("#compdef bloodborne") {
-        return die_msg("bloodborne completions zsh failed")
-    }
-
-    let fish_comp = run_isolated_smoke(bin, home, ["completions", "fish"], "completions fish") catch {
-        std.sys.IoError { .. } => return 1,
-    }
-    if !fish_comp.contains("complete -c bloodborne") {
-        return die_msg("bloodborne completions fish failed")
-    }
-
-    // Native RPC session scaling gate (Linux /proc)
-    if path_exists("/proc/self/status") {
-        let small_path = "$tmp/small.jsonl"
-        let large_path = "$tmp/large.jsonl"
-        let small_bytes = write_scaling_session(small_path, tmp, SCALING_SMALL_TURNS) catch {
-            std.sys.IoError { path, kind, .. } => return die_msg("write small session failed (${kind.message()} at $path)"),
-        }
-        let large_bytes = write_scaling_session(large_path, tmp, SCALING_LARGE_TURNS) catch {
-            std.sys.IoError { path, kind, .. } => return die_msg("write large session failed (${kind.message()} at $path)"),
-        }
-        let (small_peak, small_ms) = measure_scaling_session(bin, home, small_path) catch {
-            std.sys.IoError { path, kind, .. } => return die_msg("bloodborne failed on small session (${kind.message()} at $path)"),
-        }
-        let (large_peak, large_ms) = measure_scaling_session(bin, home, large_path) catch {
-            std.sys.IoError { path, kind, .. } => return die_msg("bloodborne failed on large session (${kind.message()} at $path)"),
-        }
-        let added_kb = (large_bytes.to_i64() - small_bytes.to_i64()) / 1024
-        let added_rss_kb = large_peak.to_i64() - small_peak.to_i64()
-        stdout_ln("verify: $added_kb KB more session took $added_rss_kb KB more memory; $SCALING_JOBS jobs took $small_ms ms and $large_ms ms") catch {
-            std.sys.IoError { .. } => return 1,
-        }
-        if check_scaling_bounds(added_kb, added_rss_kb, small_ms, large_ms) is .Some(reason) {
-            return die_msg(reason)
-        }
-    }
-
-    // Live PTY harness
-    let harness_bin = "$tmp/front-harness"
-    if !run_checked(make_blood_cmd(blood_dir, ["build", "front_harness.main", "-o", harness_bin.clone()], db_override, env_vars, jobs_cap), "blood build front_harness.main") {
-        return die_msg("failed to build front_harness.main")
-    }
-    let drive_cmd = std.sys.command(harness_bin)
-    std.sys.arg(mut drive_cmd, "drive")
-    if !run_checked(drive_cmd, "front-harness drive") {
-        return die_msg("front-harness drive failed")
     }
 
     let bin_stat = std.sys.Fs.stat(bin) catch {
-        std.sys.IoError { path, kind, .. } => return die_msg("stat binary failed (${kind.message()} at $path)"),
+        std.sys.IoError { path, kind, .. } => {
+            return record_step_fail(mut steps, "build-release", build_ms, "stat binary failed", "cd blood && blood build app --release -o out/bloodborne", "${kind.message()} at $path", total_timer.elapsed_ms(), .None)
+        }
     }
-    stdout_ln("verify: ok (bloodborne $got_ver, ${bin_stat.len} bytes)") catch {
-        std.sys.IoError { .. } => return 1,
+    let bin_bytes = bin_stat.len
+    record_step_ok(mut steps, ci, "build-release", build_ms, "$bin_bytes bytes", "cd blood && blood build app --release -o out/bloodborne")
+
+    // Smoke checks in an isolated empty HOME
+    let t_smoke = std.time.Timer.start()
+    let home = "$tmp/home"
+    std.sys.Fs.create_dir(home) catch {
+        std.sys.IoError { path, kind, .. } => {
+            return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "mkdir failed", "scripts/verify-native.sh", "${kind.message()} at $path", total_timer.elapsed_ms(), .Some(bin_bytes))
+        }
+    }
+    let pkg_text = std.sys.Fs.read_text(join_rel(blood_dir, "app/package.blood")) catch {
+        std.sys.IoError { path, kind, .. } => {
+            return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "read app/package.blood failed", "scripts/verify-native.sh", "${kind.message()} at $path", total_timer.elapsed_ms(), .Some(bin_bytes))
+        }
+        std.Malformed { .. } => {
+            return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "app/package.blood is not valid UTF-8", "scripts/verify-native.sh", "", total_timer.elapsed_ms(), .Some(bin_bytes))
+        }
+    }
+    let expected_ver = parse_version_from_package(pkg_text) ?? ""
+    if expected_ver.is_empty() {
+        return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "could not parse version from app/package.blood", "scripts/verify-native.sh", "", total_timer.elapsed_ms(), .Some(bin_bytes))
+    }
+
+    let got_ver = (run_isolated_smoke(bin, home, ["--version"], "--version") catch {
+        std.sys.IoError { .. } => return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "--version failed", "$bin --version", "", total_timer.elapsed_ms(), .Some(bin_bytes)),
+    }).trim()
+    if got_ver != expected_ver {
+        return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "binary version '$got_ver' != '$expected_ver'", "$bin --version", "", total_timer.elapsed_ms(), .Some(bin_bytes))
+    }
+
+    let help = run_isolated_smoke(bin, home, ["--help"], "--help") catch {
+        std.sys.IoError { .. } => return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "--help failed", "$bin --help", "", total_timer.elapsed_ms(), .Some(bin_bytes)),
+    }
+    if !help.contains("Usage: bloodborne ") {
+        return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "--help prints no usage", "$bin --help", help, total_timer.elapsed_ms(), .Some(bin_bytes))
+    }
+
+    let doctor = run_isolated_smoke(bin, home, ["doctor"], "doctor") catch {
+        std.sys.IoError { .. } => return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "doctor failed", "$bin doctor", "", total_timer.elapsed_ms(), .Some(bin_bytes)),
+    }
+    if !doctor.contains("[ok] bloodborne $got_ver") || !doctor.contains("claude-go:") {
+        return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "doctor output looks wrong", "$bin doctor", doctor, total_timer.elapsed_ms(), .Some(bin_bytes))
+    }
+
+    let bash_comp = run_isolated_smoke(bin, home, ["completions", "bash"], "completions bash") catch {
+        std.sys.IoError { .. } => return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "completions bash failed", "$bin completions bash", "", total_timer.elapsed_ms(), .Some(bin_bytes)),
+    }
+    if !bash_comp.contains("complete -F _bloodborne bloodborne") {
+        return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "completions bash output invalid", "$bin completions bash", "", total_timer.elapsed_ms(), .Some(bin_bytes))
+    }
+
+    let zsh_comp = run_isolated_smoke(bin, home, ["completions", "zsh"], "completions zsh") catch {
+        std.sys.IoError { .. } => return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "completions zsh failed", "$bin completions zsh", "", total_timer.elapsed_ms(), .Some(bin_bytes)),
+    }
+    if !zsh_comp.contains("#compdef bloodborne") {
+        return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "completions zsh output invalid", "$bin completions zsh", "", total_timer.elapsed_ms(), .Some(bin_bytes))
+    }
+
+    let fish_comp = run_isolated_smoke(bin, home, ["completions", "fish"], "completions fish") catch {
+        std.sys.IoError { .. } => return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "completions fish failed", "$bin completions fish", "", total_timer.elapsed_ms(), .Some(bin_bytes)),
+    }
+    if !fish_comp.contains("complete -c bloodborne") {
+        return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "completions fish output invalid", "$bin completions fish", "", total_timer.elapsed_ms(), .Some(bin_bytes))
+    }
+    record_step_ok(mut steps, ci, "smoke", t_smoke.elapsed_ms(), "bloodborne $got_ver", "scripts/verify-native.sh")
+
+    // Native RPC session scaling gate (Linux /proc)
+    if path_exists("/proc/self/status") {
+        let t_scale = std.time.Timer.start()
+        let small_path = "$tmp/small.jsonl"
+        let large_path = "$tmp/large.jsonl"
+        let small_bytes = write_scaling_session(small_path, tmp, SCALING_SMALL_TURNS) catch {
+            std.sys.IoError { path, kind, .. } => {
+                return record_step_fail(mut steps, "scaling", t_scale.elapsed_ms(), "write small session failed", "scripts/verify-native.sh", "${kind.message()} at $path", total_timer.elapsed_ms(), .Some(bin_bytes))
+            }
+        }
+        let large_bytes = write_scaling_session(large_path, tmp, SCALING_LARGE_TURNS) catch {
+            std.sys.IoError { path, kind, .. } => {
+                return record_step_fail(mut steps, "scaling", t_scale.elapsed_ms(), "write large session failed", "scripts/verify-native.sh", "${kind.message()} at $path", total_timer.elapsed_ms(), .Some(bin_bytes))
+            }
+        }
+        let (small_peak, small_ms) = measure_scaling_session(bin, home, small_path) catch {
+            std.sys.IoError { path, kind, .. } => {
+                return record_step_fail(mut steps, "scaling", t_scale.elapsed_ms(), "small session failed", "scripts/verify-native.sh", "${kind.message()} at $path", total_timer.elapsed_ms(), .Some(bin_bytes))
+            }
+        }
+        let (large_peak, large_ms) = measure_scaling_session(bin, home, large_path) catch {
+            std.sys.IoError { path, kind, .. } => {
+                return record_step_fail(mut steps, "scaling", t_scale.elapsed_ms(), "large session failed", "scripts/verify-native.sh", "${kind.message()} at $path", total_timer.elapsed_ms(), .Some(bin_bytes))
+            }
+        }
+        let added_kb = (large_bytes.to_i64() - small_bytes.to_i64()) / 1024
+        let added_rss_kb = large_peak.to_i64() - small_peak.to_i64()
+        let scale_detail = "+${added_rss_kb}KB RSS / +${added_kb}KB file, ${small_ms}ms/${large_ms}ms (${SCALING_JOBS} jobs)"
+        if !ci {
+            stdout_ln("verify: $added_kb KB more session took $added_rss_kb KB more memory; $SCALING_JOBS jobs took $small_ms ms and $large_ms ms") catch {
+                std.sys.IoError { .. } => return 1,
+            }
+        }
+        if check_scaling_bounds(added_kb, added_rss_kb, small_ms, large_ms) is .Some(reason) {
+            return record_step_fail(mut steps, "scaling", t_scale.elapsed_ms(), reason, "scripts/verify-native.sh", scale_detail, total_timer.elapsed_ms(), .Some(bin_bytes))
+        }
+        record_step_ok(mut steps, ci, "scaling", t_scale.elapsed_ms(), scale_detail, "scripts/verify-native.sh")
+    }
+
+    // Live PTY harness
+    let t_pty = std.time.Timer.start()
+    let harness_bin = "$tmp/front-harness"
+    let hbuild = run_step_cmd(make_blood_cmd(blood_dir, ["build", "front_harness.main", "-o", harness_bin.clone()], db_override, env_vars, jobs_cap), "blood build front_harness.main", ci)
+    if !hbuild.ok {
+        return record_step_fail(mut steps, "pty-harness", t_pty.elapsed_ms(), "failed to build front_harness.main", "cd blood && blood build front_harness.main -o /tmp/front-harness && /tmp/front-harness drive", combine_diag(hbuild.stdout, hbuild.stderr), total_timer.elapsed_ms(), .Some(bin_bytes))
+    }
+    let drive_cmd = std.sys.command(harness_bin)
+    std.sys.arg(mut drive_cmd, "drive")
+    let hdrive = run_step_cmd(drive_cmd, "front-harness drive", ci)
+    if !hdrive.ok {
+        return record_step_fail(mut steps, "pty-harness", t_pty.elapsed_ms(), "front-harness drive failed", "cd blood && blood build front_harness.main -o /tmp/front-harness && /tmp/front-harness drive", combine_diag(hdrive.stdout, hdrive.stderr), total_timer.elapsed_ms(), .Some(bin_bytes))
+    }
+    record_step_ok(mut steps, ci, "pty-harness", t_pty.elapsed_ms(), "pass", "scripts/verify-native.sh")
+
+    let total_ms = total_timer.elapsed_ms()
+    write_github_step_summary(steps.view_of(), true, total_ms, .Some(bin_bytes))
+    if ci {
+        stdout_ln("[ok] verify (${total_ms}ms) bloodborne $got_ver, $bin_bytes bytes") catch {
+            std.sys.IoError { .. } => return 1,
+        }
+    } else {
+        stdout_ln("verify: ok (bloodborne $got_ver, $bin_bytes bytes)") catch {
+            std.sys.IoError { .. } => return 1,
+        }
     }
     0
 }

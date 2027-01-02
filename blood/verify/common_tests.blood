@@ -13,6 +13,9 @@ test "parse_version_from_package extracts quoted version" {
     let manifest = "Package {\n    name: \"app\"\n    version: \"0.5.3\"\n    entry: \"app.main\"\n}\n"
     assert(parse_version_from_package(manifest) == .Some("0.5.3"))
     assert(parse_version_from_package("Package { name: \"app\" }").is_none())
+    let ws = "Workspace {\n    members: [\"app\"]\n    toolchain: \"0.0.30\"\n}\n"
+    assert(parse_toolchain_from_workspace(ws) == .Some("0.0.30"))
+    assert(parse_toolchain_from_workspace("Workspace {}").is_none())
 }
 
 test "parse_vmhwm_kb parses Linux proc status line" {

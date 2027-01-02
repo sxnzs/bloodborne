@@ -18,110 +18,16 @@ jobs:
     name: Check upstream Pi and Blood releases
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    env:
-      # Keep in step with BLOOD_VERSION in scripts/verify-native.sh and .github/workflows/verify-native.yml.
-      BLOOD_VERSION: 0.0.30
-      BLOOD_SHA256: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Blood
-        env:
-          BLOOD_ARCHIVE: blood-${{ env.BLOOD_VERSION }}-linux-x86_64.tar.gz
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/blood.tar.gz"
-          curl -fsSL --retry 3 -o "$archive" \
-            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$BLOOD_ARCHIVE"
-          echo "$BLOOD_SHA256  $archive" | sha256sum -c -
-          mkdir "$RUNNER_TEMP/blood"
-          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
-          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Setup Blood
+        uses: ./.github/actions/setup-blood
 
-      - name: Check upstream releases
+      - name: Check upstream releases and sync issues
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          cd blood
-          blood run verify -- upstream --json > "$RUNNER_TEMP/upstream.json"
-          cat "$RUNNER_TEMP/upstream.json"
-
-      - name: Open or update deduplicated release issues
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          python3 - "$RUNNER_TEMP/upstream.json" <<'PY'
-          import json
-          import subprocess
-          import sys
-          import tempfile
-
-          data = json.load(open(sys.argv[1], encoding="utf-8"))
-          if not data.get("has_updates"):
-              print("No new upstream releases past blood/upstream.json.")
-              raise SystemExit(0)
-
-          items = data.get("items", [])
-          for rel in data.get("new_releases", []):
-              repo = rel["repo"]
-              component = rel["component"]
-              tag = rel["tag"]
-              url = rel.get("url", "")
-              published = rel.get("published_at", "")
-              title = f"upstream: {repo} {tag}"
-
-              rel_items = [it for it in items if it.get("repo") == repo and it.get("tag") == tag]
-              lines = [
-                  f"New upstream release detected for `{component}`: `{repo}` `{tag}`",
-                  "",
-                  f"- Release: {url}" if url else f"- Release: `{tag}`",
-                  f"- Published: {published}" if published else "- Published: unknown",
-                  "",
-              ]
-              if rel_items:
-                  lines.append("| Kind | Target | Summary | Reason |")
-                  lines.append("| --- | --- | --- | --- |")
-                  for it in rel_items:
-                      summary = it.get("summary", "").replace("|", "\\|")
-                      lines.append(
-                          f"| `{it.get('kind','')}` | `{it.get('target','')}` | {summary} | {it.get('reason','')} |"
-                      )
-                  lines.append("")
-              lines.append("Update `blood/upstream.json` once triaged or ported.")
-              body = "\n".join(lines)
-
-              existing_raw = subprocess.check_output(
-                  [
-                      "gh", "issue", "list",
-                      "--state", "all",
-                      "--search", f'"{title}" in:title',
-                      "--json", "number,title,state",
-                      "--limit", "20",
-                  ],
-                  text=True,
-              )
-              existing = [i for i in json.loads(existing_raw) if i.get("title") == title]
-
-              with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md") as f:
-                  f.write(body)
-                  f.flush()
-                  if not existing:
-                      subprocess.check_call(
-                          ["gh", "issue", "create", "--title", title, "--body-file", f.name]
-                      )
-                      print(f"Created issue: {title}")
-                  else:
-                      issue = existing[0]
-                      if issue.get("state") == "OPEN":
-                          subprocess.check_call(
-                              ["gh", "issue", "edit", str(issue["number"]), "--body-file", f.name]
-                          )
-                          print(f"Updated open issue #{issue['number']}: {title}")
-                      else:
-                          print(f"Issue #{issue['number']} already closed for {title}; skipping.")
-          PY
+        run: cd blood && blood run verify -- upstream --sync-issues

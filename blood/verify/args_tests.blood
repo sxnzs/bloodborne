@@ -7,9 +7,20 @@ test "parse_args defaults to verify" {
         .Verify { opts } => assert(!opts.parallel),
         _ => assert(false),
     }
-    let c1 = parse_args(["verify", "--parallel"]) catch { BadArgs { .. } => return assert(false) }
+    let c1 = parse_args(["verify", "--parallel", "--ci"]) catch { BadArgs { .. } => return assert(false) }
     match c1 {
-        .Verify { opts } => assert(opts.parallel),
+        .Verify { opts } => {
+            assert(opts.parallel)
+            assert(opts.ci)
+        }
+        _ => assert(false),
+    }
+    let c2 = parse_args(["--ci"]) catch { BadArgs { .. } => return assert(false) }
+    match c2 {
+        .Verify { opts } => {
+            assert(!opts.parallel)
+            assert(opts.ci)
+        }
         _ => assert(false),
     }
 }
@@ -45,15 +56,29 @@ test "parse_args rejects invalid bench inputs" {
     assert(bad4.is_none())
 }
 
-test "parse_args parses upstream flags and help" {
-    let cmd = parse_args(["upstream", "--manifest", "custom.json", "--json"]) catch { BadArgs { .. } => return assert(false) }
+test "parse_args parses upstream flags, smoke-archive, and help" {
+    let cmd = parse_args(["upstream", "--manifest", "custom.json", "--json", "--sync-issues"]) catch { BadArgs { .. } => return assert(false) }
     match cmd {
         .Upstream { opts } => {
             assert(opts.manifest == "custom.json")
             assert(opts.json)
+            assert(opts.sync_issues)
         }
         _ => assert(false),
     }
+    let sm = parse_args(["smoke-archive", "out/release/a.tar.gz", "linux", "x64"]) catch { BadArgs { .. } => return assert(false) }
+    match sm {
+        .SmokeArchive { opts } => {
+            assert(opts.archive == "out/release/a.tar.gz")
+            assert(opts.os_name == "linux")
+            assert(opts.arch == "x64")
+        }
+        _ => assert(false),
+    }
+    let bad_sm1: Option<Command> = try parse_args(["smoke-archive", "only-two", "linux"])
+    assert(bad_sm1.is_none())
+    let bad_sm2: Option<Command> = try parse_args(["smoke-archive", "a", "linux", "x64", "--bogus"])
+    assert(bad_sm2.is_none())
     let h = parse_args(["--help"]) catch { BadArgs { .. } => return assert(false) }
     match h {
         .Help => {}

@@ -23,114 +23,35 @@ jobs:
           - arch: x64
             os: ubuntu-24.04
             os_name: linux
-            blood: linux-x86_64
-            sha256: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
           - arch: arm64
             os: ubuntu-24.04-arm
             os_name: linux
-            blood: linux-arm64
-            sha256: db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387
           - arch: arm64
             os: macos-15
             os_name: macos
-            blood: macos-arm64
-            sha256: 302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    env:
-      # Keep in step with BLOOD_VERSION in scripts/verify-native.sh, which refuses any other version.
-      BLOOD_VERSION: 0.0.30
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Ensure Clang 18+ and lld 18+
-        if: matrix.os == 'ubuntu-24.04-arm'
-        run: |
-          set -euo pipefail
-          major_of() {
-            local out="$1"
-            printf '%s\n' "$out" | sed -nE 's/.*(version|LLD) ([0-9]+)\..*/\2/p' | head -n1
-          }
-          clang_major="$(major_of "$(clang --version 2>/dev/null || true)")"
-          lld_major="$(major_of "$(ld.lld --version 2>/dev/null || true)")"
-          pkgs=()
-          if [[ "${clang_major:-0}" -lt 18 ]]; then
-            pkgs+=(clang-18)
-          fi
-          if [[ "${lld_major:-0}" -lt 18 ]]; then
-            pkgs+=(lld)
-          fi
-          if [[ "${#pkgs[@]}" -gt 0 ]]; then
-            sudo apt-get update
-            sudo apt-get install -y "${pkgs[@]}"
-          fi
-          if [[ "${clang_major:-0}" -lt 18 ]]; then
-            export BLOOD_CC=/usr/bin/clang-18
-            echo "BLOOD_CC=$BLOOD_CC" >> "$GITHUB_ENV"
-          fi
-          "${BLOOD_CC:-clang}" --version
-          ld.lld --version
-          test "$(major_of "$("${BLOOD_CC:-clang}" --version)")" -ge 18
-          test "$(major_of "$(ld.lld --version)")" -ge 18
-
-      - name: Install Blood
-        env:
-          BLOOD_ARCHIVE: blood-${{ env.BLOOD_VERSION }}-${{ matrix.blood }}.tar.gz
-          BLOOD_SHA256: ${{ matrix.sha256 }}
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/blood.tar.gz"
-          curl -fsSL --retry 3 -o "$archive" \
-            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$BLOOD_ARCHIVE"
-          if command -v sha256sum >/dev/null; then
-            echo "$BLOOD_SHA256  $archive" | sha256sum -c -
-          else
-            echo "$BLOOD_SHA256  $archive" | shasum -a 256 -c -
-          fi
-          mkdir "$RUNNER_TEMP/blood"
-          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
-          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Setup Blood
+        uses: ./.github/actions/setup-blood
 
       - name: Verify
-        run: scripts/verify-native.sh
+        run: scripts/verify-native.sh --ci
 
       - name: Package
         run: scripts/build-blood-release.sh --skip-build
 
       - name: Smoke archive
-        run: |
-          set -euo pipefail
-          smoke="$RUNNER_TEMP/smoke"
-          smoke_home="$RUNNER_TEMP/smoke-home"
-          rm -rf "$smoke" "$smoke_home"
-          mkdir -p "$smoke" "$smoke_home"
-          (
-            cd blood/out/release
-            if command -v sha256sum >/dev/null; then
-              sha256sum -c SHA256SUMS
-            else
-              shasum -a 256 -c SHA256SUMS
-            fi
-          )
-          tar -xzf "blood/out/release/bloodborne-${{ matrix.os_name }}-${{ matrix.arch }}.tar.gz" -C "$smoke"
-          expected="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' blood/app/package.blood | head -n1)"
-          test -n "$expected"
-          bin="$smoke/bloodborne-v$expected-${{ matrix.os_name }}-${{ matrix.arch }}/bloodborne"
-          test -x "$bin"
-          got="$(env -i HOME="$smoke_home" PATH=/usr/bin:/bin "$bin" --version)"
-          test "$got" = "$expected"
-          doctor="$(env -i HOME="$smoke_home" PATH=/usr/bin:/bin "$bin" doctor)"
-          case "$doctor" in
-            *"[ok] bloodborne $expected"*) ;;
-            *) echo "unexpected doctor output: $doctor" >&2; exit 1 ;;
-          esac
-          rm -rf "$smoke" "$smoke_home"
+        run: cd blood && blood run verify -- smoke-archive out/release/bloodborne-${{ matrix.os_name }}-${{ matrix.arch }}.tar.gz ${{ matrix.os_name }} ${{ matrix.arch }}
 
       # A release publishes these: they run on older systems than an archive built on a rolling distribution.
       - name: Keep the archive
+        if: github.event_name == 'push'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bloodborne-${{ matrix.os_name }}-${{ matrix.arch }}

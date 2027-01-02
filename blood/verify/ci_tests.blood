@@ -1,0 +1,56 @@
+// Offline unit tests for verify/ci.blood.
+namespace verify
+
+test "is_ci_env recognizes truthy values only" {
+    assert(is_ci_env(.Some("true")))
+    assert(is_ci_env(.Some("TRUE")))
+    assert(is_ci_env(.Some("1")))
+    assert(is_ci_env(.Some(" yes ")))
+    assert(!is_ci_env(.Some("false")))
+    assert(!is_ci_env(.Some("0")))
+    assert(!is_ci_env(.Some("")))
+    assert(!is_ci_env(.None))
+}
+
+test "parse_blood_test_summary extracts passed failed and cached counts" {
+    let out = "running...\nok listed=0 picked=25 executed=2 passed=25 failed=0 skipped=0 refused=0 cached=23\n"
+    assert(parse_blood_test_summary(out) == "passed=25 failed=0 cached=23")
+    assert(parse_blood_test_summary("no summary line") == "")
+}
+
+test "tail_lines bounds diagnostic output" {
+    let many = "l1\nl2\nl3\nl4\nl5"
+    let tailed = tail_lines(many, 2)
+    assert(tailed.contains("3 earlier lines omitted"))
+    assert(tailed.contains("l4"))
+    assert(tailed.contains("l5"))
+    assert(!tailed.contains("l1\n"))
+    assert(tail_lines("a\nb", 5) == "a\nb")
+    assert(tail_lines("   \n", 5) == "")
+}
+
+test "format_step_ok and format_step_fail emit structured lines with REPRO" {
+    let ok = StepResult { name: "check", ok: true, elapsed_ms: 120, detail: "", repro: "cd blood && blood check" }
+    assert(format_step_ok(ok) == "[ok] check (120ms)")
+    let ok_d = StepResult { name: "test", ok: true, elapsed_ms: 900, detail: "passed=25 failed=0 cached=23", repro: "" }
+    assert(format_step_ok(ok_d) == "[ok] test (900ms) passed=25 failed=0 cached=23")
+
+    let fail = StepResult { name: "test", ok: false, elapsed_ms: 340, detail: "exit 1", repro: "cd blood && blood test" }
+    let msg = format_step_fail(fail, "boom line")
+    assert(msg.contains("[FAIL] test (340ms) exit 1"))
+    assert(msg.contains("boom line"))
+    assert(msg.contains("REPRO: cd blood && blood test"))
+}
+
+test "format_step_summary_md renders table, escapes pipes, and includes REPRO on failure" {
+    let steps: [StepResult] = [
+        StepResult { name: "test", ok: true, elapsed_ms: 500, detail: "passed=10 failed=0", repro: "cd blood && blood test" },
+        StepResult { name: "scaling", ok: false, elapsed_ms: 200, detail: "a|b\nc", repro: "scripts/verify-native.sh" },
+    ]
+    let md = format_step_summary_md(steps, false, 700, .Some(12345))
+    assert(md.contains("### verify - FAIL"))
+    assert(md.contains("| `test` | ok | 500ms | passed=10 failed=0 |"))
+    assert(md.contains("| `scaling` | FAIL | 200ms | a\\|b c |"))
+    assert(md.contains("Total: 700ms | Binary: 12345 bytes"))
+    assert(md.contains("REPRO: `scripts/verify-native.sh`"))
+}

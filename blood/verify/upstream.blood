@@ -423,6 +423,11 @@ pub fn analyze_upstream(
     }
 }
 
+/// Escapes Markdown table cell delimiters and line breaks.
+pub fn escape_md_cell(s: str) -> str {
+    s.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+}
+
 /// Renders an `UpstreamReport` as concise Markdown.
 pub fn format_upstream_markdown(r: UpstreamReport) -> str {
     let lines: Vec<str> = [
@@ -441,8 +446,11 @@ pub fn format_upstream_markdown(r: UpstreamReport) -> str {
         lines.push("| Kind | Target | Source | Summary | Reason |")
         lines.push("| --- | --- | --- | --- | --- |")
         for item in r.items {
-            let safe_summary = item.summary.replace("|", "\\|")
-            lines.push("| `${item.kind}` | `${item.target}` | `${item.tag}` | $safe_summary | ${item.reason} |")
+            let kind = escape_md_cell(item.kind)
+            let target = escape_md_cell(item.target)
+            let summary = escape_md_cell(item.summary)
+            let reason = escape_md_cell(item.reason)
+            lines.push("| `$kind` | `$target` | `${item.tag}` | $summary | $reason |")
         }
     }
     if !r.recent_pi_commits.is_empty() {
@@ -555,13 +563,180 @@ priv fn fetch_github_json(api_path: str) -> str needs { std.sys.Process } fails 
     curl_out.stdout
 }
 
+pub struct ExistingIssue {
+    pub number: u64
+    pub title: str
+    pub state: str
+}
+
+@derive(Copy)
+pub enum IssueSyncAction {
+    Create
+    Update { number: u64 }
+    SkipClosed { number: u64 }
+}
+
+/// Returns the deduplicated GitHub issue title for an upstream release.
+pub fn format_release_issue_title(rel: RepoRelease) -> str {
+    "upstream: ${rel.repo} ${rel.tag}"
+}
+
+/// Formats the Markdown body for an upstream release issue, escaping `|` in all table cells.
+pub fn format_release_issue_body(rel: RepoRelease, items: [ClassifiedItem]) -> str {
+    let lines: Vec<str> = [
+        "New upstream release detected for `${rel.component}`: `${rel.repo}` `${rel.tag}`",
+        "",
+        if rel.url.is_empty() { "- Release: `${rel.tag}`" } else { "- Release: ${rel.url}" },
+        if rel.published_at.is_empty() { "- Published: unknown" } else { "- Published: ${rel.published_at}" },
+        "",
+    ]
+    let rel_items: Vec<ClassifiedItem> = []
+    for it in items {
+        if it.repo == rel.repo && it.tag == rel.tag {
+            rel_items.push(ClassifiedItem {
+                repo: it.repo.clone(),
+                tag: it.tag.clone(),
+                kind: it.kind.clone(),
+                target: it.target.clone(),
+                summary: it.summary.clone(),
+                reason: it.reason.clone(),
+                url: it.url.clone(),
+            })
+        }
+    }
+    if !rel_items.is_empty() {
+        lines.push("| Kind | Target | Summary | Reason |")
+        lines.push("| --- | --- | --- | --- |")
+        for it in rel_items {
+            let kind = escape_md_cell(it.kind)
+            let target = escape_md_cell(it.target)
+            let summary = escape_md_cell(it.summary)
+            let reason = escape_md_cell(it.reason)
+            lines.push("| `$kind` | `$target` | $summary | $reason |")
+        }
+        lines.push("")
+    }
+    lines.push("Update `blood/upstream.json` once triaged or ported.")
+    std.text.join(lines, "\n")
+}
+
+/// Parses `gh issue list --json number,title,state` output.
+pub fn parse_existing_issues_json(json_text: str) -> Vec<ExistingIssue> fails { std.json.Bad } {
+    let out: Vec<ExistingIssue> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(json_text).view_of())
+    while cur.next_elem()? is .Some(elem) {
+        let number = elem.field("number")?.as_u64()?
+        let title = elem.str_or("title", "")?
+        let state = elem.str_or("state", "")?
+        out.push(ExistingIssue { number, title, state })
+    }
+    out
+}
+
+/// Chooses whether to create, update, or skip a release issue based on exact title match.
+pub fn decide_issue_sync(title: str, existing: [ExistingIssue]) -> IssueSyncAction {
+    for issue in existing {
+        if issue.title == title {
+            if issue.state == "OPEN" {
+                return .Update { number: issue.number }
+            }
+            return .SkipClosed { number: issue.number }
+        }
+    }
+    .Create
+}
+
+priv fn run_gh_checked(args: [str]) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("gh")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { path, kind, .. } => return .Err("gh failed to start (${kind.message()} at $path)"),
+    }
+    match out.status {
+        .Code { code } => {
+            if code == 0 {
+                .Ok(out.stdout)
+            } else {
+                .Err("gh exited with $code: ${out.stderr.trim()}")
+            }
+        }
+        _ => .Err("gh terminated abnormally"),
+    }
+}
+
+priv fn sync_release_issues(report: UpstreamReport, log_to_stderr: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if !report.has_updates {
+        let msg = "No new upstream releases past blood/upstream.json."
+        if log_to_stderr {
+            std.sys.Stdio.eprintln(msg)
+        } else {
+            stdout_ln(msg) catch { std.sys.IoError { .. } => return 1 }
+        }
+        return 0
+    }
+    let tmp = std.r#test.TempDir.with_prefix("bloodborne-upstream-") catch {
+        std.sys.IoError { path, kind, .. } => return upstream_die("failed to create temp dir (${kind.message()} at $path)"),
+    }
+    let tmp_path = tmp.path().clone()
+    let body_path = "$tmp_path/issue-body.md"
+    let rc = sync_release_issues_in(report, body_path, log_to_stderr)
+    close_temp_dir(move tmp)
+    rc
+}
+
+priv fn sync_release_issues_in(report: UpstreamReport, body_path: str, log_to_stderr: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    for rel in report.new_releases {
+        let title = format_release_issue_title(rel)
+        let search = "\"$title\" in:title"
+        let list_raw = match run_gh_checked(["issue", "list", "--state", "all", "--search", search, "--json", "number,title,state", "--limit", "20"]) {
+            .Ok(s) => s,
+            .Err(msg) => return upstream_die(msg),
+        }
+        let existing = parse_existing_issues_json(list_raw) catch {
+            std.json.Bad { .. } => return upstream_die("invalid JSON from gh issue list for '$title'"),
+        }
+        let action = decide_issue_sync(title, existing.view_of())
+        let status_line = match action {
+            .SkipClosed { number } => "Issue #$number already closed for $title; skipping.",
+            .Create => {
+                let body = format_release_issue_body(rel, report.items.view_of())
+                std.sys.write_text(body_path, body) catch {
+                    std.sys.IoError { path, kind, .. } => return upstream_die("write body file failed (${kind.message()} at $path)"),
+                }
+                match run_gh_checked(["issue", "create", "--title", title.clone(), "--body-file", body_path.clone()]) {
+                    .Ok(_) => "Created issue: $title",
+                    .Err(msg) => return upstream_die(msg),
+                }
+            }
+            .Update { number } => {
+                let body = format_release_issue_body(rel, report.items.view_of())
+                std.sys.write_text(body_path, body) catch {
+                    std.sys.IoError { path, kind, .. } => return upstream_die("write body file failed (${kind.message()} at $path)"),
+                }
+                match run_gh_checked(["issue", "edit", "$number", "--body-file", body_path.clone()]) {
+                    .Ok(_) => "Updated open issue #$number: $title",
+                    .Err(msg) => return upstream_die(msg),
+                }
+            }
+        }
+        if log_to_stderr {
+            std.sys.Stdio.eprintln(status_line)
+        } else {
+            stdout_ln(status_line) catch { std.sys.IoError { .. } => return 1 }
+        }
+    }
+    0
+}
+
 priv fn upstream_die(msg: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("upstream: $msg")
     1
 }
 
 /// Executes the `upstream` subcommand.
-pub fn run_upstream(opts: UpstreamOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+pub fn run_upstream(opts: UpstreamOptions) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let manifest_path = if !opts.manifest.is_empty() {
         opts.manifest
     } else {
@@ -603,6 +778,9 @@ pub fn run_upstream(opts: UpstreamOptions) -> u8 needs { std.sys.Fs, std.sys.Std
     }
     stdout_ln(output) catch {
         std.sys.IoError { .. } => return 1,
+    }
+    if opts.sync_issues {
+        return sync_release_issues(report, opts.json)
     }
     0
 }

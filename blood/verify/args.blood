@@ -8,6 +8,7 @@ pub struct BadArgs {
 @derive(Copy)
 pub struct VerifyOptions {
     pub parallel: bool = false
+    pub ci: bool = false
 }
 
 pub struct BenchOptions {
@@ -25,12 +26,20 @@ pub struct BenchOptions {
 pub struct UpstreamOptions {
     pub manifest: str = ""
     pub json: bool = false
+    pub sync_issues: bool = false
+}
+
+pub struct SmokeArchiveOptions {
+    pub archive: str
+    pub os_name: str
+    pub arch: str
 }
 
 pub enum Command {
     Verify { opts: VerifyOptions }
     Bench { opts: BenchOptions }
     Upstream { opts: UpstreamOptions }
+    SmokeArchive { opts: SmokeArchiveOptions }
     Help
 }
 
@@ -38,7 +47,7 @@ pub const USAGE: str = """
     Usage: blood run verify -- [subcommand] [options]
 
     Subcommands:
-      verify [--parallel]             Run full native verification (default)
+      verify [--parallel] [--ci]      Run full native verification (default)
       bench [options]                 Benchmark RPC session scaling and cold startup
         --base BIN                    Compare interleaved against an earlier binary
         --bin BIN                     Binary to measure (default BLOODBORNE_BIN or out/bloodborne)
@@ -51,6 +60,8 @@ pub const USAGE: str = """
       upstream [options]              Check pinned upstream releases/commits
         --manifest PATH               Path to upstream.json (default upstream.json)
         --json                        Output machine-readable JSON
+        --sync-issues                 Create or update deduplicated GitHub issues via gh
+      smoke-archive ARCHIVE OS ARCH   Verify SHA256SUMS, extract archive, smoke --version and doctor
       help                            Show this help text
     """
 
@@ -65,6 +76,7 @@ pub fn parse_args(args: [str]) -> Command fails { BadArgs } {
         "verify" => parse_verify_args(args[1..args.len()])?,
         "bench" => parse_bench_args(args[1..args.len()])?,
         "upstream" => parse_upstream_args(args[1..args.len()])?,
+        "smoke-archive" => parse_smoke_archive_args(args[1..args.len()])?,
         _ => {
             if first.starts_with("-") {
                 parse_verify_args(args)?
@@ -77,16 +89,19 @@ pub fn parse_args(args: [str]) -> Command fails { BadArgs } {
 
 priv fn parse_verify_args(args: [str]) -> Command fails { BadArgs } {
     let parallel = false
+    let ci = false
     for arg in args {
         if arg == "--parallel" {
             parallel = true
+        } else if arg == "--ci" {
+            ci = true
         } else if arg == "--help" || arg == "-h" {
             return .Help
         } else {
             fail BadArgs { message: "unknown verify option '$arg'" }
         }
     }
-    .Verify { opts: VerifyOptions { parallel } }
+    .Verify { opts: VerifyOptions { parallel, ci } }
 }
 
 priv fn parse_bench_args(args: [str]) -> Command fails { BadArgs } {
@@ -201,10 +216,35 @@ priv fn parse_upstream_args(args: [str]) -> Command fails { BadArgs } {
             opts.manifest = args[i].clone()
         } else if arg == "--json" {
             opts.json = true
+        } else if arg == "--sync-issues" {
+            opts.sync_issues = true
         } else {
             fail BadArgs { message: "unknown upstream option '$arg'" }
         }
         i += 1
     }
     .Upstream { opts }
+}
+
+priv fn parse_smoke_archive_args(args: [str]) -> Command fails { BadArgs } {
+    let pos: Vec<str> = []
+    for arg in args {
+        if arg == "--help" || arg == "-h" {
+            return .Help
+        } else if arg.starts_with("-") {
+            fail BadArgs { message: "unknown smoke-archive option '$arg'" }
+        } else {
+            pos.push(arg.clone())
+        }
+    }
+    if pos.len() != 3 {
+        fail BadArgs { message: "smoke-archive expects <archive-path> <os_name> <arch>" }
+    }
+    .SmokeArchive {
+        opts: SmokeArchiveOptions {
+            archive: pos[0].clone(),
+            os_name: pos[1].clone(),
+            arch: pos[2].clone(),
+        },
+    }
 }
