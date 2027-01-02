@@ -155,11 +155,17 @@ test "a timed out command takes its whole process group with it, without any san
         let env: Vec<str> = ["PATH=/usr/bin:/bin"]
         let sleep = if std.os.target() is .MacOs { "/bin/sleep" } else { "/usr/bin/sleep" }
         let shell = if std.os.target() is .MacOs { "/bin/sh" } else { "/usr/bin/sh" }
-        let script = "$sleep \"$$1\" & $sleep \"$$1\" & $sleep 0.2; /usr/bin/pgrep -c -f \"^$sleep $$1\"; wait"
+        // macOS pgrep has no -c; count the PID lines instead.
+        let script = "$sleep \"$$1\" & $sleep \"$$1\" & $sleep 0.2; /usr/bin/pgrep -f \"^$sleep $$1\"; wait"
         provide { wire.Abort.Never } {
             let ran = poe_exec(shell, ["-c", script, "sh", marker.clone()], env, 1500, 4096)?
             // Both ran before the timeout.
-            assert ran.timed_out && poe_text(ran.out.view_of(), "pgrep")? == "2\n"
+            let listed = poe_text(ran.out.view_of(), "pgrep")?.trim()
+            let count: u64 = 0
+            if !listed.is_empty() {
+                for line in listed.split("\n") { if !line.trim().is_empty() { count += 1 } }
+            }
+            assert ran.timed_out && count == 2
             let left = true
             for _ in 0..100 {
                 if poe_exec("/usr/bin/pgrep", ["-f", "^$sleep $marker"], env, 10_000, 4096)?.code == 1 { left = false; break }
