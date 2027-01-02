@@ -149,7 +149,7 @@ pub fn plan_poe_sandbox_argv(req: wire.PoeSandboxRequest) -> wire.PoeSandboxPlan
             "--property=MemoryMax=1G", "--property=MemorySwapMax=0", "--property=TasksMax=128", "--"])
     }
     poe_args(mut argv, [req.bwrap_path.clone(), "--die-with-parent", "--new-session", "--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL",
-        "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/bin", "/sbin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64",
+        "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/bin", "/sbin", "--symlink", "usr/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64",
         "--proc", "/proc", "--dev", "/dev", "--size", "268435456", "--tmpfs", "/dev/shm", "--remount-ro", "/dev",
         "--size", "268435456", "--tmpfs", "/tmp", "--size", "16777216", "--tmpfs", "/run", "--dir", "/tmp/home", "--dir", "/etc"])
     let mounts = Set.new<str>()

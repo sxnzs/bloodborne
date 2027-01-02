@@ -31,6 +31,8 @@ test "poe sandbox argv has a closed environment, fixed mounts and no fallback" {
     assert argv[0] == r.bwrap_path && argv[argv.len() - 1] == "/usr/bin/true"
     for flag in ["--die-with-parent", "--new-session", "--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL", "--clearenv", "--chdir", "/tmp/home", "/etc/passwd"] { assert argv.contains(flag) }
     assert !argv.contains("--share-net") && !argv.contains("--bind") && !argv.contains("/etc/resolv.conf")
+    // amd64 loaders live under /lib64; pointing that at usr/lib hides them.
+    assert std.text.join(argv, " ").contains("--symlink usr/lib /lib --ro-bind-try /lib64 /lib64")
     assert std.text.join(argv, " ").contains("--ro-bind /tmp/snap /work --clearenv")
     r.writable = true
     r.use_systemd = true
