@@ -11,7 +11,7 @@ pub enum EntryKind {
     Shell { text: str, hidden: bool, at_ms: u64, chars: u64, run: wire.ShellRun }
     /// A message an extension put in the context.
     Custom { content: Vec<wire.Block>, at_ms: u64 }
-    BranchSummary { summary: str, from_id: str }
+    BranchSummary { summary: str, from_id: str, usage: wire.Usage }
     Compaction(CompactionInfo)
     /// Changes what an earlier entry adds to the context. Without `content` the entry is left out.
     ContextEdit { target: str, content: Option<Vec<wire.Block>> }
@@ -31,6 +31,8 @@ pub struct CompactionInfo {
     pub from_hook: bool = false
     pub read_files: Vec<str> = []
     pub modified_files: Vec<str> = []
+    /// What asking for the summary used. Older files do not say, which counts as nothing.
+    pub usage: wire.Usage = wire.Usage {}
 }
 
 /// Where the exact text of an entry is.
@@ -205,7 +207,7 @@ priv fn kind_from(c: std.json.Cursor) -> EntryKind fails { std.json.Bad } {
     match name {
         "message" => message_kind(c.field("message")?)?,
         "custom_message" => .Custom { content: content_of(c)?, at_ms: iso_to_ms(c.str_or("timestamp", "")?) ?? 0 },
-        "branch_summary" => .BranchSummary { summary: c.str_or("summary", "")?, from_id: c.str_or("fromId", "")? },
+        "branch_summary" => .BranchSummary { summary: c.str_or("summary", "")?, from_id: c.str_or("fromId", "")?, usage: usage_of(c)? },
         "compaction" => .Compaction(compaction_from(c)?),
         "context_edit" => .ContextEdit { target: c.field("targetId")?.as_str()?, content: replacement_of(c)? },
         "model_change" => .ModelChange { provider: c.field("provider")?.as_str()?, id: c.field("modelId")?.as_str()? },
@@ -275,6 +277,14 @@ priv fn content_of(c: std.json.Cursor) -> Vec<wire.Block> fails { std.json.Bad }
     if wire.message_from_json(wrapped)? is .User { content, .. } { content.clone() } else { [] }
 }
 
+// Reuses the codec by reading the usage field as if it belonged to an assistant message.
+priv fn usage_of(c: std.json.Cursor) -> wire.Usage fails { std.json.Bad } {
+    let .Some(v) = c.opt_field("usage")? else { return wire.Usage {} }
+    let raw = std.text.from_utf8_lossy(v.raw()?)
+    let wrapped = "{\"role\":\"assistant\",\"usage\":$raw}"
+    if wire.message_from_json(wrapped)? is .Assistant(a) { a.usage } else { wire.Usage {} }
+}
+
 priv fn replacement_of(c: std.json.Cursor) -> Option<Vec<wire.Block>> fails { std.json.Bad } {
     let .Some(r) = c.opt_field("replacement")? else { return .None }
     if r.kind()? is .Null { return .None }
@@ -288,6 +298,7 @@ priv fn compaction_from(c: std.json.Cursor) -> CompactionInfo fails { std.json.B
         tokens_before: c.f64_or("tokensBefore", 0.0)?.to_u64(),
         has_system: has_object(c, "systemMessage")?,
         from_hook: c.bool_or("fromHook", false)?,
+        usage: usage_of(c)?,
     }
     if has_object(c, "details")? {
         let d = c.field("details")?
@@ -342,7 +353,7 @@ pub fn Entry.shown(e: Entry) -> Option<wire.Message> {
     match e.kind {
         .Shell { run, .. } => .Some(.Shell(run.clone())),
         .Compaction(c) => .Some(.Summary(wire.Summary { kind: .Compaction, text: c.summary.clone(), tokens_before: c.tokens_before, at_ms: e.at_ms })),
-        .BranchSummary { summary, from_id } => .Some(.Summary(wire.Summary { kind: .Branch, text: summary.clone(), from_id: from_id.clone(), at_ms: e.at_ms })),
+        .BranchSummary { summary, from_id, .. } => .Some(.Summary(wire.Summary { kind: .Branch, text: summary.clone(), from_id: from_id.clone(), at_ms: e.at_ms })),
         _ => .None,
     }
 }

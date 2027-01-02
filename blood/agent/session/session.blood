@@ -236,7 +236,12 @@ pub fn header_from(line: str, path: str) -> Header fails { SessionError } {
 priv fn remember(mut s: Session, move e: Entry) {
     let at = s.entries.len()
     if s.on_path() && e.parent == s.leaf && !s.by_id.contains(e.id) { s.path_kept.push(at) } else { s.path_kept.clear() }
-    if e.kind is .Chat(.Assistant(a)) { s.usage = add_usage(s.usage, a.usage) }
+    match e.kind {
+        .Chat(.Assistant(a)) => { s.usage = add_usage(s.usage, a.usage) }
+        .Compaction(c) => { s.usage = add_usage(s.usage, c.usage) }
+        .BranchSummary { usage, .. } => { s.usage = add_usage(s.usage, usage) }
+        _ => {}
+    }
     if e.kind is .ContextEdit { target, .. } && !s.by_id.contains(target) { s.early_edit = true }
     if e.kind is .Name { name } { s.last_name = name.clone() }
     s.leaf = .Some(e.id.clone())
