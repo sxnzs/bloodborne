@@ -1,0 +1,1040 @@
+// Pure supervisor state machine for Poe (Bloodborne's companion).
+// Owns job transitions, trigger deduplication, revision checks, one-use decisions, and restart recovery.
+//
+// The approval rules are adapted from Blooduet's approval rules for native Poe job revisions.
+// MIT License
+//
+// Copyright (c) 2026 Santiago Sainz
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+namespace agent
+
+// Audit lines are bounded so that a full history still fits in one snapshot.
+priv const POE_SUMMARY_LIMIT: u64 = 512
+
+/// Specification used to create a new Poe job from an incoming trigger.
+pub struct PoeJobSpec {
+    pub id: str
+    pub title: str
+    pub project: str
+    pub base_revision: str
+    pub goal: str
+    pub check: str
+    pub never_do: Vec<str> = []
+    pub limits: wire.PoeLimits
+    pub allowed_effects: Vec<wire.PoeEffectKind> = []
+}
+
+/// Recorded trigger delivery used to ignore replays and spot changed revisions.
+pub struct PoeSeenTrigger {
+    pub id: str
+    pub source: str
+    pub revision: str
+    pub job_id: str
+}
+
+/// Result of ingesting a trigger delivery.
+pub enum PoeIngest {
+    Created { job_id: str }
+    Duplicate { job_id: str }
+    /// A new revision of finished work. The delivery is recorded and the job stays as it is.
+    Ignored { job_id: str }
+    SourceChanged { job_id: str, new_revision: u64 }
+    Rejected { reason: str }
+}
+
+/// Result of checking whether a job may perform a side effect.
+pub enum PoeEffectGate {
+    Allowed
+    NeedsDecision { job_id: str, job_revision: u64, effect: wire.PoeEffectKind, target: str, operation_id: str }
+    Denied { reason: str }
+}
+
+/// Result of applying a user decision.
+pub enum PoeDecisionOutcome {
+    Applied
+    Stale { reason: str }
+    Replayed
+    Rejected { reason: str }
+}
+
+/// Result of applying a worker attempt result.
+pub enum PoeApplyOutcome {
+    Accepted
+    Stale { reason: str }
+    Rejected { reason: str }
+}
+
+/// In-memory state owned by a single Poe supervisor instance.
+pub struct PoeSupervisor {
+    pub jobs: Vec<wire.PoeJob> = []
+    pub seen_triggers: Vec<PoeSeenTrigger> = []
+    pub timeline: Vec<wire.PoeTimelineEntry> = []
+    pub used_decisions: Vec<str> = []
+    pub paused: bool = false
+}
+
+/// Returns an empty supervisor.
+pub fn PoeSupervisor.new() -> PoeSupervisor { PoeSupervisor {} }
+
+/// Looks up a job by id and returns a cloned snapshot.
+pub fn PoeSupervisor.job(s: PoeSupervisor, job_id: str) -> Option<wire.PoeJob> {
+    let .Some(i) = s.find_job(job_id) else { return .None }
+    .Some(s.jobs[i].clone())
+}
+
+/// True when any job is currently executing a worker attempt.
+pub fn PoeSupervisor.has_running(s: PoeSupervisor) -> bool {
+    for j in s.jobs {
+        if j.state == .Running { return true }
+    }
+    false
+}
+
+/// Pauses new dispatches without canceling existing jobs.
+pub fn PoeSupervisor.pause(mut s: PoeSupervisor, now_ms: i64) {
+    s.paused = true
+    s.record("", now_ms, 0, 0, "paused", "Paused new dispatches")
+}
+
+/// Resumes dispatching queued jobs.
+pub fn PoeSupervisor.resume(mut s: PoeSupervisor, now_ms: i64) {
+    s.paused = false
+    s.record("", now_ms, 0, 0, "resumed", "Resumed dispatching")
+}
+
+/// Cancels all non-terminal jobs, invalidates pending grants, and marks/preserves unknown in-flight operations.
+pub fn PoeSupervisor.stop_all(mut s: PoeSupervisor, now_ms: i64) {
+    s.paused = true
+    for i in 0..s.jobs.len() {
+        let state = s.jobs[i].state
+        if state.is_terminal() { continue }
+        clear_pending_approval_and_grant(mut s.jobs[i])
+        if state == .OutcomeUnknown {
+            s.jobs[i].updated_at_ms = now_ms
+            let rev = s.jobs[i].revision
+            s.record(s.jobs[i].id, now_ms, rev, 0, "stop_outcome_unknown", "Job ${s.jobs[i].id} remains outcome_unknown after Stop")
+            continue
+        }
+        if s.jobs[i].revision < std.u64.MAX { s.jobs[i].revision += 1 }
+        s.jobs[i].updated_at_ms = now_ms
+        if state == .Running {
+            close_open_attempt(mut s.jobs[i], now_ms)
+        }
+        if s.jobs[i].pending_operation_id is .Some(op_id) {
+            s.jobs[i].state = .OutcomeUnknown
+            let msg = "Stopped while operation $op_id was in flight; outcome unknown."
+            s.jobs[i].uncertainties.push(msg.clone())
+            s.jobs[i].needs_user.push(msg.clone())
+            s.record(s.jobs[i].id, now_ms, s.jobs[i].revision, 0, "stop_outcome_unknown", msg)
+        } else {
+            s.jobs[i].state = .Canceled
+            s.record(s.jobs[i].id, now_ms, s.jobs[i].revision, 0, "job_canceled", "Canceled ${s.jobs[i].id} by Stop")
+        }
+    }
+}
+
+/// Records a trigger and creates a job, ignores duplicates, or flags a changed source revision.
+pub fn PoeSupervisor.ingest_trigger(mut s: PoeSupervisor, spec: PoeJobSpec, trigger: wire.PoeTrigger) -> PoeIngest {
+    ingest_poe_trigger(mut s, spec, trigger, false)
+}
+
+// Only the local scheduler can report a new occurrence. External revisions always invalidate prior work.
+priv fn ingest_poe_trigger(mut s: PoeSupervisor, spec: PoeJobSpec, trigger: wire.PoeTrigger, occurrence: bool) -> PoeIngest {
+    if trigger.id.is_empty() || trigger.source.is_empty() || trigger.revision.is_empty() {
+        return .Rejected { reason: "trigger id, source, and revision are required" }
+    }
+    if spec.id.is_empty() || spec.base_revision.is_empty() {
+        return .Rejected { reason: "job id and base_revision are required" }
+    }
+    if spec.limits.max_attempts == 0 {
+        return .Rejected { reason: "max_attempts must be at least 1" }
+    }
+    if spec.limits.max_turns == 0 {
+        return .Rejected { reason: "max_turns must be at least 1" }
+    }
+    // Check exact replay first.
+    for seen in s.seen_triggers {
+        if seen.id == trigger.id && seen.source == trigger.source && seen.revision == trigger.revision {
+            s.record(seen.job_id, trigger.at_ms, 0, 0, "duplicate_trigger", "Ignored duplicate trigger ${trigger.id} (${trigger.revision})")
+            return .Duplicate { job_id: seen.job_id.clone() }
+        }
+    }
+    // Check whether an already-known trigger arrived with a different source revision.
+    let changed_job: Option<str> = .None
+    for seen in s.seen_triggers {
+        if seen.id == trigger.id && seen.source == trigger.source && seen.revision != trigger.revision {
+            changed_job = .Some(seen.job_id.clone())
+            break
+        }
+    }
+    // A scheduled reminder whose finished job was retired starts a new one.
+    if occurrence && changed_job is .Some(existing_id) && s.find_job(existing_id).is_none() {
+        let kept: Vec<PoeSeenTrigger> = []
+        for seen in s.seen_triggers {
+            if seen.id != trigger.id || seen.source != trigger.source { kept.push(seen.clone()) }
+        }
+        s.seen_triggers = kept
+        changed_job = .None
+    }
+    if changed_job is .Some(existing_id) {
+        let .Some(idx) = s.find_job(existing_id) else {
+            s.record_delivery(trigger, existing_id)
+            s.record(existing_id, trigger.at_ms, 0, 0, "source_changed_terminal", "Recorded source revision ${trigger.revision} for retired job $existing_id")
+            return .Ignored { job_id: existing_id }
+        }
+        if s.jobs[idx].revision == std.u64.MAX { return .Rejected { reason: "job revision exhausted" } }
+        let finished = s.jobs[idx].state.is_terminal()
+        // An event that only ran out of time was never dealt with, so a new revision brings it back.
+        let expired = s.jobs[idx].state == .Failed && s.jobs[idx].last_error == .Some("deadline expired")
+        if finished && !occurrence && !expired {
+            s.record_delivery(trigger, existing_id)
+            s.record(existing_id, trigger.at_ms, s.jobs[idx].revision, 0, "source_changed_terminal", "Recorded source revision ${trigger.revision}; job $existing_id stays ${s.jobs[idx].state.name()}")
+            return .Ignored { job_id: existing_id }
+        }
+        let waiting = s.jobs[idx].state == .WaitingUser && s.jobs[idx].pending_operation_id.is_none() && s.jobs[idx].pending_effect.is_none()
+        // Dismissing one occurrence does not end the schedule: the next one reopens its card.
+        if occurrence && (finished || waiting) {
+            // The reminder's occurrence counter protects all earlier deliveries. Keep just its latest key.
+            for seen in mut s.seen_triggers {
+                if seen.job_id == existing_id && seen.revision == s.jobs[idx].trigger.revision {
+                    seen.revision = trigger.revision.clone()
+                    break
+                }
+            }
+            s.jobs[idx].revision += 1
+            s.jobs[idx].state = .WaitingUser
+            s.jobs[idx].last_error = .None
+            s.jobs[idx].needs_user = []
+            s.jobs[idx].limits = spec.limits
+            s.jobs[idx].trigger = trigger.clone()
+            s.jobs[idx].updated_at_ms = trigger.at_ms
+            let rev = s.jobs[idx].revision
+            s.record(existing_id, trigger.at_ms, rev, 0, "reminder_due", trigger.summary)
+            return .SourceChanged { job_id: existing_id, new_revision: rev }
+        }
+        if expired {
+            s.jobs[idx].limits = spec.limits
+            s.jobs[idx].last_error = .None
+            s.jobs[idx].needs_user = []
+        }
+        s.record_delivery(trigger, existing_id)
+        let old_rev = s.jobs[idx].trigger.revision.clone()
+        s.jobs[idx].trigger = trigger.clone()
+        let note = "Source revision changed from $old_rev to ${trigger.revision}; prior work is stale."
+        let rev = s.invalidate_stale_job(idx, trigger.at_ms, "source_changed", note)
+        return .SourceChanged { job_id: existing_id, new_revision: rev }
+    }
+    if s.find_job(spec.id) is .Some(_) {
+        return .Rejected { reason: "job ${spec.id} already exists" }
+    }
+    // External and destructive effects can never be pre-authorized in a job's default allowlist.
+    let safe_effects: Vec<wire.PoeEffectKind> = []
+    for e in spec.allowed_effects {
+        if !e.requires_fresh_decision() && !safe_effects.contains(e) { safe_effects.push(e) }
+    }
+    let job = wire.PoeJob {
+        id: spec.id.clone(),
+        title: spec.title.clone(),
+        project: spec.project.clone(),
+        base_revision: spec.base_revision.clone(),
+        goal: spec.goal.clone(),
+        check: spec.check.clone(),
+        never_do: spec.never_do.clone(),
+        limits: spec.limits,
+        trigger: trigger.clone(),
+        allowed_effects: safe_effects,
+        updated_at_ms: trigger.at_ms,
+    }
+    s.jobs.push(job)
+    s.seen_triggers.push(PoeSeenTrigger {
+        id: trigger.id.clone(),
+        source: trigger.source.clone(),
+        revision: trigger.revision.clone(),
+        job_id: spec.id.clone(),
+    })
+    s.record(spec.id, trigger.at_ms, 1, 0, "trigger_accepted", "Created job ${spec.id} from ${trigger.source} (${trigger.revision}): ${trigger.summary}")
+    .Created { job_id: spec.id.clone() }
+}
+
+/// Marks a non-terminal job stale if the project branch moved away from its starting revision.
+pub fn PoeSupervisor.mark_branch_moved(mut s: PoeSupervisor, job_id: str, new_base_revision: str, now_ms: i64) {
+    let .Some(idx) = s.find_job(job_id) else { return }
+    if s.jobs[idx].state.is_terminal() || s.jobs[idx].base_revision == new_base_revision || s.jobs[idx].revision == std.u64.MAX { return }
+    let old_base = s.jobs[idx].base_revision.clone()
+    let msg = "Branch moved from $old_base to $new_base_revision; result is stale."
+    let _ = s.invalidate_stale_job(idx, now_ms, "branch_moved", msg)
+}
+
+/// Dispatches the next stage of a queued job when limits allow and no other worker is active.
+pub fn PoeSupervisor.start_next(mut s: PoeSupervisor, job_id: str, now_ms: i64) -> Option<wire.PoeHandoff> {
+    if s.paused || s.has_running() { return .None }
+    let .Some(idx) = s.find_job(job_id) else { return .None }
+    if s.jobs[idx].state != .Queued || s.jobs[idx].stale { return .None }
+    if now_ms >= s.jobs[idx].limits.deadline_ms {
+        s.jobs[idx].state = .Failed
+        s.jobs[idx].last_error = .Some("deadline expired before ${s.jobs[idx].stage.name()}")
+        s.jobs[idx].needs_user.push("Job missed its deadline before ${s.jobs[idx].stage.name()}.")
+        s.jobs[idx].updated_at_ms = now_ms
+        let rev = s.jobs[idx].revision
+        let st = s.jobs[idx].stage.name()
+        s.record(job_id, now_ms, rev, 0, "deadline_expired", "Deadline expired before $st")
+        return .None
+    }
+    let stage = s.jobs[idx].stage
+    let used = attempts_for_stage(s.jobs[idx], stage)
+    if used >= s.jobs[idx].limits.max_attempts {
+        s.jobs[idx].state = .Failed
+        let msg = "Attempt limit reached for stage ${stage.name()} ($used/${s.jobs[idx].limits.max_attempts})."
+        s.jobs[idx].last_error = .Some(msg.clone())
+        s.jobs[idx].needs_user.push(msg.clone())
+        s.jobs[idx].updated_at_ms = now_ms
+        let rev = s.jobs[idx].revision
+        s.record(job_id, now_ms, rev, 0, "limit_reached", msg)
+        return .None
+    }
+    let turns_used = s.jobs[idx].turns_used
+    // A handoff's Verify calls no model, so a spent turn limit does not stop it.
+    if turns_used >= s.jobs[idx].limits.max_turns && !(stage == .Verify && s.jobs[idx].trigger.source == POE_HANDOFF_SOURCE) {
+        s.jobs[idx].state = .Failed
+        let msg = "Turn limit reached ($turns_used/${s.jobs[idx].limits.max_turns}) before ${stage.name()}."
+        s.jobs[idx].last_error = .Some(msg.clone())
+        s.jobs[idx].needs_user.push(msg.clone())
+        s.jobs[idx].updated_at_ms = now_ms
+        let rev = s.jobs[idx].revision
+        s.record(job_id, now_ms, rev, 0, "limit_reached", msg)
+        return .None
+    }
+    let attempt_no = s.jobs[idx].next_attempt
+    if attempt_no == std.u64.MAX { return .None }
+    s.jobs[idx].next_attempt += 1
+    s.jobs[idx].state = .Running
+    s.jobs[idx].updated_at_ms = now_ms
+    let inputs: Vec<str> = []
+    inputs.push("${s.jobs[idx].trigger.source}@${s.jobs[idx].trigger.revision}")
+    for art in s.jobs[idx].artifacts {
+        inputs.push("${art.kind}:${art.id}@${art.revision}")
+    }
+    let worker = s.jobs[idx].trigger.source == POE_HANDOFF_SOURCE
+    let remaining = s.jobs[idx].limits.max_turns - turns_used
+    let handoff = wire.PoeHandoff {
+        job_id: s.jobs[idx].id.clone(),
+        job_revision: s.jobs[idx].revision,
+        attempt: attempt_no,
+        stage,
+        goal: s.jobs[idx].goal.clone(),
+        base_revision: s.jobs[idx].base_revision.clone(),
+        inputs,
+        deliverable: deliverable_for(stage),
+        check: s.jobs[idx].check.clone(),
+        allowed_effects: if worker { poe_stage_effects(stage, s.jobs[idx].allowed_effects) } else { s.jobs[idx].allowed_effects.clone() },
+        remaining_attempts: s.jobs[idx].limits.max_attempts - used,
+        remaining_turns: if worker { std.num.min(remaining, poe_stage_cap(stage)) } else { remaining },
+        deadline_ms: s.jobs[idx].limits.deadline_ms,
+    }
+    s.jobs[idx].attempts.push(wire.PoeAttempt {
+        number: attempt_no,
+        stage,
+        started_at_ms: now_ms,
+        handoff: handoff.clone(),
+    })
+    let rev = s.jobs[idx].revision
+    s.record(job_id, now_ms, rev, attempt_no, "attempt_started", "Started ${stage.name()} (attempt $attempt_no) on base ${s.jobs[idx].base_revision}")
+    .Some(handoff)
+}
+
+/// Gates a side effect at execution time. External and destructive actions always stop for a fresh decision.
+pub fn PoeSupervisor.request_effect(
+    mut s: PoeSupervisor,
+    job_id: str,
+    job_revision: u64,
+    effect: wire.PoeEffectKind,
+    target: str,
+    operation_id: str,
+    now_ms: i64,
+) -> PoeEffectGate {
+    let .Some(idx) = s.find_job(job_id) else {
+        return .Denied { reason: "unknown job $job_id" }
+    }
+    let state = s.jobs[idx].state
+    if state != .Queued && state != .Running && state != .ReadyForReview {
+        return .Denied { reason: "job is ${state.name()}" }
+    }
+    if s.jobs[idx].revision != job_revision {
+        s.record(job_id, now_ms, job_revision, 0, "effect_stale", "Rejected stale effect ${effect.name()} on $target")
+        return .Denied { reason: "stale job revision $job_revision" }
+    }
+    if s.jobs[idx].stale {
+        s.record(job_id, now_ms, job_revision, 0, "effect_stale", "Rejected effect ${effect.name()} on stale job $job_id")
+        return .Denied { reason: "job is stale" }
+    }
+    if s.jobs[idx].trigger.source == POE_HANDOFF_SOURCE {
+        if state != .Running || now_ms >= s.jobs[idx].limits.deadline_ms || !poe_stage_effects(s.jobs[idx].stage, s.jobs[idx].allowed_effects).contains(effect) {
+            return .Denied { reason: "effect outside handoff stage" }
+        }
+    }
+    if target.is_empty() || operation_id.is_empty() {
+        return .Denied { reason: "effect target and operation id are required" }
+    }
+    if s.jobs[idx].pending_operation_id is .Some(active_op) {
+        return .Denied { reason: "operation $active_op is already in flight" }
+    }
+    if s.jobs[idx].pending_effect is .Some(_) {
+        return .Denied { reason: "another effect is already awaiting decision" }
+    }
+    if effect.requires_fresh_decision() {
+        if s.jobs[idx].approved_grant is .Some(grant) {
+            return .Denied { reason: "approved grant for operation ${grant.operation_id} is still pending execution" }
+        }
+        let return_state = if s.jobs[idx].state == .ReadyForReview { wire.PoeState.ReadyForReview } else { wire.PoeState.Queued }
+        if s.jobs[idx].state == .Running {
+            close_open_attempt(mut s.jobs[idx], now_ms)
+        }
+        s.jobs[idx].state = .WaitingUser
+        s.jobs[idx].pending_effect = .Some(effect)
+        s.jobs[idx].pending_target = target.clone()
+        s.jobs[idx].pending_approval_op_id = .Some(operation_id.clone())
+        s.jobs[idx].pending_return_state = .Some(return_state)
+        s.jobs[idx].updated_at_ms = now_ms
+        let note = "Approval required before ${effect.name()} on $target (op $operation_id)."
+        s.jobs[idx].needs_user.push(note.clone())
+        let rev = s.jobs[idx].revision
+        s.record(job_id, now_ms, rev, 0, "effect_needs_decision", note)
+        return .NeedsDecision { job_id: job_id.clone(), job_revision: rev, effect, target: target.clone(), operation_id: operation_id.clone() }
+    }
+    if state != .Queued && state != .Running {
+        return .Denied { reason: "non-external effect ${effect.name()} is not valid while job is ${state.name()}" }
+    }
+    if !s.jobs[idx].allowed_effects.contains(effect) {
+        let reason = "${effect.name()} is not permitted for job $job_id"
+        let rev = s.jobs[idx].revision
+        s.record(job_id, now_ms, rev, 0, "effect_denied", reason)
+        return .Denied { reason }
+    }
+    .Allowed
+}
+
+/// Records an operation ID immediately before a non-external effect runs, so a crash can be flagged `OutcomeUnknown`.
+pub fn PoeSupervisor.begin_operation(mut s: PoeSupervisor, job_id: str, job_revision: u64, operation_id: str, now_ms: i64) -> bool {
+    let .Some(idx) = s.find_job(job_id) else { return false }
+    if now_ms >= s.jobs[idx].limits.deadline_ms { return false }
+    if s.jobs[idx].revision != job_revision || s.jobs[idx].state != .Running || s.jobs[idx].stale { return false }
+    if operation_id.is_empty() || s.jobs[idx].pending_operation_id.is_some() { return false }
+    if s.jobs[idx].approved_grant is .Some(grant) && grant.operation_id == operation_id { return false }
+    s.jobs[idx].pending_operation_id = .Some(operation_id.clone())
+    s.jobs[idx].updated_at_ms = now_ms
+    s.record(job_id, now_ms, job_revision, 0, "operation_started", "Recorded operation $operation_id before dispatch")
+    true
+}
+
+/// Verifies and consumes a one-use approval grant immediately before dispatching a gated external operation.
+pub fn PoeSupervisor.begin_granted_operation(
+    mut s: PoeSupervisor,
+    job_id: str,
+    job_revision: u64,
+    effect: wire.PoeEffectKind,
+    target: str,
+    operation_id: str,
+    now_ms: i64,
+) -> bool {
+    let .Some(idx) = s.find_job(job_id) else { return false }
+    let state = s.jobs[idx].state
+    if s.jobs[idx].revision != job_revision || s.jobs[idx].stale { return false }
+    if now_ms >= s.jobs[idx].limits.deadline_ms { return false }
+    if state != .Running && state != .ReadyForReview { return false }
+    if operation_id.is_empty() || target.is_empty() || s.jobs[idx].pending_operation_id.is_some() { return false }
+    let .Some(grant) = s.jobs[idx].approved_grant else { return false }
+    if grant.job_revision != job_revision || grant.effect != effect || grant.target != target || grant.operation_id != operation_id {
+        s.record(job_id, now_ms, job_revision, 0, "operation_denied", "Grant mismatch for ${effect.name()} on $target (op $operation_id)")
+        return false
+    }
+    let dec_id = grant.decision_id.clone()
+    s.jobs[idx].approved_grant = .None
+    s.jobs[idx].pending_operation_id = .Some(operation_id.clone())
+    s.jobs[idx].updated_at_ms = now_ms
+    s.record(job_id, now_ms, job_revision, 0, "operation_started", "Consumed grant $dec_id and started ${effect.name()} on $target (op $operation_id)")
+    true
+}
+
+/// Clears a pending operation ID after its receipt is durably recorded.
+pub fn PoeSupervisor.finish_operation(mut s: PoeSupervisor, job_id: str, job_revision: u64, operation_id: str, now_ms: i64) -> bool {
+    let .Some(idx) = s.find_job(job_id) else { return false }
+    if s.jobs[idx].revision != job_revision || s.jobs[idx].state == .OutcomeUnknown { return false }
+    let .Some(current) = s.jobs[idx].pending_operation_id else { return false }
+    if current != operation_id { return false }
+    s.jobs[idx].pending_operation_id = .None
+    s.jobs[idx].updated_at_ms = now_ms
+    s.record(job_id, now_ms, job_revision, 0, "operation_receipt", "Recorded receipt for operation $operation_id")
+    true
+}
+
+/// Applies a user decision bound to a job revision and (for approvals) exact effect and target.
+pub fn PoeSupervisor.apply_decision(mut s: PoeSupervisor, decision: wire.PoeDecision) -> PoeDecisionOutcome {
+    if decision.id.is_empty() {
+        return .Rejected { reason: "decision id is required" }
+    }
+    if s.used_decisions.contains(decision.id) {
+        s.record(decision.job_id, decision.at_ms, decision.job_revision, 0, "decision_replayed", "Ignored replayed decision ${decision.id}")
+        return .Replayed
+    }
+    let .Some(idx) = s.find_job(decision.job_id) else {
+        return .Rejected { reason: "unknown job ${decision.job_id}" }
+    }
+    if decision.job_revision != s.jobs[idx].revision {
+        let reason = "decision revision ${decision.job_revision} does not match job revision ${s.jobs[idx].revision}"
+        s.record(decision.job_id, decision.at_ms, decision.job_revision, 0, "decision_stale", reason)
+        return .Stale { reason }
+    }
+    if s.jobs[idx].revision == std.u64.MAX { return .Rejected { reason: "job revision exhausted" } }
+    match decision.kind {
+        .Cancel => {
+            let state = s.jobs[idx].state
+            // Canceling a failed job acknowledges it and takes it off the inbox.
+            if state.is_terminal() && state != .Failed {
+                return .Rejected { reason: "job is already ${state.name()}" }
+            }
+            if state == .OutcomeUnknown {
+                return .Rejected { reason: "job is outcome_unknown; reconcile before canceling" }
+            }
+            s.used_decisions.push(decision.id.clone())
+            s.jobs[idx].revision += 1
+            clear_pending_approval_and_grant(mut s.jobs[idx])
+            s.jobs[idx].updated_at_ms = decision.at_ms
+            if state == .Running {
+                close_open_attempt(mut s.jobs[idx], decision.at_ms)
+            }
+            let rev = s.jobs[idx].revision
+            if s.jobs[idx].pending_operation_id is .Some(op_id) {
+                s.jobs[idx].state = .OutcomeUnknown
+                let msg = "Canceled while operation $op_id was in flight; outcome unknown."
+                s.jobs[idx].uncertainties.push(msg.clone())
+                s.jobs[idx].needs_user.push(msg.clone())
+                s.record(decision.job_id, decision.at_ms, rev, 0, "cancel_outcome_unknown", msg)
+            } else {
+                s.jobs[idx].state = .Canceled
+                let detail = if decision.reason.is_empty() { "Canceled by user" } else { "Canceled by user: ${decision.reason}" }
+                s.record(decision.job_id, decision.at_ms, rev, 0, "job_canceled", detail)
+            }
+            .Applied
+        }
+        .Approve => {
+            if decision.at_ms >= s.jobs[idx].limits.deadline_ms { return .Rejected { reason: "deadline expired" } }
+            if s.jobs[idx].state != .WaitingUser {
+                return .Rejected { reason: "job is not waiting for approval" }
+            }
+            if s.jobs[idx].stale {
+                let reason = "job is stale; re-run before approving"
+                s.record(decision.job_id, decision.at_ms, decision.job_revision, 0, "decision_stale", reason)
+                return .Stale { reason }
+            }
+            let .Some(want_effect) = s.jobs[idx].pending_effect else {
+                return .Rejected { reason: "no pending effect awaits approval" }
+            }
+            let .Some(raw_op) = s.jobs[idx].pending_approval_op_id else {
+                return .Rejected { reason: "no pending operation id awaits approval" }
+            }
+            let want_op = raw_op.clone()
+            if decision.effect != .Some(want_effect) || decision.target != s.jobs[idx].pending_target || decision.operation_id != want_op {
+                let reason = "approval does not match pending effect, target, and operation id"
+                s.record(decision.job_id, decision.at_ms, decision.job_revision, 0, "decision_mismatch", reason)
+                return .Rejected { reason }
+            }
+            let rev = s.jobs[idx].revision
+            let restore_ready = s.jobs[idx].pending_return_state == .Some(.ReadyForReview) && has_verified_artifact(s.jobs[idx]) && !s.jobs[idx].stale
+            s.used_decisions.push(decision.id.clone())
+            s.jobs[idx].approved_grant = .Some(wire.PoeGrant {
+                decision_id: decision.id.clone(),
+                job_revision: rev,
+                effect: want_effect,
+                target: decision.target.clone(),
+                operation_id: want_op.clone(),
+                approved_at_ms: decision.at_ms,
+            })
+            s.jobs[idx].pending_effect = .None
+            s.jobs[idx].pending_target = ""
+            s.jobs[idx].pending_approval_op_id = .None
+            s.jobs[idx].pending_return_state = .None
+            s.jobs[idx].state = if restore_ready { .ReadyForReview } else { .Queued }
+            s.jobs[idx].updated_at_ms = decision.at_ms
+            s.record(decision.job_id, decision.at_ms, rev, 0, "decision_approved", "Approved one-use ${want_effect.name()} on ${decision.target} (op $want_op)")
+            .Applied
+        }
+        .Deny => {
+            if s.jobs[idx].state != .WaitingUser {
+                return .Rejected { reason: "job is not waiting for approval" }
+            }
+            let denied_name = match s.jobs[idx].pending_effect {
+                .Some(e) => e.name(),
+                .None => "action",
+            }
+            let target = s.jobs[idx].pending_target.clone()
+            let keep_ready = s.jobs[idx].pending_return_state == .Some(.ReadyForReview) && has_verified_artifact(s.jobs[idx]) && !s.jobs[idx].stale
+            s.used_decisions.push(decision.id.clone())
+            if !keep_ready {
+                s.jobs[idx].revision += 1
+            }
+            clear_pending_approval_and_grant(mut s.jobs[idx])
+            s.jobs[idx].updated_at_ms = decision.at_ms
+            let msg = if decision.reason.is_empty() {
+                "Denied $denied_name on $target."
+            } else {
+                "Denied $denied_name on $target: ${decision.reason}"
+            }
+            s.jobs[idx].needs_user.push(msg.clone())
+            s.jobs[idx].state = if keep_ready { .ReadyForReview } else { .Failed }
+            let rev = s.jobs[idx].revision
+            s.record(decision.job_id, decision.at_ms, rev, 0, "effect_denied", msg)
+            .Applied
+        }
+        .RequestChanges => {
+            if s.jobs[idx].state != .ReadyForReview && s.jobs[idx].state != .WaitingUser {
+                return .Rejected { reason: "changes can only be requested during review or wait" }
+            }
+            if s.jobs[idx].stale {
+                let reason = "job is stale; cannot request changes against an obsolete base revision"
+                s.record(decision.job_id, decision.at_ms, decision.job_revision, 0, "decision_stale", reason)
+                return .Stale { reason }
+            }
+            if s.jobs[idx].pending_operation_id is .Some(op_id) {
+                return .Rejected { reason: "operation $op_id is still in flight; record its receipt first" }
+            }
+            s.used_decisions.push(decision.id.clone())
+            s.jobs[idx].revision += 1
+            // Changes cannot bypass a blocked reproduction.
+            if s.jobs[idx].trigger.source != POE_HANDOFF_SOURCE || s.jobs[idx].stage != .Investigate { s.jobs[idx].stage = .Prepare }
+            s.jobs[idx].state = .Queued
+            clear_pending_approval_and_grant(mut s.jobs[idx])
+            s.jobs[idx].updated_at_ms = decision.at_ms
+            let rev = s.jobs[idx].revision
+            let detail = if decision.reason.is_empty() { "Changes requested; re-queued at prepare" } else { "Changes requested: ${decision.reason}" }
+            s.record(decision.job_id, decision.at_ms, rev, 0, "changes_requested", detail)
+            .Applied
+        }
+        .ReconcileUnknown => {
+            if s.jobs[idx].state != .OutcomeUnknown {
+                return .Rejected { reason: "job is not in outcome_unknown" }
+            }
+            s.used_decisions.push(decision.id.clone())
+            s.jobs[idx].revision += 1
+            s.jobs[idx].pending_operation_id = .None
+            clear_pending_approval_and_grant(mut s.jobs[idx])
+            s.jobs[idx].state = .WaitingUser
+            s.jobs[idx].updated_at_ms = decision.at_ms
+            let msg = if decision.reason.is_empty() { "Unknown outcome acknowledged; waiting for instruction." } else { "Reconciled unknown outcome: ${decision.reason}" }
+            s.jobs[idx].needs_user.push(msg.clone())
+            let rev = s.jobs[idx].revision
+            s.record(decision.job_id, decision.at_ms, rev, 0, "unknown_reconciled", msg)
+            .Applied
+        }
+        .Complete => {
+            if s.jobs[idx].state != .ReadyForReview {
+                return .Rejected { reason: "only a ready_for_review job can be marked done" }
+            }
+            if s.jobs[idx].stale {
+                let reason = "job is stale; cannot mark done"
+                s.record(decision.job_id, decision.at_ms, decision.job_revision, 0, "decision_stale", reason)
+                return .Stale { reason }
+            }
+            if s.jobs[idx].pending_operation_id is .Some(op_id) {
+                return .Rejected { reason: "operation $op_id is still in flight; record its receipt first" }
+            }
+            if !has_verified_artifact(s.jobs[idx]) {
+                return .Rejected { reason: "job lacks fresh verification for revision ${s.jobs[idx].revision}" }
+            }
+            s.used_decisions.push(decision.id.clone())
+            s.jobs[idx].revision += 1
+            clear_pending_approval_and_grant(mut s.jobs[idx])
+            s.jobs[idx].state = .Done
+            s.jobs[idx].updated_at_ms = decision.at_ms
+            let rev = s.jobs[idx].revision
+            let detail = if decision.reason.is_empty() { "Review completed; marked done." } else { "Marked done: ${decision.reason}" }
+            s.record(decision.job_id, decision.at_ms, rev, 0, "job_done", detail)
+            .Applied
+        }
+    }
+}
+
+/// Applies a worker result if and only if it matches the active job revision, attempt, stage, and base revision.
+pub fn PoeSupervisor.apply_result(mut s: PoeSupervisor, result: wire.PoeResult) -> PoeApplyOutcome {
+    apply_poe_result(mut s, result, [])
+}
+
+priv fn apply_poe_result(mut s: PoeSupervisor, result: wire.PoeResult, receipts: Vec<wire.PoeExecutionReceipt>) -> PoeApplyOutcome {
+    let .Some(idx) = s.find_job(result.job_id) else {
+        return .Rejected { reason: "unknown job ${result.job_id}" }
+    }
+    if s.jobs[idx].state != .Running {
+        let reason = "ignored result for attempt ${result.attempt}: job is ${s.jobs[idx].state.name()}"
+        s.record(result.job_id, result.at_ms, result.job_revision, result.attempt, "result_ignored_stale", reason)
+        return .Stale { reason }
+    }
+    if result.job_revision != s.jobs[idx].revision {
+        let reason = "ignored stale result revision ${result.job_revision} (current ${s.jobs[idx].revision})"
+        s.record(result.job_id, result.at_ms, result.job_revision, result.attempt, "result_ignored_stale", reason)
+        return .Stale { reason }
+    }
+    let att_count = s.jobs[idx].attempts.len()
+    if att_count == 0 {
+        return .Rejected { reason: "no attempt is active" }
+    }
+    let last_att = att_count - 1
+    if s.jobs[idx].attempts[last_att].number != result.attempt || s.jobs[idx].attempts[last_att].result is .Some(_) || result.stage != s.jobs[idx].stage {
+        let reason = "ignored mismatched result for ${result.stage.name()} attempt ${result.attempt}"
+        s.record(result.job_id, result.at_ms, result.job_revision, result.attempt, "result_ignored_stale", reason)
+        return .Stale { reason }
+    }
+    if s.jobs[idx].trigger.source == POE_HANDOFF_SOURCE && (result.outcome == .Succeeded || result.outcome == .VerificationFailed)
+        && s.jobs[idx].pending_operation_id.is_none() && result.base_revision == s.jobs[idx].base_revision {
+        if result.at_ms >= s.jobs[idx].limits.deadline_ms || !poe_stage_evidence(s.jobs[idx], result, receipts) {
+            let blocked = wire.PoeResult {
+                job_id: result.job_id.clone(), job_revision: result.job_revision, attempt: result.attempt, stage: result.stage,
+                base_revision: result.base_revision.clone(), turns_used: result.turns_used, at_ms: result.at_ms,
+                outcome: .Blocked, summary: "Deadline reached or agreed check evidence missing, inconclusive or inconsistent.",
+            }
+            return apply_poe_result(mut s, blocked, [])
+        }
+    }
+    // Reject zero-turn completions before recording result when no base mismatch or in-flight op needs handling.
+    if result.base_revision == s.jobs[idx].base_revision
+        && s.jobs[idx].pending_operation_id.is_none()
+        && result.turns_used == 0
+        && !(result.stage == .Verify && s.jobs[idx].trigger.source == POE_HANDOFF_SOURCE)
+        && (result.outcome == .Succeeded || result.outcome == .VerificationFailed) {
+        let reason = "turns_used must be at least 1 for ${result.outcome.name()} attempts"
+        s.record(result.job_id, result.at_ms, result.job_revision, result.attempt, "result_rejected", reason)
+        return .Rejected { reason }
+    }
+    let artifact_ids = Set.new<str>()
+    for art in s.jobs[idx].artifacts { let _ = artifact_ids.insert(art.id.clone()) }
+    for art in result.artifacts {
+        if art.id.is_empty() || !artifact_ids.insert(art.id.clone()) {
+            let reason = "artifact id \"${art.id}\" is empty or already used by this job"
+            s.record(result.job_id, result.at_ms, result.job_revision, result.attempt, "result_rejected", reason)
+            return .Rejected { reason }
+        }
+    }
+    // Save result onto the attempt record and accumulate turn usage.
+    s.jobs[idx].attempts[last_att].finished_at_ms = .Some(result.at_ms)
+    s.jobs[idx].attempts[last_att].result = .Some(result.clone())
+    s.jobs[idx].updated_at_ms = result.at_ms
+    let max_turns = s.jobs[idx].limits.max_turns
+    let used_before = s.jobs[idx].turns_used
+    let spent = result.turns_used
+    let u64_max: u64 = 18446744073709551615
+    let next_turns = if spent > u64_max - used_before { u64_max } else { used_before + spent }
+    s.jobs[idx].turns_used = next_turns
+    let turns_exceeded = next_turns > max_turns
+    // Reject mismatched base revisions: never produce a success card on a shifted base.
+    if result.base_revision != s.jobs[idx].base_revision {
+        s.jobs[idx].stale = true
+        let msg = if s.jobs[idx].pending_operation_id is .Some(op_id) {
+            s.jobs[idx].state = .OutcomeUnknown
+            "Base revision mismatch: expected ${s.jobs[idx].base_revision}, got ${result.base_revision} (operation $op_id in flight; outcome unknown)."
+        } else {
+            s.jobs[idx].state = .WaitingUser
+            "Base revision mismatch: expected ${s.jobs[idx].base_revision}, got ${result.base_revision}."
+        }
+        s.jobs[idx].uncertainties.push(msg.clone())
+        s.jobs[idx].needs_user.push(msg.clone())
+        let rev = s.jobs[idx].revision
+        s.record(result.job_id, result.at_ms, rev, result.attempt, "base_mismatch", msg)
+        return .Rejected { reason: msg }
+    }
+    for art in result.artifacts { s.jobs[idx].artifacts.push(art.clone()) }
+    for unc in result.uncertainties { s.jobs[idx].uncertainties.push(unc.clone()) }
+    let rev = s.jobs[idx].revision
+    // Never advance or finalize a job while an in-flight operation still lacks a recorded receipt.
+    if s.jobs[idx].pending_operation_id is .Some(op_id) {
+        s.jobs[idx].state = .OutcomeUnknown
+        let msg = if result.outcome == .Uncertain {
+            "Outcome unknown (operation $op_id in flight): ${result.summary}"
+        } else {
+            "Worker reported ${result.stage.name()} ${result.outcome.name()} while operation $op_id had no receipt; outcome unknown."
+        }
+        s.jobs[idx].uncertainties.push(msg.clone())
+        s.jobs[idx].needs_user.push(msg.clone())
+        s.record(result.job_id, result.at_ms, rev, result.attempt, "outcome_unknown", msg)
+        return .Accepted
+    }
+    if turns_exceeded && result.outcome != .Uncertain {
+        s.jobs[idx].state = .Failed
+        let msg = "Turn limit exceeded ($next_turns/$max_turns) during ${result.stage.name()}."
+        s.jobs[idx].last_error = .Some(msg.clone())
+        s.jobs[idx].needs_user.push(msg.clone())
+        s.record(result.job_id, result.at_ms, rev, result.attempt, "limit_reached", msg)
+        return .Accepted
+    }
+    // Note advisory stage proposals that differ from the fixed chain.
+    if result.proposed_next is .Some(proposed) && result.outcome == .Succeeded {
+        if result.stage.next() != .Some(proposed) {
+            s.record(result.job_id, result.at_ms, rev, result.attempt, "proposed_next_ignored", "Ignored worker stage proposal ${proposed.name()}; supervisor keeps fixed chain")
+        }
+    }
+    match result.outcome {
+        .Succeeded => {
+            if result.stage == .Prepare && !has_patch_for_base(result.artifacts, result.base_revision) {
+                s.jobs[idx].state = .Failed
+                let msg = "Prepare returned no immutable patch matching base ${result.base_revision}."
+                s.jobs[idx].last_error = .Some(msg.clone())
+                s.jobs[idx].needs_user.push(msg.clone())
+                s.record(result.job_id, result.at_ms, rev, result.attempt, "missing_artifact", msg)
+                return .Accepted
+            }
+            if result.stage == .Verify && (result.evidence.is_empty() || result.checks_run.is_empty()) {
+                s.jobs[idx].state = .Failed
+                let msg = "Verification reported success without checks or evidence."
+                s.jobs[idx].last_error = .Some(msg.clone())
+                s.jobs[idx].needs_user.push(msg.clone())
+                s.record(result.job_id, result.at_ms, rev, result.attempt, "verification_missing_evidence", msg)
+                return .Accepted
+            }
+            s.record(result.job_id, result.at_ms, rev, result.attempt, "attempt_succeeded", "${result.stage.name()}: ${result.summary}")
+            match result.stage.next() {
+                .Some(next_stage) => {
+                    s.jobs[idx].attempts[last_att].accepted = true
+                    s.jobs[idx].stage = next_stage
+                    s.jobs[idx].state = .Queued
+                }
+                .None => {
+                    if !has_verified_artifact(s.jobs[idx]) || s.jobs[idx].stale {
+                        s.jobs[idx].state = .WaitingUser
+                        let msg = "Report cannot become ready for review without fresh verification."
+                        s.jobs[idx].needs_user.push(msg.clone())
+                        s.record(result.job_id, result.at_ms, rev, result.attempt, "review_blocked", msg)
+                    } else {
+                        s.jobs[idx].attempts[last_att].accepted = true
+                        s.jobs[idx].state = .ReadyForReview
+                        s.record(result.job_id, result.at_ms, rev, result.attempt, "ready_for_review", result.summary)
+                    }
+                }
+            }
+        }
+        .VerificationFailed => {
+            let prepare_attempts = attempts_for_stage(s.jobs[idx], .Prepare)
+            let verify_attempts = attempts_for_stage(s.jobs[idx], .Verify)
+            if result.stage == .Verify
+                && prepare_attempts < s.jobs[idx].limits.max_attempts
+                && verify_attempts < s.jobs[idx].limits.max_attempts
+                && s.jobs[idx].turns_used < s.jobs[idx].limits.max_turns
+                && result.at_ms < s.jobs[idx].limits.deadline_ms {
+                s.jobs[idx].stage = .Prepare
+                s.jobs[idx].state = .Queued
+                s.jobs[idx].last_error = .Some(result.summary.clone())
+                s.record(result.job_id, result.at_ms, rev, result.attempt, "verification_failed_retrying", "Verification failed; scheduling repair retry: ${result.summary}")
+            } else {
+                s.jobs[idx].state = .Failed
+                s.jobs[idx].last_error = .Some(result.summary.clone())
+                let msg = "Verification failed: ${result.summary}"
+                s.jobs[idx].needs_user.push(msg.clone())
+                s.record(result.job_id, result.at_ms, rev, result.attempt, "verification_failed", msg)
+            }
+        }
+        .EffectDenied => {
+            s.jobs[idx].state = .WaitingUser
+            s.jobs[idx].needs_user.push("Effect denied: ${result.summary}")
+            s.record(result.job_id, result.at_ms, rev, result.attempt, "effect_denied", result.summary)
+        }
+        .Blocked => {
+            s.jobs[idx].state = .WaitingUser
+            s.jobs[idx].needs_user.push(result.summary.clone())
+            s.record(result.job_id, result.at_ms, rev, result.attempt, "job_blocked", result.summary)
+        }
+        .Failed => {
+            s.jobs[idx].state = .Failed
+            s.jobs[idx].last_error = .Some(result.summary.clone())
+            s.jobs[idx].needs_user.push(result.summary.clone())
+            s.record(result.job_id, result.at_ms, rev, result.attempt, "attempt_failed", result.summary)
+        }
+        .Uncertain => {
+            s.jobs[idx].state = .OutcomeUnknown
+            s.jobs[idx].uncertainties.push(result.summary.clone())
+            s.jobs[idx].needs_user.push("Outcome unknown: ${result.summary}")
+            s.record(result.job_id, result.at_ms, rev, result.attempt, "outcome_unknown", result.summary)
+        }
+    }
+    .Accepted
+}
+
+/// Simulates a process restart from saved state without losing seen triggers or used decisions.
+pub fn PoeSupervisor.simulate_restart(s: PoeSupervisor, now_ms: i64) -> PoeSupervisor {
+    let next = s.clone()
+    for i in 0..next.jobs.len() {
+        let rev = next.jobs[i].revision
+        let state = next.jobs[i].state
+        if state.is_terminal() { continue }
+        if next.jobs[i].pending_operation_id is .Some(op_id) {
+            if state == .OutcomeUnknown { continue }
+            if state == .Running {
+                close_open_attempt(mut next.jobs[i], now_ms)
+            }
+            clear_pending_approval_and_grant(mut next.jobs[i])
+            next.jobs[i].state = .OutcomeUnknown
+            next.jobs[i].restarted = true
+            next.jobs[i].updated_at_ms = now_ms
+            let msg = "Process restarted with operation $op_id in flight; outcome unknown."
+            next.jobs[i].uncertainties.push(msg.clone())
+            next.jobs[i].needs_user.push(msg.clone())
+            next.record(next.jobs[i].id, now_ms, rev, 0, "restart_outcome_unknown", msg)
+        } else if state == .Running {
+            close_open_attempt(mut next.jobs[i], now_ms)
+            next.jobs[i].restarted = true
+            next.jobs[i].updated_at_ms = now_ms
+            if next.jobs[i].stale {
+                next.jobs[i].state = .WaitingUser
+                next.record(next.jobs[i].id, now_ms, rev, 0, "restart_waiting_stale", "Recovered stale job after restart; waiting for user")
+            } else if next.jobs[i].trigger.source == POE_HANDOFF_SOURCE && (next.jobs[i].turns_used >= next.jobs[i].limits.max_turns
+                || attempts_for_stage(next.jobs[i], next.jobs[i].stage) >= next.jobs[i].limits.max_attempts) {
+                next.jobs[i].state = .Failed
+                let msg = "Interrupted handoff exhausted its attempt or turn limit."
+                next.jobs[i].last_error = .Some(msg.clone())
+                next.jobs[i].needs_user.push(msg.clone())
+                next.record(next.jobs[i].id, now_ms, rev, 0, "limit_reached", msg)
+            } else {
+                next.jobs[i].state = .Queued
+                let st = next.jobs[i].stage.name()
+                next.record(next.jobs[i].id, now_ms, rev, 0, "restart_resumed", "Recovered after restart; resuming at $st")
+            }
+        } else if state == .Queued && !next.jobs[i].stale && !next.jobs[i].restarted && !next.jobs[i].attempts.is_empty() {
+            next.jobs[i].restarted = true
+            next.jobs[i].updated_at_ms = now_ms
+            let st = next.jobs[i].stage.name()
+            next.record(next.jobs[i].id, now_ms, rev, 0, "restart_resumed", "Recovered after restart; resuming at $st")
+        }
+    }
+    next
+}
+
+priv fn PoeSupervisor.record_delivery(mut s: PoeSupervisor, trigger: wire.PoeTrigger, job_id: str) {
+    s.seen_triggers.push(PoeSeenTrigger {
+        id: trigger.id.clone(),
+        source: trigger.source.clone(),
+        revision: trigger.revision.clone(),
+        job_id: job_id.clone(),
+    })
+}
+
+pub fn PoeSupervisor.find_job(s: PoeSupervisor, job_id: str) -> Option<u64> {
+    for i in 0..s.jobs.len() {
+        if s.jobs[i].id == job_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn PoeSupervisor.record(mut s: PoeSupervisor, job_id: str, at_ms: i64, job_revision: u64, attempt: u64, kind: str, summary: str) {
+    let safe = if s.find_job(job_id) is .Some(i) && s.jobs[i].trigger.source == POE_HANDOFF_SOURCE { poe_redact_output(summary) } else { summary.clone() }
+    s.timeline.push(wire.PoeTimelineEntry {
+        job_id: job_id.clone(),
+        at_ms,
+        job_revision,
+        attempt,
+        kind: kind.clone(),
+        summary: safe[..safe.floor_char_boundary(std.num.min(safe.len(), POE_SUMMARY_LIMIT))].clone(),
+    })
+}
+
+priv fn attempts_for_stage(job: wire.PoeJob, stage: wire.PoeStage) -> u64 {
+    let count: u64 = 0
+    for a in job.attempts {
+        if a.stage == stage && a.handoff.job_revision == job.revision { count += 1 }
+    }
+    count
+}
+
+priv fn clear_pending_approval_and_grant(mut job: wire.PoeJob) {
+    job.pending_effect = .None
+    job.pending_target = ""
+    job.pending_approval_op_id = .None
+    job.pending_return_state = .None
+    job.approved_grant = .None
+}
+
+priv fn PoeSupervisor.invalidate_stale_job(mut s: PoeSupervisor, idx: u64, now_ms: i64, kind: str, note: str) -> u64 {
+    let state = s.jobs[idx].state
+    s.jobs[idx].revision += 1
+    s.jobs[idx].stale = true
+    clear_pending_approval_and_grant(mut s.jobs[idx])
+    s.jobs[idx].updated_at_ms = now_ms
+    if state == .Running {
+        close_open_attempt(mut s.jobs[idx], now_ms)
+    }
+    let msg = if s.jobs[idx].pending_operation_id is .Some(op_id) {
+        s.jobs[idx].state = .OutcomeUnknown
+        if state == .OutcomeUnknown {
+            note.clone()
+        } else {
+            "$note (operation $op_id was in flight; outcome unknown.)"
+        }
+    } else if state == .OutcomeUnknown {
+        note.clone()
+    } else {
+        s.jobs[idx].state = .WaitingUser
+        note.clone()
+    }
+    s.jobs[idx].uncertainties.push(msg.clone())
+    s.jobs[idx].needs_user.push(msg.clone())
+    let rev = s.jobs[idx].revision
+    s.record(s.jobs[idx].id, now_ms, rev, 0, kind, msg)
+    rev
+}
+
+priv fn close_open_attempt(mut job: wire.PoeJob, now_ms: i64) {
+    let att_len = job.attempts.len()
+    if att_len > 0 && job.attempts[att_len - 1].result is .None && job.attempts[att_len - 1].finished_at_ms.is_none() {
+        if job.trigger.source == POE_HANDOFF_SOURCE && job.turns_used < job.limits.max_turns {
+            job.turns_used += std.num.min(job.limits.max_turns - job.turns_used, job.attempts[att_len - 1].handoff.remaining_turns)
+        }
+        job.attempts[att_len - 1].finished_at_ms = .Some(now_ms)
+    }
+}
+
+priv fn has_patch_for_base(artifacts: Vec<wire.PoeArtifact>, base_revision: str) -> bool {
+    for art in artifacts {
+        if art.kind == "patch" && art.revision == base_revision { return true }
+    }
+    false
+}
+
+priv fn has_verified_artifact(job: wire.PoeJob) -> bool {
+    let last_patch_attempt: u64 = 0
+    let last_verify_attempt: u64 = 0
+    for att in job.attempts {
+        if !att.accepted { continue }
+        if att.result is .Some(res) {
+            if res.job_revision != job.revision || res.outcome != .Succeeded || res.base_revision != job.base_revision {
+                continue
+            }
+            if att.stage == .Prepare && has_patch_for_base(res.artifacts, job.base_revision) {
+                if att.number > last_patch_attempt { last_patch_attempt = att.number }
+            }
+            if att.stage == .Verify && !res.evidence.is_empty() && !res.checks_run.is_empty() {
+                if att.number > last_verify_attempt { last_verify_attempt = att.number }
+            }
+        }
+    }
+    last_patch_attempt > 0 && last_verify_attempt > last_patch_attempt
+}
+
+priv fn deliverable_for(stage: wire.PoeStage) -> str {
+    match stage {
+        .Investigate => "reproduction evidence and failing test output",
+        .Prepare => "immutable patch against the starting base revision",
+        .Verify => "independent check results on a clean base with the patch applied",
+        .Report => "concise review summary listing changes, verification, uncertainties, and decisions needed",
+    }
+}

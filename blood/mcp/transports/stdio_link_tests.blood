@@ -24,6 +24,15 @@ test "stdio link exchanges JSON-RPC lines and closes cleanly" {
     }
 }
 
+test "a stdio server that never reads stdin times out instead of spinning" {
+    provide { std.sys.Host, NoAbort } {
+        let link = StdioLink.spawn("/bin/sh", ["-c", "sleep 5"], Map.new(), "/tmp", [])?
+        let (link2, res) = link.request(std.text.repeat("x", 200_000), 150) { _msg => .Answered }
+        assert res is .Err(.TimedOut)
+        link2.close()
+    }
+}
+
 test "a request that starts after an abort is not written to the server" {
     provide { std.sys.Host } {
         // The server repeats every line it gets.

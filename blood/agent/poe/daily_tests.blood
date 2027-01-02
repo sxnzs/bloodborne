@@ -1,0 +1,232 @@
+namespace agent
+
+test "poe worker budget is reserved across crashes, independent of interruptions and never rewound" {
+    let r = poe_confirmed_fixture()?
+    let id = r.supervisor.jobs[0].id.clone()
+    r.daily_cap.used = r.daily_cap.limit
+    r.worker_budget.limit = 4
+    let .Some(h) = r.start_handoff(id, 3)? else { assert false; return }
+    assert h.remaining_turns == 3 && r.worker_budget.used == 3
+    r = PoeRuntime.restore(decode_poe_snapshot(encode_poe_snapshot(r.snapshot())?)?)
+    r.recover(4)
+    assert r.supervisor.jobs[0].turns_used == 3 && r.supervisor.jobs[0].state == .Queued
+    let .Some(retry) = r.start_handoff(id, 5)? else { assert false; return }
+    assert retry.remaining_turns == 1 && r.worker_budget.used == 4
+    r.recover(6)
+    assert r.start_handoff(id, 7)?.is_none() && r.supervisor.jobs[0].turns_used == 4
+    assert r.supervisor.jobs[0].state == .Failed
+    let fresh = poe_confirmed_fixture()?
+    fresh.worker_budget.day = 1
+    assert fresh.start_handoff(id, 8)?.is_none() && fresh.worker_budget.day == 1
+    assert fresh.supervisor.jobs[0].attempts.is_empty()
+}
+
+test "poe retiring notices cannot orphan a confirmed handoff or lose replay protection" {
+    let r = poe_confirmed_fixture()?
+    let id = r.supervisor.jobs[0].id.clone()
+    r.stop(5)
+    let notice = r.supervisor.jobs[0].clone()
+    notice.trigger.source = "local"
+    notice.state = .Queued
+    for _ in 1..1024 { r.supervisor.jobs.push(notice.clone()) }
+    assert !make_poe_room(mut r.supervisor)
+    r.supervisor.jobs[1].state = .Done
+    assert make_poe_room(mut r.supervisor) && r.supervisor.jobs[0].id == id
+    assert r.confirm_handoff_preview(poe_preview_fixture().preview_id, "changed", 6)? == id
+}
+
+test "poe reschedule replaces pending wake and stop cancels reminders" {
+    let r = PoeRuntime.new()
+    let item = wire.PoeReminder { id: "one", title: "Wake", due_at_ms: 10 }
+    assert r.add_reminder(item) && !r.add_reminder(item)
+    assert r.reschedule_reminder("one", 20) && r.reminders[0].revision == 2
+    assert r.next_wake_ms(1) == .Some(20) && r.tick_reminders(10) == 0
+    assert r.cancel_reminder("one") && !r.reschedule("one", 30)
+    assert r.next_wake_ms(10).is_none() && r.fire_due(20) == 0
+    assert r.add_reminder(wire.PoeReminder { id: "two", title: "Wake", due_at_ms: 20 })
+    assert r.fire_due(20) == 1 && r.reminders[1].status == .Fired
+    assert r.inbox.len() == 1 && r.inbox[0].state == .WaitingUser
+    assert r.supervisor.jobs[0].attempts.is_empty() && r.supervisor.jobs[0].allowed_effects.is_empty()
+    let restored = PoeRuntime.from_snapshot(r.to_snapshot(20))
+    assert restored.fire_due(22) == 0 && restored.supervisor.jobs.len() == 1
+    assert restored.add_reminder(wire.PoeReminder { id: "three", title: "Wake", due_at_ms: 30 })
+    restored.stop(25)
+    assert restored.reminders[2].status == .Canceled && restored.supervisor.jobs[0].state == .Canceled
+}
+
+test "poe forward jumps coalesce missed intervals while preserving phase and one reminder card" {
+    for jump in [10_800_000i64, 259_200_000, 315_360_000_000] {
+        let r = PoeRuntime.new()
+        assert r.add_reminder(wire.PoeReminder { id: "tea", title: "Tea", due_at_ms: 2, interval_ms: 10 })
+        r.advance_clock(0, 0)
+        r.advance_clock(jump, 1)
+        assert r.monitoring_gaps.len() == 1 && r.reminders[0].occurrence == 1
+        assert r.reminders[0].due_at_ms == jump + 2 && r.inbox.len() == 1
+        r.advance_clock(0, 2)
+        assert r.reminders[0].occurrence == 1 && r.monitoring_gaps.len() == 2
+        r.advance_clock(jump + 3, 3)
+        assert r.reminders[0].occurrence == 2 && r.inbox.len() == 1 && r.inbox[0].job_revision == 2
+        assert !r.supervisor.jobs[0].stale && r.supervisor.jobs[0].uncertainties.is_empty()
+        assert r.supervisor.seen_triggers.len() == 1 && r.supervisor.seen_triggers[0].revision == "2"
+        let saved = decode_poe_snapshot(encode_poe_snapshot(r.snapshot())?)?
+        assert saved.reminders[0].occurrence == 2 && saved.jobs[0].trigger.revision == "2"
+    }
+}
+
+test "poe expiry continues during pause, preserves unknown outcomes and closes attempts once" {
+    let r = PoeRuntime.new()
+    for id in ["running", "queued", "approval", "waiting", "review", "unknown"] {
+        let _ = r.supervisor.ingest_trigger(test_spec(id, 20), test_trigger(id, "r1", 1))
+    }
+    assert r.supervisor.start_next("running", 3).is_some()
+    assert r.supervisor.begin_operation("running", 1, "op", 4)
+    let _ = r.supervisor.request_effect("approval", 1, .SendExternal, "target", "request", 5)
+    r.supervisor.jobs[3].state = .WaitingEvent
+    r.supervisor.jobs[4].state = .ReadyForReview
+    r.supervisor.jobs[5].state = .OutcomeUnknown
+    assert r.add_reminder(wire.PoeReminder { id: "due", title: "Due", due_at_ms: 10, deadline_ms: .Some(20) })
+    assert r.add_reminder(wire.PoeReminder { id: "repeat", title: "Later", due_at_ms: 10, interval_ms: 2 })
+    r.supervisor.pause(8)
+    r.advance_clock(19, 10)
+    assert r.supervisor.jobs[0].state == .Running && r.reminders[0].status == .Pending
+    assert r.take_interruptions(19, "2026-01-02", 11).is_empty()
+    r.advance_clock(20, 11)
+    assert r.supervisor.jobs[0].state == .OutcomeUnknown && r.supervisor.jobs[0].attempts[0].finished_at_ms == .Some(20)
+    assert r.supervisor.jobs[5].state == .OutcomeUnknown && !r.supervisor.finish_operation("running", 1, "op", 20)
+    for i in 1..5 { assert r.supervisor.jobs[i].state == .Failed }
+    assert r.supervisor.jobs[2].pending_effect.is_none() && r.reminders[0].status == .Expired
+    let count = r.supervisor.timeline.len()
+    r.advance_clock(21, 12)
+    assert r.supervisor.timeline.len() == count
+    r.supervisor.resume(25)
+    assert r.fire_due(25) == 1 && r.reminders[1].due_at_ms == 26
+}
+
+test "poe approve after deadline and begin after expiry are refused" {
+    let sup = PoeSupervisor.new()
+    let _ = sup.ingest_trigger(test_spec("j", 10), test_trigger("t", "r", 0))
+    let _ = sup.request_effect("j", 1, .PushBranch, "main", "op", 1)
+    let d = wire.PoeDecision { id: "yes", job_id: "j", job_revision: 1, kind: .Approve, effect: .Some(.PushBranch), target: "main", operation_id: "op", at_ms: 10 }
+    assert sup.apply_decision(d) is .Rejected { .. }
+    d.at_ms = 2
+    assert sup.apply_decision(d) is .Applied
+    assert sup.start_next("j", 3).is_some()
+    assert !sup.begin_granted_operation("j", 1, .PushBranch, "main", "op", 10)
+}
+
+test "poe recovery is idempotent across monotonic epochs and keeps replay keys" {
+    let r = PoeRuntime.new()
+    for id in ["j", "q", "c"] { let _ = r.supervisor.ingest_trigger(test_spec(id, 100_000), test_trigger(id, "1", 1)) }
+    assert r.supervisor.start_next("j", 2).is_some()
+    assert r.supervisor.apply_decision(wire.PoeDecision { id: "cancel", job_id: "c", job_revision: 1, at_ms: 3, kind: .Cancel }) is .Applied
+    r.advance_clock(5, std.u64.MAX)
+    let reopened = PoeRuntime.restore(r.snapshot())
+    assert reopened.last_mono_ns.is_none()
+    reopened.recover_after_restart(20_000, 1)
+    let n = reopened.supervisor.timeline.len()
+    reopened.recover_after_restart(20_000, 2)
+    assert reopened.supervisor.timeline.len() == n && reopened.supervisor.jobs[1].updated_at_ms == 1
+    assert reopened.supervisor.jobs[0].state == .Queued && reopened.supervisor.jobs[0].attempts[0].finished_at_ms == .Some(20_000)
+    assert reopened.supervisor.seen_triggers.len() == 3 && reopened.supervisor.used_decisions.contains("cancel")
+    assert reopened.monitoring_gaps.len() == 1 && reopened.monitoring_gaps[0].reason.contains("Offline")
+    reopened.advance_clock(20_001, 0)
+    assert reopened.monitoring_gaps.len() == 2
+}
+
+test "poe time bounds reject negative and overflowing intervals and never wrap phase" {
+    let r = PoeRuntime.new()
+    for bad in [std.i64.MIN, -1, std.i64.MAX] {
+        assert !r.add_reminder(wire.PoeReminder { id: "a", title: "Bad", due_at_ms: bad })
+        assert !r.add_reminder(wire.PoeReminder { id: "b", title: "Bad", due_at_ms: 0, interval_ms: bad })
+    }
+    assert r.add_reminder(wire.PoeReminder { id: "c", title: "End", due_at_ms: 1, interval_ms: POE_MAX_MS })
+    assert r.tick_reminders(1) == 1 && r.reminders[0].status == .Expired
+}
+
+test "poe dismissing a recurring reminder keeps the schedule and the next occurrence reopens its card" {
+    for kind in [wire.PoeDecisionKind.Cancel, .Deny] {
+        let r = PoeRuntime.new()
+        assert r.add_reminder(wire.PoeReminder { id: "tea", title: "Tea", due_at_ms: 10, interval_ms: 100 })
+        assert r.tick_reminders(10) == 1
+        assert r.supervisor.apply_decision(wire.PoeDecision { id: "d", job_id: "reminder:tea", job_revision: 1, kind, at_ms: 20 }) is .Applied
+        assert r.supervisor.jobs[0].state.is_terminal()
+        assert r.tick_reminders(110) == 1 && r.reminders[0].due_at_ms == 210
+        let job = r.supervisor.jobs[0]
+        assert job.state == .WaitingUser && job.revision == 3 && job.needs_user.is_empty() && r.supervisor.jobs.len() == 1
+        let count = r.supervisor.timeline.len()
+        assert r.tick_reminders(111) == 0 && r.supervisor.timeline.len() == count
+        let _ = decode_poe_snapshot(encode_poe_snapshot(r.snapshot())?)?
+    }
+}
+
+test "poe a corrected forward clock jump does not silence a recurring reminder" {
+    let r = PoeRuntime.new()
+    assert r.add_reminder(wire.PoeReminder { id: "daily", title: "Daily", due_at_ms: 1_000, interval_ms: 1_000 })
+    r.advance_clock(1_000, 0)
+    r.advance_clock(300_000_500, 1)
+    assert r.reminders[0].due_at_ms == 300_001_000
+    r.advance_clock(1_500, 2)
+    assert r.reminders[0].due_at_ms == 2_000
+    r.advance_clock(2_000, 3)
+    assert r.reminders[0].occurrence == 3 && r.reminders[0].due_at_ms == 3_000
+}
+
+test "poe a reminder cannot expire before it is due, and one that expires unseen leaves a trace" {
+    let r = PoeRuntime.new()
+    assert r.register_source(wire.PoeSourceStatus { id: "local", path: "/events" })
+    r.set_source_health(.Healthy, 1, "")
+    for end in [9i64, 10] {
+        assert !r.add_reminder(wire.PoeReminder { id: "x", title: "X", due_at_ms: 10, deadline_ms: .Some(end) })
+    }
+    assert r.add_reminder(wire.PoeReminder { id: "x", title: "X", due_at_ms: 10, deadline_ms: .Some(20) })
+    assert !r.reschedule_reminder("x", 20) && r.reschedule_reminder("x", 19)
+    r.supervisor.pause(2)
+    r.mark_visit(2, r.snapshot())
+    assert r.tick_reminders(30) == 0 && r.reminders[0].status == .Expired
+    let brief = build_poe_brief(r, 30)
+    assert !brief.all_clear && brief.unattended_since_last_visit[0].kind == "reminder_expired"
+}
+
+test "poe a visit acknowledges only what was shown, and only the gaps that were shown" {
+    let r = PoeRuntime.new()
+    r.supervisor.pause(1)
+    r.monitoring_gaps.push(wire.PoeMonitoringGap { from_ms: 0, to_ms: 1, reason: "offline" })
+    let shown = r.snapshot()
+    r.supervisor.resume(2)
+    r.monitoring_gaps.push(wire.PoeMonitoringGap { from_ms: 2, to_ms: 3, reason: "offline" })
+    r.mark_visit(4, shown)
+    assert r.last_visit_seq == 1 && r.monitoring_gaps.len() == 1 && r.monitoring_gaps[0].from_ms == 2
+    assert build_poe_brief(r, 4).unattended_since_last_visit[0].kind == "resumed"
+    r.mark_visit(5, r.snapshot())
+    r.mark_visit(6, shown)
+    assert r.last_visit_seq == 2 && r.monitoring_gaps.is_empty()
+}
+
+test "poe failed jobs can be dismissed, finished ones make room and are never made again" {
+    let r = PoeRuntime.new()
+    for i in 0..1024 {
+        let _ = r.supervisor.ingest_trigger(test_spec("event:$i", 100_000), test_trigger("$i", "r1", 1))
+    }
+    assert r.add_reminder(wire.PoeReminder { id: "tea", title: "Tea", due_at_ms: 10, interval_ms: 100 })
+    // No finished job to retire: the reminder stays due and the brief says so.
+    assert r.tick_reminders(10) == 0 && r.reminders[0].due_at_ms == 10
+    assert r.register_source(wire.PoeSourceStatus { id: "local", path: "/events" })
+    r.set_source_health(.Healthy, 10, "")
+    assert !build_poe_brief(r, 10).coverage_complete
+    r.supervisor.jobs[0].state = .Failed
+    assert r.supervisor.apply_decision(wire.PoeDecision { id: "ack", job_id: "event:0", job_revision: 1, kind: .Cancel, at_ms: 11 }) is .Applied
+    assert r.supervisor.jobs[0].state == .Canceled
+    assert r.tick_reminders(12) == 1 && r.supervisor.jobs.len() == 1024 && r.supervisor.job("event:0").is_none()
+    assert r.supervisor.ingest_trigger(test_spec("event:0", 100_000), test_trigger("0", "r1", 13)) is .Duplicate { .. }
+    assert r.supervisor.ingest_trigger(test_spec("event:0", 100_000), test_trigger("0", "r2", 14)) is .Ignored { .. }
+    let saved = decode_poe_snapshot(encode_poe_snapshot(r.snapshot())?)?
+    assert saved.jobs.len() == 1024 && saved.seen_triggers.len() == 1026
+    // A retired reminder job starts again at the next occurrence.
+    assert r.supervisor.apply_decision(wire.PoeDecision { id: "c", job_id: "reminder:tea", job_revision: 1, kind: .Cancel, at_ms: 15 }) is .Applied
+    let _ = r.supervisor.ingest_trigger(test_spec("extra", 100_000), test_trigger("extra", "r1", 16))
+    r.supervisor.jobs = r.supervisor.jobs.slice(0, 1024)
+    let kept: Vec<wire.PoeJob> = []
+    for j in r.supervisor.jobs { if j.id != "reminder:tea" { kept.push(j.clone()) } }
+    r.supervisor.jobs = kept
+    assert r.tick_reminders(110) == 1 && r.supervisor.job("reminder:tea") is .Some(job) && job.state == .WaitingUser
+}

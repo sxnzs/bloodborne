@@ -1,0 +1,69 @@
+// The context size after the prompt changed: a provider's older count still says how large the context is at least.
+namespace agent
+
+priv fn answer_line(id: str, parent: str, tokens: u64) -> str {
+    "{\"type\":\"message\",\"id\":\"$id\",\"parentId\":\"$parent\",\"message\":${answer_json("abcd", tokens)}}"
+}
+
+priv fn prompt_line(id: str, parent: str, text: str) -> str {
+    "{\"type\":\"message\",\"id\":\"$id\",\"parentId\":\"$parent\",\"message\":{\"role\":\"system\",\"content\":\"$text\"}}"
+}
+
+test "after a prompt change the older count is still a lower bound" {
+    provide { std.sys.Clock.Fixed } {
+        let s = session_of([
+            user_line("u", "", "abcd"), answer_line("a", "u", 5000), prompt_line("p", "a", "P"), user_line("v", "p", "abcdefgh"),
+        ])
+        // The provider counted 5015, and two tokens of text came after it.
+        assert s.estimate().tokens == 5017 && s.estimate().counted_at is .None
+        assert wrong_total(s) == ""
+    }
+}
+
+test "a new prompt larger than the older count is estimated" {
+    provide { std.sys.Clock.Fixed } {
+        let s = session_of([user_line("u", "", "abcd"), answer_line("a", "u", 10), prompt_line("p", "a", "x".repeat(4000))])
+        assert s.estimate().tokens == 1002 && s.estimate().counted_at is .None
+        assert wrong_total(s) == ""
+    }
+}
+
+test "an edit drops the older count, before or after a prompt change" {
+    provide { std.sys.Clock.Fixed } {
+        let edit_last = session_of([
+            user_line("u", "", "abcd"), answer_line("a", "u", 5000), prompt_line("p", "a", "P"),
+            r#"{"type":"context_edit","id":"e","parentId":"p","targetId":"u","replacement":null}"#,
+        ])
+        let prompt_last = session_of([
+            user_line("u", "", "abcd"), answer_line("a", "u", 5000),
+            r#"{"type":"context_edit","id":"e","parentId":"a","targetId":"u","replacement":null}"#,
+            prompt_line("p", "e", "P"),
+        ])
+        for s in [edit_last, prompt_last] {
+            assert s.estimate().tokens == 2 && s.estimate().counted_at is .None
+            assert wrong_total(s) == ""
+        }
+    }
+}
+
+test "a full context is compacted even if the prompt changed after the last count" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let shared = std.sync.Shared.new_mutex(Stage { replies: [reply("SUM")] })
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { FakeProvider(shared), FakeHost(shared) } {
+            let core = long_core(2)?
+            let _ = core.keep(user_text("more", 1))?
+            let full = reply("ok")
+            full.usage.total = 95000
+            let _ = core.keep(.Assistant(full))?
+            let _ = core.session.append("message") { mut w =>
+                w.key("message")
+                w.raw(r#"{"role":"system","content":"P","timestamp":2}"#) ?? w.null()
+            }?
+            compact_if_full(mut core)
+        }
+        let after = std.sync.Shared.with_mutex(shared) { mut s => s.clone() }
+        assert after.requests.len() == 1
+        assert line(after) == "compact threshold,compact. ok"
+    }
+}

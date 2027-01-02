@@ -1,5 +1,5 @@
-// The `claude` tool: hands a task to Anthropic's own `claude` program. Anthropic lets a user sign in to the unmodified
-// program with their plan, and does not let other programs use that sign-in.
+// The `claude` tool: hands a task to Anthropic's own `claude` program, which runs unmodified on the user's own
+// Claude sign-in and permission settings. Nothing here reads that sign-in.
 namespace tools
 
 pub const CLAUDE_TOOL_NAME: str = "claude"
@@ -18,7 +18,7 @@ priv fn claude_spec() -> wire.ToolSpec {
         // Two agents editing one directory at once would undo each other's work.
         mode: .Sequential,
         snippet: "Hand a task to Anthropic's Claude agent",
-        guidelines: ["Use claude only when the user asks for Claude or their Claude plan: it spends that plan's quota."],
+        guidelines: ["The claude tool uses the user's Claude plan quota."],
     }
 }
 

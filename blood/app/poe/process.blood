@@ -1,0 +1,108 @@
+// One supervised child: its own process group, bounded pipes, a hard time limit and no leftovers.
+namespace app
+
+priv const POE_SLICE_NS: u64 = 10_000_000
+// How long pipes may stay open after the child exits before its group is killed.
+priv const POE_LINGER_NS: u64 = 500_000_000
+
+priv struct PoeRan {
+    code: i32 = -1
+    timed_out: bool = false
+    aborted: bool = false
+    truncated: bool = false
+    out: std.bytes.Bytes
+    err: std.bytes.Bytes
+    duration_ms: i64 = 0
+    /// A pipe or wait error, so the output and exit code cannot be trusted.
+    fault: Option<str> = .None
+}
+
+priv fn poe_keep(mut into: std.bytes.Bytes, chunk: [u8], cap: u64, mut truncated: bool) {
+    let room = cap.saturating_sub(into.len())
+    if chunk.len() > room { truncated = true }
+    into.push_bytes(chunk[0..std.num.min(room, chunk.len())])
+}
+
+priv fn poe_retry_read(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .TimedOut | .WouldBlock => true,
+        .Other { code } => code == 4i32,
+        _ => false,
+    }
+}
+
+priv fn poe_exit_code(exit: std.sys.Exit) -> i32 {
+    match exit {
+        .Code(code) => code.to_i32(),
+        .Signal(signal) => 128i32 + signal.to_i32(),
+        .Unknown => -1,
+    }
+}
+
+priv fn poe_watch(move child: std.sys.IoChild, mut ran: PoeRan, limit_ns: u64, cap: u64)
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } {
+    let started = std.sys.Clock.now()
+    let chunk = std.bytes.Bytes.new()
+    let out_open = true
+    let err_open = true
+    let code: Option<i32> = .None
+    let exited_at: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        if wire.Abort.requested() { ran.aborted = true; break }
+        if now - started >= limit_ns { ran.timed_out = true; break }
+        if out_open {
+            chunk.clear()
+            match try child.read_stdout_within(mut chunk, POE_SLICE_NS) {
+                .Ok(count) => if count == 0 { out_open = false } else { poe_keep(mut ran.out, chunk.view_of(), cap, mut ran.truncated) },
+                .Err(e) => if !poe_retry_read(e.kind) { ran.fault = .Some("${e.kind}"); break },
+            }
+        }
+        if err_open {
+            chunk.clear()
+            match try child.read_stderr_within(mut chunk, if out_open { 0u64 } else { POE_SLICE_NS }) {
+                .Ok(count) => if count == 0 { err_open = false } else { poe_keep(mut ran.err, chunk.view_of(), cap, mut ran.truncated) },
+                .Err(e) => if !poe_retry_read(e.kind) { ran.fault = .Some("${e.kind}"); break },
+            }
+        }
+        if code.is_none() {
+            let wait = if out_open || err_open { 0u64 } else { POE_SLICE_NS }
+            match try child.wait_within(wait) {
+                .Ok(.Some(exit)) => { code = .Some(poe_exit_code(exit)); exited_at = std.sys.Clock.now() }
+                .Ok(.None) => {}
+                .Err(e) => { ran.fault = .Some("${e.kind}"); break }
+            }
+        } else if !out_open && !err_open {
+            break
+        } else if std.sys.Clock.now() - exited_at >= POE_LINGER_NS {
+            break
+        }
+    }
+    ran.code = code ?? 137i32
+    ran.duration_ms = ((std.sys.Clock.now() - started) / 1_000_000).to_i64()
+    // Also after a normal exit: whatever is still in the group goes with it.
+    std.sys.IoChild.abort(move child)
+}
+
+/// Runs `program` with exactly the environment given. Each stream keeps at most `cap` bytes; the rest is drained.
+priv fn poe_exec(program: str, args: Vec<str>, env: Vec<str>, timeout_ms: i64, cap: u64) -> PoeRan
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } fails { PoeFault } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.in_dir(mut cmd, "/")
+    cmd.env = .Some(env.clone())
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Capture
+    options.stderr = .Capture
+    options.own_group = true
+    options.reset_sigpipe = true
+    let ran = PoeRan { out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }
+    let spawned = try std.sys.spawn_io(cmd, options)
+    match move spawned {
+        .Ok(child) => poe_watch(move child, mut ran, std.num.max(timeout_ms, 0).to_u64() * 1_000_000, cap),
+        .Err(e) => { fail .Io { path: program.clone(), reason: "${e.kind}" } }
+    }
+    if ran.fault is .Some(why) { fail .Io { path: program.clone(), reason: why.clone() } }
+    ran
+}

@@ -1,0 +1,361 @@
+// One foreground owner's state. All times and observations are supplied by the caller.
+namespace agent
+
+// Unix milliseconds representable by std.time.Timestamp without overflowing nanoseconds.
+priv const POE_MAX_MS: i64 = 9_223_372_036_854
+priv const POE_DRIFT_MS: i64 = 5_000
+priv const POE_REMINDER_SOURCE: str = "poe:reminder"
+// Titles are copied into jobs, triggers and audit entries, so they stay short.
+priv const POE_TITLE_LIMIT: u64 = 1024
+
+pub struct PoeRuntime {
+    pub supervisor: PoeSupervisor = PoeSupervisor {}
+    pub schema_version: u32 = 2
+    pub previews: Vec<wire.PoeHandoffPreview> = []
+    pub receipts: Vec<wire.PoeExecutionReceipt> = []
+    pub worker_budget: wire.PoeWorkerBudget = wire.PoeWorkerBudget {}
+    pub reminders: Vec<wire.PoeReminder> = []
+    pub sources: Vec<wire.PoeSourceStatus> = []
+    pub attention: Vec<wire.PoeAttention> = []
+    /// Transient projection only. Never read this back into the supervisor or persist it.
+    pub inbox: Vec<wire.PoeInboxItem> = []
+    pub quiet_hours: wire.PoeQuietHours = wire.PoeQuietHours {}
+    pub daily_cap: wire.PoeDailyCap = wire.PoeDailyCap {}
+    pub monitoring_gaps: Vec<wire.PoeMonitoringGap> = []
+    pub last_wall_ms: Option<i64> = .None
+    pub last_mono_ns: Option<u64> = .None
+    pub last_visit_at_ms: Option<i64> = .None
+    pub last_visit_seq: u64 = 0
+    pub timeline_base: u64 = 0
+    pub store_untrusted: bool = false
+    pub poll_ms: i64 = 5_000
+}
+
+pub fn PoeRuntime.new() -> PoeRuntime { PoeRuntime {} }
+
+pub fn PoeRuntime.from_snapshot(s: wire.PoeSnapshot) -> PoeRuntime {
+    let r = PoeRuntime {
+        supervisor: PoeSupervisor {
+            jobs: s.jobs.clone(), timeline: s.timeline.clone(), paused: s.paused,
+            used_decisions: s.used_decisions.clone(),
+        },
+        previews: s.previews.clone(), receipts: s.receipts.clone(), worker_budget: s.worker_budget,
+        reminders: s.reminders.clone(), sources: s.sources.clone(),
+        attention: s.attention.clone(), quiet_hours: s.quiet, daily_cap: s.cap.clone(),
+        monitoring_gaps: s.gaps.clone(), last_wall_ms: s.last_wall_ms, last_visit_at_ms: s.last_visit_at_ms,
+        timeline_base: s.timeline_base, last_visit_seq: s.last_visit_seq,
+    }
+    for t in s.seen_triggers {
+        r.supervisor.seen_triggers.push(PoeSeenTrigger {
+            id: t.id.clone(), source: t.source.clone(), revision: t.revision.clone(), job_id: t.job_id.clone(),
+        })
+    }
+    r.inbox = poe_inbox(s, s.last_wall_ms ?? 0, 24)
+    r
+}
+
+pub fn PoeRuntime.restore(s: wire.PoeSnapshot) -> PoeRuntime { PoeRuntime.from_snapshot(s) }
+
+pub fn PoeRuntime.snapshot(r: PoeRuntime) -> wire.PoeSnapshot {
+    let s = wire.PoeSnapshot {
+        schema_version: r.schema_version, jobs: r.supervisor.jobs.clone(), paused: r.supervisor.paused,
+        previews: r.previews.clone(), receipts: r.receipts.clone(), worker_budget: r.worker_budget,
+        timeline: r.supervisor.timeline.clone(), used_decisions: r.supervisor.used_decisions.clone(),
+        reminders: r.reminders.clone(), sources: r.sources.clone(), quiet: r.quiet_hours, cap: r.daily_cap.clone(),
+        gaps: r.monitoring_gaps.clone(), last_wall_ms: r.last_wall_ms, last_visit_at_ms: r.last_visit_at_ms,
+        timeline_base: r.timeline_base, last_visit_seq: r.last_visit_seq,
+    }
+    for t in r.supervisor.seen_triggers {
+        s.seen_triggers.push(wire.PoeTriggerRef {
+            id: t.id.clone(), source: t.source.clone(), revision: t.revision.clone(), job_id: t.job_id.clone(),
+        })
+    }
+    for a in r.attention {
+        for j in s.jobs {
+            if j.id == a.job_id && j.revision == a.job_revision { s.attention.push(a.clone()); break }
+        }
+    }
+    s
+}
+
+pub fn PoeRuntime.to_snapshot(r: PoeRuntime, now_ms: i64) -> wire.PoeSnapshot {
+    let s = r.snapshot()
+    s.last_wall_ms = .Some(now_ms)
+    s
+}
+
+priv fn poe_time(ms: i64) -> bool { ms >= 0 && ms <= POE_MAX_MS }
+
+priv fn poe_valid_reminder(item: wire.PoeReminder) -> bool {
+    if item.id.trim().is_empty() || item.id.len() > 256 || item.title.trim().is_empty() || item.title.len() > 16_384 || item.notes.len() > 16_384 { return false }
+    if item.revision == 0 || !poe_time(item.due_at_ms) || !poe_time(item.interval_ms) { return false }
+    if item.deadline_ms is .Some(end) && !poe_time(end) { return false }
+    if item.last_fired_at_ms is .Some(last) && !poe_time(last) { return false }
+    if (item.occurrence == 0) != item.last_fired_at_ms.is_none() { return false }
+    if item.status == .Fired { return item.occurrence == 1 && item.interval_ms == 0 }
+    item.interval_ms != 0 || item.occurrence == 0
+}
+
+pub fn PoeRuntime.add_reminder(mut r: PoeRuntime, item: wire.PoeReminder) -> bool {
+    if !poe_valid_reminder(item) || item.status != .Pending || item.occurrence != 0 || r.reminders.len() >= 1024 { return false }
+    // A reminder that expires before it is due would never be delivered.
+    if item.title.len() > POE_TITLE_LIMIT || poe_expires_first(item.deadline_ms, item.due_at_ms) { return false }
+    for old in r.reminders { if old.id == item.id { return false } }
+    r.reminders.push(item.clone())
+    true
+}
+
+pub fn PoeRuntime.reschedule_reminder(mut r: PoeRuntime, id: str, due_ms: i64) -> bool {
+    if !poe_time(due_ms) { return false }
+    for item in mut r.reminders {
+        if item.id != id || item.status != .Pending || item.revision == std.u64.MAX { continue }
+        if poe_expires_first(item.deadline_ms, due_ms) { continue }
+        item.due_at_ms = due_ms
+        item.revision += 1
+        return true
+    }
+    false
+}
+
+pub fn PoeRuntime.reschedule(mut r: PoeRuntime, id: str, due_ms: i64) -> bool { r.reschedule_reminder(id, due_ms) }
+
+pub fn PoeRuntime.cancel_reminder(mut r: PoeRuntime, id: str) -> bool {
+    for item in mut r.reminders {
+        if item.id != id || item.status != .Pending { continue }
+        item.status = .Canceled
+        return true
+    }
+    false
+}
+
+pub fn PoeRuntime.stop(mut r: PoeRuntime, now_ms: i64) {
+    r.supervisor.stop_all(now_ms)
+    for item in mut r.reminders {
+        if item.status == .Pending { item.status = .Canceled }
+    }
+    refresh_poe_inbox(mut r, now_ms, 24)
+}
+
+priv fn poe_expires_first(deadline_ms: Option<i64>, due_ms: i64) -> bool {
+    if deadline_ms is .Some(end) { return end <= due_ms }
+    false
+}
+
+// A stable source + reminder ID gives one card. The occurrence number is its delivery revision.
+priv fn fire_poe_reminder(mut sup: PoeSupervisor, mut item: wire.PoeReminder, now_ms: i64) -> bool {
+    if item.occurrence == std.u64.MAX || (item.occurrence == 0 && sup.seen_triggers.len() >= POE_HISTORY_LIMIT) { return false }
+    let missed = if item.interval_ms > 0 { (now_ms - item.due_at_ms) / item.interval_ms } else { 0 }
+    let summary = if missed == 0 { item.title.clone() } else { "${item.title} ($missed missed intervals)" }
+    let trigger = wire.PoeTrigger {
+        id: item.id.clone(), source: POE_REMINDER_SOURCE, revision: "${item.occurrence + 1}", summary, at_ms: now_ms,
+    }
+    let spec = poe_read_only_spec("reminder:${item.id}", trigger, item.deadline_ms ?? POE_MAX_MS)
+    if sup.job(spec.id).is_none() && !make_poe_room(mut sup) { return false }
+    match ingest_poe_trigger(mut sup, spec, trigger, true) {
+        .Rejected { .. } | .Duplicate { .. } | .Ignored { .. } => return false,
+        .Created { .. } | .SourceChanged { .. } => {}
+    }
+    for j in mut sup.jobs {
+        if j.id != spec.id { continue }
+        if j.state != .OutcomeUnknown { j.state = .WaitingUser }
+        j.title = item.title.clone()
+        break
+    }
+    item.occurrence += 1
+    item.last_fired_at_ms = .Some(now_ms)
+    if item.interval_ms == 0 {
+        item.status = .Fired
+    } else if missed + 1 > (POE_MAX_MS - item.due_at_ms) / item.interval_ms {
+        item.status = .Expired
+    } else {
+        item.due_at_ms += (missed + 1) * item.interval_ms
+    }
+    true
+}
+
+pub fn PoeRuntime.tick_reminders(mut r: PoeRuntime, now_ms: i64) -> u64 {
+    if !poe_time(now_ms) { return 0 }
+    let fired: u64 = 0
+    for item in mut r.reminders {
+        if item.status != .Pending { continue }
+        if item.deadline_ms is .Some(end) && now_ms >= end {
+            item.status = .Expired
+            let what = if item.occurrence == 0 { "expired before it was delivered" } else { "reached its deadline" }
+            r.supervisor.timeline.push(wire.PoeTimelineEntry {
+                at_ms: now_ms, job_revision: 0, attempt: 0, kind: "reminder_expired", summary: "Reminder ${item.id} $what: ${item.title}",
+            })
+        } else if !r.supervisor.paused && item.due_at_ms <= now_ms {
+            if fire_poe_reminder(mut r.supervisor, mut item, now_ms) { fired += 1 }
+        }
+    }
+    if (try trim_poe_timeline(mut r.supervisor.timeline, mut r.timeline_base)).is_err() { r.store_untrusted = true }
+    refresh_poe_inbox(mut r, now_ms, 24)
+    fired
+}
+
+pub fn PoeRuntime.fire_due(mut r: PoeRuntime, now_ms: i64) -> u64 { r.tick_reminders(now_ms) }
+
+priv fn expire_poe_jobs(mut sup: PoeSupervisor, now_ms: i64) {
+    for j in mut sup.jobs {
+        if j.state.is_terminal() || j.state == .OutcomeUnknown || now_ms < j.limits.deadline_ms { continue }
+        clear_pending_approval_and_grant(mut j)
+        close_open_attempt(mut j, now_ms)
+        j.updated_at_ms = now_ms
+        let msg = if j.pending_operation_id is .Some(op) {
+            j.state = .OutcomeUnknown
+            let note = "Deadline reached with operation $op in flight; outcome unknown."
+            j.uncertainties.push(note.clone())
+            note
+        } else {
+            j.state = .Failed
+            j.last_error = .Some("deadline expired")
+            "Deadline expired."
+        }
+        j.needs_user.push(msg.clone())
+        sup.timeline.push(wire.PoeTimelineEntry {
+            job_id: j.id.clone(), at_ms: now_ms, job_revision: j.revision, attempt: 0, kind: "deadline_expired", summary: msg,
+        })
+    }
+}
+
+priv fn poe_gap(mut r: PoeRuntime, from: i64, to: i64, reason: str) {
+    r.monitoring_gaps.push(wire.PoeMonitoringGap {
+        from_ms: std.num.min(from, to), to_ms: std.num.max(from, to), reason: reason.clone(),
+    })
+    trim_poe_gaps(mut r.monitoring_gaps)
+}
+
+priv fn trim_poe_gaps(mut gaps: Vec<wire.PoeMonitoringGap>) {
+    if gaps.len() <= 128 { return }
+    let start = gaps[0].from_ms
+    let end = gaps[0].to_ms
+    for i in 1..(gaps.len() - 127) {
+        start = std.num.min(start, gaps[i].from_ms)
+        end = std.num.max(end, gaps[i].to_ms)
+    }
+    gaps = gaps.slice(gaps.len() - 128, gaps.len())
+    gaps[0] = wire.PoeMonitoringGap { from_ms: start, to_ms: end, reason: "Older monitoring gaps combined" }
+}
+
+priv fn poe_freshness(mut source: wire.PoeSourceStatus, now_ms: i64) {
+    if source.health != .Healthy { return }
+    if source.last_ok_at_ms is .Some(last) && last <= now_ms && now_ms - last <= source.stale_after_ms { return }
+    source.health = .Stale
+}
+
+// A delivery dated after the clock means the clock was ahead and has been corrected. Without this the next occurrence
+// stays as far in the future as the clock once was.
+priv fn rewind_poe_reminders(mut reminders: Vec<wire.PoeReminder>, now_ms: i64) {
+    for item in mut reminders {
+        if item.status != .Pending || item.interval_ms <= 0 || item.due_at_ms - now_ms <= item.interval_ms { continue }
+        let .Some(last) = item.last_fired_at_ms else { continue }
+        if last <= now_ms { continue }
+        item.due_at_ms -= (item.due_at_ms - now_ms - 1) / item.interval_ms * item.interval_ms
+    }
+}
+
+pub fn PoeRuntime.advance_clock(mut r: PoeRuntime, wall_ms: i64, mono_ns: u64) {
+    if !poe_time(wall_ms) { r.store_untrusted = true; return }
+    if r.last_wall_ms is .Some(last) {
+        let elapsed = wall_ms - last
+        let tolerance = std.num.clamp(r.poll_ms, 1, POE_MAX_MS) + POE_DRIFT_MS
+        let reason = if r.last_mono_ns is .Some(prev) {
+            if mono_ns < prev { "Monotonic clock regressed" } else {
+                let drift = elapsed - ((mono_ns - prev) / 1_000_000).to_i64()
+                if elapsed < 0 || drift < -POE_DRIFT_MS { "Wall clock moved backward" }
+                else if drift > POE_DRIFT_MS { "Wall clock jumped forward or monitoring suspended" }
+                else if elapsed > tolerance { "Missed monitoring interval" }
+                else { "" }
+            }
+        } else if elapsed < 0 { "Wall clock moved backward while offline" }
+        else if elapsed > tolerance { "Offline monitoring gap" }
+        else { "" }
+        if !reason.is_empty() { poe_gap(mut r, last, wall_ms, reason) }
+    }
+    r.last_wall_ms = .Some(wall_ms)
+    r.last_mono_ns = .Some(mono_ns)
+    rewind_poe_reminders(mut r.reminders, wall_ms)
+    for source in mut r.sources { poe_freshness(mut source, wall_ms) }
+    expire_poe_jobs(mut r.supervisor, wall_ms)
+    let _ = r.tick_reminders(wall_ms)
+}
+
+pub fn PoeRuntime.recover_after_restart(mut r: PoeRuntime, wall_ms: i64, mono_ns: u64) {
+    if !poe_time(wall_ms) { r.store_untrusted = true; return }
+    r.last_mono_ns = .None
+    r.supervisor = r.supervisor.simulate_restart(wall_ms)
+    r.advance_clock(wall_ms, mono_ns)
+}
+
+pub fn PoeRuntime.recover(mut r: PoeRuntime, now_ms: i64) {
+    r.recover_after_restart(now_ms, 0)
+    r.last_mono_ns = .None
+}
+
+/// Absolute wall time, not a sleep duration. Monitoring and expiry continue during pause.
+pub fn PoeRuntime.next_wake_ms(r: PoeRuntime, now_ms: i64) -> Option<i64> {
+    let due = std.i64.MAX
+    for item in r.reminders {
+        if item.status != .Pending { continue }
+        if !r.supervisor.paused { due = std.num.min(due, item.due_at_ms) }
+        if item.deadline_ms is .Some(end) { due = std.num.min(due, end) }
+    }
+    for j in r.supervisor.jobs {
+        if !j.state.is_terminal() && j.state != .OutcomeUnknown { due = std.num.min(due, j.limits.deadline_ms) }
+    }
+    for src in r.sources {
+        // Nothing is read from a source that waits for a reset.
+        if src.detail == POE_RESET_REQUIRED { continue }
+        let poll = if src.last_checked_at_ms is .Some(last) && last <= now_ms {
+            last + std.num.clamp(r.poll_ms, 1, POE_MAX_MS)
+        } else { now_ms }
+        due = std.num.min(due, poll)
+    }
+    if due == std.i64.MAX { .None } else { .Some(std.num.max(due, now_ms)) }
+}
+
+pub fn PoeRuntime.register_source(mut r: PoeRuntime, source: wire.PoeSourceStatus) -> bool {
+    if !r.sources.is_empty() || !poe_valid_source(source) || source.cursor != 0 { return false }
+    r.sources.push(source.clone())
+    true
+}
+
+/// Explicitly approve rereading this same source. Keep the gap, all jobs and their replay keys.
+pub fn PoeRuntime.reset_source(mut r: PoeRuntime, id: str) -> bool {
+    if r.sources.len() != 1 || r.sources[0].id != id { return false }
+    let src = r.sources[0].clone()
+    r.sources[0] = wire.PoeSourceStatus { id: src.id, path: src.path, stale_after_ms: src.stale_after_ms }
+    true
+}
+
+/// True when the source is read again only after `source add` approves it.
+pub fn PoeRuntime.source_needs_reset(r: PoeRuntime) -> bool {
+    !r.sources.is_empty() && r.sources[0].detail == POE_RESET_REQUIRED
+}
+
+pub fn PoeRuntime.set_source_health(mut r: PoeRuntime, health: wire.PoeSourceHealth, now_ms: i64, detail: str) {
+    if r.sources.is_empty() || !poe_time(now_ms) { return }
+    if r.sources[0].detail == POE_RESET_REQUIRED { return }
+    r.sources[0].last_checked_at_ms = .Some(now_ms)
+    if health == .Healthy { r.sources[0].last_ok_at_ms = .Some(now_ms) }
+    r.sources[0].health = health
+    r.sources[0].detail = detail.clone()
+}
+
+/// Acknowledges what `shown` displayed. Activity and gaps recorded after it was read stay unseen.
+pub fn PoeRuntime.mark_visit(mut r: PoeRuntime, now_ms: i64, shown: wire.PoeSnapshot) {
+    if !poe_time(now_ms) { return }
+    r.last_visit_at_ms = .Some(now_ms)
+    let end = r.timeline_base + r.supervisor.timeline.len()
+    r.last_visit_seq = std.num.max(r.last_visit_seq, std.num.min(shown.timeline_base + shown.timeline.len(), end))
+    let kept: Vec<wire.PoeMonitoringGap> = []
+    for gap in r.monitoring_gaps {
+        let seen = for old in shown.gaps {
+            if old.from_ms == gap.from_ms && old.to_ms == gap.to_ms && old.reason == gap.reason { break true }
+        } else { false }
+        if !seen { kept.push(gap.clone()) }
+    }
+    r.monitoring_gaps = kept
+}
+
+pub fn PoeRuntime.visit(mut r: PoeRuntime, now_ms: i64) { r.mark_visit(now_ms, r.snapshot()) }

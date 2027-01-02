@@ -47,6 +47,18 @@ test "mistral_request encodes headers, reasoning mode, messages and normalized t
     assert call.body.contains("\"tool_call_id\":\"$expected_id\"")
 }
 
+test "mistral omits tool_choice when there are no tools" {
+    let req = wire.Request {
+        model: mistral_model(),
+        system: "",
+        messages: [.User { content: [.Text { text: "hi" }], at_ms: 1 }],
+        tools: [],
+        tool_choice: .Any,
+    }
+    let call = mistral_request(req, req.model, Options { api_key: "sk-m" })
+    assert !call.body.contains("\"tool_choice\"")
+}
+
 test "mistral_stream decodes text, structured thinking chunks, tool calls and usage" {
     let d = Decoder.of(mistral_model())
     let _ = d.feed(SseEvent { name: "", data: r#"{"id":"m1","choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"hmm"}]}]}}]}"# })

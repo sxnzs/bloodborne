@@ -1,0 +1,317 @@
+// The foreground runtime and the commands that change saved state. No model or provider is reachable here.
+namespace app
+
+priv const POE_EVENTS_ID: str = "local-events"
+priv const POE_CONTROLS: str = "Commands: inbox, brief [--mark-visited], status, pause, resume, stop (cancel work and exit), quit, and the remind, source add, decide and snooze commands of `poe --help` without `bloodborne poe`; words are split at spaces\n"
+
+pub struct PoeRunOptions {
+    pub events: str = ""
+    pub once: bool = false
+    pub poll_ms: i64 = 500
+}
+
+/// One change to saved state, made under the writer lock.
+pub enum PoeChange {
+    Pause
+    Resume
+    Stop
+    /// `shown` is the snapshot the user was shown; only that is acknowledged.
+    MarkVisited { shown: wire.PoeSnapshot }
+    Snooze { job_id: str, revision: Option<u64>, until_ms: i64 }
+    RemindAdd { item: wire.PoeReminder }
+    Reschedule { id: str, due_ms: i64 }
+    CancelReminder { id: str }
+    AddSource { id: str, path: str, stale_ms: i64 }
+    Decide { job_id: str, kind: wire.PoeDecisionKind, id: str, revision: Option<u64>, effect: Option<wire.PoeEffectKind>, target: str, operation_id: str, reason: str }
+}
+
+priv fn poe_wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+// An hour of 24 means the zone is unknown, which holds interruptions.
+priv fn poe_local_time(ms: i64) -> (str, u8) needs { std.sys.Clock } {
+    match try std.time.local(std.time.Timestamp { ns: ms * 1_000_000 }) {
+        .Ok(at) => {
+            let hour: u8 = at.time.hour
+            (std.time.format_civil(at, "%Y-%m-%d"), hour)
+        }
+        .Err(_) => ("", 24),
+    }
+}
+
+priv fn poe_page(snap: wire.PoeSnapshot, page: str) -> str needs { std.sys.Clock } {
+    let now = poe_wall_ms()
+    let (_, hour) = poe_local_time(now)
+    let (day, _) = poe_local_time(now)
+    let dated = snap.clone()
+    dated.cap = agent.poe_cap_on(snap.cap, day)
+    let brief = agent.poe_brief(dated, now, hour)
+    match page {
+        "inbox" => front.render_poe_inbox(brief, true),
+        "brief" => front.render_poe_brief(brief, true),
+        _ => {
+            let shown = snap.clone()
+            shown.sources = brief.sources.clone()
+            front.render_poe_status(shown, true)
+        }
+    }
+}
+
+// A write that fails must not count as something the user saw.
+priv fn poe_print(text: str) needs { std.sys.Stdio } fails { PoeFault } {
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { kind, .. } => fail .Io { path: "stdout", reason: "$kind" } }
+}
+
+// Changing the path reads the new file from its start. Replay keys stay, so no job is made twice.
+priv fn poe_set_source(mut r: agent.PoeRuntime, id: str, path: str, stale_ms: i64) fails { PoeFault } {
+    // Registering on an empty runtime checks the values, also for a change to the configured source.
+    let wanted = wire.PoeSourceStatus { id: id.clone(), path: path.clone(), stale_after_ms: stale_ms }
+    let probe = agent.PoeRuntime.new()
+    if !probe.register_source(wanted) { fail .Refused { reason: "Invalid source id, path or stale limit" } }
+    if r.sources.is_empty() {
+        let _ = r.register_source(wanted)
+        return
+    }
+    if !r.reset_source(id) { fail .Refused { reason: "One source is supported, and ${r.sources[0].id} is configured" } }
+    r.sources[0].path = path.clone()
+    r.sources[0].stale_after_ms = stale_ms
+}
+
+priv fn poe_decide(mut r: agent.PoeRuntime, change: PoeChange, now_ms: i64) fails { PoeFault } {
+    let .Decide { job_id, kind, id, revision, effect, target, operation_id, reason } = change else { return }
+    let .Some(job) = r.supervisor.job(job_id) else { fail .Refused { reason: "Unknown job $job_id" } }
+    let rev = revision ?? job.revision
+    let decision = wire.PoeDecision {
+        id: if id.is_empty() { "cli:$job_id:$rev:${kind.name()}:$now_ms" } else { id.clone() },
+        job_id: job_id.clone(), job_revision: rev, effect, target: target.clone(),
+        operation_id: operation_id.clone(), kind, reason: reason.clone(), at_ms: now_ms,
+    }
+    match r.supervisor.apply_decision(decision) {
+        .Applied => {}
+        .Replayed => fail .Refused { reason: "That decision id was already used" },
+        .Stale { reason } | .Rejected { reason } => fail .Refused { reason },
+    }
+}
+
+priv fn poe_apply(mut r: agent.PoeRuntime, change: PoeChange, now_ms: i64) -> str fails { PoeFault } {
+    match change {
+        .Pause => { r.supervisor.pause(now_ms); "Paused." }
+        .Resume => { r.supervisor.resume(now_ms); "Resumed." }
+        .Stop => { r.stop(now_ms); "Stopped: open work and pending reminders are canceled." }
+        .MarkVisited { shown } => { r.mark_visit(now_ms, shown); "Visit marked." }
+        .Snooze { job_id, revision, until_ms } => {
+            let .Some(job) = r.supervisor.job(job_id) else { fail .Refused { reason: "Unknown job $job_id" } }
+            if !r.snooze(job_id, revision ?? job.revision, until_ms, now_ms) {
+                fail .Refused { reason: "Cannot snooze $job_id: it needs a later time, its current revision and known open work" }
+            }
+            "Snoozed $job_id."
+        }
+        .RemindAdd { item } => {
+            if !r.add_reminder(item) { fail .Refused { reason: "Reminder ${item.id} exists or has invalid values (the title is at most 1024 bytes, the deadline is after the due time)" } }
+            agent.check_poe_room(r.snapshot()) catch { _ => fail .Refused { reason: "Poe state has no room for this reminder" } }
+            "Added reminder ${item.id}."
+        }
+        .Reschedule { id, due_ms } => {
+            if !r.reschedule_reminder(id, due_ms) { fail .Refused { reason: "No pending reminder $id, or the time is invalid or not before its deadline" } }
+            "Rescheduled reminder $id."
+        }
+        .CancelReminder { id } => {
+            if !r.cancel_reminder(id) { fail .Refused { reason: "No pending reminder $id" } }
+            "Canceled reminder $id."
+        }
+        .AddSource { id, path, stale_ms } => {
+            poe_set_source(mut r, id, path, stale_ms)?
+            "Source $id reads $path."
+        }
+        .Decide { job_id, .. } => {
+            poe_decide(mut r, change, now_ms)?
+            "Recorded decision for $job_id."
+        }
+    }
+}
+
+// A review may only be completed against the revision it verified, so HEAD is read again first.
+priv fn poe_observe_branch(mut store: PoeStore, mut r: agent.PoeRuntime, change: PoeChange)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PoeFault } {
+    let .Decide { job_id, kind, .. } = change else { return }
+    if kind != .Complete { return }
+    let .Some(job) = r.supervisor.job(job_id) else { return }
+    if job.project_dir.is_empty() || job.state != .ReadyForReview { return }
+    let head = poe_git_head(job.project_dir)?
+    if head == job.base_revision { return }
+    let next = r.clone()
+    next.supervisor.mark_branch_moved(job_id, head, poe_wall_ms())
+    store.commit(mut r, next)?
+    fail .Refused { reason: "The branch moved since $job_id was verified, so it is stale and was not marked done" }
+}
+
+/// Applies one change. It never advances the monitoring time, so a gap stays visible to `run`.
+pub fn poe_change(dir: str, change: PoeChange) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PoeFault } {
+    let lock = poe_lock(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let (store, saved) = PoeStore.open(dir)?
+    let created = if saved.is_none() { "Created Poe state at $dir\n" } else { "" }
+    let runtime = agent.PoeRuntime.from_snapshot(saved ?? wire.PoeSnapshot {})
+    poe_observe_branch(mut store, mut runtime, change)?
+    let next = runtime.clone()
+    let done = poe_apply(mut next, change, poe_wall_ms())?
+    store.commit(mut runtime, next)?
+    "$created$done\n"
+}
+
+priv fn poe_tick(mut store: PoeStore, mut r: agent.PoeRuntime) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { PoeFault } {
+    let now = poe_wall_ms()
+    let next = r.clone()
+    next.advance_clock(now, std.sys.Clock.now())
+    store.settle(mut r, next)?
+    if !r.sources.is_empty() {
+        let due = if r.sources[0].last_checked_at_ms is .Some(last) { now < last || now - last >= r.poll_ms } else { true }
+        if due { poll_local_event_source(mut store, mut r, now)? }
+    }
+    let noticed = r.clone()
+    let (day, hour) = poe_local_time(now)
+    let selected = noticed.take_interruptions(now, day, hour)
+    if selected.is_empty() {
+        r = noticed
+        return
+    }
+    let unnotified = r.clone()
+    // A notification is saved before it is printed.
+    store.commit(mut r, noticed)?
+    let text = ""
+    for card in selected {
+        text.push("Needs you: ${front.safe_one(card.title)} (${front.safe_one(card.job_id)} r${card.job_revision}): ${front.safe_one(card.next)}\n")
+    }
+    match try poe_print(text) {
+        .Ok(_) => {}
+        // Nobody saw it: give back the slots so that it is delivered again.
+        .Err(fault) => {
+            store.commit(mut r, unnotified)?
+            fail fault
+        }
+    }
+}
+
+// True when the runtime should exit. A refused command leaves the runtime running.
+priv fn poe_control(mut store: PoeStore, mut r: agent.PoeRuntime, line: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { PoeFault } {
+    let words: Vec<str> = []
+    for word in line.split_whitespace() { words.push(word.clone()) }
+    if words.is_empty() { return false }
+    let name = words[0].clone()
+    if words.len() == 1 {
+        if name == "quit" { return true }
+        if name == "inbox" || name == "brief" || name == "status" {
+            say(poe_page(r.snapshot(), name))
+            return false
+        }
+    }
+    match try { poe_input_change(words, r.snapshot())? } {
+        .Ok(.Some(change)) => {
+            // Only what reached the terminal is acknowledged.
+            if change is .MarkVisited { shown } { poe_print(poe_page(shown, "brief"))? }
+            if (try poe_observe_branch(mut store, mut r, change)) is .Err(fault) {
+                // A failed save leaves the state untrusted and ends `run`; a refusal does not.
+                if !(fault is .Refused { .. }) { fail fault }
+                say("${fault.message()}\n")
+                return false
+            }
+            let next = r.clone()
+            match try poe_apply(mut next, change, poe_wall_ms()) {
+                .Ok(done) => {
+                    store.commit(mut r, next)?
+                    say("$done\n")
+                    return name == "stop" && words.len() == 1
+                }
+                .Err(fault) => say("${fault.message()}\n"),
+            }
+        }
+        .Ok(.None) => say(POE_CONTROLS),
+        .Err(fault) => say("${fault.message()}\n"),
+    }
+    false
+}
+
+priv fn poe_loop(mut store: PoeStore, mut r: agent.PoeRuntime) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Poll } fails { PoeFault } {
+    try {
+    let poller = std.sys.Poll.open()?
+    defer {
+        if (try std.sys.Poll.close(mut poller)) is .Err(e) { std.sys.Stdio.eprintln("Cannot close the input poller: ${e.kind}") }
+    }
+    // A file or /dev/null cannot be polled, and reading one never blocks. Any other failure must not turn into a
+    // blocking read, which would stop the monitoring.
+    let pollable = match try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) {
+        .Ok(_) => true,
+        .Err(e) => if e.kind == .NotPermitted { false } else { fail e },
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let input = std.bytes.Bytes.new()
+    say("Poe is watching. $POE_CONTROLS")
+    if poe_local_time(poe_wall_ms()).1 >= 24 { say("The local time zone is unknown; interruptions are held.\n") }
+    loop {
+        poe_tick(mut store, mut r)?
+        let now = poe_wall_ms()
+        let wait = r.poll_ms
+        // What is still due after a tick is blocked; asking again at once would not help.
+        if r.next_wake_ms(now) is .Some(at) && at > now { wait = std.num.min(wait, at - now) }
+        if pollable {
+            events.clear()
+            let ns = (std.num.clamp(wait, 50, 1000) * 1_000_000).to_u64()
+            if std.sys.Poll.wait(mut poller, mut events, .Some(ns))? == 0 { continue }
+        }
+        let count = std.sys.Stdio.read_in(mut input)?
+        // At end of input a last line may have no newline.
+        if count == 0 { input.push_byte('\n') }
+        let bytes = input.view_of()
+        let start: u64 = 0
+        let words: Vec<str> = []
+        for i in 0..bytes.len() {
+            if bytes[i] != '\n' { continue }
+            words.push((std.text.from_utf8_slice(bytes[start..i]) catch { std.Malformed { .. } => "?" }).trim().clone())
+            start = i + 1
+        }
+        let rest = std.bytes.Bytes.new()
+        if bytes.len() - start <= 4096 { rest.push_bytes(bytes[start..bytes.len()]) }
+        input = rest
+        for word in words {
+            if poe_control(mut store, mut r, word)? { return }
+        }
+        if count == 0 { break }
+    }
+    } catch { std.sys.IoError { path, kind } => fail .Io { path, reason: "$kind" }, e => fail e }
+}
+
+/// `poe run`: recovers, then watches local sources and reminders until told to leave.
+pub fn run_poe_foreground(dir: str, opts: PoeRunOptions) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Poll } fails { PoeFault } {
+    let lock = poe_lock(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    // Recovery would close the attempt of a worker that is still running.
+    let worker = poe_worker_lock(dir)?
+    std.sys.Fs.Lock.release(move worker)
+    let (store, saved) = PoeStore.open(dir)?
+    let created = saved.is_none()
+    let runtime = agent.PoeRuntime.from_snapshot(saved ?? wire.PoeSnapshot {})
+    runtime.poll_ms = opts.poll_ms
+    let next = runtime.clone()
+    let now = poe_wall_ms()
+    next.recover_after_restart(now, std.sys.Clock.now())
+    if !opts.events.is_empty() {
+        let same = !next.sources.is_empty() && next.sources[0].id == POE_EVENTS_ID && next.sources[0].path == opts.events
+        if !same {
+            let stale = if next.sources.is_empty() { 300_000 } else { next.sources[0].stale_after_ms }
+            poe_set_source(mut next, POE_EVENTS_ID, opts.events, stale)?
+        }
+    }
+    // Recovery is on disk before anything acts on it or is printed.
+    store.commit(mut runtime, next)?
+    poll_local_event_source(mut store, mut runtime, now)?
+    if created { say("Created Poe state at $dir\n") }
+    if opts.once {
+        poe_print(poe_page(runtime.snapshot(), "brief"))?
+        return
+    }
+    poe_loop(mut store, mut runtime)?
+    // A clean exit records when monitoring ended.
+    let last = runtime.clone()
+    last.advance_clock(poe_wall_ms(), std.sys.Clock.now())
+    store.commit(mut runtime, last)?
+}

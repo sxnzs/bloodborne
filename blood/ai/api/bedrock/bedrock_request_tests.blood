@@ -162,6 +162,26 @@ priv fn converse_fields(model: wire.Model, level: wire.Thinking, flags: BedrockF
     child(settings(converse_body(req, flags)), "additionalModelRequestFields").encode()
 }
 
+test "a tiny Bedrock output limit omits an invalid thinking budget" {
+    let model = converse_claude()
+    model.max_tokens = 1500
+    let req = converse_ask(model, [user("hi")])
+    req.thinking = .Low
+    req.max_tokens = .Some(1500)
+    let body = converse_body(req, BedrockFlags {})
+    assert !body.contains("budget_tokens")
+}
+
+test "an unsupported image is stripped before Bedrock checks formats" {
+    let model = converse_claude()
+    model.images = false
+    let req = converse_ask(model, [converse_said([.Image { data: "AAAA", mime: "image/avif" }])])
+    match bedrock_body(req, req.model, BedrockFlags {}) {
+        .Ok(body) => assert body.contains("image omitted"),
+        .Err(problem) => assert false,
+    }
+}
+
 test "GovCloud gets neither display nor block binding" {
     let adaptive = converse_model("us-gov.anthropic.claude-opus-4-8")
     let want = r#"{"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#

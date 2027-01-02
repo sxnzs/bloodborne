@@ -57,6 +57,12 @@ test "the signing key derivation example of the AWS documentation" {
     assert std.enc.hex_str(key) == "f4780e2d9f65fa895f9c67b32ce1baf0b0d8a43505a000a1a9e090d414db404d"
 }
 
+test "canonical query sorts by encoded name before value" {
+    assert aws_canonical_query("Param1=y&Param=x") == "Param=x&Param1=y"
+    assert aws_canonical_query("a=1&a%20b=2") == "a=1&a%20b=2"
+    assert aws_canonical_query("k=b&k=a") == "k=a&k=b"
+}
+
 // The two signatures below were computed by @smithy/signature-v4 from the same input.
 
 test "a Bedrock request with a session token and an escaped model id, as the AWS SDK signs it" {

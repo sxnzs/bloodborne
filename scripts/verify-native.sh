@@ -81,6 +81,13 @@ zsh_comp="$(env -i HOME="$home" PATH=/usr/bin:/bin ./out/bloodborne completions 
 fish_comp="$(env -i HOME="$home" PATH=/usr/bin:/bin ./out/bloodborne completions fish)"
 [[ "$fish_comp" == *"complete -c bloodborne"* ]] || die "bloodborne completions fish failed"
 
+# Poe runs without a model: the offline walkthrough, then one reminder through a real state folder.
+demo="$(env -i HOME="$home" PATH=/usr/bin:/bin ./out/bloodborne poe demo)"
+[[ "$demo" == *"restarted at verify"* ]] || die "bloodborne poe demo failed"
+env -i HOME="$home" PATH=/usr/bin:/bin ./out/bloodborne poe remind add smoke --due 1 --state-dir "$tmp/poe" >/dev/null
+today="$(env -i HOME="$home" PATH=/usr/bin:/bin ./out/bloodborne poe run --once --state-dir "$tmp/poe")"
+[[ "$today" == *"reminder:smoke"* && "$today" == *"model calls: 0"* ]] || die "bloodborne poe run --once failed"
+
 # What a session costs must not grow faster than the session. Sizes are compared with each other, so the speed of the
 # machine does not matter.
 write_session() { # path, turns

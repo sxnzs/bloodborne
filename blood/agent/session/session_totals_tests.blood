@@ -92,6 +92,22 @@ test "what a session keeps agrees with a full look after every kind of change" {
     }
 }
 
+test "a prompt change after a counted reply invalidates the provider count" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = session_of([
+            user_line("u", "", "hello"),
+            "{\"type\":\"message\",\"id\":\"a\",\"parentId\":\"u\",\"message\":${answer_json("hi", 50)}}",
+        ])
+        assert s.estimate().counted_at == .Some(1)
+        let _ = s.append("message") { mut w =>
+            w.key("message")
+            w.raw("{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"new prompt rules\"}],\"timestamp\":2}") ?? w.null()
+        }?
+        assert s.estimate().counted_at is .None
+        assert wrong_total(s) == ""
+    }
+}
+
 test "an edit that comes before the entry it names still counts" {
     provide { std.sys.Clock.Fixed } {
         let s = session_of([

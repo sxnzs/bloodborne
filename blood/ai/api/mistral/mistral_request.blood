@@ -82,7 +82,7 @@ priv fn mistral_body(req: wire.Request, model: wire.Model, opts: Options) -> str
     if req.temperature is .Some(t) { w.field_f64("temperature", t) }
     let limit = output_limit(req, model)
     if limit > 0 { w.field_u64("max_tokens", limit) }
-    put_tool_choice(mut w, req.tool_choice, true)
+    if !req.tools.is_empty() { put_tool_choice(mut w, req.tool_choice, true) }
     if model.reasoning {
         let level = request_level(model, req.thinking)
         if level != .Off {

@@ -81,7 +81,8 @@ priv fn create_new(target: str, bytes: [u8]) needs { std.sys.Fs } fails { Refusa
     }
 }
 
-// Copying the old file first keeps its mode exactly; the copy is then overwritten.
+// Copying the old file first keeps its mode exactly; the copy is then overwritten through a
+// no-follow descriptor so a swapped path cannot redirect the write.
 priv fn fill_copy(temp: str, bytes: [u8], unchanged: Option<Vec<u8>>, path: str, target: str)
     needs { std.sys.Fs } fails { Refusal } {
     let options = std.sys.CopyOptions { overwrite: .FailIfExists }
@@ -90,7 +91,16 @@ priv fn fill_copy(temp: str, bytes: [u8], unchanged: Option<Vec<u8>>, path: str,
         .Ok(size) => {}
         .Err(error) => { fail Refusal { message: fs_message(error.kind, "open", target) } }
     }
-    let wrote = try std.sys.Fs.write(temp, std.slice.to_vec(bytes))
+    let opened = try std.sys.Fs.open(temp, .ReadWriteNoFollow)
+    let fd = match opened {
+        .Ok(fd) => fd,
+        .Err(error) => { fail Refusal { message: fs_message(error.kind, "write", target) } }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let wrote = try {
+        std.sys.Fs.truncate(fd, 0)?
+        std.sys.Fs.write_all(fd, bytes)?
+    }
     match wrote {
         .Ok(done) => {}
         .Err(error) => { fail Refusal { message: fs_message(error.kind, "write", target) } }
@@ -98,8 +108,21 @@ priv fn fill_copy(temp: str, bytes: [u8], unchanged: Option<Vec<u8>>, path: str,
     if unchanged is .Some(original) {
         let again = resolve_target(path)?
         if again.path != target || again.mode is .None { fail changed_file(path) }
-        let .Ok(current) = try std.sys.Fs.read(target) else { fail changed_file(path) }
-        if !std.bytes.eq(current.view_of(), original.view_of()) { fail changed_file(path) }
+        let .Ok(now) = try std.sys.Fs.read(target) else { fail changed_file(path) }
+        if !std.bytes.eq(now.view_of(), original.view_of()) { fail changed_file(path) }
+    }
+    let listed = try std.sys.Fs.lstat(temp)
+    let stored = try std.sys.Fs.stat_fd(fd)
+    let current = match listed {
+        .Ok(stat) => stat,
+        .Err(error) => { fail Refusal { message: fs_message(error.kind, "write", target) } }
+    }
+    let written = match stored {
+        .Ok(stat) => stat,
+        .Err(error) => { fail Refusal { message: fs_message(error.kind, "write", target) } }
+    }
+    if !(current.kind is .File) || current.dev != written.dev || current.inode != written.inode || current.inode_hi != written.inode_hi {
+        fail Refusal { message: "Temporary file changed while writing: $temp" }
     }
 }
 

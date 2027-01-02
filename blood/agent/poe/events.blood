@@ -1,0 +1,224 @@
+// The caller supplies a bounded image of the approved file, never a path to open here.
+namespace agent
+
+@derive(Copy, Eq)
+pub enum PoeEventError { Malformed, TooLarge, InvalidSource, CursorMismatch, Rejected }
+
+priv const POE_FILE_LIMIT: u64 = 8_388_608
+priv const POE_LINE_LIMIT: u64 = 16_384
+// A summary is stored in the job, its trigger and the audit log.
+priv const POE_EVENT_SUMMARY_LIMIT: u64 = 1024
+priv const POE_RESET_REQUIRED: str = "Consumed prefix changed; reset the source explicitly"
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PoeCrashHeader {
+    id: str
+    at: i64
+    kind: str
+    subject: str
+    signal: str
+    fingerprint: str
+}
+
+priv fn poe_token(s: str) -> bool { !s.trim().is_empty() && s.len() <= 256 }
+
+priv fn poe_valid_source(src: wire.PoeSourceStatus) -> bool {
+    if !poe_token(src.id) || src.id.starts_with("poe:") || !src.path.starts_with("/") { return false }
+    if src.stale_after_ms <= 0 || !poe_time(src.stale_after_ms) || src.cursor > POE_FILE_LIMIT { return false }
+    if src.last_checked_at_ms is .Some(at) && !poe_time(at) { return false }
+    if src.last_ok_at_ms is .Some(at) && !poe_time(at) { return false }
+    if src.health == .Healthy && (src.last_ok_at_ms.is_none() || src.last_checked_at_ms != src.last_ok_at_ms) { return false }
+    if src.cursor == 0 { return src.prefix_digest.is_empty() }
+    if src.prefix_digest.len() != 64 { return false }
+    for c in src.prefix_digest.chars() {
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn parse_poe_crash(c: std.json.Cursor) -> wire.PoeTrigger fails { PoeEventError, std.json.Bad } {
+    let fields = c
+    let keys = Set.new<str>()
+    while fields.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if !keys.insert(key.clone()) { fail PoeEventError.Malformed }
+        match key {
+            "seq" | "source" | "key" | "data" | "type" => {},
+            "ts" => {
+                if f.value.kind()? == .Str {
+                    if !poe_token(f.value.as_str()?) { fail PoeEventError.Malformed }
+                } else { let _ = f.value.as_u64()? }
+            }
+            _ => fail PoeEventError.Malformed,
+        }
+    }
+    let _ = c.field("seq")?.as_u64()?
+    if c.field("type")?.as_str()? != "crash.detected" { fail PoeEventError.Malformed }
+    let data = c.field("data")?.decode<PoeCrashHeader>()?
+    if c.field("key")?.as_str()? != data.id || data.kind != "crash" || !poe_token(data.subject) || !poe_token(data.signal) {
+        fail PoeEventError.Malformed
+    }
+    wire.PoeTrigger {
+        id: data.id, source: "ryoku-events", revision: data.fingerprint,
+        summary: "${data.kind}: ${data.subject} (${data.signal})", at_ms: data.at,
+    }
+}
+
+pub fn parse_poe_event(line: str, source_id: str) -> wire.PoeTrigger fails { PoeEventError } {
+    if line.len() > POE_LINE_LIMIT { fail .TooLarge }
+    if !poe_token(source_id) || source_id.starts_with("poe:") { fail .InvalidSource }
+    let docs = std.json.Cursor.new(line)
+    let .Some(c) = docs.next_doc() catch { std.json.Bad { .. } => fail .Malformed } else { fail .Malformed }
+    if !docs.at_end() { fail .Malformed }
+    let trigger = try {
+        if c.field("source")?.as_str()? != source_id { fail PoeEventError.InvalidSource }
+        if source_id == "ryoku-events" {
+            parse_poe_crash(c)?
+        } else {
+            let e = c.decode<wire.PoeLocalEvent>()?
+            wire.PoeTrigger { id: e.id, source: source_id.clone(), revision: e.revision, summary: e.summary, at_ms: e.at_ms }
+        }
+    } catch { std.json.Bad { .. } => fail .Malformed, _ => ? }
+    if !poe_token(trigger.id) || !poe_token(trigger.revision) || !poe_time(trigger.at_ms) || trigger.summary.trim().is_empty() { fail .Malformed }
+    if trigger.summary.len() > POE_EVENT_SUMMARY_LIMIT {
+        trigger.summary = trigger.summary[..trigger.summary.floor_char_boundary(POE_EVENT_SUMMARY_LIMIT)].clone()
+    }
+    trigger
+}
+
+// Room for one more job. Only work the user finished is retired, and its replay keys stay, so it is never made again.
+priv fn make_poe_room(mut sup: PoeSupervisor) -> bool {
+    if sup.jobs.len() < 1024 { return true }
+    let oldest: Option<u64> = .None
+    for i in 0..sup.jobs.len() {
+        if sup.jobs[i].trigger.source == POE_HANDOFF_SOURCE { continue }
+        if sup.jobs[i].state != .Done && sup.jobs[i].state != .Canceled { continue }
+        if oldest is .Some(o) && sup.jobs[o].updated_at_ms <= sup.jobs[i].updated_at_ms { continue }
+        oldest = .Some(i)
+    }
+    let .Some(drop) = oldest else { return false }
+    let kept: Vec<wire.PoeJob> = []
+    for i in 0..sup.jobs.len() { if i != drop { kept.push(sup.jobs[i].clone()) } }
+    sup.jobs = kept
+    true
+}
+
+priv fn poe_read_only_spec(id: str, t: wire.PoeTrigger, deadline: i64) -> PoeJobSpec {
+    PoeJobSpec {
+        id: id.clone(), title: t.summary.clone(), project: t.source.clone(), base_revision: t.revision.clone(),
+        goal: "Review the local notice", check: "Read only",
+        limits: wire.PoeLimits { max_turns: 1, max_attempts: 1, deadline_ms: deadline },
+    }
+}
+
+priv fn apply_poe_line(mut sup: PoeSupervisor, bytes: [u8], source: str, now_ms: i64) fails { PoeEventError } {
+    let line = std.text.from_utf8_slice(bytes) catch { Malformed { .. } => fail .Malformed }
+    let t = parse_poe_event(line, source)?
+    // Replaying a file must not manufacture unattended activity in the audit log.
+    for seen in sup.seen_triggers {
+        if seen.source == source && seen.id == t.id && seen.revision == t.revision { return }
+    }
+    if sup.seen_triggers.len() >= POE_HISTORY_LIMIT { fail .TooLarge }
+    let spec = poe_read_only_spec("event:${t.id}", t, std.num.min(now_ms + 86_400_000, POE_MAX_MS))
+    let known = sup.job(spec.id).is_some()
+    if !known && !make_poe_room(mut sup) { fail .TooLarge }
+    match sup.ingest_trigger(spec, t) {
+        .Rejected { .. } => fail .Rejected,
+        .SourceChanged { job_id, .. } => {
+            for j in mut sup.jobs {
+                if j.id == job_id { j.title = t.summary.clone(); break }
+            }
+        }
+        .Created { .. } | .Duplicate { .. } | .Ignored { .. } => {}
+    }
+}
+
+priv fn poe_prefix(bytes: [u8]) -> str {
+    if bytes.len() == 0 { "" } else { std.enc.hex_str(std.crypto.sha256(bytes)) }
+}
+
+// Later writes (expiry, stop, recovery) add to a snapshot, so input may not fill it.
+priv const POE_INGEST_LIMIT: u64 = 14_680_064
+
+/// Fails when a snapshot with new input would leave no room to record what happens to it.
+pub fn check_poe_room(s: wire.PoeSnapshot) fails { wire.PoeStoreError } {
+    if encode_poe_snapshot(s)?.len() > POE_INGEST_LIMIT { fail .TooLarge }
+}
+
+/// Returns the absolute byte cursor. A failed batch publishes only health, never its candidate jobs or offset.
+pub fn PoeRuntime.ingest_events(mut r: PoeRuntime, bytes: [u8], now_ms: i64) -> u64 fails { PoeEventError } {
+    if r.sources.len() != 1 || !poe_time(now_ms) { fail .InvalidSource }
+    let src = r.sources[0].clone()
+    if src.detail == POE_RESET_REQUIRED { fail .CursorMismatch }
+    if bytes.len() > POE_FILE_LIMIT {
+        r.set_source_health(.Corrupt, now_ms, "Event file exceeds 8 MiB")
+        fail .TooLarge
+    }
+    let pos = src.cursor
+    if pos > bytes.len() || (pos > 0 && bytes[pos - 1] != '\n') || poe_prefix(bytes[0..pos]) != src.prefix_digest {
+        poe_gap(mut r, src.last_ok_at_ms ?? now_ms, now_ms, POE_RESET_REQUIRED)
+        r.set_source_health(.Corrupt, now_ms, POE_RESET_REQUIRED)
+        fail .CursorMismatch
+    }
+    if pos == bytes.len() {
+        r.set_source_health(.Healthy, now_ms, "")
+        return pos
+    }
+    let candidate = r.clone()
+    let lines: u64 = 0
+    let end = pos
+    while end < bytes.len() && lines < 128 {
+        if bytes[end] != '\n' {
+            end += 1
+            if end - pos > POE_LINE_LIMIT {
+                r.set_source_health(.Corrupt, now_ms, "Overlong line at byte $pos")
+                fail .TooLarge
+            }
+            continue
+        }
+        match try apply_poe_line(mut candidate.supervisor, bytes[pos..end], src.id, now_ms) {
+            .Err(err) => {
+                r.set_source_health(.Corrupt, now_ms, "Unaccepted event at byte $pos")
+                fail err
+            }
+            .Ok(_) => {}
+        }
+        end += 1
+        pos = end
+        lines += 1
+    }
+    candidate.sources[0].cursor = pos
+    candidate.sources[0].prefix_digest = poe_prefix(bytes[0..pos])
+    candidate.set_source_health(.Healthy, now_ms, "")
+    // Unread bytes mean this is not the whole picture, whether or not the writer ever ends the line.
+    if pos < bytes.len() {
+        let why = if lines == 128 && end < bytes.len() { "More input pending" } else { "Incomplete line at byte $pos" }
+        candidate.set_source_health(.Stale, now_ms, why)
+    }
+    if lines > 0 {
+        trim_poe_timeline(mut candidate.supervisor.timeline, mut candidate.timeline_base) catch { _ => fail .TooLarge }
+        // Check the resulting snapshot, not just the input byte count. Titles, triggers and audit
+        // entries can together be much larger than the source file.
+        check_poe_room(candidate.snapshot()) catch {
+            wire.PoeStoreError.TooLarge => {
+                r.set_source_health(.Corrupt, now_ms, "Snapshot limit reached before byte ${src.cursor}")
+                fail .TooLarge
+            }
+            _ => {
+                r.set_source_health(.Corrupt, now_ms, "Rejected snapshot at byte ${src.cursor}")
+                fail .Rejected
+            }
+        }
+        refresh_poe_inbox(mut candidate, now_ms, 24)
+    }
+    r = candidate
+    pos
+}
+
+/// `raw_jsonl` includes the consumed prefix so a replaced file cannot masquerade as an append.
+pub fn ingest_local_events_batch(mut rt: PoeRuntime, source_id: str, raw_jsonl: str, start_offset: u64, now_ms: i64) -> u64 fails { PoeEventError } {
+    if rt.sources.len() != 1 || rt.sources[0].id != source_id { fail .InvalidSource }
+    if start_offset != rt.sources[0].cursor { fail .CursorMismatch }
+    rt.ingest_events(raw_jsonl, now_ms)?
+}

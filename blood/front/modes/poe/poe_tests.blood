@@ -1,0 +1,130 @@
+// Tests for Poe report rendering in `front`.
+namespace front
+
+priv fn sample_report() -> wire.PoeDemoReport {
+    let job = wire.PoeJob {
+        id: "job-1",
+        title: "Nightly failure",
+        project: "bloodborne",
+        base_revision: "abc1234",
+        goal: "fix",
+        check: "blood test",
+        state: .WaitingUser,
+        limits: wire.PoeLimits { deadline_ms: 1000 },
+        trigger: wire.PoeTrigger { id: "t1", source: "ci", revision: "abc1234", summary: "fail", at_ms: 10 },
+        restarted: true,
+        updated_at_ms: 20,
+    }
+    wire.PoeDemoReport {
+        job,
+        did: ["Created job"],
+        verified: ["Original failure passes"],
+        uncertain: ["Full suite not run"],
+        needs_me: ["Review patch"],
+        timeline: [
+            wire.PoeTimelineEntry { at_ms: 10, job_revision: 1, attempt: 0, kind: "trigger_accepted", summary: "ok\x1b[31m" },
+        ],
+        provider_calls: 4,
+        restarted_at_stage: .Some(.Verify),
+    }
+}
+
+test "render_poe_demo includes all four summary sections and timeline" {
+    let text = render_poe_demo(sample_report(), false)
+    assert text.contains("Poe — Offline Failed-Build Demo")
+    assert text.contains("restarted at verify")
+    assert text.contains("fixture provider calls: 4")
+    assert text.contains("What Poe did:")
+    assert text.contains("What Poe verified:")
+    assert text.contains("Still uncertain:")
+    assert text.contains("Needs you:")
+    assert text.contains("Timeline:")
+    assert text.contains("[10 r1 -] trigger_accepted:")
+}
+
+test "render_poe_demo sanitizes terminal escapes when requested" {
+    let text = render_poe_demo(sample_report(), true)
+    assert !text.contains("\x1b[31m")
+}
+
+priv fn sample_card() -> wire.PoeInboxItem {
+    wire.PoeInboxItem {
+        job_id: "job-1", job_revision: 2, state: .ReadyForReview, title: "Nightly\x1b[31m failure", urgency: .Brief,
+        changed: "Patch prepared", reason: "Ready for review", next: "Inspect artifacts and checks",
+        artifact_ids: ["patch-1"], updated_at_ms: 5,
+    }
+}
+
+test "render_poe_inbox shows one card with change, reason, next step and artifact" {
+    let brief = wire.PoeBrief { at_ms: 0, ready_for_review: [sample_card()], untrusted: true }
+    let text = render_poe_inbox(brief, true)
+    assert text.contains("STORE UNTRUSTED") && text.contains("Ready for review:") && text.contains("(job-1 r2)")
+    assert text.contains("Changed: Patch prepared") && text.contains("Why now: Ready for review")
+    assert text.contains("Next: Inspect artifacts and checks") && text.contains("Artifacts: patch-1")
+    assert !text.contains("\x1b[31m") && text.contains("Coverage is incomplete")
+    assert render_poe_inbox(brief, false).contains("\x1b[31m")
+}
+
+test "render_poe_brief never claims clear unless all_clear is set" {
+    let source = wire.PoeSourceStatus { id: "local", path: "/events", health: .Stale }
+    let brief = wire.PoeBrief {
+        at_ms: 0, sources: [source.clone()], unavailable_or_stale_sources: [source], paused: true,
+        monitoring_gaps: [wire.PoeMonitoringGap { from_ms: 0, to_ms: 1000, reason: "Offline monitoring gap" }],
+        more_needs_you: 3,
+    }
+    let text = render_poe_brief(brief, true)
+    assert text.contains("PAUSED") && text.contains("[stale]") && text.contains("Offline monitoring gap")
+    assert text.contains("... 3 more") && text.contains("model calls: 0") && text.contains("Quiet hours: 22:00-7:00")
+    assert !text.contains("Nothing needs you") && !text.lower().contains("all clear")
+    assert render_poe_brief(wire.PoeBrief { at_ms: 0, coverage_complete: true, all_clear: true }, true).contains("Nothing needs you.")
+}
+
+test "render_poe_status lists pause, pending approval, reminders and sources" {
+    let job = sample_report().job
+    job.pending_effect = .Some(.PushBranch)
+    job.pending_target = "main"
+    job.pending_approval_op_id = .Some("op-1")
+    let snap = wire.PoeSnapshot {
+        jobs: [job], paused: true,
+        reminders: [wire.PoeReminder { id: "tea", title: "Tea\x1b[2J", due_at_ms: 1000, notes: "green" }],
+    }
+    let text = render_poe_status(snap, true)
+    assert text.contains("Paused: yes") && text.contains("awaiting approval: push_branch on main op op-1")
+    assert text.contains("tea [pending] 1970-01-01T00:00:01") && text.contains("green") && text.contains("(none configured)")
+    assert !text.contains("\x1b[2J") && !text.contains("running")
+}
+
+test "handoff preview shows the exact check, limits and how to start, without terminal escapes" {
+    let preview = wire.PoeHandoffPreview {
+        preview_id: "abc123", project_dir: "/home/t/code", destination_label: "This computer / isolated project copy",
+        base_revision: "f00d", title: "Fix\x1b[31m parser", goal: "Handle empty input", model: "p/m",
+        check_argv: ["python3", "-I", "-B", "tests/test_calc.py"], allowed_effects: [.ReadInput, .PreparePatch, .RunCheck],
+        never_do: ["push"], limits: wire.PoeLimits { deadline_ms: 1000 }, created_at_ms: 1,
+    }
+    let text = render_poe_handoff_preview(preview, true)
+    assert text.contains("Not started") && text.contains("This computer / isolated project copy")
+    assert text.contains("[\"python3\", \"-I\", \"-B\", \"tests/test_calc.py\"]") && text.contains("12 turns")
+    assert text.contains("uncommitted changes are not included") && text.contains("poe handoff confirm abc123")
+    assert !text.contains("\x1b[31m")
+    let confirmed = render_poe_handoff_preview(wire.PoeHandoffPreview { confirmed_job_id: .Some("job-1"), ..preview }, true)
+    assert confirmed.contains("Confirmed as job-1") && !confirmed.contains("handoff confirm")
+}
+
+test "diff and receipt pages keep their lines and drop escapes" {
+    let diff = render_poe_diff("job-1", wire.PoeDiffStats { files_changed: 1, added_lines: 1, removed_lines: 1 }, "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b\x1b[2J\n", true)
+    assert diff.contains("1 file(s), +1 -1") && diff.contains("\n-a\n+b") && !diff.contains("\x1b[2J")
+    let receipt = wire.PoeExecutionReceipt {
+        id: "job-1-3-patched", job_id: "job-1", job_revision: 1, attempt: 3, stage: .Verify, base_revision: "f00d",
+        argv: ["true"], exit_code: 0, timed_out: false, duration_ms: 4, stdout_excerpt: "ok\x1b[2J", stderr_excerpt: "",
+        patch_sha256: "abcd", created_at_ms: 0,
+    }
+    let text = render_poe_receipts("job-1", [receipt], true)
+    assert text.contains("[verify] exit 0") && text.contains("base + patch abcd") && text.contains("    ok") && !text.contains("\x1b[2J")
+    assert render_poe_receipts("job-1", [], true).contains("(none)")
+}
+
+test "a timestamp too large to show is named, not trapped on" {
+    assert poe_when(9_223_372_036_854).starts_with("2262-")
+    assert poe_when(9_223_372_036_855) == "(invalid time)"
+    assert poe_when(std.i64.MAX) == "(invalid time)"
+}

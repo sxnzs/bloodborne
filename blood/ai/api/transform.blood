@@ -143,7 +143,7 @@ priv fn completions_id(id: str, model: wire.Model) -> str {
         let head = std.num.min(call.len(), 40 - hash.len() - 1)
         return "${call[0..head]}_$hash"
     }
-    if model.provider == "openai" && id.len() > 40 && id.byte(40) < 128 { return id[0..40].clone() }
+    if id.len() > 40 { return safe_id(id, 40) }
     id.clone()
 }
 

@@ -1,0 +1,274 @@
+namespace agent
+
+priv fn poe_preview_fixture() -> wire.PoeHandoffPreview {
+    wire.PoeHandoffPreview {
+        preview_id: "0123456789abcdef0123456789abcdef", project_dir: "/home/test/code", destination_label: "code",
+        base_revision: "a".repeat(40), title: "Parser fix", goal: "Handle empty input", model: "p/m",
+        check_argv: ["python3", "-I", "-B", "test_parser.py"], allowed_effects: [.ReadInput, .PreparePatch, .RunCheck],
+        limits: wire.PoeLimits { deadline_ms: 10000 }, created_at_ms: 1,
+    }
+}
+
+priv fn poe_confirmed_fixture() -> PoeRuntime fails { PoeHandoffError } {
+    let r = PoeRuntime.new()
+    let p = poe_preview_fixture()
+    r.create_handoff_preview(p, "/home/test")?
+    let _ = r.confirm_handoff_preview(p.preview_id, p.base_revision, 2)?
+    r
+}
+
+test "poe handoff drafts are inert, confirmation checks HEAD once and replay survives a restart" {
+    let r = PoeRuntime.new()
+    let p = poe_preview_fixture()
+    r.create_handoff_preview(p, "/home/test")?
+    assert r.previews.len() == 1 && r.supervisor.jobs.is_empty() && r.supervisor.seen_triggers.is_empty()
+    assert (try r.create_handoff_preview(p, "/home/test")) is .Err(.Duplicate)
+    assert (try r.confirm_handoff_preview(p.preview_id, "changed", 2)) is .Err(.Stale)
+    assert (try r.confirm_handoff_preview(p.preview_id, p.base_revision, 10000)) is .Err(.Stale)
+    assert r.supervisor.jobs.is_empty()
+    let id = r.confirm_handoff_preview(p.preview_id, p.base_revision, 3)?
+    let restored = PoeRuntime.restore(decode_poe_snapshot(encode_poe_snapshot(r.snapshot())?)?)
+    assert restored.confirm_handoff_preview(p.preview_id, "changed", 20000)? == id
+    assert restored.supervisor.jobs.len() == 1 && restored.supervisor.seen_triggers.len() == 1
+    let j = restored.supervisor.jobs[0]
+    assert j.trigger.source == "poe:handoff" && j.trigger.id == p.preview_id && j.project_dir == p.project_dir
+    assert j.model == p.model && j.check_argv == p.check_argv && j.attempts.is_empty() && j.state == .Queued
+    let _ = restored.supervisor.ingest_trigger(test_spec("notice", 100), test_trigger("notice", "r", 1))
+    assert restored.start_handoff("notice", 4)?.is_none()
+}
+
+test "poe handoff rejects authority, command and model smuggling" {
+    let r = PoeRuntime.new()
+    let p = poe_preview_fixture()
+    for bad in [wire.PoeHandoffPreview { preview_id: "../../x", ..p.clone() }, wire.PoeHandoffPreview { check_argv: ["sh"], ..p.clone() },
+        wire.PoeHandoffPreview { allowed_effects: [.PushBranch], ..p.clone() }, wire.PoeHandoffPreview { goal: " ", ..p.clone() },
+        wire.PoeHandoffPreview { model: "automatic", ..p.clone() }, wire.PoeHandoffPreview { timeout_s: 0, ..p.clone() },
+        wire.PoeHandoffPreview { confirmed_job_id: .Some("fake"), ..p.clone() }] {
+        assert (try r.create_handoff_preview(bad, "/home/test")) is .Err(.Invalid)
+    }
+    assert r.previews.is_empty()
+}
+
+priv fn poe_test_receipt(h: wire.PoeHandoff, exit: i32, digest: str) -> wire.PoeExecutionReceipt {
+    let suffix = if digest.is_empty() { "base" } else { "patched" }
+    wire.PoeExecutionReceipt {
+        id: "${h.job_id}-${h.attempt}-$suffix", job_id: h.job_id.clone(), job_revision: h.job_revision, stage: h.stage, attempt: h.attempt,
+        base_revision: h.base_revision.clone(), argv: poe_preview_fixture().check_argv, exit_code: exit, timed_out: false,
+        duration_ms: 1, stdout_excerpt: "safe", stderr_excerpt: "API_KEY=hidden", patch_sha256: digest.clone(), created_at_ms: h.attempt.to_i64() * 10 + 1,
+    }
+}
+
+priv fn poe_test_completion(h: wire.PoeHandoff, receipts: Vec<wire.PoeExecutionReceipt>) -> wire.PoeResult {
+    let res = wire.PoeResult {
+        job_id: h.job_id.clone(), job_revision: h.job_revision, attempt: h.attempt, stage: h.stage, base_revision: h.base_revision.clone(),
+        summary: "claimed success", outcome: .Succeeded, at_ms: h.attempt.to_i64() * 10 + 2,
+    }
+    if !receipts.is_empty() { res.checks_run.push(h.check.clone()) }
+    for receipt in receipts { res.evidence.push(receipt.id.clone()) }
+    if h.stage == .Prepare {
+        let w = std.json.Writer.new()
+        w.value(wire.PoeDiffSummary { files_changed: 1, added_lines: 1, removed_lines: 1, patch_artifact_id: "fix", patch_sha256: "f".repeat(64), patch_path: "fix.patch" })
+        res.artifacts.push(wire.PoeArtifact { id: "fix", kind: "patch", revision: h.base_revision.clone(), summary: "fix", sha256: "f".repeat(64), path: "fix.patch", detail: w.finish() })
+    }
+    res
+}
+
+test "poe handoff requires host red evidence, not prose, green, timeout or a signal" {
+    for exit in [0i32, 126, 127, 137, 1, -1] {
+        let r = poe_confirmed_fixture()?
+        let id = r.supervisor.jobs[0].id.clone()
+        let .Some(h) = r.start_handoff(id, 10)? else { assert false; return }
+        assert !h.allowed_effects.contains(.PreparePatch)
+        assert r.supervisor.request_effect(id, 1, .PreparePatch, "a.py", "write", 11) is .Denied { .. }
+        let rec = poe_test_receipt(h, exit, "")
+        rec.timed_out = exit == 1
+        let receipts: Vec<wire.PoeExecutionReceipt> = if exit == -1 { [] } else { [rec] }
+        assert r.apply_handoff_result(poe_test_completion(h, receipts), receipts, 1)? is .Accepted
+        assert r.supervisor.jobs[0].state == .WaitingUser && r.supervisor.jobs[0].stage == .Investigate
+    }
+}
+
+test "poe handoff verifies the accepted Prepare digest and survives revision changes with historical receipts" {
+    let r = poe_confirmed_fixture()?
+    let id = r.supervisor.jobs[0].id.clone()
+    for n in 1..5 {
+        let .Some(h) = r.start_handoff(id, n.to_i64() * 10)? else { assert false; return }
+        let receipts: Vec<wire.PoeExecutionReceipt> = match h.stage {
+            .Investigate => [poe_test_receipt(h, 1, "")],
+            .Verify => [poe_test_receipt(h, 1, ""), poe_test_receipt(h, 0, "f".repeat(64))],
+            _ => [],
+        }
+        let calls: u64 = if h.stage == .Verify { 0 } else { 1 }
+        assert r.apply_handoff_result(poe_test_completion(h, receipts), receipts, calls)? is .Accepted
+        r = PoeRuntime.restore(decode_poe_snapshot(encode_poe_snapshot(r.snapshot())?)?)
+    }
+    assert r.supervisor.jobs[0].state == .ReadyForReview && r.receipts.len() == 3 && r.worker_budget.used == 3
+    assert r.supervisor.jobs[0].turns_used == 3 && !encode_poe_snapshot(r.snapshot())?.contains("hidden")
+    assert r.supervisor.apply_decision(wire.PoeDecision { id: "more", job_id: id.clone(), job_revision: 1, at_ms: 50, kind: .RequestChanges }) is .Applied
+    let s = decode_poe_snapshot(encode_poe_snapshot(r.snapshot())?)?
+    assert s.receipts[2].job_revision == 1 && s.jobs[0].revision == 2 && s.jobs[0].stage == .Prepare
+}
+
+test "poe invalid receipts close an attempt and a late result cannot undo stop" {
+    let r = poe_confirmed_fixture()?
+    let id = r.supervisor.jobs[0].id.clone()
+    let .Some(h) = r.start_handoff(id, 10)? else { assert false; return }
+    let stopped = r.clone()
+    stopped.stop(11)
+    let rec = poe_test_receipt(h, 1, "")
+    let result = poe_test_completion(h, [rec.clone()])
+    assert stopped.apply_handoff_result(result, [rec.clone()], 1)? is .Stale { .. }
+    assert stopped.supervisor.jobs[0].state == .Canceled && stopped.receipts.is_empty()
+    rec.id = "../unsafe"
+    assert r.apply_handoff_result(result, [rec], 1)? is .Rejected { .. }
+    assert r.supervisor.jobs[0].state == .Failed && !r.supervisor.has_running() && r.receipts.is_empty()
+    let _ = encode_poe_snapshot(r.snapshot())?
+    let _ = encode_poe_snapshot(stopped.snapshot())?
+}
+
+test "poe failed verification retains evidence, recovery resumes Verify, and duplicate patch IDs fail closed" {
+    let r = poe_confirmed_fixture()?
+    let id = r.supervisor.jobs[0].id.clone()
+    let .Some(first) = r.start_handoff(id, 10)? else { assert false; return }
+    let red: Vec<wire.PoeExecutionReceipt> = [poe_test_receipt(first, 1, "")]
+    assert r.apply_handoff_result(poe_test_completion(first, red), red, 1)? is .Accepted
+    let .Some(prepare) = r.start_handoff(id, 20)? else { assert false; return }
+    assert r.apply_handoff_result(poe_test_completion(prepare, []), [], 1)? is .Accepted
+    r = PoeRuntime.restore(decode_poe_snapshot(encode_poe_snapshot(r.snapshot())?)?)
+    r.recover(25)
+    let .Some(verify) = r.start_handoff(id, 30)? else { assert false; return }
+    assert verify.stage == .Verify && !verify.allowed_effects.contains(.PreparePatch)
+    let failed: Vec<wire.PoeExecutionReceipt> = [poe_test_receipt(verify, 1, ""), poe_test_receipt(verify, 1, "f".repeat(64))]
+    let res = poe_test_completion(verify, failed)
+    res.outcome = .VerificationFailed
+    res.summary = "still failing"
+    assert r.apply_handoff_result(res, failed, 0)? is .Accepted
+    let .Some(repair) = r.start_handoff(id, 40)? else { assert false; return }
+    assert repair.stage == .Prepare && r.supervisor.jobs[0].last_error == .Some("still failing") && r.receipts.len() == 3
+    assert r.apply_handoff_result(poe_test_completion(repair, []), [], 1)? is .Rejected { .. }
+    assert !r.supervisor.has_running() && r.supervisor.jobs[0].state == .Failed
+    let _ = encode_poe_snapshot(r.snapshot())?
+}
+
+priv fn poe_worker_fixture() -> wire.PoeHandoff {
+    wire.PoeHandoff { job_id: "job", job_revision: 1, attempt: 1, stage: .Investigate, goal: "Inspect", base_revision: "base", deliverable: "trace",
+        check: "false", remaining_attempts: 1, remaining_turns: 12, allowed_effects: [.ReadInput, .PreparePatch], deadline_ms: POE_MAX_MS }
+}
+
+test "poe worker stage gates even undeclared calls and never persists, steers, retries or delegates" {
+    let spec = wire.ToolSpec { name: "poe_read", description: "", schema: "{}", access: .Read, mode: .Sequential }
+    let state = std.sync.Shared.new_mutex(Stage {
+        replies: [calling(["task", "poe_write", "poe_read"]), reply("Bearer hidden")], specs: [spec.clone(), wire.ToolSpec { name: "poe_write", ..spec }, task_spec(.Build)],
+        steering: [Queued { text: "personal" }], follow_up: [Queued { text: "personal" }],
+    })
+    defer std.sync.Shared.release_mutex(move state)
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic, FakeProvider(state), FakeTools(state), FakeHost(state) } {
+        let h = poe_worker_fixture()
+        h.remaining_turns = 0
+        assert run_poe_worker_stage(h, test_model(), "").hit_turn_limit
+        h.remaining_turns = 12
+        let out = run_poe_worker_stage(h, test_model(), "scope")
+        assert out.error.is_none() && out.turns_used == 2 && !out.summary.contains("hidden") && !out.aborted
+    }
+    let run = std.sync.Shared.with_mutex(state) { mut s => s.clone() }
+    assert run.requests.len() == 2 && run.ran == ["poe_read"] && run.contexts[0].session_path.is_none()
+    assert run.log.is_empty() && run.steering.len() == 1 && run.follow_up.len() == 1
+    for req in run.requests { assert req.cache is .Some(.Off) && req.tools.len() == 1 && req.system.contains("untrusted data") }
+}
+
+test "poe worker stage limits, truncation, abort and failure are not summaries" {
+    let cut = reply("incomplete")
+    cut.stop = .Length
+    let err = reply("failed")
+    err.stop = .Error
+    err.error = .Some("ghp_hidden")
+    let state = std.sync.Shared.new_mutex(Stage { replies: [calling(["task"]), cut, err] })
+    defer std.sync.Shared.release_mutex(move state)
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic, FakeProvider(state), FakeTools(state), FakeHost(state) } {
+        let h = poe_worker_fixture()
+        h.stage = .Report
+        let out = run_poe_worker_stage(h, test_model(), "")
+        assert out.hit_turn_limit && out.turns_used == 1 && out.summary.is_empty()
+        assert run_poe_worker_stage(h, test_model(), "").error.is_some()
+        let failed = run_poe_worker_stage(h, test_model(), "")
+        assert failed.error == .Some("[redacted]") && failed.turns_used == 1
+        std.sync.Shared.with_mutex(state) { mut s => s.aborted = true }
+        let aborted = run_poe_worker_stage(h, test_model(), "")
+        assert aborted.aborted && aborted.turns_used == 0
+    }
+}
+
+// A job stopped just before Verify: Investigate and Prepare accepted.
+priv fn poe_prepared_fixture(max_turns: u64) -> PoeRuntime fails { PoeHandoffError } {
+    let p = poe_preview_fixture()
+    p.limits.max_turns = max_turns
+    let r = PoeRuntime.new()
+    r.create_handoff_preview(p, "/home/test")?
+    let id = r.confirm_handoff_preview(p.preview_id, p.base_revision, 2)?
+    let .Some(first) = r.start_handoff(id, 10)? else { fail .Missing }
+    let red: Vec<wire.PoeExecutionReceipt> = [poe_test_receipt(first, 1, "")]
+    assert r.apply_handoff_result(poe_test_completion(first, red), red, 1)? is .Accepted
+    let .Some(prepare) = r.start_handoff(id, 20)? else { fail .Missing }
+    assert r.apply_handoff_result(poe_test_completion(prepare, []), [], 1)? is .Accepted
+    r
+}
+
+priv fn poe_green(h: wire.PoeHandoff) -> Vec<wire.PoeExecutionReceipt> {
+    [poe_test_receipt(h, 1, ""), poe_test_receipt(h, 0, "f".repeat(64))]
+}
+
+test "poe verify takes no turn and no provider request, so Report still starts at the limit" {
+    let r = poe_prepared_fixture(3)?
+    let id = r.supervisor.jobs[0].id.clone()
+    let used = r.worker_budget.used
+    let .Some(verify) = r.start_handoff(id, 30)? else { assert false; return }
+    assert verify.remaining_turns == 0 && r.worker_budget.used == used
+    // An interrupted Verify charges nothing either.
+    let interrupted = r.clone()
+    interrupted.recover(31)
+    assert interrupted.worker_budget.used == used && interrupted.supervisor.jobs[0].turns_used == 2 && interrupted.supervisor.jobs[0].state == .Queued
+    let green = poe_green(verify)
+    assert r.apply_handoff_result(poe_test_completion(verify, green), green, 0)? is .Accepted
+    let .Some(report) = r.start_handoff(id, 40)? else { assert false; return }
+    assert report.stage == .Report
+}
+
+test "poe artifacts come only from a finished Prepare, and review needs an accepted Report" {
+    let r = poe_prepared_fixture(12)?
+    let id = r.supervisor.jobs[0].id.clone()
+    let .Some(verify) = r.start_handoff(id, 30)? else { assert false; return }
+    let green = poe_green(verify)
+    let smuggled = r.clone()
+    let extra = poe_test_completion(verify, green)
+    extra.artifacts.push(wire.PoeArtifact { id: "other", kind: "patch", revision: verify.base_revision.clone(), summary: "other" })
+    assert smuggled.apply_handoff_result(extra, green, 0)? is .Rejected { .. }
+    assert smuggled.supervisor.jobs[0].artifacts.len() == 1
+    assert r.apply_handoff_result(poe_test_completion(verify, green), green, 0)? is .Accepted
+    let forged = r.snapshot()
+    forged.jobs[0].state = .ReadyForReview
+    assert (try encode_poe_snapshot(forged)) is .Err(.Corrupt)
+    forged.jobs[0].state = .Done
+    assert (try encode_poe_snapshot(forged)) is .Err(.Corrupt)
+}
+
+test "poe a full store is a capacity failure that charges and blames nobody" {
+    let r = poe_prepared_fixture(12)?
+    let id = r.supervisor.jobs[0].id.clone()
+    let running = r.clone()
+    let .Some(verify) = running.start_handoff(id, 30)? else { assert false; return }
+    for started in [false, true] {
+        let target = if started { running.clone() } else { r.clone() }
+        for _ in 0..272 {
+            target.supervisor.timeline.push(wire.PoeTimelineEntry { at_ms: 30, job_revision: 0, attempt: 0, kind: "filler", summary: "x".repeat(62_000) })
+        }
+        let used = target.worker_budget.used
+        let state = target.supervisor.jobs[0].state
+        if state == .Running {
+            let green = poe_green(verify)
+            assert (try target.apply_handoff_result(poe_test_completion(verify, green), green, 0)) is .Err(.Capacity)
+        } else {
+            assert (try target.start_handoff(id, 30)) is .Err(.Capacity)
+        }
+        assert target.supervisor.jobs[0].state == state && target.worker_budget.used == used
+    }
+}

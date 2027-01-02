@@ -1,0 +1,209 @@
+namespace agent
+
+test "poe codec requires every top level field, explicit nulls and no unknown or duplicate fields" {
+    let empty = encode_poe_snapshot(wire.PoeSnapshot {})?
+    assert empty.contains("\"last_wall_ms\":null") && empty.contains("\"last_visit_at_ms\":null")
+    let c = std.json.Cursor.new(empty)
+    while c.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        let raw = std.text.from_utf8_slice(f.value.raw()?)?
+        let field = "\"$name\":$raw"
+        let cut = if name == "last_visit_seq" { empty.replace(",$field", "") } else { empty.replace("$field,", "") }
+        assert (try decode_poe_snapshot(cut)) is .Err(.Corrupt)
+    }
+    for bad in ["", "{}", "${empty}{}", empty.replace("\"used_decisions\"", "\"unknown\""),
+        empty.replace("\"paused\"", "\"paused\":true,\"paused\""), empty.replace("\"enabled\":true,", ""),
+        empty.replace("\"start_hour\":22", "\"start_hour\":24"), empty.replace("\"limit\":4", "\"limit\":1.5")] {
+        assert (try decode_poe_snapshot(bad)) is .Err(.Corrupt)
+    }
+    assert (try decode_poe_snapshot("{\"schema_version\":2}")) is .Err(.Corrupt)
+    assert (try decode_poe_snapshot("{\"schema_version\":3}")) is .Err(.UnsupportedVersion)
+    assert (try encode_poe_snapshot(wire.PoeSnapshot { schema_version: 0 })) is .Err(.UnsupportedVersion)
+}
+
+test "poe codec round trips nested attempts, evidence, operation states, metadata and exact integers" {
+    let r = PoeRuntime.new()
+    let report = run_poe_demo()
+    let job = report.job
+    let t = job.trigger
+    r.supervisor.jobs.push(job.clone())
+    r.supervisor.seen_triggers.push(PoeSeenTrigger { source: t.source.clone(), id: t.id.clone(), revision: t.revision.clone(), job_id: job.id.clone() })
+    r.supervisor.timeline = report.timeline
+    assert r.snooze(job.id, job.revision, DEMO_START_MS + 500_000, DEMO_START_MS)
+    assert r.add_reminder(wire.PoeReminder { id: "next", title: "Café \"review\"\n", due_at_ms: 42, interval_ms: 7, deadline_ms: .Some(99) })
+    r.quiet_hours.enabled = false
+    assert r.register_source(wire.PoeSourceStatus { id: "local", path: "/events" })
+    r.set_source_health(.Healthy, 1, "ok")
+    r.advance_clock(1, 100)
+    let shown = r.snapshot()
+    r.advance_clock(2, 1)
+    r.mark_visit(2, shown)
+    r.supervisor.pause(3)
+    let s = r.snapshot()
+    s.jobs[0].turns_used = std.u64.MAX
+    let text = encode_poe_snapshot(s)?
+    assert text.contains("\"waiting_user\"") && text.contains("\"push_branch\"") && text.contains("18446744073709551615")
+    let decoded = decode_poe_snapshot(text)?
+    let j = decoded.jobs[0]
+    assert j.attempts.len() == 4 && j.turns_used == std.u64.MAX && j.pending_effect == .Some(.PushBranch)
+    assert j.pending_approval_op_id == job.pending_approval_op_id && j.pending_return_state == .Some(.ReadyForReview)
+    assert j.artifacts[1].detail == job.artifacts[1].detail && j.trigger.revision == t.revision
+    assert j.attempts[2].handoff.job_id == j.id && j.attempts[2].accepted
+    let .Some(result) = j.attempts[2].result else { assert false; return }
+    assert !result.checks_run.is_empty() && !result.uncertainties.is_empty() && !result.evidence.is_empty()
+    assert decoded.reminders[0].title == s.reminders[0].title && decoded.reminders[0].deadline_ms == .Some(99)
+    assert decoded.gaps.len() == 1 && decoded.paused && decoded.last_visit_seq == s.last_visit_seq
+    assert decoded.sources[0].last_ok_at_ms == .Some(1) && !decoded.quiet.enabled && decoded.attention[0].snoozed_until_ms.is_some()
+    assert (try decode_poe_snapshot(text.replace("waiting_user", "mystery"))) is .Err(.Corrupt)
+    assert (try decode_poe_snapshot(text.replace("\"result\":", "\"extra\":"))) is .Err(.Corrupt)
+    assert (try decode_poe_snapshot(text.replace("\"stale\":false,", ""))) is .Err(.Corrupt)
+}
+
+test "poe codec reads exactly the old schema including both copies of demo artifacts and only writes v2" {
+    let report = run_poe_demo()
+    let j = report.job
+    let t = j.trigger
+    let snap = wire.PoeSnapshot { jobs: [j.clone()], seen_triggers: [wire.PoeTriggerRef { id: t.id.clone(), source: t.source.clone(), revision: t.revision.clone(), job_id: j.id.clone() }] }
+    let modern = encode_poe_snapshot(snap)?
+    let top = modern.replace("\"schema_version\":2", "\"schema_version\":1").replace(",\"previews\":[],\"receipts\":[],\"worker_budget\":{\"schema_version\":1,\"day\":0,\"limit\":48,\"used\":0}", "")
+    let jobs = top.replace(",\"project_dir\":\"\",\"check_argv\":[],\"model\":\"\",\"timeout_s\":60,\"receipt_ids\":[]", "")
+    let old = jobs.replace(",\"sha256\":\"\",\"path\":\"\"", "")
+    let migrated = decode_poe_snapshot(old)?
+    assert migrated.schema_version == 2 && migrated.jobs[0].artifacts[0].sha256.is_empty()
+    assert migrated.previews.is_empty() && migrated.receipts.is_empty() && migrated.jobs[0].timeout_s == 60
+    assert encode_poe_snapshot(migrated)?.contains("\"schema_version\":2")
+    for bad in [top, jobs, old.replace("\"paused\":false", "\"receipts\":[]"), old.replace("\"stale\":false", "\"model\":\"\""),
+        old.replace("\"detail\":", "\"path\":"), old.replace("\"schema_version\":1", "\"schema_version\":2")] {
+        assert (try decode_poe_snapshot(bad)) is .Err(.Corrupt)
+    }
+    assert (try decode_poe_snapshot(modern.replace("\"schema_version\":2", "\"schema_version\":3"))) is .Err(.UnsupportedVersion)
+    migrated.worker_budget.schema_version = 2
+    assert (try encode_poe_snapshot(migrated)) is .Err(.UnsupportedVersion)
+}
+
+test "poe codec binds both sides of confirmations, attempts and receipts and rejects overfull records" {
+    let r = poe_confirmed_fixture()?
+    let id = r.supervisor.jobs[0].id.clone()
+    let .Some(h) = r.start_handoff(id, 10)? else { assert false; return }
+    let rec = poe_test_receipt(h, 1, "")
+    assert r.apply_handoff_result(poe_test_completion(h, [rec.clone()]), [rec.clone()], 1)? is .Accepted
+    let s = r.snapshot()
+    let text = encode_poe_snapshot(s)?
+    for bad in [text.replace("\"timeout_s\":60,", ""), text.replace("\"patch_sha256\":\"\",", ""), text.replace("\"timed_out\":false", "\"timed_out\":true"),
+        text.replace("\"model\":", "\"model\":\"p/m\",\"model\":"), text.replace("\"exit_code\":1", "\"exit_code\":2147483648"), text.replace("\"exit_code\":1", "\"exit_code\":0")] {
+        assert (try decode_poe_snapshot(bad)) is .Err(.Corrupt)
+    }
+    s.jobs[0].model = "p/other"
+    assert (try encode_poe_snapshot(s)) is .Err(.Corrupt)
+    s = r.snapshot()
+    s.previews[0].confirmed_job_id = .None
+    assert (try encode_poe_snapshot(s)) is .Err(.Corrupt)
+    s = r.snapshot()
+    s.jobs[0].receipt_ids = []
+    assert (try encode_poe_snapshot(s)) is .Err(.Corrupt)
+    s = r.snapshot()
+    s.receipts[0].argv = ["true"]
+    assert (try encode_poe_snapshot(s)) is .Err(.Corrupt)
+    s = r.snapshot()
+    s.receipts[0].stdout_excerpt = "a".repeat(4097)
+    assert (try encode_poe_snapshot(s)) is .Err(.Corrupt)
+    s = r.snapshot()
+    s.receipts[0].job_revision = 2
+    assert (try encode_poe_snapshot(s)) is .Err(.Corrupt)
+    s = r.snapshot()
+    s.worker_budget.used = 49
+    assert (try encode_poe_snapshot(s)) is .Err(.Corrupt)
+    s = r.snapshot()
+    s.previews = Vec.filled<wire.PoeHandoffPreview>(257, poe_preview_fixture())
+    assert (try encode_poe_snapshot(s)) is .Err(.TooLarge)
+    s = r.snapshot()
+    s.receipts = Vec.filled<wire.PoeExecutionReceipt>(513, rec)
+    assert (try encode_poe_snapshot(s)) is .Err(.TooLarge)
+}
+
+test "poe codec preserves one use grants and in flight IDs through recovery" {
+    let r = PoeRuntime.new()
+    let _ = r.supervisor.ingest_trigger(test_spec("j", 1000), test_trigger("t", "rev", 1))
+    let _ = r.supervisor.request_effect("j", 1, .PushBranch, "main", "op", 2)
+    let decision = wire.PoeDecision { id: "d", job_id: "j", job_revision: 1, effect: .Some(.PushBranch), target: "main", operation_id: "op", kind: .Approve, at_ms: 3 }
+    assert r.supervisor.apply_decision(decision) is .Applied
+    let copy = PoeRuntime.restore(decode_poe_snapshot(encode_poe_snapshot(r.snapshot())?)?)
+    assert copy.supervisor.start_next("j", 4).is_some()
+    assert copy.supervisor.begin_granted_operation("j", 1, .PushBranch, "main", "op", 5)
+    let after = PoeRuntime.restore(decode_poe_snapshot(encode_poe_snapshot(copy.snapshot())?)?)
+    after.recover(10)
+    after.recover(11)
+    assert after.supervisor.jobs[0].state == .OutcomeUnknown && after.supervisor.jobs[0].pending_operation_id == .Some("op")
+    assert after.supervisor.apply_decision(decision) is .Replayed
+    assert after.supervisor.jobs[0].attempts[0].finished_at_ms == .Some(10)
+}
+
+test "poe codec rejects inconsistent IDs, references, limits, attempts and operations" {
+    let r = PoeRuntime.new()
+    let _ = r.supervisor.ingest_trigger(test_spec("j", 50), test_trigger("t", "1", 0))
+    assert r.supervisor.start_next("j", 2).is_some()
+    let s = r.snapshot()
+    s.jobs[0].next_attempt = 1
+    assert (try encode_poe_snapshot(s)) is .Err(.Corrupt)
+    s = r.snapshot()
+    s.jobs.push(r.supervisor.jobs[0].clone())
+    assert (try encode_poe_snapshot(s)) is .Err(.Corrupt)
+    s = r.snapshot()
+    s.seen_triggers[0].job_id = "missing"
+    assert (try encode_poe_snapshot(s)) is .Err(.Corrupt)
+    s = r.snapshot()
+    s.jobs[0].state = .Done
+    s.jobs[0].pending_operation_id = .Some("unsettled")
+    assert (try encode_poe_snapshot(s)) is .Err(.Corrupt)
+    s = r.snapshot()
+    s.cap.used = 5
+    assert (try encode_poe_snapshot(s)) is .Err(.Corrupt)
+    s = r.snapshot()
+    s.jobs[0].title = std.text.from_utf8(Vec.filled<u8>(65_537, 97))?
+    assert (try encode_poe_snapshot(s)) is .Err(.TooLarge)
+}
+
+test "poe codec trims history with sequence loss visible and never trims live replay keys" {
+    let s = wire.PoeSnapshot {}
+    for i in 0..8194 {
+        s.timeline.push(wire.PoeTimelineEntry { at_ms: i.to_i64(), job_revision: 0, attempt: 0, kind: "paused", summary: "pause" })
+    }
+    for i in 0..130 { s.gaps.push(wire.PoeMonitoringGap { from_ms: i.to_i64(), to_ms: i.to_i64(), reason: "gap" }) }
+    let decoded = decode_poe_snapshot(encode_poe_snapshot(s)?)?
+    assert decoded.timeline_base == 2 && decoded.timeline.len() == 8192 && decoded.timeline[0].at_ms == 2
+    assert decoded.gaps.len() == 128 && decoded.gaps[0].to_ms == 2
+    let brief = poe_brief(decoded, 9000, 12)
+    assert brief.more_unattended == 8184 && !brief.coverage_complete
+    for i in 0..8193 { s.seen_triggers.push(wire.PoeTriggerRef { id: "id", source: "local", revision: "$i", job_id: "j" }) }
+    assert (try encode_poe_snapshot(s)) is .Err(.TooLarge)
+}
+
+test "poe codec rejects shared grants, unusable sequences and a running job without an open attempt" {
+    let r = PoeRuntime.new()
+    for id in ["a", "b"] {
+        let _ = r.supervisor.ingest_trigger(test_spec(id, 1000), test_trigger(id, "1", 0))
+        let _ = r.supervisor.request_effect(id, 1, .PushBranch, "main", "op", 1)
+        assert r.supervisor.apply_decision(wire.PoeDecision { id: "d-$id", job_id: id.clone(), job_revision: 1, effect: .Some(.PushBranch), target: "main", operation_id: "op", kind: .Approve, at_ms: 2 }) is .Applied
+    }
+    let s = r.snapshot()
+    let _ = decode_poe_snapshot(encode_poe_snapshot(s)?)?
+    let .Some(grant) = s.jobs[1].approved_grant else { assert false; return }
+    let shared = grant.clone()
+    shared.decision_id = "d-a"
+    s.jobs[1].approved_grant = .Some(shared)
+    assert (try encode_poe_snapshot(s)) is .Err(.Corrupt)
+
+    s = r.snapshot()
+    s.timeline = []
+    s.timeline_base = std.u64.MAX
+    assert (try encode_poe_snapshot(s)) is .Err(.Corrupt)
+
+    assert r.supervisor.start_next("a", 3).is_some()
+    s = r.snapshot()
+    let _ = encode_poe_snapshot(s)?
+    s.jobs[0].attempts = []
+    assert (try encode_poe_snapshot(s)) is .Err(.Corrupt)
+    s = r.snapshot()
+    s.jobs[0].attempts[0].finished_at_ms = .Some(4)
+    assert (try encode_poe_snapshot(s)) is .Err(.Corrupt)
+}

@@ -1,6 +1,14 @@
 // Both transports against the same local server.
 namespace ai
 
+priv layer DenyWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, data: Vec<u8>) fails { std.sys.IoError } {
+        let _ = data
+        fail std.sys.IoError { path: path.clone(), kind: .Denied }
+    }
+    ..
+}
+
 priv struct Seen {
     status: u16 = 0,
     reply: Option<str> = .None,
@@ -136,6 +144,20 @@ test "curl reports a silent response as a network error" {
             std.tasks.Task.join_ok(move server)
             assert how == "network: No data for 0 seconds"
         }
+    }
+}
+
+test "escaped body length accounts for curl config escapes" {
+    assert escaped_len("a\"b\\c\nd\re") == 13
+    assert escaped_len("plain") == 5
+}
+
+test "a failed body spill removes its temporary folder" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let failed = provide { DenyWrite } { try spill_body("some large body") }
+        assert failed is .Err(.Network { detail }) && detail.contains("Cannot write request body")
+        assert std.sys.Fs.list("/tmp")?.is_empty()
     }
 }
 

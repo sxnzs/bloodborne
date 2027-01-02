@@ -86,3 +86,16 @@ test "an error or abort ends the run and leaves the queues alone" {
         assert line(s).ends_with("reply.,turn.0,agent.")
     }
 }
+
+test "an abort during a tool leaves both queues for the next prompt" {
+    let s = play(Stage { replies: [calling(["a"])], steer_during: "a", abort_after: "a", follow_up: [Queued { text: "later" }] }, false)?
+    assert s.steering.len() == 1 && s.steering[0].text == "steered"
+    assert s.follow_up.len() == 1 && s.follow_up[0].text == "later"
+    assert last_texts(s) == "u:hi|a|r:out a"
+}
+
+test "an abort before the first request leaves the steering queue alone" {
+    let s = play(Stage { aborted: true, steering: [Queued { text: "wait" }] }, false)?
+    assert s.steering.len() == 1 && s.requests.len() == 1
+    assert last_texts(s) == "u:hi"
+}

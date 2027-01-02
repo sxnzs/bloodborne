@@ -70,8 +70,9 @@ priv fn anthropic_plan(req: wire.Request, model: wire.Model, opts: Options) -> P
             tools: req.tools.clone(),
             max_tokens: .Some(asked),
         }, model)
-        let tokens = std.num.min(budget, if max_tokens > 1024 { max_tokens - 1024 } else { 0 })
-        .Budget { tokens: if tokens == 0 { 1024 } else { tokens } }
+        let room = if max_tokens > 1024 { max_tokens - 1024 } else { 0 }
+        let tokens = std.num.min(budget, room)
+        if tokens >= 1024 { .Budget { tokens: tokens } } else { .None }
     }
     Plan {
         cache: cache_control(opts.retention, compat),

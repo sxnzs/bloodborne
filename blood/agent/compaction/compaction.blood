@@ -197,12 +197,24 @@ priv fn details_json(plan: Plan) -> str {
 
 /// The sum of two usages.
 pub fn add_usage(a: wire.Usage, b: wire.Usage) -> wire.Usage {
+    let write_1h: Option<u64> = if a.cache_write_1h is .Some(_) || b.cache_write_1h is .Some(_) {
+        let left = a.cache_write_1h ?? 0
+        let right = b.cache_write_1h ?? 0
+        .Some(left + right)
+    } else { .None }
+    let reasoning: Option<u64> = if a.reasoning is .Some(_) || b.reasoning is .Some(_) {
+        let left = a.reasoning ?? 0
+        let right = b.reasoning ?? 0
+        .Some(left + right)
+    } else { .None }
     wire.Usage {
         input: a.input + b.input,
         output: a.output + b.output,
         cache_read: a.cache_read + b.cache_read,
         cache_write: a.cache_write + b.cache_write,
         total: a.total + b.total,
+        cache_write_1h: write_1h,
+        reasoning,
         cost: wire.Cost {
             input: a.cost.input + b.cost.input,
             output: a.cost.output + b.cost.output,

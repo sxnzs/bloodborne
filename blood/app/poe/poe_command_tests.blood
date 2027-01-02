@@ -1,0 +1,171 @@
+// CLI tests for Poe.
+namespace app
+
+priv fn capture_poe(args: Vec<str>) -> (u8, str, str)
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll } fails { std.Malformed } {
+    let code = run_poe(args)
+    (code, std.sys.Stdio.CaptureControl.stdout_text()?, std.sys.Stdio.CaptureControl.stderr_text()?)
+}
+
+test "run_poe runs the offline demo and rejects unknown subcommands" {
+    let env = std.sys.EnvMap.from([])?
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        provide { std.sys.Env.Fixed(env) } {
+            provide { std.sys.Stdio.Capture } {
+                let (code, out, err) = capture_poe(["demo"])?
+                assert code == 0 && err == ""
+                assert out.contains("Poe — Offline Failed-Build Demo")
+                assert out.contains("What Poe did:")
+                assert out.contains("What Poe verified:")
+                assert out.contains("Still uncertain:")
+                assert out.contains("Needs you:")
+                assert out.contains("restarted at verify")
+            }
+            provide { std.sys.Stdio.Capture } {
+                let (code, out, err) = capture_poe(["--help"])?
+                assert code == 0 && err == "" && out.contains(POE_USAGE)
+            }
+            let bad_cases: Vec<Vec<str>> = [[], ["demo", "extra"], ["launch"]]
+            for bad in bad_cases {
+                provide { std.sys.Stdio.Capture } {
+                    let (code, out, err) = capture_poe(bad)?
+                    assert code == 1 && out == "" && err.contains(POE_USAGE)
+                }
+            }
+        }
+    }
+}
+
+test "poe desktop help and status stay offline; remote input and implicit control are refused" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        provide { std.sys.Stdio.Capture } {
+            let (code, out, err) = capture_poe(["desktop", "--help"])?
+            assert code == 0 && err == "" && out.contains("Observe only") && out.contains("Ctrl+C")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let (code, out, err) = capture_poe(["desktop", "status"])?
+            assert code == 0 && err == "" && out.contains("No desktop access requested")
+        }
+        let refused: Vec<Vec<str>> = [["desktop"], ["desktop", "--control"], ["desktop", "--auto"], ["desktop", "--model"], ["desktop", "--control", "--control"], ["desktop", "status", "--control"]]
+        for args in refused {
+            provide { std.sys.Stdio.Capture } {
+                let (code, out, err) = capture_poe(args)?
+                assert code == 1 && out.is_empty() && !err.is_empty()
+            }
+        }
+    }
+    assert desktop_options(["desktop"]) is .Some(o) && !o.control
+    assert desktop_options(["desktop", "--control", "--model", "a/b"]) is .Some(o) && o.control && o.model == "a/b"
+}
+
+test "poe state commands reject bad words before touching any state" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/t")])?
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(env) } {
+            let bad: Vec<Vec<str>> = [
+                ["run", "extra"], ["run", "--foo", "1"], ["run", "--poll-ms", "1"], ["inbox", "--once"], ["pause", "now"],
+                ["remind", "add", "a"], ["remind", "add", "a", "--due", "-1"], ["remind", "add", "a", "--due", "soon"],
+                ["source", "add", "s"], ["decide", "j", "maybe"], ["decide", "j", "approve", "--effect", "magic"],
+                ["status", "--state-dir"], ["status", "--profile", "../x"], ["pause", "--profile", "a", "--profile", "b"],
+                ["snooze", "j"], ["snooze", "j", "--until", "soon"],
+            ]
+            for args in bad {
+                provide { std.sys.Stdio.Capture } {
+                    let (code, out, err) = capture_poe(args)?
+                    assert code == 1 && out == "" && !err.is_empty()
+                }
+            }
+            assert !std.sys.Fs.exists("/home/t")?
+        }
+    }
+}
+
+test "handoff, work, diff and receipts reject bad words without creating state" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/t")])?
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(env) } {
+            let bad: Vec<Vec<str>> = [
+                ["handoff"], ["handoff", "preview"], ["handoff", "preview", "--auto", "x"], ["handoff", "preview", "--goal", "a", "--goal", "b"],
+                ["handoff", "preview", "--project", "/p", "--goal", "g", "--check", "sh", "--check-arg", "-c", "--model", "a/b"],
+                ["handoff", "preview", "--project", "/p", "--goal", "g", "--check", "true"], ["handoff", "confirm"],
+                ["work"], ["work", "j", "--auto", "yes"], ["diff"], ["receipts", "a", "b"],
+            ]
+            for args in bad {
+                provide { std.sys.Stdio.Capture } {
+                    let (code, out, err) = capture_poe(args)?
+                    assert code == 1 && out == "" && !err.is_empty()
+                }
+            }
+            assert !std.sys.Fs.exists("/home/t")?
+        }
+    }
+}
+
+test "preview words keep repeated check arguments as written" {
+    let words = poe_preview_words(["--check", "cargo", "--check-arg", "test", "--check-arg", "--offline", "--check-arg", "--locked"])?
+    assert words.flags.lookup("--check") == .Some("cargo") && words.check_args == ["test", "--offline", "--locked"]
+    assert (try poe_preview_words(["--check-arg"])).is_err()
+}
+
+test "the usage text names every subcommand, the model variable and what run blocks" {
+    for word in ["demo", "desktop", "run", "inbox", "brief", "status", "pause", "resume", "stop", "snooze", "remind add", "remind reschedule",
+        "source add", "handoff preview", "handoff confirm", "work <job-id>", "diff <job-id>", "receipts <job-id>", "decide <job-id>",
+        "BLOODBORNE_POE_MODEL", "`handoff` and `work` are not among"] {
+        assert POE_USAGE.contains(word)
+    }
+}
+
+// Puts the only saved card past its default deadline.
+priv fn poe_age_preview(state: str) needs { std.sys.Fs } fails { PoeFault } {
+    let lock = poe_lock(state)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let (store, saved) = PoeStore.open(state)?
+    let runtime = agent.PoeRuntime.from_snapshot(saved ?? wire.PoeSnapshot {})
+    let next = runtime.clone()
+    next.previews[0].created_at_ms = 1
+    next.previews[0].limits.deadline_ms = 2
+    store.commit(mut runtime, next)?
+}
+
+priv fn poe_preview_args(project: str, state: str) -> Vec<str> {
+    ["handoff", "preview", "--project", project.clone(), "--goal", "Make add work", "--check", "true", "--model", "p/m", "--state-dir", state.clone()]
+}
+
+test "an expired card is renewed under a new id, lost output is reported and interrupted receipts are not evidence" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let root = poe_test_dir()?
+        defer poe_test_remove(root)
+        let project = poe_test_project(root)?
+        let state = std.path.join(root, "state")
+        let env = std.sys.EnvMap.from([("HOME", "/home/t")])?
+        provide { std.sys.Env.Fixed(env) } {
+            provide { std.sys.Stdio.Capture } {
+                assert run_poe(poe_preview_args(project, state)) == 0
+            }
+            let .Some(first) = load_snapshot_readonly(state)? else { assert false; return }
+            let old = first.previews[0].preview_id.clone()
+            poe_age_preview(state)?
+            provide { std.sys.Stdio.Capture } {
+                assert run_poe(poe_preview_args(project, state)) == 0
+                assert run_poe(poe_preview_args(project, state)) == 0
+            }
+            let .Some(snap) = load_snapshot_readonly(state)? else { assert false; return }
+            assert snap.previews.len() == 2 && snap.previews[1].preview_id != old && snap.previews[1].limits.deadline_ms > poe_wall_ms()
+            let id = snap.previews[1].preview_id.clone()
+            provide { PoeDeadOutput } {
+                assert run_poe(["handoff", "confirm", id, "--state-dir", state.clone()]) == 1
+            }
+            let .Some(after) = load_snapshot_readonly(state)? else { assert false; return }
+            assert after.jobs.len() == 1
+            let job = after.jobs[0].id.clone()
+            let receipt = wire.PoeExecutionReceipt {
+                id: "$job-1-base", job_id: job.clone(), job_revision: 1, attempt: 1, stage: .Investigate,
+                base_revision: after.jobs[0].base_revision.clone(), argv: ["true"], exit_code: 1, timed_out: false, duration_ms: 1,
+                stdout_excerpt: "seen", stderr_excerpt: "", patch_sha256: "", created_at_ms: 1,
+            }
+            let _ = save_poe_receipt(state, receipt)?
+            let page = poe_job_page(state, "receipts", job)?
+            assert page.contains("NOT evidence") && page.contains("seen") && !page.contains("The worker also ran")
+        }
+    }
+}

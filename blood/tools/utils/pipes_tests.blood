@@ -1,0 +1,41 @@
+// Line taking from child output: partial lines, scan progress and kept-back lines.
+namespace tools
+
+test "take_lines scans only new bytes and keeps a partial line across calls" {
+    let pipes = Pipes {}
+    pipes.out.push_str("par")
+    assert take_lines(mut pipes).is_empty()
+    assert pipes.scan == 3u64
+    pipes.out.push_str("tial\nnext\n")
+    let lines = take_lines(mut pipes)
+    assert lines == ["partial", "next"]
+    assert pipes.out.is_empty() && pipes.scan == 0u64
+
+    pipes.out.push_str("long")
+    assert take_lines(mut pipes).is_empty()
+    assert pipes.scan == 4u64
+    pipes.out.push_str("er\n")
+    assert take_lines(mut pipes) == ["longer"]
+    assert pipes.scan == 0u64
+}
+
+test "take_lines emits a final unterminated line when output ends" {
+    let pipes = Pipes {}
+    pipes.out.push_str("one\ntwo")
+    assert take_lines(mut pipes) == ["one"]
+    assert pipes.scan == 3u64
+    pipes.out_open = false
+    assert take_lines(mut pipes) == ["two"]
+    assert pipes.out.is_empty() && pipes.scan == 0u64
+}
+
+test "kept lines come back before newly read lines" {
+    let pipes = Pipes {}
+    pipes.out.push_str("first\nsecond\n")
+    let lines = take_lines(mut pipes)
+    assert lines == ["first", "second"]
+    keep_lines(mut pipes, lines, 1)
+    pipes.out.push_str("third\n")
+    assert take_lines(mut pipes) == ["second", "third"]
+    assert pipes.out.is_empty() && pipes.scan == 0u64
+}

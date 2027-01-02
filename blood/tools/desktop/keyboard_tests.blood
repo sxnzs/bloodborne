@@ -59,8 +59,9 @@ test "without a yes, or with something the user could not have seen, nothing run
         }
         assert types(ready, "{$BANK}").contains("give either text or keys")
         assert types(ready, "{$BANK,\"text\":\"a\",\"keys\":\"b\"}").contains("give either text or keys")
+        assert types(ready, "{$BANK,\"keys\":\"a\\\"b\\\\c\"}").contains("a\"b\\c is not one key")
         assert types(ready, "{\"window\":\"0x1\\\"}) os.execute(\",\"app\":\"a\",\"title\":\"t\",\"text\":\"x\"}").contains("not an id")
-        assert types(ready, "{$BANK,\"text\":\"${"x".repeat(501)}\"}").contains("at most 500")
+        assert types(ready, "{$BANK,\"text\":\"\"}").contains("at least 1")
         assert contents("$dir/ran") == "<missing>"
         // The same through the toolbox, which is how every other way to a tool goes.
         provide { Toolbox.Live(ready, ["keyboard"]) } {
@@ -75,6 +76,42 @@ test "without a yes, or with something the user could not have seen, nothing run
             }
             assert !wire.Toolbox.run(call, wire.ToolContext { approved: true }) { _ => {} }.is_error
         }
+    }
+}
+
+test "long Unicode text past 500 characters arrives intact and restores focus, while unapproved or hidden input runs nothing" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-keys")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let ready = keyboard_in(dir)?
+        let prefix = "Hallo Wörld 日本 ".repeat(35)
+        let long_args = "{$BANK,\"text\":\"${prefix}\\nund mehr\"}"
+        assert types(Setup { approved: false, ..ready.clone() }, long_args).contains("the user was not asked")
+        assert types(ready, "{$BANK,\"text\":\"${prefix}\\u001b\"}").contains("Nothing was typed: the text has an invisible or control character, or a mark")
+        provide { Toolbox.Live(ready.clone(), ["keyboard"]) } {
+            let call = wire.ToolCall { id: "1", name: "keyboard", args: long_args.clone() }
+            assert wire.Toolbox.run(call, wire.ToolContext {}) { _ => {} }.is_error
+        }
+        assert contents("$dir/ran") == "<missing>" && contents("$dir/typed") == "<missing>"
+        assert types(ready, long_args).starts_with("accepted: Typed the text.")
+        assert contents("$dir/typed") == "${prefix}\nund mehr"
+        assert contents("$dir/activewindow.json").contains("0xa1")
+    }
+}
+
+test "a window with a quote and a backslash in its class or title is found by the name the screenshot gave" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-keys")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let ready = keyboard_in(dir)?
+        let client = r#"{"address":"0xb1","class":"a\"b\\c","title":"T \"x\" \\ y","visible":true,"monitor":1}"#
+        put("$dir/clients.json", "[$client]")?
+        put("$dir/0xb1.json", client)?
+        let args = r#"{"window":"0xb1","app":"a\"b\\c","title":"T \"x\" \\ y","text":"ok"}"#
+        assert types(ready, args).starts_with("accepted: Typed the text.")
+        assert contents("$dir/typed") == "ok"
     }
 }
 

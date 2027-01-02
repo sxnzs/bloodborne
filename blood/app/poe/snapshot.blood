@@ -1,0 +1,291 @@
+// An isolated copy of one committed revision, and the diff and apply that stay inside such copies.
+// Files come from git objects, never from the working tree, so no filter, hook or uncommitted edit takes part.
+namespace app
+
+priv const POE_TREE_FILES: u64 = 4000
+priv const POE_FILE_BYTES: u64 = 2_097_152
+priv const POE_TREE_BYTES: u64 = 67_108_864
+priv const POE_LIST_BYTES: u64 = 4_194_304
+priv const POE_TOOL_MS: i64 = 30_000
+
+pub struct PoeSnapshotCopy {
+    pub files: u64 = 0
+    /// Tracked paths left out: links, submodules, secrets and files Poe does not copy.
+    pub skipped: Vec<str> = []
+}
+
+// The environment is rebuilt, so no inherited GIT_* variable or user configuration applies.
+priv fn poe_git(project_dir: str, args: Vec<str>, cap: u64) -> std.bytes.Bytes
+    needs { std.sys.Process, std.sys.Clock } fails { PoeFault } {
+    let argv: Vec<str> = ["--no-replace-objects", "--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", project_dir.clone()]
+    for arg in args { argv.push(arg.clone()) }
+    let env: Vec<str> = ["PATH=/usr/bin", "HOME=/dev/null", "LC_ALL=C", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0"]
+    let ran = provide { wire.Abort.Never } { poe_exec("/usr/bin/git", argv, env, POE_TOOL_MS, cap)? }
+    if ran.code != 0 || ran.timed_out || ran.truncated {
+        fail .Refused { reason: "git ${args[0]} failed or returned too much in $project_dir" }
+    }
+    ran.out
+}
+
+priv fn poe_text(bytes: [u8], what: str) -> str fails { PoeFault } {
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail .Refused { reason: "$what is not UTF-8" } }
+}
+
+/// The committed HEAD of a project's work tree.
+pub fn poe_git_head(project_dir: str) -> str needs { std.sys.Process, std.sys.Clock } fails { PoeFault } {
+    let out = poe_git(project_dir, ["rev-parse", "--verify", "HEAD"], 4096)?
+    poe_text(out.view_of(), "HEAD")?.trim().clone()
+}
+
+priv fn poe_check_project(project_dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PoeFault } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if (try agent.poe_validate_project_dir(project_dir, home)).is_err() {
+        fail .Refused { reason: "Poe does not work on $project_dir: it must be an absolute project folder without hidden parts, not your home folder or ~/Channels" }
+    }
+    let resolved = std.sys.Fs.resolve(project_dir) catch { std.sys.IoError { path, kind } => fail .Io { path, reason: "$kind" } }
+    if resolved != project_dir { fail .Refused { reason: "$project_dir goes through a symbolic link; name $resolved" } }
+    let prefix = poe_git(project_dir, ["rev-parse", "--show-prefix"], 4096)?
+    if !poe_text(prefix.view_of(), "The project path")?.trim().is_empty() {
+        fail .Refused { reason: "Name the top folder of the Git work tree, not a folder inside it" }
+    }
+}
+
+priv struct PoeEntry {
+    path: str
+    oid: str
+    size: u64
+    executable: bool
+}
+
+// Every entry is checked before the first file is written.
+priv fn poe_entries(listing: [u8], mut skipped: Vec<str>) -> Vec<PoeEntry> fails { PoeFault } {
+    let entries: Vec<PoeEntry> = []
+    let total: u64 = 0
+    let start: u64 = 0
+    for i in 0..listing.len() {
+        if listing[i] != 0 { continue }
+        let record = poe_text(listing[start..i], "A tracked file name")?
+        start = i + 1
+        let tab = record.find("\t") catch { NotFound => fail .Refused { reason: "Unexpected git ls-tree output" } }
+        let path = record[tab + 1..].clone()
+        let words: Vec<str> = []
+        for word in record[..tab].split_whitespace() { words.push(word.clone()) }
+        if words.len() != 4 { fail .Refused { reason: "Unexpected git ls-tree output" } }
+        if path.starts_with("/") || path.split("/").contains("..") { fail .Refused { reason: "A tracked path leaves the project: $path" } }
+        for c in path.chars() { if c < 32 || c == 127 { fail .Refused { reason: "A tracked file name has a control character" } } }
+        if words[1] != "blob" || (words[0] != "100644" && words[0] != "100755") || !agent.poe_snapshot_allows_relpath(path) {
+            skipped.push(path)
+            continue
+        }
+        let size = std.num.parse_u64(words[3]) catch { _ => fail .Refused { reason: "Unexpected git ls-tree output" } }
+        if size > POE_FILE_BYTES {
+            if agent.poe_data_file(path) {
+                skipped.push(path)
+                continue
+            }
+            fail .Refused { reason: "$path is over 2 MiB" }
+        }
+        total += size
+        if total > POE_TREE_BYTES || entries.len() >= POE_TREE_FILES { fail .Refused { reason: "The project is over 4000 files or 64 MiB" } }
+        entries.push(PoeEntry { path, oid: words[2].clone(), size, executable: words[0] == "100755" })
+    }
+    entries
+}
+
+priv fn poe_parent(path: str) -> str { std.path.parent(path) catch { NotFound => "/" } }
+
+priv fn poe_put(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    poe_fill(move fd, bytes)?
+}
+
+priv fn poe_fill_snapshot(project_dir: str, dest_dir: str, entries: Vec<PoeEntry>, mut copy: PoeSnapshotCopy)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PoeFault } {
+    for entry in entries {
+        let blob = poe_git(project_dir, ["cat-file", "blob", entry.oid.clone()], entry.size)?
+        if blob.len() != entry.size { fail .Refused { reason: "Could not read ${entry.path}" } }
+        // A file that is not UTF-8 cannot be read or patched by a worker, or checked for a key block.
+        let secret = match try std.text.from_utf8_slice(blob.view_of()) {
+            .Ok(text) => text.contains("-----BEGIN") && text.contains("PRIVATE KEY")
+                || agent.poe_data_file(entry.path) && agent.poe_holds_secret_value(text),
+            .Err(_) => true,
+        }
+        if secret {
+            copy.skipped.push(entry.path.clone())
+            continue
+        }
+        let path = std.path.join(dest_dir, entry.path)
+        try {
+            poe_make_dir(poe_parent(path))?
+            poe_put(path, blob.view_of(), if entry.executable { 0o700u32 } else { 0o600u32 })?
+        } catch { e => fail poe_io(e) }
+        copy.files += 1
+    }
+}
+
+/// Writes `base_revision` of `project_dir` into `dest_dir`, which must not exist. The project is only read.
+/// A failure leaves no partial copy.
+pub fn create_poe_snapshot(project_dir: str, base_revision: str, dest_dir: str) -> PoeSnapshotCopy
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PoeFault } {
+    poe_check_project(project_dir)?
+    let listing = poe_git(project_dir, ["ls-tree", "-rz", "-l", "--full-tree", base_revision.clone()], POE_LIST_BYTES)?
+    let copy = PoeSnapshotCopy {}
+    let entries = poe_entries(listing.view_of(), mut copy.skipped)?
+    std.sys.Fs.create_dir_mode(dest_dir, 0o700) catch { std.sys.IoError { path, kind } => fail .Io { path, reason: "$kind" } }
+    match try poe_fill_snapshot(project_dir, dest_dir, entries, mut copy) {
+        .Ok(_) => copy,
+        .Err(fault) => {
+            std.sys.Fs.remove_tree(dest_dir) catch { std.sys.IoError { path, kind } => fail .Io { path, reason: "$kind" } }
+            fail fault
+        }
+    }
+}
+
+// Every file below `root`, by relative path. A copy never holds links, so one that appears is refused.
+priv fn poe_tree(root: str, prefix: str, mut into: Vec<str>) needs { std.sys.Fs } fails { PoeFault } {
+    let entries = std.sys.Fs.list(if prefix.is_empty() { root.clone() } else { std.path.join(root, prefix) }) catch {
+        std.sys.IoError { path, kind } => fail .Io { path, reason: "$kind" }
+    }
+    for entry in entries {
+        let rel = if prefix.is_empty() { entry.name.clone() } else { "$prefix/${entry.name}" }
+        match entry.kind {
+            .Dir => poe_tree(root, rel, mut into)?,
+            .File => {
+                if into.len() >= POE_TREE_FILES { fail .Refused { reason: "The copy holds too many files" } }
+                into.push(rel)
+            }
+            _ => fail .Unsafe { path: rel, reason: "a project copy holds only files and folders" },
+        }
+    }
+}
+
+priv fn poe_bytes(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { PoeFault } {
+    std.sys.Fs.read_regular_bounded_nofollow(path, POE_FILE_BYTES) catch {
+        std.sys.IoError { path: failed, kind } => fail .Io { path: failed, reason: "$kind" }
+    }
+}
+
+priv fn poe_file_diff(path: str, old: str, fresh: str) -> str needs { std.sys.Process, std.sys.Clock } fails { PoeFault } {
+    let args: Vec<str> = ["-u", "--label", "a/$path", "--label", "b/$path", "--", old.clone(), fresh.clone()]
+    let ran = provide { wire.Abort.Never } { poe_exec("/usr/bin/diff", args, ["LC_ALL=C"], POE_TOOL_MS, 1_048_576)? }
+    if ran.code != 1 || ran.truncated || ran.timed_out { fail .Refused { reason: "Cannot express the change to $path as a text diff" } }
+    let text = poe_text(ran.out.view_of(), path)?
+    if text.contains("\n\\ No newline at end of file") { fail .Refused { reason: "$path does not end with a newline" } }
+    text
+}
+
+/// A unified `a/`, `b/` diff from `base_dir` to `edited_dir`, or "" when they hold the same files.
+/// Deleting or emptying a file is refused: the patch format cannot say it.
+pub fn compute_poe_unified_diff(base_dir: str, edited_dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PoeFault } {
+    let old: Vec<str> = []
+    let fresh: Vec<str> = []
+    poe_tree(base_dir, "", mut old)?
+    poe_tree(edited_dir, "", mut fresh)?
+    let before = Set.new<str>()
+    for path in old { let _ = before.insert(path.clone()) }
+    let after = Set.new<str>()
+    for path in fresh { let _ = after.insert(path.clone()) }
+    for path in old { if !after.contains(path) { fail .Refused { reason: "Deleting a file is not supported: $path" } } }
+    fresh.sort()
+    let patch: str = ""
+    for path in fresh {
+        let edited = std.path.join(edited_dir, path)
+        let bytes = poe_bytes(edited)?
+        let source = "/dev/null"
+        if before.contains(path) {
+            source = std.path.join(base_dir, path)
+            if std.enc.hex_str(std.crypto.sha256(poe_bytes(source)?.view_of())) == std.enc.hex_str(std.crypto.sha256(bytes.view_of())) { continue }
+        }
+        if bytes.is_empty() { fail .Refused { reason: "An empty file cannot be expressed in the patch: $path" } }
+        patch.push(poe_file_diff(path, source, edited)?)
+    }
+    if !patch.is_empty() {
+        let _ = agent.poe_validate_patch(patch) catch { e => fail .Refused { reason: poe_patch_reason(e) } }
+    }
+    patch
+}
+
+// Refuses a link or a non-folder anywhere on the way to `rel`. `.None` when the file is not there yet.
+priv fn poe_inside(root: str, rel: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { PoeFault } {
+    let at = root.clone()
+    let parts = rel.split("/")
+    try {
+        for i in 0..parts.len() {
+            at = std.path.join(at, parts[i])
+            if !std.sys.Fs.exists(at)? {
+                // A dangling link does not "exist" but must not be written through.
+                if (try std.sys.Fs.stat(at)).is_ok() { fail PoeFault.Unsafe { path: rel.clone(), reason: "it is a link" } }
+                return .None
+            }
+            let stat = std.sys.Fs.stat(at)?
+            let want: std.sys.FileKind = if i + 1 == parts.len() { .File } else { .Dir }
+            if stat.kind != want { fail PoeFault.Unsafe { path: rel.clone(), reason: "it goes through a link or a special file" } }
+            if i + 1 == parts.len() { return .Some(stat) }
+        }
+    } catch { std.sys.IoError { path, kind } => fail .Io { path, reason: "$kind" }, e => fail e }
+    .None
+}
+
+priv struct PoeWrite {
+    path: str
+    text: str
+    mode: u32
+}
+
+// Exact match at the stated line: no offset search, no fuzz, no reversing an applied patch.
+priv fn poe_patched(content: str, file: agent.PoePatchFile, exists: bool) -> str fails { PoeFault } {
+    let refused = PoeFault.Refused { reason: "The patch does not apply to ${file.path}" }
+    if !content.is_empty() && !content.ends_with("\n") { fail refused }
+    let lines: Vec<str> = if content.is_empty() { [] } else { content[..content.len() - 1].clone().split("\n") }
+    let out: Vec<str> = []
+    let at: u64 = 0
+    for hunk in file.hunks {
+        if hunk.old_offset < at || hunk.old_offset > lines.len() { fail refused }
+        while at < hunk.old_offset {
+            out.push(lines[at].clone())
+            at += 1
+        }
+        let anchored = false
+        for line in hunk.lines {
+            let body = line[1..].clone()
+            if line.starts_with("+") { out.push(body); continue }
+            if at >= lines.len() || lines[at] != body { fail refused }
+            anchored = true
+            if line.starts_with(" ") { out.push(body) }
+            at += 1
+        }
+        // An empty file has no line to anchor on.
+        if exists && !anchored && !content.is_empty() { fail refused }
+    }
+    while at < lines.len() {
+        out.push(lines[at].clone())
+        at += 1
+    }
+    if out.is_empty() { fail refused }
+    "${std.text.join(out, "\n")}\n"
+}
+
+/// Applies a validated patch inside a project copy. Every file is computed before the first one is written.
+pub fn apply_poe_patch_to_snapshot(snapshot_dir: str, patch_text: str) needs { std.sys.Fs } fails { PoeFault } {
+    let patch = agent.poe_validate_patch(patch_text) catch { e => fail .Refused { reason: poe_patch_reason(e) } }
+    let writes: Vec<PoeWrite> = []
+    for file in patch.files {
+        let path = std.path.join(snapshot_dir, file.path)
+        let found = poe_inside(snapshot_dir, file.path)?
+        let content: str = ""
+        let mode: u32 = 0o600u32
+        if found is .Some(stat) {
+            content = poe_text(poe_bytes(path)?.view_of(), file.path)?
+            if (stat.mode & 0o100) != 0 { mode = 0o700u32 }
+        }
+        writes.push(PoeWrite { path, text: poe_patched(content, file, found.is_some())?, mode })
+    }
+    for write in writes {
+        let temp = "${write.path}.poe-tmp"
+        try {
+            poe_make_dir(poe_parent(write.path))?
+            poe_put(temp, std.bytes.of_str(write.text).view_of(), write.mode)?
+            std.sys.Fs.rename(temp, write.path)?
+        } catch { e => fail poe_io(e) }
+    }
+}

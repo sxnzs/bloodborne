@@ -1,0 +1,1179 @@
+// Tests for Poe's supervisor state machine and offline failed-build walkthrough.
+namespace agent
+
+priv fn test_spec(id: str, deadline_ms: i64) -> PoeJobSpec {
+    PoeJobSpec {
+        id: id.clone(),
+        title: "Fix failing build",
+        project: "fixture",
+        base_revision: "rev1",
+        goal: "Reproduce, fix, verify, report.",
+        check: "blood test -k smoke",
+        never_do: ["push"],
+        limits: wire.PoeLimits { max_attempts: 2, max_turns: 8, deadline_ms },
+        allowed_effects: [.ReadInput, .PreparePatch, .RunCheck],
+    }
+}
+
+priv fn test_trigger(id: str, rev: str, at_ms: i64) -> wire.PoeTrigger {
+    wire.PoeTrigger { id: id.clone(), source: "ci/build", revision: rev.clone(), summary: "FAIL smoke", at_ms }
+}
+
+priv fn complete_stage(mut sup: PoeSupervisor, job_id: str, now_ms: i64, outcome: wire.PoeOutcomeKind) -> PoeApplyOutcome {
+    let .Some(h) = sup.start_next(job_id, now_ms) else {
+        return .Rejected { reason: "expected handoff" }
+    }
+    let artifacts: Vec<wire.PoeArtifact> = if h.stage == .Prepare && outcome == .Succeeded {
+        [wire.PoeArtifact { id: "p${h.attempt}", kind: "patch", revision: h.base_revision.clone(), summary: "patch" }]
+    } else {
+        []
+    }
+    let evidence: Vec<str> = if h.stage == .Verify && outcome == .Succeeded { ["ok"] } else { [] }
+    let checks: Vec<str> = if h.stage == .Verify && outcome == .Succeeded { ["blood test -k smoke"] } else { [] }
+    sup.apply_result(wire.PoeResult {
+        job_id: h.job_id,
+        job_revision: h.job_revision,
+        attempt: h.attempt,
+        stage: h.stage,
+        base_revision: h.base_revision,
+        outcome,
+        summary: "${h.stage.name()} ${outcome.name()}",
+        evidence,
+        artifacts,
+        checks_run: checks,
+        at_ms: now_ms + 1_000,
+    })
+}
+
+test "poe ignores duplicate wake and detects changed source revision" {
+    let sup = PoeSupervisor.new()
+    let spec = test_spec("j1", 100_000)
+    assert sup.ingest_trigger(spec, test_trigger("t1", "rev1", 10)) is .Created { job_id: "j1" }
+    assert sup.ingest_trigger(spec, test_trigger("t1", "rev1", 20)) is .Duplicate { job_id: "j1" }
+    assert sup.jobs.len() == 1
+    // A changed source revision marks the existing job stale and bumps its revision.
+    let changed = sup.ingest_trigger(spec, test_trigger("t1", "rev2", 30))
+    assert changed is .SourceChanged { job_id: "j1", new_revision: 2 }
+    let .Some(job) = sup.job("j1") else { assert false; return }
+    assert job.stale && job.revision == 2
+    assert sup.start_next("j1", 40).is_none()
+}
+
+test "poe rejects invalid triggers and strips external effects from allowlist" {
+    let sup = PoeSupervisor.new()
+    let bad_spec = PoeJobSpec {
+        id: "j-bad",
+        title: "t",
+        project: "p",
+        base_revision: "r1",
+        goal: "g",
+        check: "c",
+        limits: wire.PoeLimits { max_attempts: 0, deadline_ms: 100 },
+    }
+    assert sup.ingest_trigger(bad_spec, test_trigger("t", "r1", 1)) is .Rejected { .. }
+    assert sup.ingest_trigger(test_spec("j-empty", 100), test_trigger("", "r1", 1)) is .Rejected { .. }
+
+    let greedy = PoeJobSpec {
+        id: "j-greedy",
+        title: "t",
+        project: "p",
+        base_revision: "r1",
+        goal: "g",
+        check: "c",
+        limits: wire.PoeLimits { max_attempts: 1, deadline_ms: 100 },
+        allowed_effects: [.ReadInput, .PushBranch, .SendExternal, .DeleteData, .DesktopControl],
+    }
+    assert sup.ingest_trigger(greedy, test_trigger("tg", "r1", 1)) is .Created { .. }
+    let .Some(job) = sup.job("j-greedy") else { assert false; return }
+    assert job.allowed_effects == [.ReadInput]
+}
+
+test "poe restart after prepare resumes at verify without rerunning prepare" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut sup, "j1", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 2_000, .Succeeded) is .Accepted
+    let .Some(before) = sup.job("j1") else { assert false; return }
+    assert before.stage == .Verify && before.state == .Queued && before.artifacts.len() == 1
+
+    let recovered = sup.simulate_restart(3_000)
+    let .Some(after) = recovered.job("j1") else { assert false; return }
+    assert after.restarted && after.stage == .Verify && after.state == .Queued && after.artifacts.len() == 1
+    // Duplicate trigger is still suppressed after restart.
+    assert recovered.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 4_000)) is .Duplicate { job_id: "j1" }
+    // Next dispatch runs Verify directly.
+    let .Some(h) = recovered.start_next("j1", 5_000) else { assert false; return }
+    assert h.stage == .Verify
+}
+
+test "poe restart with in-flight operation marks outcome unknown instead of retrying" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    let _ = sup.start_next("j1", 10)
+    assert sup.begin_operation("j1", 1, "op-42", 20)
+    let recovered = sup.simulate_restart(30)
+    let .Some(job) = recovered.job("j1") else { assert false; return }
+    assert job.state == .OutcomeUnknown
+    assert recovered.start_next("j1", 40).is_none()
+    // Reconciling clears the unknown flag into WaitingUser.
+    let rec = recovered.apply_decision(wire.PoeDecision {
+        id: "d-rec",
+        job_id: "j1",
+        job_revision: job.revision,
+        kind: .ReconcileUnknown,
+        reason: "checked destination read-only",
+        at_ms: 50,
+    })
+    assert rec is .Applied
+    let .Some(reconciled) = recovered.job("j1") else { assert false; return }
+    assert reconciled.state == .WaitingUser
+}
+
+test "poe cancel wins over late worker results and blocks replayed decisions" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    let .Some(h) = sup.start_next("j1", 10) else { assert false; return }
+    let cancel = wire.PoeDecision { id: "d-cancel", job_id: "j1", job_revision: h.job_revision, kind: .Cancel, reason: "no longer needed", at_ms: 20 }
+    assert sup.apply_decision(cancel) is .Applied
+    assert sup.apply_decision(cancel) is .Replayed
+    let late = sup.apply_result(wire.PoeResult {
+        job_id: h.job_id,
+        job_revision: h.job_revision,
+        attempt: h.attempt,
+        stage: h.stage,
+        base_revision: h.base_revision,
+        outcome: .Succeeded,
+        summary: "late answer",
+        at_ms: 30,
+    })
+    assert late is .Stale { .. }
+    let .Some(job) = sup.job("j1") else { assert false; return }
+    assert job.state == .Canceled
+}
+
+test "poe blocks denied and external effects and rejects mismatched approvals" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    let gate = sup.request_effect("j1", 1, .PushBranch, "origin/main", "op-push", 10)
+    assert gate is .NeedsDecision { effect: .PushBranch, target: "origin/main", .. }
+    // Wrong target cannot consume approval.
+    let bad = sup.apply_decision(wire.PoeDecision {
+        id: "d-wrong",
+        job_id: "j1",
+        job_revision: 1,
+        effect: .Some(.PushBranch),
+        target: "origin/other",
+        kind: .Approve,
+        at_ms: 20,
+    })
+    assert bad is .Rejected { .. }
+    // Denial clears pending effect and moves to Failed when no verified artifact exists.
+    let deny = sup.apply_decision(wire.PoeDecision {
+        id: "d-deny",
+        job_id: "j1",
+        job_revision: 1,
+        effect: .Some(.PushBranch),
+        target: "origin/main",
+        kind: .Deny,
+        reason: "do not push",
+        at_ms: 25,
+    })
+    assert deny is .Applied
+    let .Some(job) = sup.job("j1") else { assert false; return }
+    assert job.state == .Failed && job.pending_effect.is_none()
+}
+
+test "poe fails verification without evidence and allows only one repair retry" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut sup, "j1", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 2_000, .Succeeded) is .Accepted
+    // First Verify fails -> supervisor routes back to Prepare for the single repair retry.
+    assert complete_stage(mut sup, "j1", 4_000, .VerificationFailed) is .Accepted
+    let .Some(mid) = sup.job("j1") else { assert false; return }
+    assert mid.stage == .Prepare && mid.state == .Queued
+    assert complete_stage(mut sup, "j1", 6_000, .Succeeded) is .Accepted
+    // Second Verify fails -> prepare attempts exhausted (2/2), job becomes Failed.
+    assert complete_stage(mut sup, "j1", 8_000, .VerificationFailed) is .Accepted
+    let .Some(done) = sup.job("j1") else { assert false; return }
+    assert done.state == .Failed
+
+    // Missing evidence on Verify must never advance to Report.
+    let sup2 = PoeSupervisor.new()
+    assert sup2.ingest_trigger(test_spec("j2", 100_000), test_trigger("t2", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut sup2, "j2", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut sup2, "j2", 2_000, .Succeeded) is .Accepted
+    let .Some(h) = sup2.start_next("j2", 4_000) else { assert false; return }
+    assert sup2.apply_result(wire.PoeResult {
+        job_id: h.job_id,
+        job_revision: h.job_revision,
+        attempt: h.attempt,
+        stage: .Verify,
+        base_revision: "rev1",
+        outcome: .Succeeded,
+        summary: "trust me it passed",
+        at_ms: 4_500,
+    }) is .Accepted
+    let .Some(j2) = sup2.job("j2") else { assert false; return }
+    assert j2.state == .Failed
+}
+
+test "poe rejects base revision mismatch and keeps fixed chain over worker proposal" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    let .Some(h) = sup.start_next("j1", 10) else { assert false; return }
+    // Worker proposes skipping straight to Report -> supervisor advances to Prepare anyway.
+    assert sup.apply_result(wire.PoeResult {
+        job_id: h.job_id,
+        job_revision: h.job_revision,
+        attempt: h.attempt,
+        stage: .Investigate,
+        base_revision: "rev1",
+        outcome: .Succeeded,
+        summary: "reproduced",
+        proposed_next: .Some(.Report),
+        at_ms: 20,
+    }) is .Accepted
+    let .Some(after_inv) = sup.job("j1") else { assert false; return }
+    assert after_inv.stage == .Prepare
+
+    // Mismatched base revision marks stale and blocks progress.
+    let .Some(h2) = sup.start_next("j1", 30) else { assert false; return }
+    let bad_base = sup.apply_result(wire.PoeResult {
+        job_id: h2.job_id,
+        job_revision: h2.job_revision,
+        attempt: h2.attempt,
+        stage: .Prepare,
+        base_revision: "different-rev",
+        outcome: .Succeeded,
+        summary: "patch on wrong base",
+        artifacts: [wire.PoeArtifact { id: "p", kind: "patch", revision: "different-rev", summary: "p" }],
+        at_ms: 40,
+    })
+    assert bad_base is .Rejected { .. }
+    let .Some(job) = sup.job("j1") else { assert false; return }
+    assert job.stale && job.state == .WaitingUser
+}
+
+test "poe enforces single active worker, deadline expiry, and stop_all" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 50), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert sup.ingest_trigger(test_spec("j2", 50), test_trigger("t2", "rev1", 0)) is .Created { .. }
+    assert sup.start_next("j1", 10).is_some()
+    // Second job cannot start while j1 is running.
+    assert sup.start_next("j2", 15).is_none()
+    // stop_all cancels both and blocks further starts.
+    sup.stop_all(20)
+    let .Some(j1) = sup.job("j1") else { assert false; return }
+    let .Some(j2) = sup.job("j2") else { assert false; return }
+    assert j1.state == .Canceled
+    assert j2.state == .Canceled
+
+    // Deadline expiry fails before dispatch.
+    let sup2 = PoeSupervisor.new()
+    assert sup2.ingest_trigger(test_spec("j3", 100), test_trigger("t3", "rev1", 0)) is .Created { .. }
+    assert sup2.start_next("j3", 100).is_none()
+    let .Some(j3) = sup2.job("j3") else { assert false; return }
+    assert j3.state == .Failed
+}
+
+test "poe demo completes walkthrough with restart, stale rejection, and four sections" {
+    let report = run_poe_demo()
+    assert report.provider_calls == 4
+    assert report.restarted_at_stage == .Some(.Verify)
+    assert report.job.restarted
+    assert report.job.state == .WaitingUser
+    assert report.job.pending_effect == .Some(.PushBranch)
+    assert !report.did.is_empty()
+    assert !report.verified.is_empty()
+    assert !report.uncertain.is_empty()
+    assert !report.needs_me.is_empty()
+    assert !report.timeline.is_empty()
+    // Ensure duplicate trigger and stale result were both recorded in the timeline.
+    let saw_dup = false
+    let saw_stale = false
+    let saw_restart = false
+    let saw_error = false
+    for entry in report.timeline {
+        if entry.kind == "duplicate_trigger" { saw_dup = true }
+        if entry.kind == "result_ignored_stale" { saw_stale = true }
+        if entry.kind == "restart_resumed" { saw_restart = true }
+        if entry.kind == "demo_assertion_failed" { saw_error = true }
+    }
+    assert saw_dup && saw_stale && saw_restart && !saw_error
+    assert report.timeline[0].at_ms == DEMO_START_MS
+    assert report.job.turns_used == 4
+}
+
+test "poe request_changes invalidates prior verification revision" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut sup, "j1", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 2_000, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 4_000, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 6_000, .Succeeded) is .Accepted
+    let .Some(ready) = sup.job("j1") else { assert false; return }
+    assert ready.state == .ReadyForReview && ready.revision == 1
+
+    let req = sup.apply_decision(wire.PoeDecision {
+        id: "d-changes",
+        job_id: "j1",
+        job_revision: 1,
+        kind: .RequestChanges,
+        reason: "tighten edge case",
+        at_ms: 7_000,
+    })
+    assert req is .Applied
+    let .Some(after) = sup.job("j1") else { assert false; return }
+    assert after.revision == 2 && after.state == .Queued && after.stage == .Prepare
+    assert !has_verified_artifact(after)
+    // Old revision-1 verification cannot satisfy revision-2 readiness even if denied on PushBranch.
+    assert sup.request_effect("j1", 2, .PushBranch, "origin/main", "op-push-2", 8_000) is .NeedsDecision { .. }
+    let deny = sup.apply_decision(wire.PoeDecision {
+        id: "d-deny-2",
+        job_id: "j1",
+        job_revision: 2,
+        effect: .Some(.PushBranch),
+        target: "origin/main",
+        kind: .Deny,
+        at_ms: 9_000,
+    })
+    assert deny is .Applied
+    let .Some(failed) = sup.job("j1") else { assert false; return }
+    assert failed.state == .Failed
+}
+
+test "poe denying push on a verified fix keeps ready_for_review" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut sup, "j1", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 2_000, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 4_000, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 6_000, .Succeeded) is .Accepted
+    assert sup.request_effect("j1", 1, .PushBranch, "origin/main", "op-push", 7_000) is .NeedsDecision { .. }
+    let deny = sup.apply_decision(wire.PoeDecision {
+        id: "d-deny-push",
+        job_id: "j1",
+        job_revision: 1,
+        effect: .Some(.PushBranch),
+        target: "origin/main",
+        kind: .Deny,
+        reason: "review first",
+        at_ms: 8_000,
+    })
+    assert deny is .Applied
+    let .Some(after) = sup.job("j1") else { assert false; return }
+    assert after.state == .ReadyForReview && after.pending_effect.is_none() && after.revision == 1
+    assert has_verified_artifact(after)
+    // A second denied external action must also preserve ReadyForReview.
+    assert sup.request_effect("j1", 1, .SendExternal, "github/pr", "op-pr", 8_500) is .NeedsDecision { .. }
+    let deny2 = sup.apply_decision(wire.PoeDecision {
+        id: "d-deny-pr",
+        job_id: "j1",
+        job_revision: 1,
+        effect: .Some(.SendExternal),
+        target: "github/pr",
+        kind: .Deny,
+        reason: "keep local",
+        at_ms: 9_000,
+    })
+    assert deny2 is .Applied
+    let .Some(after2) = sup.job("j1") else { assert false; return }
+    assert after2.state == .ReadyForReview && has_verified_artifact(after2)
+}
+
+test "poe approve clears unstarted pending operation id before next stage and restart" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert sup.request_effect("j1", 1, .PushBranch, "origin/main", "op-push-1", 10) is .NeedsDecision { .. }
+    let approve = sup.apply_decision(wire.PoeDecision {
+        id: "d-approve",
+        job_id: "j1",
+        job_revision: 1,
+        effect: .Some(.PushBranch),
+        target: "origin/main",
+        operation_id: "op-push-1",
+        kind: .Approve,
+        at_ms: 20,
+    })
+    assert approve is .Applied
+    let .Some(queued) = sup.job("j1") else { assert false; return }
+    assert queued.state == .Queued && queued.pending_operation_id.is_none() && queued.pending_approval_op_id.is_none()
+    assert queued.approved_grant is .Some(g) && g.operation_id == "op-push-1" && g.target == "origin/main" && g.effect == .PushBranch
+    // Starting the next stage and restarting must resume instead of falsely marking OutcomeUnknown.
+    assert sup.start_next("j1", 30).is_some()
+    let recovered = sup.simulate_restart(40)
+    let .Some(after) = recovered.job("j1") else { assert false; return }
+    assert after.state == .Queued && after.stage == .Investigate
+}
+
+test "poe prepare rejects non-patch artifacts and old patch cannot satisfy new revision" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut sup, "j1", 10, .Succeeded) is .Accepted
+    let .Some(h) = sup.start_next("j1", 2_000) else { assert false; return }
+    assert sup.apply_result(wire.PoeResult {
+        job_id: h.job_id,
+        job_revision: h.job_revision,
+        attempt: h.attempt,
+        stage: .Prepare,
+        base_revision: "rev1",
+        outcome: .Succeeded,
+        summary: "wrote notes only",
+        artifacts: [wire.PoeArtifact { id: "n1", kind: "note", revision: "rev1", summary: "not a patch" }],
+        at_ms: 2_500,
+    }) is .Accepted
+    let .Some(failed) = sup.job("j1") else { assert false; return }
+    assert failed.state == .Failed
+
+    // Even if job.artifacts holds an older patch at the same base, has_verified_artifact requires one from job.revision.
+    let sup2 = PoeSupervisor.new()
+    assert sup2.ingest_trigger(test_spec("j2", 100_000), test_trigger("t2", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut sup2, "j2", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut sup2, "j2", 2_000, .Succeeded) is .Accepted
+    assert complete_stage(mut sup2, "j2", 4_000, .Succeeded) is .Accepted
+    assert complete_stage(mut sup2, "j2", 6_000, .Succeeded) is .Accepted
+    assert sup2.apply_decision(wire.PoeDecision {
+        id: "d-chg",
+        job_id: "j2",
+        job_revision: 1,
+        kind: .RequestChanges,
+        at_ms: 7_000,
+    }) is .Applied
+    let .Some(rev2) = sup2.job("j2") else { assert false; return }
+    // Simulate a rev-2 Verify succeeding without a rev-2 Prepare patch; old rev-1 patch must not count.
+    rev2.attempts.push(wire.PoeAttempt {
+        number: 99,
+        stage: .Verify,
+        started_at_ms: 8_000,
+        finished_at_ms: .Some(8_500),
+        handoff: wire.PoeHandoff {
+            job_id: "j2",
+            job_revision: 2,
+            attempt: 99,
+            stage: .Verify,
+            goal: "g",
+            base_revision: "rev1",
+            deliverable: "d",
+            check: "c",
+            remaining_attempts: 1,
+            remaining_turns: 4,
+            deadline_ms: 100_000,
+        },
+        result: .Some(wire.PoeResult {
+            job_id: "j2",
+            job_revision: 2,
+            attempt: 99,
+            stage: .Verify,
+            base_revision: "rev1",
+            outcome: .Succeeded,
+            summary: "ok",
+            evidence: ["ok"],
+            checks_run: ["c"],
+            at_ms: 8_500,
+        }),
+        accepted: true,
+    })
+    assert !has_verified_artifact(rev2)
+}
+
+test "poe source change and branch move preserve terminal jobs, in-flight ops, and release running lock" {
+    // 1. Terminal job must not mutate on changed source revision or branch move.
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert sup.apply_decision(wire.PoeDecision { id: "d-c", job_id: "j1", job_revision: 1, kind: .Cancel, at_ms: 10 }) is .Applied
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev2", 20)) is .Ignored { job_id: "j1" }
+    sup.mark_branch_moved("j1", "rev3", 30)
+    let .Some(term) = sup.job("j1") else { assert false; return }
+    assert term.state == .Canceled && !term.stale && term.revision == 2 && term.needs_user.is_empty()
+
+    // 2. Running job without in-flight op transitions to WaitingUser on branch move so other jobs are not deadlocked.
+    let sup2 = PoeSupervisor.new()
+    assert sup2.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert sup2.ingest_trigger(test_spec("j2", 100_000), test_trigger("t2", "rev1", 0)) is .Created { .. }
+    assert sup2.start_next("j1", 10).is_some()
+    sup2.mark_branch_moved("j1", "rev2", 20)
+    let .Some(moved) = sup2.job("j1") else { assert false; return }
+    assert moved.stale && moved.state == .WaitingUser && !sup2.has_running()
+    // RequestChanges must not clear staleness from a moved branch.
+    assert sup2.apply_decision(wire.PoeDecision {
+        id: "d-rc",
+        job_id: "j1",
+        job_revision: moved.revision,
+        kind: .RequestChanges,
+        at_ms: 25,
+    }) is .Stale { .. }
+    assert sup2.request_effect("j1", moved.revision, .ReadInput, "file", "op-r", 26) is .Denied { .. }
+    // Another job can now start without deadlock.
+    assert sup2.start_next("j2", 30).is_some()
+
+    // 3. Running job with in-flight op becomes OutcomeUnknown and keeps op id on branch move / source change.
+    let sup3 = PoeSupervisor.new()
+    assert sup3.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert sup3.start_next("j1", 10).is_some()
+    assert sup3.begin_operation("j1", 1, "op-live", 15)
+    assert !sup3.begin_operation("j1", 1, "op-overwrite", 16)
+    assert sup3.request_effect("j1", 1, .PushBranch, "origin/main", "op-push", 17) is .Denied { .. }
+    assert sup3.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev2", 20)) is .SourceChanged { .. }
+    let .Some(unk) = sup3.job("j1") else { assert false; return }
+    assert unk.state == .OutcomeUnknown && unk.pending_operation_id == .Some("op-live")
+    // Neither stop_all nor Cancel may erase OutcomeUnknown or its operation id.
+    sup3.stop_all(25)
+    let .Some(after_stop) = sup3.job("j1") else { assert false; return }
+    assert after_stop.state == .OutcomeUnknown && after_stop.pending_operation_id == .Some("op-live")
+    assert sup3.apply_decision(wire.PoeDecision {
+        id: "d-cancel-unk",
+        job_id: "j1",
+        job_revision: after_stop.revision,
+        kind: .Cancel,
+        at_ms: 30,
+    }) is .Rejected { .. }
+}
+
+test "poe cancel during in-flight operation marks outcome unknown instead of canceled" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert sup.start_next("j1", 10).is_some()
+    assert sup.begin_operation("j1", 1, "op-send-1", 15)
+    let cancel = sup.apply_decision(wire.PoeDecision {
+        id: "d-cancel-live",
+        job_id: "j1",
+        job_revision: 1,
+        kind: .Cancel,
+        reason: "stop now",
+        at_ms: 20,
+    })
+    assert cancel is .Applied
+    let .Some(job) = sup.job("j1") else { assert false; return }
+    assert job.state == .OutcomeUnknown && job.pending_operation_id == .Some("op-send-1")
+}
+
+test "poe does not schedule repair retry when verify has no attempts left" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut sup, "j1", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 2_000, .Succeeded) is .Accepted
+    // First Verify starts then restarts before returning a result.
+    assert sup.start_next("j1", 4_000).is_some()
+    let recovered = sup.simulate_restart(5_000)
+    // Second Verify fails: verify_attempts is now 2/2, so supervisor must fail directly instead of re-running Prepare.
+    assert complete_stage(mut recovered, "j1", 6_000, .VerificationFailed) is .Accepted
+    let .Some(done) = recovered.job("j1") else { assert false; return }
+    assert done.state == .Failed && attempts_for_stage(done, .Prepare) == 1
+}
+
+test "poe enforces max_turns across ingestion, dispatch, retry, and result accounting" {
+    let sup = PoeSupervisor.new()
+    let zero_turns = PoeJobSpec {
+        id: "j-zero",
+        title: "t",
+        project: "p",
+        base_revision: "r1",
+        goal: "g",
+        check: "c",
+        limits: wire.PoeLimits { max_attempts: 2, max_turns: 0, deadline_ms: 100_000 },
+    }
+    assert sup.ingest_trigger(zero_turns, test_trigger("tz", "r1", 1)) is .Rejected { .. }
+
+    // Exact budget on Report succeeds; spending past max_turns fails; VerificationFailed with 0 remaining turns fails without retry.
+    let tight = PoeJobSpec {
+        id: "j-tight",
+        title: "t",
+        project: "p",
+        base_revision: "rev1",
+        goal: "g",
+        check: "c",
+        limits: wire.PoeLimits { max_attempts: 2, max_turns: 4, deadline_ms: 100_000 },
+        allowed_effects: [.ReadInput, .PreparePatch, .RunCheck],
+    }
+    assert sup.ingest_trigger(tight, test_trigger("tt", "rev1", 0)) is .Created { .. }
+    let .Some(h1) = sup.start_next("j-tight", 10) else { assert false; return }
+    assert h1.remaining_turns == 4
+    assert sup.apply_result(wire.PoeResult {
+        job_id: h1.job_id,
+        job_revision: h1.job_revision,
+        attempt: h1.attempt,
+        stage: .Investigate,
+        base_revision: "rev1",
+        outcome: .Succeeded,
+        summary: "ok",
+        turns_used: 1,
+        at_ms: 20,
+    }) is .Accepted
+    assert complete_stage(mut sup, "j-tight", 30, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j-tight", 2_000, .Succeeded) is .Accepted
+    let .Some(h4) = sup.start_next("j-tight", 4_000) else { assert false; return }
+    assert h4.remaining_turns == 1 && h4.stage == .Report
+    assert sup.apply_result(wire.PoeResult {
+        job_id: h4.job_id,
+        job_revision: h4.job_revision,
+        attempt: h4.attempt,
+        stage: .Report,
+        base_revision: "rev1",
+        outcome: .Succeeded,
+        summary: "done on exact turn cap",
+        turns_used: 1,
+        at_ms: 4_500,
+    }) is .Accepted
+    let .Some(ready) = sup.job("j-tight") else { assert false; return }
+    assert ready.state == .ReadyForReview && ready.turns_used == 4
+
+    // Next attempt after RequestChanges must be blocked by job-wide max_turns.
+    assert sup.apply_decision(wire.PoeDecision {
+        id: "d-rc-turns",
+        job_id: "j-tight",
+        job_revision: 1,
+        kind: .RequestChanges,
+        at_ms: 5_000,
+    }) is .Applied
+    assert sup.start_next("j-tight", 5_500).is_none()
+    let .Some(exhausted) = sup.job("j-tight") else { assert false; return }
+    assert exhausted.state == .Failed && exhausted.turns_used == 4
+
+    // Overspending inside a single attempt fails instead of advancing.
+    let sup2 = PoeSupervisor.new()
+    let over = PoeJobSpec {
+        id: "j-over",
+        title: "t",
+        project: "p",
+        base_revision: "rev1",
+        goal: "g",
+        check: "c",
+        limits: wire.PoeLimits { max_attempts: 2, max_turns: 2, deadline_ms: 100_000 },
+    }
+    assert sup2.ingest_trigger(over, test_trigger("to", "rev1", 0)) is .Created { .. }
+    let .Some(ho) = sup2.start_next("j-over", 10) else { assert false; return }
+    assert sup2.apply_result(wire.PoeResult {
+        job_id: ho.job_id,
+        job_revision: ho.job_revision,
+        attempt: ho.attempt,
+        stage: .Investigate,
+        base_revision: "rev1",
+        outcome: .Succeeded,
+        summary: "looped",
+        turns_used: 3,
+        at_ms: 20,
+    }) is .Accepted
+    let .Some(jover) = sup2.job("j-over") else { assert false; return }
+    assert jover.state == .Failed && jover.turns_used == 3
+
+    // VerificationFailed with no remaining turns skips repair retry.
+    let sup3 = PoeSupervisor.new()
+    let no_retry = PoeJobSpec {
+        id: "j-nr",
+        title: "t",
+        project: "p",
+        base_revision: "rev1",
+        goal: "g",
+        check: "c",
+        limits: wire.PoeLimits { max_attempts: 2, max_turns: 3, deadline_ms: 100_000 },
+    }
+    assert sup3.ingest_trigger(no_retry, test_trigger("tnr", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut sup3, "j-nr", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut sup3, "j-nr", 2_000, .Succeeded) is .Accepted
+    assert complete_stage(mut sup3, "j-nr", 4_000, .VerificationFailed) is .Accepted
+    let .Some(jnr) = sup3.job("j-nr") else { assert false; return }
+    assert jnr.state == .Failed && jnr.turns_used == 3 && attempts_for_stage(jnr, .Prepare) == 1
+}
+
+test "poe scopes attempts_for_stage to current job revision after request_changes" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut sup, "j1", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 2_000, .Succeeded) is .Accepted
+    // Trigger one repair retry so rev 1 uses 2 Prepare attempts.
+    assert complete_stage(mut sup, "j1", 4_000, .VerificationFailed) is .Accepted
+    assert complete_stage(mut sup, "j1", 6_000, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 8_000, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 10_000, .Succeeded) is .Accepted
+    let .Some(rev1) = sup.job("j1") else { assert false; return }
+    assert rev1.state == .ReadyForReview && rev1.revision == 1
+    assert attempts_for_stage(rev1, .Prepare) == 2
+
+    // RequestChanges bumps revision to 2; Prepare attempts reset for rev 2.
+    assert sup.apply_decision(wire.PoeDecision {
+        id: "d-rc",
+        job_id: "j1",
+        job_revision: 1,
+        kind: .RequestChanges,
+        reason: "refine fix",
+        at_ms: 11_000,
+    }) is .Applied
+    let .Some(rev2) = sup.job("j1") else { assert false; return }
+    assert rev2.revision == 2 && attempts_for_stage(rev2, .Prepare) == 0
+    let .Some(h) = sup.start_next("j1", 12_000) else { assert false; return }
+    assert h.stage == .Prepare && h.job_revision == 2 && h.remaining_attempts == 2
+}
+
+test "poe binds one-use grants, restores ready_for_review, and invalidates grants on stop or staleness" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut sup, "j1", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 2_000, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 4_000, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 6_000, .Succeeded) is .Accepted
+    let gate = sup.request_effect("j1", 1, .PushBranch, "origin/main", "op-push-1", 7_000)
+    assert gate is .NeedsDecision { effect: .PushBranch, target: "origin/main", operation_id: "op-push-1", .. }
+    let .Some(waiting) = sup.job("j1") else { assert false; return }
+    assert waiting.pending_approval_op_id == .Some("op-push-1") && waiting.pending_operation_id.is_none()
+
+    // Missing or mismatched operation_id cannot approve.
+    assert sup.apply_decision(wire.PoeDecision {
+        id: "d-no-op",
+        job_id: "j1",
+        job_revision: 1,
+        effect: .Some(.PushBranch),
+        target: "origin/main",
+        kind: .Approve,
+        at_ms: 7_100,
+    }) is .Rejected { .. }
+
+    // Matching approval records a one-use grant and restores ReadyForReview (does NOT re-run Report).
+    assert sup.apply_decision(wire.PoeDecision {
+        id: "d-ok",
+        job_id: "j1",
+        job_revision: 1,
+        effect: .Some(.PushBranch),
+        target: "origin/main",
+        operation_id: "op-push-1",
+        kind: .Approve,
+        at_ms: 7_200,
+    }) is .Applied
+    let .Some(approved) = sup.job("j1") else { assert false; return }
+    assert approved.state == .ReadyForReview && approved.pending_approval_op_id.is_none() && approved.pending_operation_id.is_none()
+    assert approved.approved_grant is .Some(g) && g.operation_id == "op-push-1" && g.decision_id == "d-ok"
+    assert sup.start_next("j1", 7_300).is_none()
+
+    // Unrelated/mismatched grant consumption fails; exact match succeeds once and is consumed.
+    assert !sup.begin_operation("j1", 1, "op-push-1", 7_350)
+    assert !sup.begin_granted_operation("j1", 1, .PushBranch, "origin/other", "op-push-1", 7_400)
+    assert !sup.begin_granted_operation("j1", 1, .PushBranch, "origin/main", "op-wrong", 7_400)
+    assert sup.begin_granted_operation("j1", 1, .PushBranch, "origin/main", "op-push-1", 7_500)
+    assert !sup.begin_granted_operation("j1", 1, .PushBranch, "origin/main", "op-push-1", 7_600)
+
+    // Restart while granted post-Report op is in flight must mark OutcomeUnknown.
+    let restarted = sup.simulate_restart(7_700)
+    let .Some(unk) = restarted.job("j1") else { assert false; return }
+    assert unk.state == .OutcomeUnknown && unk.pending_operation_id == .Some("op-push-1") && unk.approved_grant.is_none()
+
+    // stop_all and branch move invalidate unconsumed grants.
+    let sup2 = PoeSupervisor.new()
+    assert sup2.ingest_trigger(test_spec("j2", 100_000), test_trigger("t2", "rev1", 0)) is .Created { .. }
+    assert sup2.request_effect("j2", 1, .PushBranch, "origin/main", "op-p2", 10) is .NeedsDecision { .. }
+    assert sup2.apply_decision(wire.PoeDecision {
+        id: "d-ok-2",
+        job_id: "j2",
+        job_revision: 1,
+        effect: .Some(.PushBranch),
+        target: "origin/main",
+        operation_id: "op-p2",
+        kind: .Approve,
+        at_ms: 20,
+    }) is .Applied
+    sup2.stop_all(30)
+    let .Some(j2) = sup2.job("j2") else { assert false; return }
+    assert j2.state == .Canceled && j2.approved_grant.is_none()
+    assert !sup2.begin_granted_operation("j2", j2.revision, .PushBranch, "origin/main", "op-p2", 40)
+
+    let sup3 = PoeSupervisor.new()
+    assert sup3.ingest_trigger(test_spec("j3", 100_000), test_trigger("t3", "rev1", 0)) is .Created { .. }
+    assert sup3.request_effect("j3", 1, .PushBranch, "origin/main", "op-p3", 10) is .NeedsDecision { .. }
+    assert sup3.apply_decision(wire.PoeDecision {
+        id: "d-ok-3",
+        job_id: "j3",
+        job_revision: 1,
+        effect: .Some(.PushBranch),
+        target: "origin/main",
+        operation_id: "op-p3",
+        kind: .Approve,
+        at_ms: 20,
+    }) is .Applied
+    sup3.mark_branch_moved("j3", "rev2", 30)
+    let .Some(j3) = sup3.job("j3") else { assert false; return }
+    assert j3.state == .WaitingUser && j3.stale && j3.approved_grant.is_none()
+}
+
+test "poe marks outcome_unknown when worker succeeds with unreceipted in-flight operation" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    let .Some(h) = sup.start_next("j1", 10) else { assert false; return }
+    assert sup.begin_operation("j1", 1, "op-dangling", 15)
+    assert sup.apply_result(wire.PoeResult {
+        job_id: h.job_id,
+        job_revision: h.job_revision,
+        attempt: h.attempt,
+        stage: .Investigate,
+        base_revision: "rev1",
+        outcome: .Succeeded,
+        summary: "claimed success without receipt",
+        at_ms: 20,
+    }) is .Accepted
+    let .Some(job) = sup.job("j1") else { assert false; return }
+    assert job.state == .OutcomeUnknown && job.stage == .Investigate && job.pending_operation_id == .Some("op-dangling")
+}
+
+test "poe stale invalidation moves queued and ready_for_review jobs to waiting_user and prevents restart_resumed" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    sup.mark_branch_moved("j1", "rev2", 10)
+    let .Some(j1) = sup.job("j1") else { assert false; return }
+    assert j1.stale && j1.state == .WaitingUser
+    let recovered = sup.simulate_restart(20)
+    for entry in recovered.timeline {
+        assert entry.kind != "restart_resumed"
+    }
+
+    let sup2 = PoeSupervisor.new()
+    assert sup2.ingest_trigger(test_spec("j2", 100_000), test_trigger("t2", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut sup2, "j2", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut sup2, "j2", 2_000, .Succeeded) is .Accepted
+    assert complete_stage(mut sup2, "j2", 4_000, .Succeeded) is .Accepted
+    assert complete_stage(mut sup2, "j2", 6_000, .Succeeded) is .Accepted
+    assert sup2.ingest_trigger(test_spec("j2", 100_000), test_trigger("t2", "rev2", 7_000)) is .SourceChanged { .. }
+    let .Some(j2) = sup2.job("j2") else { assert false; return }
+    assert j2.stale && j2.state == .WaitingUser
+}
+
+test "poe complete transitions ready_for_review to done and blocks stale or unreceipted jobs" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert sup.apply_decision(wire.PoeDecision {
+        id: "d-early",
+        job_id: "j1",
+        job_revision: 1,
+        kind: .Complete,
+        at_ms: 5,
+    }) is .Rejected { .. }
+    assert complete_stage(mut sup, "j1", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 2_000, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 4_000, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 6_000, .Succeeded) is .Accepted
+    // Approve a push without running it; Complete must invalidate the unused grant.
+    assert sup.request_effect("j1", 1, .PushBranch, "origin/main", "op-unused", 6_500) is .NeedsDecision { .. }
+    assert sup.apply_decision(wire.PoeDecision {
+        id: "d-ap",
+        job_id: "j1",
+        job_revision: 1,
+        effect: .Some(.PushBranch),
+        target: "origin/main",
+        operation_id: "op-unused",
+        kind: .Approve,
+        at_ms: 6_600,
+    }) is .Applied
+    assert sup.apply_decision(wire.PoeDecision {
+        id: "d-done",
+        job_id: "j1",
+        job_revision: 1,
+        kind: .Complete,
+        reason: "reviewed locally",
+        at_ms: 7_000,
+    }) is .Applied
+    let .Some(done) = sup.job("j1") else { assert false; return }
+    assert done.state == .Done && done.state.is_terminal() && done.approved_grant.is_none() && done.revision == 2
+}
+
+test "poe fake host keeps clean base untouched and proves red before green" {
+    let host = PoeFakeHost.new(DEMO_BASE_REV)
+    let .Some(inv) = host.checkout_isolated("inv", DEMO_BASE_REV) else { assert false; return }
+    let before = PoeFakeHost.run_check(inv, DEMO_CHECK)
+    assert !before.passed
+
+    let candidate = wire.PoeArtifact {
+        id: "p-1",
+        kind: "patch",
+        revision: DEMO_BASE_REV,
+        summary: "fix",
+        detail: DEMO_FIXED_PARSER,
+    }
+    let .Some(patch) = host.save_patch(candidate) else { assert false; return }
+    assert host.apply_patch_on_clean_base(patch, "wrong-base", "bad").is_none()
+    let .Some(ver) = host.apply_patch_on_clean_base(patch, DEMO_BASE_REV, "ver") else { assert false; return }
+    let after = PoeFakeHost.run_check(ver, DEMO_CHECK)
+    assert after.passed
+
+    // Clean base checkout itself must still be buggy/untouched.
+    let .Some(clean_again) = host.checkout_isolated("check-base", DEMO_BASE_REV) else { assert false; return }
+    assert !PoeFakeHost.run_check(clean_again, DEMO_CHECK).passed
+}
+
+test "poe report builder derives sections faithfully across all five outcomes" {
+    // 1. Verified success
+    let s1 = PoeSupervisor.new()
+    assert s1.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut s1, "j1", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut s1, "j1", 2_000, .Succeeded) is .Accepted
+    assert complete_stage(mut s1, "j1", 4_000, .Succeeded) is .Accepted
+    assert complete_stage(mut s1, "j1", 6_000, .Succeeded) is .Accepted
+    let .Some(j1) = s1.job("j1") else { assert false; return }
+    let r1 = build_poe_demo_report(s1, j1, 4, .None)
+    assert r1.job.state == .ReadyForReview
+    assert !r1.verified.is_empty() && !r1.did.is_empty() && !r1.needs_me.is_empty()
+
+    // 2. Failed verification -> verified must be empty
+    let s2 = PoeSupervisor.new()
+    assert s2.ingest_trigger(test_spec("j2", 100_000), test_trigger("t2", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut s2, "j2", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut s2, "j2", 2_000, .Succeeded) is .Accepted
+    assert complete_stage(mut s2, "j2", 4_000, .VerificationFailed) is .Accepted
+    assert complete_stage(mut s2, "j2", 6_000, .Succeeded) is .Accepted
+    assert complete_stage(mut s2, "j2", 8_000, .VerificationFailed) is .Accepted
+    let .Some(j2) = s2.job("j2") else { assert false; return }
+    let r2 = build_poe_demo_report(s2, j2, 5, .None)
+    assert r2.job.state == .Failed && r2.verified.is_empty() && !r2.needs_me.is_empty()
+
+    // 3. Stale branch -> verified must be empty, uncertain and needs_me reflect branch move
+    let s3 = PoeSupervisor.new()
+    assert s3.ingest_trigger(test_spec("j3", 100_000), test_trigger("t3", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut s3, "j3", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut s3, "j3", 2_000, .Succeeded) is .Accepted
+    assert complete_stage(mut s3, "j3", 4_000, .Succeeded) is .Accepted
+    assert complete_stage(mut s3, "j3", 6_000, .Succeeded) is .Accepted
+    s3.mark_branch_moved("j3", "rev9", 7_000)
+    let .Some(j3) = s3.job("j3") else { assert false; return }
+    let r3 = build_poe_demo_report(s3, j3, 4, .None)
+    assert r3.job.stale && r3.job.state == .WaitingUser && r3.verified.is_empty()
+    assert !r3.uncertain.is_empty() && !r3.needs_me.is_empty()
+
+    // 4. Pending decision -> needs_me reflects exact effect, target, and operation id
+    let s4 = PoeSupervisor.new()
+    assert s4.ingest_trigger(test_spec("j4", 100_000), test_trigger("t4", "rev1", 0)) is .Created { .. }
+    assert s4.request_effect("j4", 1, .SendExternal, "ops@example.com", "op-mail-7", 10) is .NeedsDecision { .. }
+    let .Some(j4) = s4.job("j4") else { assert false; return }
+    let r4 = build_poe_demo_report(s4, j4, 0, .None)
+    assert r4.job.state == .WaitingUser && r4.verified.is_empty()
+    let saw_mail = false
+    for item in r4.needs_me {
+        if item.contains("send_external") && item.contains("ops@example.com") && item.contains("op-mail-7") {
+            saw_mail = true
+        }
+    }
+    assert saw_mail
+
+    // 5. Unknown outcome -> uncertain and needs_me include the in-flight operation id
+    let s5 = PoeSupervisor.new()
+    assert s5.ingest_trigger(test_spec("j5", 100_000), test_trigger("t5", "rev1", 0)) is .Created { .. }
+    assert s5.start_next("j5", 10).is_some()
+    assert s5.begin_operation("j5", 1, "op-unk-9", 15)
+    let s5 = s5.simulate_restart(20)
+    let .Some(j5) = s5.job("j5") else { assert false; return }
+    let r5 = build_poe_demo_report(s5, j5, 1, .None)
+    assert r5.job.state == .OutcomeUnknown
+    let saw_unc = false
+    for item in r5.uncertain {
+        if item.contains("op-unk-9") { saw_unc = true }
+    }
+    assert saw_unc && !r5.needs_me.is_empty()
+}
+
+test "poe rejects denying during report from skipping to ready_for_review" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut sup, "j1", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 2_000, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 4_000, .Succeeded) is .Accepted
+    // Start Report without finishing it; request PushBranch mid-Report and deny.
+    assert sup.start_next("j1", 6_000).is_some()
+    assert sup.request_effect("j1", 1, .PushBranch, "origin/main", "op-mid-rep", 6_100) is .NeedsDecision { .. }
+    assert sup.apply_decision(wire.PoeDecision {
+        id: "d-deny-mid",
+        job_id: "j1",
+        job_revision: 1,
+        effect: .Some(.PushBranch),
+        target: "origin/main",
+        kind: .Deny,
+        reason: "not yet",
+        at_ms: 6_200,
+    }) is .Applied
+    let .Some(after) = sup.job("j1") else { assert false; return }
+    assert after.state == .Failed && after.stage == .Report
+}
+
+test "poe preserves verified evidence for done jobs and excludes unaccepted verify attempts" {
+    // Done job bumps revision 1 -> 2, but report must still show rev-1 verification.
+    let s1 = PoeSupervisor.new()
+    assert s1.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut s1, "j1", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut s1, "j1", 2_000, .Succeeded) is .Accepted
+    assert complete_stage(mut s1, "j1", 4_000, .Succeeded) is .Accepted
+    assert complete_stage(mut s1, "j1", 6_000, .Succeeded) is .Accepted
+    assert s1.apply_decision(wire.PoeDecision {
+        id: "d-done",
+        job_id: "j1",
+        job_revision: 1,
+        kind: .Complete,
+        at_ms: 7_000,
+    }) is .Applied
+    let .Some(done) = s1.job("j1") else { assert false; return }
+    let r_done = build_poe_demo_report(s1, done, 4, .None)
+    assert r_done.job.state == .Done && !r_done.verified.is_empty()
+
+    // Unreceipted in-flight op during Verify must not appear as verified or satisfy has_verified_artifact.
+    let s2 = PoeSupervisor.new()
+    assert s2.ingest_trigger(test_spec("j2", 100_000), test_trigger("t2", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut s2, "j2", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut s2, "j2", 2_000, .Succeeded) is .Accepted
+    let .Some(hv) = s2.start_next("j2", 4_000) else { assert false; return }
+    assert s2.begin_operation("j2", 1, "op-verify-unk", 4_100)
+    assert s2.apply_result(wire.PoeResult {
+        job_id: hv.job_id,
+        job_revision: hv.job_revision,
+        attempt: hv.attempt,
+        stage: .Verify,
+        base_revision: "rev1",
+        outcome: .Succeeded,
+        summary: "passed while op in flight",
+        evidence: ["ok"],
+        checks_run: ["blood test -k smoke"],
+        at_ms: 4_200,
+    }) is .Accepted
+    let .Some(unk) = s2.job("j2") else { assert false; return }
+    assert unk.state == .OutcomeUnknown && !has_verified_artifact(unk)
+    assert build_poe_demo_report(s2, unk, 3, .None).verified.is_empty()
+
+    // Turn-limit-exceeded Verify must not appear as verified or satisfy has_verified_artifact.
+    let s3 = PoeSupervisor.new()
+    let tight = PoeJobSpec {
+        id: "j3",
+        title: "t",
+        project: "p",
+        base_revision: "rev1",
+        goal: "g",
+        check: "c",
+        limits: wire.PoeLimits { max_attempts: 2, max_turns: 3, deadline_ms: 100_000 },
+    }
+    assert s3.ingest_trigger(tight, test_trigger("t3", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut s3, "j3", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut s3, "j3", 2_000, .Succeeded) is .Accepted
+    let .Some(ht) = s3.start_next("j3", 4_000) else { assert false; return }
+    assert s3.apply_result(wire.PoeResult {
+        job_id: ht.job_id,
+        job_revision: ht.job_revision,
+        attempt: ht.attempt,
+        stage: .Verify,
+        base_revision: "rev1",
+        outcome: .Succeeded,
+        summary: "overspent turns",
+        evidence: ["ok"],
+        checks_run: ["c"],
+        turns_used: 2,
+        at_ms: 4_200,
+    }) is .Accepted
+    let .Some(failed) = s3.job("j3") else { assert false; return }
+    assert failed.state == .Failed && !has_verified_artifact(failed)
+    assert build_poe_demo_report(s3, failed, 3, .None).verified.is_empty()
+}
+
+test "poe rejects zero-turn completed attempts and blocks request_effect while waiting_user" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    let .Some(h) = sup.start_next("j1", 10) else { assert false; return }
+    assert sup.apply_result(wire.PoeResult {
+        job_id: h.job_id,
+        job_revision: h.job_revision,
+        attempt: h.attempt,
+        stage: .Investigate,
+        base_revision: "rev1",
+        outcome: .Succeeded,
+        summary: "claimed 0 turns",
+        turns_used: 0,
+        at_ms: 20,
+    }) is .Rejected { .. }
+    let .Some(still_running) = sup.job("j1") else { assert false; return }
+    assert still_running.state == .Running && still_running.turns_used == 0
+
+    // After ReconcileUnknown -> WaitingUser, request_effect must not accept new effects or bypass reconciliation.
+    assert sup.begin_operation("j1", 1, "op-live", 25)
+    let recovered = sup.simulate_restart(30)
+    let .Some(unk) = recovered.job("j1") else { assert false; return }
+    assert recovered.apply_decision(wire.PoeDecision {
+        id: "d-rec",
+        job_id: "j1",
+        job_revision: unk.revision,
+        kind: .ReconcileUnknown,
+        at_ms: 35,
+    }) is .Applied
+    let .Some(waiting) = recovered.job("j1") else { assert false; return }
+    assert waiting.state == .WaitingUser
+    assert recovered.request_effect("j1", waiting.revision, .PushBranch, "origin/main", "op-p", 40) is .Denied { .. }
+    assert recovered.request_effect("j1", waiting.revision, .ReadInput, "file", "op-r", 41) is .Denied { .. }
+}
+
+test "poe request_changes rejects unreceipted in-flight op and complete rejects stale or unreceipted jobs" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut sup, "j1", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 2_000, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 4_000, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 6_000, .Succeeded) is .Accepted
+    // Grant and begin a post-Report op without receipt.
+    assert sup.request_effect("j1", 1, .PushBranch, "origin/main", "op-post", 6_500) is .NeedsDecision { .. }
+    assert sup.apply_decision(wire.PoeDecision {
+        id: "d-ap-post",
+        job_id: "j1",
+        job_revision: 1,
+        effect: .Some(.PushBranch),
+        target: "origin/main",
+        operation_id: "op-post",
+        kind: .Approve,
+        at_ms: 6_600,
+    }) is .Applied
+    assert sup.begin_granted_operation("j1", 1, .PushBranch, "origin/main", "op-post", 6_700)
+    // Both RequestChanges and Complete must refuse while op-post lacks a receipt.
+    assert sup.apply_decision(wire.PoeDecision {
+        id: "d-rc-post",
+        job_id: "j1",
+        job_revision: 1,
+        kind: .RequestChanges,
+        at_ms: 6_800,
+    }) is .Rejected { .. }
+    assert sup.apply_decision(wire.PoeDecision {
+        id: "d-done-post",
+        job_id: "j1",
+        job_revision: 1,
+        kind: .Complete,
+        at_ms: 6_850,
+    }) is .Rejected { .. }
+    // Once receipt is recorded, Complete succeeds.
+    assert sup.finish_operation("j1", 1, "op-post", 6_900)
+    assert sup.apply_decision(wire.PoeDecision {
+        id: "d-done-ok",
+        job_id: "j1",
+        job_revision: 1,
+        kind: .Complete,
+        at_ms: 7_000,
+    }) is .Applied
+    let .Some(done) = sup.job("j1") else { assert false; return }
+    assert done.state == .Done
+}
+
+test "poe rejects a result that reuses an artifact id, and a repaired job persists" {
+    let sup = PoeSupervisor.new()
+    assert sup.ingest_trigger(test_spec("j1", 100_000), test_trigger("t1", "rev1", 0)) is .Created { .. }
+    assert complete_stage(mut sup, "j1", 10, .Succeeded) is .Accepted
+    assert complete_stage(mut sup, "j1", 2_000, .Succeeded) is .Accepted
+    let .Some(h) = sup.start_next("j1", 4_000) else { assert false; return }
+    let used = sup.jobs[0].artifacts[0].id.clone()
+    let fresh = wire.PoeArtifact { id: "n", kind: "receipt", revision: "rev1", summary: "s" }
+    let reused: Vec<Vec<wire.PoeArtifact>> = [[wire.PoeArtifact { id: used, kind: "receipt", revision: "rev1", summary: "s" }], [fresh.clone(), fresh.clone()]]
+    for artifacts in reused {
+        assert sup.apply_result(wire.PoeResult {
+            job_id: h.job_id.clone(), job_revision: h.job_revision, attempt: h.attempt, stage: h.stage,
+            base_revision: h.base_revision.clone(), outcome: .VerificationFailed, summary: "red", artifacts: artifacts.clone(), at_ms: 4_500,
+        }) is .Rejected { .. }
+    }
+    assert sup.jobs[0].state == .Running && sup.jobs[0].artifacts.len() == 1
+    let r = PoeRuntime.new()
+    r.supervisor = sup
+    let _ = decode_poe_snapshot(encode_poe_snapshot(r.snapshot())?)?
+}
+
+test "poe report keeps other jobs and supervisor activity out of a job's sections" {
+    let sup = PoeSupervisor.new()
+    for id in ["j1", "j10"] { assert sup.ingest_trigger(test_spec(id, 100_000), test_trigger("t-$id", "rev1", 0)) is .Created { .. } }
+    sup.pause(1)
+    assert sup.apply_decision(wire.PoeDecision { id: "c", job_id: "j10", job_revision: 1, kind: .Cancel, at_ms: 2 }) is .Applied
+    let _ = sup.ingest_trigger(test_spec("j10", 100_000), test_trigger("t-j10", "rev1", 3))
+    let .Some(job) = sup.job("j1") else { assert false; return }
+    let report = build_poe_demo_report(sup, job, 0, .None)
+    assert report.timeline.len() == 1 && report.did.len() == 1 && report.did[0].contains("Created job j1 ")
+}

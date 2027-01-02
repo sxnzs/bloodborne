@@ -1,0 +1,103 @@
+// Runs the agreed check inside bubblewrap, or not at all. There is no host shell and no unsandboxed fallback.
+namespace app
+
+priv const POE_PIPE_BYTES: u64 = 65_536
+priv const POE_EXCERPT_BYTES: u64 = 4096
+
+pub struct PoeSandboxHost {
+    pub bwrap_path: str = "/usr/bin/bwrap"
+    pub systemd_run: str = "/usr/bin/systemd-run"
+}
+
+/// One check to run, and the identity its receipt carries.
+pub struct PoeCheck {
+    pub receipt_id: str
+    pub job_id: str
+    pub job_revision: u64
+    pub attempt: u64
+    pub stage: wire.PoeStage
+    pub base_revision: str
+    pub argv: Vec<str>
+    pub snapshot_dir: str
+    pub timeout_s: u64 = 60
+    /// Nothing runs past it.
+    pub deadline_ms: i64
+    pub patch_sha256: str = ""
+}
+
+// Redact the whole capture, then cut: a cut first could separate a key from the name that marks it.
+priv fn poe_excerpt(bytes: [u8]) -> str {
+    let text = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { at } => std.text.from_utf8_slice(bytes[0..at]) catch { std.Malformed { .. } => "[output is not text]" }
+    }
+    let safe = agent.poe_redact_text(text)
+    if safe.len() <= POE_EXCERPT_BYTES { return safe }
+    let start = safe.len() - POE_EXCERPT_BYTES
+    while !safe.is_char_boundary(start) { start += 1 }
+    safe[start..].clone()
+}
+
+// Only what systemd-run needs to reach the user manager. bubblewrap clears the environment again.
+priv fn poe_bus_env(host: PoeSandboxHost) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { PoeFault } {
+    let env: Vec<str> = []
+    let bus = false
+    if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(dir) {
+        env.push("XDG_RUNTIME_DIR=$dir")
+        bus = std.sys.Fs.exists(std.path.join(dir, "bus")) ?? false
+    }
+    if std.sys.Env.var_non_empty("DBUS_SESSION_BUS_ADDRESS") is .Some(address) {
+        env.push("DBUS_SESSION_BUS_ADDRESS=$address")
+        bus = true
+    }
+    if !bus || !(std.sys.Fs.exists(host.systemd_run) ?? false) {
+        fail .Refused { reason: "Checks need systemd-run and the user D-Bus for their memory and process limits. Nothing was run." }
+    }
+    env
+}
+
+priv fn poe_plan(check: PoeCheck, argv: Vec<str>) -> Vec<str> fails { PoeFault } {
+    let spec = wire.PoeSandboxSpec {
+        stage: check.stage, snapshot_dir: check.snapshot_dir.clone(), check_argv: argv.clone(),
+        timeout_s: check.timeout_s, use_systemd: true, etc_files: ["ld.so.cache"],
+    }
+    agent.poe_sandbox_argv(spec) catch { _ => fail .Refused { reason: "Poe cannot plan an isolated run for this check" } }
+}
+
+priv fn poe_launch(plan: Vec<str>, env: Vec<str>, timeout_ms: i64) -> PoeRan
+    needs { std.sys.Process, std.sys.Clock, wire.Abort } fails { PoeFault } {
+    let ran = poe_exec(plan[0], plan.slice(1, plan.len()), env, timeout_ms, POE_PIPE_BYTES)?
+    if ran.aborted { fail .Refused { reason: "The check was stopped" } }
+    ran
+}
+
+/// Runs one check on a project copy under `/tmp`. `.Refused` means nothing trustworthy ran.
+pub fn run_poe_sandbox_check(host: PoeSandboxHost, check: PoeCheck) -> wire.PoeExecutionReceipt
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { PoeFault } {
+    poe_run_planned(host, poe_bus_env(host)?, check)?
+}
+
+// `env` is what `poe_bus_env` found; a tool call cannot read the environment itself.
+priv fn poe_run_planned(host: PoeSandboxHost, env: Vec<str>, check: PoeCheck) -> wire.PoeExecutionReceipt
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { PoeFault } {
+    agent.poe_validate_check_argv(check.argv) catch { _ => fail .Refused { reason: "The check is not one of Poe's allowed commands" } }
+    if host.bwrap_path != "/usr/bin/bwrap" || !(std.sys.Fs.exists(host.bwrap_path) ?? false) {
+        fail .Refused { reason: "Checks need bubblewrap at /usr/bin/bwrap. Nothing was run on the host." }
+    }
+    // bubblewrap exits 1 for a missing program, which would pass for a failing check.
+    let name = if check.argv[0].starts_with("/usr/bin/") { check.argv[0][9..].clone() } else { check.argv[0].clone() }
+    if !(std.sys.Fs.exists("/usr/bin/$name") ?? false) { fail .Refused { reason: "/usr/bin/$name is not installed" } }
+    let probe = poe_launch(poe_plan(check, ["/usr/bin/true"])?, env, 20_000)?
+    if probe.code != 0 || probe.timed_out {
+        fail .Refused { reason: "The sandbox probe failed: ${poe_excerpt(probe.err.view_of())}" }
+    }
+    let left = check.deadline_ms - poe_wall_ms()
+    if left <= 0 { fail .Refused { reason: "The job deadline has passed" } }
+    let ran = poe_launch(poe_plan(check, check.argv)?, env, std.num.min(left, check.timeout_s.to_i64() * 1000))?
+    wire.PoeExecutionReceipt {
+        id: check.receipt_id.clone(), job_id: check.job_id.clone(), job_revision: check.job_revision,
+        attempt: check.attempt, stage: check.stage, base_revision: check.base_revision.clone(), argv: check.argv.clone(),
+        exit_code: ran.code, timed_out: ran.timed_out, duration_ms: ran.duration_ms,
+        stdout_excerpt: poe_excerpt(ran.out.view_of()), stderr_excerpt: poe_excerpt(ran.err.view_of()),
+        patch_sha256: check.patch_sha256.clone(), created_at_ms: poe_wall_ms(),
+    }
+}

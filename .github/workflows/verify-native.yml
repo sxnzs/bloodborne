@@ -62,6 +62,10 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
 
+      - name: Prepare Poe sandbox
+        if: runner.os == 'Linux'
+        run: scripts/setup-poe-sandbox.sh
+
       - name: Verify
         run: scripts/verify-native.sh
 

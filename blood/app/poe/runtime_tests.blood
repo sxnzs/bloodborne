@@ -1,0 +1,338 @@
+namespace app
+
+priv layer PoeAt(ms: i64, ns: u64): std.sys.Clock {
+    fn now() -> u64 { ns }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: ms * 1_000_000 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let _ = t
+        0
+    }
+    fn sleep(d: std.time.Duration) { let _ = d }
+}
+
+priv layer PoeUnpollable: std.sys.Poll needs { std.sys.Poll } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        fail std.sys.IoError { path: "stdin", kind: .NotPermitted }
+    }
+    ..
+}
+
+priv fn poe_cli(ms: i64, words: Vec<str>) -> (u8, str, str)
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Random, std.sys.Poll } fails { std.Malformed } {
+    std.sys.Stdio.CaptureControl.clear_stdout()
+    std.sys.Stdio.CaptureControl.clear_stderr()
+    let args = words.clone()
+    args.push("--state-dir")
+    args.push("/state")
+    let code = provide { PoeAt(ms, (ms * 1_000_000).to_u64()) } { run_poe(args) }
+    (code, std.sys.Stdio.CaptureControl.stdout_text()?, std.sys.Stdio.CaptureControl.stderr_text()?)
+}
+
+priv fn poe_snap() -> wire.PoeSnapshot needs { std.sys.Fs } fails { PoeFault } {
+    load_snapshot_readonly("/state")? ?? wire.PoeSnapshot {}
+}
+
+test "poe run once ingests once, and a reopened inbox and brief show the job without model calls" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/t")])?
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture } {
+            std.sys.write_text("/events", poe_fixture_line("r1"))?
+            let (code, out, err) = poe_cli(10_000, ["run", "--once", "--events", "/events"])?
+            assert code == 0 && err == "" && out.contains("Created Poe state at /state") && out.contains("Build failed")
+            let (again, _, _) = poe_cli(11_000, ["run", "--once", "--events", "/events"])?
+            let snap = poe_snap()?
+            assert again == 0 && snap.jobs.len() == 1 && snap.timeline.len() == 1
+            assert snap.jobs[0].attempts.is_empty()
+            for page in ["inbox", "brief", "status"] {
+                let (code, out, err) = poe_cli(12_000, [page.clone()])?
+                assert code == 0 && err == "" && out.contains("Build failed")
+                assert page != "brief" || out.contains("model calls: 0")
+            }
+            let (code, out, _) = poe_cli(12_000, ["brief", "--mark-visited"])?
+            assert code == 0 && out.contains("Visit marked.") && poe_snap()?.last_visit_at_ms == .Some(12_000)
+        }
+    }
+}
+
+test "poe clock jumps coalesce reminders, record gaps, mark the source stale and expire" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/t")])?
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture } {
+            std.sys.write_text("/events", "")?
+            let (a, _, _) = poe_cli(1_000, ["remind", "add", "tea", "--due", "2000", "--every", "1000"])?
+            let (b, _, _) = poe_cli(1_000, ["remind", "add", "old", "--due", "500000", "--deadline", "600000"])?
+            let (c, _, _) = poe_cli(1_000, ["run", "--once", "--events", "/events"])?
+            assert a == 0 && b == 0 && c == 0 && poe_snap()?.gaps.is_empty()
+            std.sys.Fs.remove("/events")?
+            let (d, _, _) = poe_cli(10_000_000, ["run", "--once"])?
+            let snap = poe_snap()?
+            assert d == 0 && snap.gaps.len() == 1 && snap.sources[0].health == .Unavailable
+            assert snap.jobs.len() == 1 && snap.reminders[0].occurrence == 1 && snap.reminders[0].due_at_ms == 10_001_000
+            assert snap.reminders[1].status == .Expired
+            let (e, out, _) = poe_cli(5_000, ["run", "--once"])?
+            let back = poe_snap()?
+            assert e == 0 && back.gaps.len() == 2 && back.reminders[0].occurrence == 1 && back.reminders[1].status == .Expired
+            assert out.contains("Coverage is incomplete") && !out.contains("Nothing needs you")
+        }
+    }
+}
+
+test "poe pause, resume and stop persist across restarts" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/t")])?
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture } {
+            let (a, _, _) = poe_cli(1_000, ["remind", "add", "tea", "--due", "2000"])?
+            let (b, _, _) = poe_cli(1_000, ["pause"])?
+            let (c, out, _) = poe_cli(3_000, ["run", "--once"])?
+            assert a == 0 && b == 0 && c == 0 && out.contains("PAUSED") && poe_snap()?.reminders[0].status == .Pending
+            let (d, _, _) = poe_cli(3_000, ["resume"])?
+            let (e, _, _) = poe_cli(3_000, ["run", "--once"])?
+            assert d == 0 && e == 0 && poe_snap()?.reminders[0].status == .Fired
+            let (f, _, _) = poe_cli(4_000, ["remind", "add", "later", "--due", "9000"])?
+            let (g, _, _) = poe_cli(4_000, ["stop"])?
+            let snap = poe_snap()?
+            assert f == 0 && g == 0 && snap.paused && snap.jobs[0].state == .Canceled && snap.reminders[1].status == .Canceled
+        }
+    }
+}
+
+test "poe foreground input controls the runtime until quit, stop or end of input" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/t")])?
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture } {
+            provide { PoeUnpollable } {
+                std.sys.Stdio.CaptureControl.feed_text("pause\nbogus\nstatus\nquit\n")
+                let (code, out, err) = poe_cli(1_000, ["run"])?
+                assert code == 0 && err == "" && out.contains("Paused.") && out.contains("Paused: yes") && out.contains("Commands:")
+                assert poe_snap()?.paused
+                std.sys.Stdio.CaptureControl.feed_text("resume")
+                let (ended, _, _) = poe_cli(2_000, ["run"])?
+                assert ended == 0 && !poe_snap()?.paused && poe_snap()?.last_wall_ms == .Some(2_000)
+                std.sys.Stdio.CaptureControl.feed_text("stop\npause\n")
+                let (stopped, out, _) = poe_cli(3_000, ["run"])?
+                assert stopped == 0 && out.contains("Stopped") && !out.contains("Paused.")
+            }
+        }
+    }
+}
+
+test "poe second writer is refused while the lock is held, and commands report refusals" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/t")])?
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture } {
+            let (empty, out, _) = poe_cli(1_000, ["brief"])?
+            assert empty == 0 && out.contains("No Poe state yet") && !std.sys.Fs.exists("/state")?
+            {
+                let lock = poe_lock("/state")?
+                defer std.sys.Fs.Lock.release(move lock)
+                let writers: Vec<Vec<str>> = [["pause"], ["run", "--once"]]
+                for words in writers {
+                    let (code, _, err) = poe_cli(1_000, words)?
+                    assert code == 1 && err.contains("locked by another writer")
+                }
+                assert !std.sys.Fs.exists("/state/snapshot.json")?
+            }
+            let (added, _, _) = poe_cli(1_000, ["source", "add", "ryoku-events", "--path", "/events"])?
+            let (listed, out, _) = poe_cli(1_000, ["source", "list"])?
+            assert added == 0 && listed == 0 && out.contains("ryoku-events [unavailable] /events")
+            let refused: Vec<Vec<str>> = [
+                ["source", "add", "other", "--path", "/x"], ["run", "--once", "--events", "/x"],
+                ["decide", "nope", "cancel"], ["remind", "cancel", "nope"],
+            ]
+            for words in refused {
+                let (code, out, err) = poe_cli(2_000, words)?
+                assert code == 1 && out == "" && !err.is_empty()
+            }
+        }
+    }
+}
+
+test "poe decide binds to the job revision and records a cancel once" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/t")])?
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture } {
+            std.sys.write_text("/events", poe_fixture_line("r1"))?
+            let (a, _, _) = poe_cli(1_000, ["run", "--once", "--events", "/events"])?
+            let (stale, _, err) = poe_cli(2_000, ["decide", "event:build-42", "cancel", "--revision", "9"])?
+            assert a == 0 && stale == 1 && err.contains("revision")
+            let (done, _, _) = poe_cli(2_000, ["decide", "event:build-42", "cancel", "--id", "d1"])?
+            let (replay, _, err) = poe_cli(3_000, ["decide", "event:build-42", "cancel", "--id", "d1"])?
+            assert done == 0 && replay == 1 && err.contains("already used") && poe_snap()?.jobs[0].state == .Canceled
+        }
+    }
+}
+
+priv layer PoeDeadOutput: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let _ = bytes
+        fail std.sys.IoError { path: "stdout", kind: .BrokenPipe }
+    }
+    ..
+}
+
+priv layer PoeBrokenPoll: std.sys.Poll needs { std.sys.Poll } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        fail std.sys.IoError { path: "stdin", kind: .Invalid }
+    }
+    ..
+}
+
+// A writer that dies before the rename cannot remove its temporary file.
+priv layer PoeDiesAtRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let _ = from
+        fail std.sys.IoError { path: to.clone(), kind: .Denied }
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        fail std.sys.IoError { path: path.clone(), kind: .Denied }
+    }
+    ..
+}
+
+test "poe run recovers a writer killed at either persistence boundary, exactly once" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/t")])?
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture } {
+            for renamed in [false, true] {
+                std.sys.Stdio.CaptureControl.clear_stdout()
+                if std.sys.Fs.exists("/state")? { std.sys.Fs.remove_tree("/state")? }
+                poe_save("/state", poe_job_runtime(false))?
+                if renamed {
+                    assert (try { provide { PoeFlushFails } { poe_save("/state", poe_job_runtime(true))? } }) is .Err(.Unconfirmed { .. })
+                } else {
+                    assert (try { provide { PoeDiesAtRename } { poe_save("/state", poe_job_runtime(true))? } }) is .Err(_)
+                    assert std.sys.Fs.exists("/state/snapshot.json.tmp.1")?
+                }
+                let (code, _, err) = poe_cli(10_000, ["run", "--once"])?
+                assert code == 0 && err == "" && !std.sys.Fs.exists("/state/snapshot.json.tmp.1")?
+                let first = poe_snap()?
+                assert first.jobs.len() == 1 && first.seen_triggers.len() == 1
+                assert first.jobs[0].state == if renamed { wire.PoeState.OutcomeUnknown } else { wire.PoeState.Queued }
+                assert first.jobs[0].pending_operation_id == if renamed { Option.Some("op-1") } else { Option.None }
+                let (again, _, _) = poe_cli(10_000, ["run", "--once"])?
+                assert again == 0 && poe_snap()?.timeline.len() == first.timeline.len()
+            }
+        }
+    }
+}
+
+test "poe output that fails acknowledges nothing" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/t")])?
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture } {
+            let noon: i64 = 43_200_000
+            let (a, _, _) = poe_cli(noon, ["remind", "add", "tea", "--due", "${noon}"])?
+            assert a == 0
+            provide { PoeAt(noon, 0), PoeDeadOutput } {
+                assert run_poe(["brief", "--mark-visited", "--state-dir", "/state"]) == 1
+                assert poe_snap()?.last_visit_at_ms.is_none()
+                let lock = poe_lock("/state")?
+                defer std.sys.Fs.Lock.release(move lock)
+                let (store, saved) = PoeStore.open("/state")?
+                let r = agent.PoeRuntime.from_snapshot(saved ?? wire.PoeSnapshot {})
+                assert (try poe_tick(mut store, mut r)) is .Err(.Io { .. })
+                let after = poe_snap()?
+                assert after.cap.used == 0 && after.attention.is_empty() && after.jobs.len() == 1
+            }
+        }
+    }
+}
+
+test "poe run fails on an unexpected poll error instead of blocking on input" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/t")])?
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture } {
+            provide { PoeBrokenPoll } {
+                std.sys.Stdio.CaptureControl.feed_text("pause\n")
+                let (code, _, err) = poe_cli(1_000, ["run"])?
+                assert code == 1 && err.contains("State unavailable") && !poe_snap()?.paused
+            }
+        }
+    }
+}
+
+test "poe run input manages reminders, decisions, snoozes and the visit, and outlives a refusal" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/t")])?
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture } {
+            provide { PoeUnpollable } {
+                std.sys.Stdio.CaptureControl.feed_text("remind add tea --due 9000\nremind add gone --due 9000\nremind cancel gone\nremind cancel nope\ndecide nope cancel\nsource add local --path /events\nbrief --mark-visited\nremind\nquit\n")
+                let (code, out, err) = poe_cli(1_000, ["run"])?
+                assert code == 0 && err == ""
+                for said in ["Added reminder tea.", "Canceled reminder gone.", "No pending reminder nope", "Unknown job nope", "Source local reads /events.", "Visit marked.", "Commands:"] {
+                    assert out.contains(said)
+                }
+                let snap = poe_snap()?
+                assert snap.reminders.len() == 2 && snap.sources.len() == 1 && snap.last_visit_at_ms == .Some(1_000)
+            }
+        }
+    }
+}
+
+test "poe a snoozed card is found again after a restart with its status unchanged" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/t")])?
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture } {
+            std.sys.write_text("/events", poe_fixture_line("r1"))?
+            let (a, _, _) = poe_cli(1_000, ["run", "--once", "--events", "/events"])?
+            let (b, out, _) = poe_cli(2_000, ["snooze", "event:build-42", "--until", "900000"])?
+            assert a == 0 && b == 0 && out.contains("Snoozed event:build-42.")
+            let (past, _, err) = poe_cli(2_000, ["snooze", "event:build-42", "--until", "2000"])?
+            assert past == 1 && err.contains("Cannot snooze")
+            let (c, _, _) = poe_cli(3_000, ["run", "--once"])?
+            let (d, page, _) = poe_cli(3_000, ["inbox"])?
+            assert c == 0 && d == 0 && page.contains("Build failed") && page.contains("Snoozed until")
+            assert poe_snap()?.jobs[0].state == .Queued && poe_snap()?.jobs[0].revision == 1
+        }
+    }
+}
+
+test "poe source add refuses a bad stale limit for the configured source" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/t")])?
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture } {
+            let (a, _, _) = poe_cli(1_000, ["source", "add", "local", "--path", "/x"])?
+            let (b, _, err) = poe_cli(1_000, ["source", "add", "local", "--path", "/x", "--stale-ms", "0"])?
+            assert a == 0 && b == 1 && err.contains("Invalid source") && !err.contains("corrupt")
+            assert poe_snap()?.sources[0].stale_after_ms == 300_000
+        }
+    }
+}
+
+test "poe a page read after midnight shows the new day's allowance" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/t")])?
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture } {
+            poe_save("/state", agent.PoeRuntime.from_snapshot(wire.PoeSnapshot { cap: wire.PoeDailyCap { day: "1970-01-01", used: 4 } }))?
+            let (code, out, _) = poe_cli(129_600_000, ["brief"])?
+            assert code == 0 && out.contains("Interruptions: 0/4 on 1970-01-02")
+            assert poe_snap()?.cap.used == 4
+        }
+    }
+}
+
+test "poe run shows the brief it marks as visited, and marks nothing it could not show" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/t")])?
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(env), std.sys.Stdio.Capture } {
+            let noon: i64 = 43_200_000
+            let (a, _, _) = poe_cli(noon, ["remind", "add", "tea", "--due", "${noon}"])?
+            assert a == 0
+            provide { PoeAt(noon, 0) } {
+                let lock = poe_lock("/state")?
+                defer std.sys.Fs.Lock.release(move lock)
+                let (store, saved) = PoeStore.open("/state")?
+                let r = agent.PoeRuntime.from_snapshot(saved ?? wire.PoeSnapshot {})
+                provide { PoeDeadOutput } {
+                    assert (try poe_control(mut store, mut r, "brief --mark-visited")) is .Err(.Io { .. })
+                }
+                assert poe_snap()?.last_visit_at_ms.is_none()
+                std.sys.Stdio.CaptureControl.clear_stdout()
+                assert !poe_control(mut store, mut r, "brief --mark-visited")?
+                let out = std.sys.Stdio.CaptureControl.stdout_text()?
+                assert out.contains("Unattended") && out.contains("Visit marked.")
+                assert poe_snap()?.last_visit_at_ms == .Some(noon)
+            }
+        }
+    }
+}

@@ -56,6 +56,16 @@ test "older models take budgets, off disables thinking and const becomes enum" {
     assert google_request(off, model, Options {}).body.contains(r#""thinkingConfig":{"thinkingBudget":0}"#)
 }
 
+test "model ids are encoded as one URL path segment" {
+    let plain = gemini("gemini-3-pro-preview")
+    let plain_req = wire.Request { model: plain.clone(), system: "", messages: [user("a")] }
+    assert google_request(plain_req, plain, Options {}).url == "https://generativelanguage.example/v1beta/models/gemini-3-pro-preview:streamGenerateContent?alt=sse"
+
+    let odd = gemini("models/gemini 4:preview")
+    let odd_req = wire.Request { model: odd.clone(), system: "", messages: [user("a")] }
+    assert google_request(odd_req, odd, Options {}).url == "https://generativelanguage.example/v1beta/models/models%2Fgemini%204%3Apreview:streamGenerateContent?alt=sse"
+}
+
 test "which model ids take a thinking level" {
     assert uses_thinking_level("gemini-3-flash-preview") && uses_thinking_level("gemini-3.8-flash")
     assert uses_thinking_level("x-gemini-4-argon") && uses_thinking_level("gemma4-9b")

@@ -47,6 +47,16 @@ test "long files are cut with the offset to continue from" {
     }
 }
 
+test "a non-positive limit still notes the lines left out" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live, wire.Abort.Never } {
+        put("/f.txt", numbered_lines(10))?
+        assert read_text_of("/", "{\"path\":\"f.txt\",\"limit\":-5}") == "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\n\n[5 more lines in file. Use offset=6 to continue.]"
+        assert read_text_of("/", "{\"path\":\"f.txt\",\"offset\":6,\"limit\":-10}") == "\n\n[5 more lines in file. Use offset=6 to continue.]"
+        assert read_text_of("/", "{\"path\":\"f.txt\",\"offset\":9,\"limit\":-3}") == "\n\n[2 more lines in file. Use offset=9 to continue.]"
+        assert read_text_of("/", "{\"path\":\"f.txt\",\"limit\":0}") == "\n\n[10 more lines in file. Use offset=1 to continue.]"
+    }
+}
+
 test "offset and limit select lines" {
     provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live, wire.Abort.Never } {
         put("/f.txt", numbered_lines(100))?

@@ -94,6 +94,28 @@ test "an agent's own tool is refused unless the user approves them all" {
     }
 }
 
+test "generic_acp_call keeps lines after its answer for the next call" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-acp-call-batch")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put("$dir/batch", "#!/bin/sh\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":1}}' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{}}'\nwhile :; do sleep 0.05; done\n")?
+        let _ = bash_says(setup_in(dir), "chmod +x batch")
+        let spawned = start_piped(setup_in(dir), "$dir/batch", [])?
+        let run = GenericAcpRun {
+            child: move spawned, pipes: Pipes {}, session: "here",
+            agent_id: "kiro", agent_name: "Kiro", model_id: "kiro", auto_approve: false,
+        }
+        let answer = generic_acp_call(mut run, "initialize", "{}", 500000000)
+        let left = take_lines(mut run.pipes)
+        let GenericAcpRun { child, bridges, .. } = move run
+        end_agent(move child, true)
+        for b in move bridges { b.close() }
+        assert answer is .Ok(one) && num_arg(one, "ok") == .Some(1.0)
+        assert left.len() == 1 && left[0].contains("\"method\":\"session/update\"")
+    }
+}
+
 test "acp provider lists stored models, falls back to base agent, and runs prompts" {
     provide { std.sys.Host, wire.Abort.Never } {
         let temp = std.test.TempDir.with_prefix("tools-generic-acp")?

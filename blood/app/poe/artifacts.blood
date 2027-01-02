@@ -1,0 +1,137 @@
+// Immutable patches and receipts under the private state folder: 0700 folders, 0600 files, never overwritten.
+namespace app
+
+priv const POE_PATCH_BYTES: u64 = 1_048_576
+priv const POE_RECEIPT_BYTES: u64 = 65_536
+
+priv fn poe_record_id(id: str) -> str fails { PoeFault } {
+    let ok = !id.is_empty() && id.len() <= 64
+    for c in id.chars() {
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c == '-') { ok = false }
+    }
+    if !ok { fail .Unsafe { path: id.clone(), reason: "a record id is 1-64 lowercase letters, digits or '-'" } }
+    id.clone()
+}
+
+// Each level below the state folder must be a real private folder; a planted link is refused.
+priv fn poe_record_dir(state_dir: str, parts: Vec<str>) -> str needs { std.sys.Fs } fails { PoeFault } {
+    let dir = state_dir.clone()
+    try {
+        poe_private(dir, .Dir, "700")?
+        for part in parts {
+            dir = std.path.join(dir, part)
+            if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(e) && e.kind != .Exists { fail e }
+            poe_private(dir, .Dir, "700")?
+        }
+    } catch { std.sys.IoError { path, kind } => fail .Io { path, reason: "$kind" }, e => fail e }
+    dir
+}
+
+priv fn poe_write_record(dir: str, name: str, text: str) -> str needs { std.sys.Fs } fails { PoeFault } {
+    let path = std.path.join(dir, name)
+    let temp = std.path.join(dir, "$name.tmp")
+    try {
+        if std.sys.Fs.exists(path)? { fail PoeFault.Changed { path: path.clone() } }
+        if std.sys.Fs.exists(temp)? { std.sys.Fs.remove(temp)? }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600u32)?
+        match try {
+            poe_fill(move fd, std.bytes.of_str(text))?
+            std.sys.Fs.rename(temp, path)?
+        } {
+            .Ok(_) => {}
+            .Err(e) => {
+                // This call created the file, so it is this call's to remove.
+                if std.sys.Fs.exists(temp)? { std.sys.Fs.remove(temp)? }
+                fail e
+            }
+        }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    } catch { std.sys.IoError { path, kind } => fail .Io { path, reason: "$kind" }, e => fail e }
+    path
+}
+
+priv fn poe_read_record(path: str, limit: u64) -> str needs { std.sys.Fs } fails { PoeFault } {
+    try {
+        poe_private(path, .File, "600")?
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit)?
+        bytes.to_str() catch { std.Malformed { .. } => fail PoeFault.Unsafe { path: path.clone(), reason: "it is not text" } }
+    } catch { std.sys.IoError { path: failed, kind } => fail .Io { path: failed, reason: "$kind" }, e => fail e }
+}
+
+pub fn poe_sha256(text: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text).view_of())) }
+
+/// Which saved patch is meant.
+pub struct PoePatchKey {
+    pub job_id: str
+    pub artifact_id: str
+}
+
+priv struct PoePatchPlace {
+    dir: str
+    name: str
+    relative: str
+}
+
+priv fn poe_patch_place(state_dir: str, key: PoePatchKey) -> PoePatchPlace needs { std.sys.Fs } fails { PoeFault } {
+    let job = poe_record_id(key.job_id)?
+    let name = "${poe_record_id(key.artifact_id)?}.patch"
+    let dir = poe_record_dir(state_dir, ["artifacts", job.clone()])?
+    PoePatchPlace { dir, name: name.clone(), relative: "artifacts/$job/$name" }
+}
+
+/// Saves a validated patch once. Returns its path relative to the state folder and its SHA-256.
+pub fn save_poe_patch(state_dir: str, key: PoePatchKey, patch_text: str) -> (str, str) needs { std.sys.Fs } fails { PoeFault } {
+    let _ = agent.poe_validate_patch(patch_text) catch { e => fail .Refused { reason: poe_patch_reason(e) } }
+    let place = poe_patch_place(state_dir, key)?
+    let _ = poe_write_record(place.dir, place.name, patch_text)?
+    (place.relative.clone(), poe_sha256(patch_text))
+}
+
+/// Refuses a patch whose bytes are not the ones that were saved.
+pub fn load_poe_patch(state_dir: str, key: PoePatchKey, expected_sha256: str) -> str needs { std.sys.Fs } fails { PoeFault } {
+    let place = poe_patch_place(state_dir, key)?
+    let path = std.path.join(place.dir, place.name)
+    let text = poe_read_record(path, POE_PATCH_BYTES)?
+    if poe_sha256(text) != expected_sha256 { fail .Changed { path } }
+    text
+}
+
+pub fn save_poe_receipt(state_dir: str, receipt: wire.PoeExecutionReceipt) -> str needs { std.sys.Fs } fails { PoeFault } {
+    let name = "${poe_record_id(receipt.id)?}.json"
+    let dir = poe_record_dir(state_dir, ["receipts"])?
+    let w = std.json.Writer.new()
+    w.value(receipt)
+    poe_write_record(dir, name, w.finish())?
+}
+
+pub fn load_poe_receipts_for_job(state_dir: str, job_id: str) -> Vec<wire.PoeExecutionReceipt>
+    needs { std.sys.Fs } fails { PoeFault } {
+    let job = poe_record_id(job_id)?
+    let dir = poe_record_dir(state_dir, ["receipts"])?
+    let names: Vec<str> = []
+    try {
+        for entry in std.sys.Fs.list(dir)? {
+            if entry.name.starts_with("$job-") && entry.name.ends_with(".json") { names.push(entry.name.clone()) }
+        }
+    } catch { e => fail poe_io(e) }
+    names.sort()
+    let found: Vec<wire.PoeExecutionReceipt> = []
+    for name in names {
+        let path = std.path.join(dir, name)
+        let text = poe_read_record(path, POE_RECEIPT_BYTES)?
+        let receipt = std.json.decode<wire.PoeExecutionReceipt>(text) catch {
+            std.json.Bad { .. } => fail .Unreadable { path: path.clone(), cause: .Corrupt }
+        }
+        if receipt.job_id == job { found.push(receipt) }
+    }
+    found
+}
+
+priv fn poe_patch_reason(e: agent.PoeSandboxError) -> str {
+    match e {
+        .Secret => "The patch holds a credential-shaped value",
+        .Path => "The patch names a path Poe does not allow",
+        .TooLarge => "The patch is too large",
+        _ => "The patch is not a plain unified diff",
+    }
+}

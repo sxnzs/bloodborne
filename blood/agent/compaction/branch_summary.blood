@@ -31,7 +31,8 @@ priv fn navigate(mut e: Engine, id: str, summarize: bool, instructions: str, tod
 
 /// The entries on the way to the leaf that are not on the way to `target`, oldest first.
 priv fn left_behind(s: Session, target: Option<str>) -> Vec<u64> {
-    let kept: Vec<u64> = if target is .Some(t) { s.path_to(t) } else { [] }
+    let kept: Set<u64> = Set.new()
+    if target is .Some(t) { for i in s.path_to(t) { kept.insert(i) } }
     let out: Vec<u64> = []
     for i in s.branch() { if !kept.contains(i) { out.push(i) } }
     out
@@ -93,7 +94,9 @@ priv fn branch_plan(s: Session, left: Vec<u64>, budget: u64) -> Plan {
     let at = left.len()
     while at > 0 {
         at -= 1
-        let e = s.entries[left[at]].clone()
+        // Tool results are never summarized, so do not clone their large payloads to skip them.
+        if s.entries[left[at]].kind is .Chat(.ToolResult(_)) { continue }
+        let e = s.entries[left[at]]
         let .Some(m) = message_after_edit(s, e, edits) else { continue }
         if m is .ToolResult(_) { continue }
         let cost = message_tokens(m)

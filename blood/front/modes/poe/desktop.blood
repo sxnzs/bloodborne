@@ -1,0 +1,21 @@
+// Poe's foreground panel is deliberately separate from transcripts, exports and remote event feeds.
+namespace front
+
+/// The input tools that will actually be offered, not just the requested mode.
+@derive(Copy)
+pub enum PoeDesktopMode { Observe, Control, ControlWithText }
+
+/// Identifies the destination and privileges before starting any model request.
+pub fn poe_desktop_panel(model: str, window: str, access: PoeDesktopMode) -> str {
+    let mode = match access {
+        .Observe => "Observe only",
+        .Control => "Pointer and keys · typing unavailable",
+        .ControlWithText => "Pointer, keys and typing",
+    }
+    "\nPoe desktop  /  $mode  /  5 min maximum\nWindow   ${safe_one(window)}\nModel    ${safe_one(model)}\n\nYour goal and approved screen crops go to this provider. Overlays may appear.\nThe latest crop stays in context until replaced. Model usage may cost money.\nEach action needs a fresh local answer. Ctrl+C stops the session.\n"
+}
+
+/// Don't clip an action. A confirmation belongs to the complete preview immediately above it.
+pub fn poe_desktop_question(window: str, action: str, seconds: u64, challenge: str) -> str {
+    "\nPoe desktop  /  ${seconds}s left  /  Ctrl+C stops\n${safe_one(window)}\n${safe_one(action)}\nAllow once: type $challenge or press Enter to stop > "
+}

@@ -111,19 +111,28 @@ priv fn aws_canonical_path(path: str) -> str {
     out
 }
 
+priv struct AwsQueryPair {
+    name: str,
+    value: str,
+}
+
 // Names and values encoded the AWS way, sorted by name and then value.
 priv fn aws_canonical_query(query: str) -> str {
-    let pairs: Vec<str> = []
+    let pairs: Vec<AwsQueryPair> = []
     for part in query.split("&") {
         if part.is_empty() { continue }
         let found: Option<u64> = try part.find("=")
         let at = found ?? part.len()
         let value: str = if at < part.len() { part[at + 1..].clone() } else { "" }
-        // `=` sorts before every unreserved byte, so sorting the joined pairs sorts by name first.
-        pairs.push("${aws_reencoded(part[0..at].clone())}=${aws_reencoded(value)}")
+        pairs.push(AwsQueryPair {
+            name: aws_reencoded(part[0..at].clone()),
+            value: aws_reencoded(value),
+        })
     }
-    pairs.sort()
-    std.text.join(pairs, "&")
+    pairs.sort_by { a, b => a.name.cmp(b.name).then(a.value.cmp(b.value)) }
+    let out: Vec<str> = Vec.with_capacity(pairs.len())
+    for pair in pairs { out.push("${pair.name}=${pair.value}") }
+    std.text.join(out, "&")
 }
 
 priv fn aws_reencoded(text: str) -> str {

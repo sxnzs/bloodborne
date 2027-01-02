@@ -156,7 +156,7 @@ pub fn is_overflow(m: wire.AssistantMessage, window: u64) -> bool {
         if overflow_text(text, m.provider) { return true }
     }
     if window == 0 { return false }
-    let input = m.usage.input + m.usage.cache_read
+    let input = m.usage.input + m.usage.cache_read + m.usage.cache_write
     if m.stop is .Stop { return input > window }
     m.stop is .Length && m.usage.output == 0 && input * 100 >= window * 99
 }

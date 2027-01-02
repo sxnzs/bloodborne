@@ -1,0 +1,450 @@
+// Route Poe before normal project startup.
+namespace app
+
+const POE_USAGE: str = """
+Usage: bloodborne poe demo | desktop [status | --help | [--model provider/id] [--control]]
+       bloodborne poe run [--once] [--events <jsonl>] [--poll-ms <ms>]
+       bloodborne poe inbox | brief [--mark-visited] | status
+       bloodborne poe pause | resume | stop
+       bloodborne poe snooze <job-id> --until <ms> [--revision <n>]
+       bloodborne poe remind add <id> --due <ms> [--every <ms>] [--deadline <ms>] [--title <text>] [--notes <text>]
+       bloodborne poe remind reschedule <id> --due <ms> | cancel <id>
+       bloodborne poe source add <id> --path <jsonl> [--stale-ms <ms>] | list
+       bloodborne poe handoff preview --project <dir> --goal <text> --check <cmd> [--check-arg <arg>]...
+                  [--model <provider/id>] [--title <text>] [--max-turns <n>] [--timeout-s <n>] [--deadline <ms>]
+       bloodborne poe handoff confirm <preview-id>
+       bloodborne poe work <job-id> [--model <provider/id>]
+       bloodborne poe diff <job-id> | receipts <job-id>
+       bloodborne poe decide <job-id> <approve|deny|cancel|request-changes|reconcile|complete>
+                  [--id <id>] [--revision <n>] [--effect <kind>] [--target <t>] [--op <id>] [--reason <text>]
+
+State commands also take --state-dir <dir> and --profile <name>. Times are Unix milliseconds.
+BLOODBORNE_POE_STATE_DIR replaces the default state folder; --state-dir wins over it.
+While `run` holds the state, type its commands at its input. `handoff` and `work` are not among
+them and are refused until `run` quits.
+`handoff preview` takes its model from --model or BLOODBORNE_POE_MODEL. `work --model` must name that same model.
+A handoff works on a copy of the committed files, never on the project itself, and never commits or pushes.
+Checks run under bubblewrap and systemd-run without network. Allowed checks:
+  python3 -I -B -m unittest discover -s tests | python3 -I -B <test file>.py | pytest tests
+  cargo test --offline --locked | node --test <test file> | ctest --test-dir tests --output-on-failure
+`source add` with the configured id reads the file again from its start.
+"""
+
+priv struct PoeWords {
+    words: Vec<str> = []
+    flags: Map<str, str>
+}
+
+priv fn PoeWords.flag(p: PoeWords, name: str) -> str { p.flags.lookup(name) ?? "" }
+
+priv fn poe_words(args: Vec<str>) -> PoeWords fails { PoeFault } {
+    let p = PoeWords { flags: Map.new() }
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if !word.starts_with("--") { p.words.push(word); continue }
+        let value = if word == "--once" || word == "--mark-visited" {
+            "yes"
+        } else {
+            if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") { fail .Refused { reason: "$word needs a value" } }
+            i += 1
+            args[i - 1].clone()
+        }
+        if p.flags.contains(word) { fail .Refused { reason: "$word is given twice" } }
+        p.flags.insert(word, value)
+    }
+    p
+}
+
+priv fn poe_number(p: PoeWords, name: str, fallback: Option<i64>) -> i64 fails { PoeFault } {
+    let text = p.flag(name)
+    if text.is_empty() {
+        let .Some(value) = fallback else { fail .Refused { reason: "$name is required" } }
+        return value
+    }
+    let value = std.num.parse_i64(text) catch { _ => fail .Refused { reason: "$name takes a whole number" } }
+    if value < 0 { fail .Refused { reason: "$name cannot be negative" } }
+    value
+}
+
+priv fn poe_decision_kind(word: str) -> Option<wire.PoeDecisionKind> {
+    match word {
+        "approve" => .Some(.Approve),
+        "deny" => .Some(.Deny),
+        "cancel" => .Some(.Cancel),
+        "request-changes" => .Some(.RequestChanges),
+        "reconcile" => .Some(.ReconcileUnknown),
+        "complete" => .Some(.Complete),
+        _ => .None,
+    }
+}
+
+priv fn poe_effect(name: str) -> Option<wire.PoeEffectKind> fails { PoeFault } {
+    match name {
+        "" => .None,
+        "read_input" => .Some(.ReadInput),
+        "prepare_patch" => .Some(.PreparePatch),
+        "run_check" => .Some(.RunCheck),
+        "send_external" => .Some(.SendExternal),
+        "push_branch" => .Some(.PushBranch),
+        "delete_data" => .Some(.DeleteData),
+        "desktop_control" => .Some(.DesktopControl),
+        _ => fail .Refused { reason: "Unknown effect $name" },
+    }
+}
+
+// Which flags and how many words each command takes, checked before any state is touched.
+priv fn poe_shape_ok(p: PoeWords, words: u64, flags: Vec<str>) -> bool {
+    if p.words.len() != words { return false }
+    for name in p.flags.keys_view() {
+        if name != "--state-dir" && name != "--profile" && !flags.contains(name) { return false }
+    }
+    true
+}
+
+priv fn poe_path(path: str) -> str needs { std.sys.Fs } fails { PoeFault } {
+    if path.starts_with("/") { return std.path.normalize(path) }
+    let cwd = std.sys.Fs.resolve(".") catch { std.sys.IoError { kind, .. } => fail .Io { path: ".", reason: "$kind" } }
+    std.path.normalize(std.path.join(cwd, path))
+}
+
+priv fn poe_revision(p: PoeWords) -> Option<u64> fails { PoeFault } {
+    if p.flag("--revision").is_empty() { return .None }
+    .Some(poe_number(p, "--revision", .None)?.to_u64())
+}
+
+// A command typed at `poe run`. The state folder is the one the runtime holds.
+priv fn poe_input_change(words: Vec<str>, shown: wire.PoeSnapshot) -> Option<PoeChange> needs { std.sys.Fs } fails { PoeFault } {
+    let p = poe_words(words)?
+    if p.words.is_empty() || p.flags.contains("--state-dir") || p.flags.contains("--profile") { return .None }
+    if p.words[0] == "brief" && p.flags.contains("--mark-visited") && poe_shape_ok(p, 1, ["--mark-visited"]) {
+        return .Some(.MarkVisited { shown: shown.clone() })
+    }
+    poe_parse_change(p)?
+}
+
+priv fn poe_parse_change(p: PoeWords) -> Option<PoeChange> needs { std.sys.Fs } fails { PoeFault } {
+    let name = p.words[0].clone()
+    if (name == "pause" || name == "resume" || name == "stop") && poe_shape_ok(p, 1, []) {
+        return .Some(if name == "pause" { PoeChange.Pause } else if name == "resume" { PoeChange.Resume } else { PoeChange.Stop })
+    }
+    if name == "snooze" && poe_shape_ok(p, 2, ["--until", "--revision"]) {
+        return .Some(.Snooze { job_id: p.words[1].clone(), revision: poe_revision(p)?, until_ms: poe_number(p, "--until", .None)? })
+    }
+    if p.words.len() != 3 { return .None }
+    let verb = p.words[1].clone()
+    let id = p.words[2].clone()
+    if name == "remind" && verb == "add" && poe_shape_ok(p, 3, ["--due", "--every", "--deadline", "--title", "--notes"]) {
+        let deadline: Option<i64> = if p.flag("--deadline").is_empty() { .None } else { .Some(poe_number(p, "--deadline", .None)?) }
+        let title = p.flag("--title")
+        return .Some(.RemindAdd { item: wire.PoeReminder {
+            id: id.clone(), title: if title.is_empty() { id } else { title },
+            due_at_ms: poe_number(p, "--due", .None)?, interval_ms: poe_number(p, "--every", .Some(0))?,
+            deadline_ms: deadline, notes: p.flag("--notes"),
+        } })
+    }
+    if name == "remind" && verb == "reschedule" && poe_shape_ok(p, 3, ["--due"]) {
+        return .Some(.Reschedule { id, due_ms: poe_number(p, "--due", .None)? })
+    }
+    if name == "remind" && verb == "cancel" && poe_shape_ok(p, 3, []) { return .Some(.CancelReminder { id }) }
+    if name == "source" && verb == "add" && poe_shape_ok(p, 3, ["--path", "--stale-ms"]) {
+        if p.flag("--path").is_empty() { fail .Refused { reason: "--path is required" } }
+        return .Some(.AddSource { id, path: poe_path(p.flag("--path"))?, stale_ms: poe_number(p, "--stale-ms", .Some(300_000))? })
+    }
+    if name == "decide" && poe_shape_ok(p, 3, ["--id", "--revision", "--effect", "--target", "--op", "--reason"]) {
+        // Here the second word is the job and the third is the decision.
+        let .Some(kind) = poe_decision_kind(id) else { return .None }
+        return .Some(.Decide {
+            job_id: verb, kind, id: p.flag("--id"), revision: poe_revision(p)?, effect: poe_effect(p.flag("--effect"))?,
+            target: p.flag("--target"), operation_id: p.flag("--op"), reason: p.flag("--reason"),
+        })
+    }
+    .None
+}
+
+priv fn poe_dir(p: PoeWords) -> str needs { std.sys.Env, std.sys.Fs } fails { PoeFault } {
+    let flag = p.flag("--state-dir")
+    let profile = p.flag("--profile")
+    poe_state_dir(if flag.is_empty() { .None } else { .Some(flag) }, if profile.is_empty() { "default" } else { profile })?
+}
+
+// The change is already saved when this is printed, so a lost line must not look like a lost change.
+priv fn poe_print_saved(text: str) needs { std.sys.Stdio } fails { PoeFault } {
+    match try poe_print(text) {
+        .Ok(_) => {}
+        .Err(.Io { path, reason }) => fail .Io { path, reason: "$reason (the change is saved)" },
+        .Err(fault) => fail fault,
+    }
+}
+
+priv fn poe_bad_usage() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    complain(POE_USAGE)
+    1
+}
+
+priv fn poe_state_command(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll } fails { PoeFault } {
+    let p = poe_words(args)?
+    if p.words.is_empty() { return poe_bad_usage() }
+    let name = p.words[0].clone()
+    if name == "handoff" {
+        if !poe_shape_ok(p, 3, []) || p.words[1] != "confirm" { return poe_bad_usage() }
+        poe_print_saved(poe_confirm(poe_dir(p)?, p.words[2])?)?
+        return 0
+    }
+    if name == "diff" || name == "receipts" {
+        if !poe_shape_ok(p, 2, []) { return poe_bad_usage() }
+        poe_print(poe_job_page(poe_dir(p)?, name, p.words[1])?)?
+        return 0
+    }
+    if name == "run" {
+        if !poe_shape_ok(p, 1, ["--once", "--events", "--poll-ms"]) { return poe_bad_usage() }
+        let poll_ms = poe_number(p, "--poll-ms", .Some(500))?
+        if poll_ms < 10 || poll_ms > 3_600_000 { fail PoeFault.Refused { reason: "--poll-ms is 10 to 3600000" } }
+        let events = if p.flag("--events").is_empty() { "" } else { poe_path(p.flag("--events"))? }
+        run_poe_foreground(poe_dir(p)?, PoeRunOptions { events, once: p.flags.contains("--once"), poll_ms })?
+        return 0
+    }
+    let marking = name == "brief" && p.flags.contains("--mark-visited")
+    let page = (name == "inbox" && poe_shape_ok(p, 1, [])) || (name == "status" && poe_shape_ok(p, 1, []))
+        || (name == "brief" && poe_shape_ok(p, 1, ["--mark-visited"]))
+    let listing = name == "source" && poe_shape_ok(p, 2, []) && p.words[1] == "list"
+    if page || listing {
+        let dir = poe_dir(p)?
+        let .Some(snap) = load_snapshot_readonly(dir)? else {
+            say("No Poe state yet at $dir.\n")
+            return 0
+        }
+        if listing {
+            let now = poe_wall_ms()
+            let sources = agent.poe_brief(snap, now, 24).sources
+            if sources.is_empty() { say("No sources configured.\n") }
+            for source in sources { say(front.render_poe_source(source, true)) }
+        } else {
+            poe_print(poe_page(snap, name))?
+            // Marking needs the writer lock, so the page is shown even when it is refused.
+            if marking { say(poe_change(dir, .MarkVisited { shown: snap.clone() })?) }
+        }
+        return 0
+    }
+    let .Some(change) = poe_parse_change(p)? else { return poe_bad_usage() }
+    say(poe_change(poe_dir(p)?, change)?)
+    0
+}
+
+priv struct PoePreviewWords {
+    flags: Map<str, str>
+    check_args: Vec<str> = []
+}
+
+// `--check-arg` repeats and its value is taken as written, also when it starts with `--`.
+priv fn poe_preview_words(args: Vec<str>) -> PoePreviewWords fails { PoeFault } {
+    let p = PoePreviewWords { flags: Map.new() }
+    let known: Vec<str> = ["--project", "--goal", "--check", "--check-arg", "--model", "--title", "--max-turns", "--timeout-s", "--deadline", "--state-dir", "--profile"]
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i].clone()
+        if !known.contains(name) { fail .Refused { reason: "Unknown word $name. See poe --help" } }
+        if i + 1 >= args.len() || args[i + 1].is_empty() { fail .Refused { reason: "$name needs a value" } }
+        if name == "--check-arg" {
+            p.check_args.push(args[i + 1].clone())
+        } else {
+            if p.flags.contains(name) { fail .Refused { reason: "$name is given twice" } }
+            p.flags.insert(name.clone(), args[i + 1].clone())
+        }
+        i += 2
+    }
+    p
+}
+
+priv fn poe_handoff_preview(args: Vec<str>) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PoeFault } {
+    let words = poe_preview_words(args)?
+    let p = PoeWords { flags: words.flags.clone() }
+    for name in ["--project", "--goal", "--check"] {
+        if p.flag(name).is_empty() { fail .Refused { reason: "$name is required" } }
+    }
+    let argv: Vec<str> = [p.flag("--check")]
+    for arg in words.check_args { argv.push(arg.clone()) }
+    agent.poe_validate_check_argv(argv) catch { _ => fail .Refused { reason: "The check is not one of Poe's allowed commands. See poe --help" } }
+    let model = p.flag("--model")
+    if model.is_empty() { model = std.sys.Env.var_non_empty("BLOODBORNE_POE_MODEL") ?? "" }
+    if model.is_empty() { fail .Refused { reason: "--model provider/id is required (or set BLOODBORNE_POE_MODEL)" } }
+    let project = std.sys.Fs.resolve(poe_path(p.flag("--project"))?) catch { std.sys.IoError { path, kind } => fail .Io { path, reason: "$kind" }, e => fail e }
+    let base = poe_git_head(project)?
+    let now = poe_wall_ms()
+    let deadline = poe_number(p, "--deadline", .Some(now + 86_400_000))?
+    let turns = poe_number(p, "--max-turns", .Some(12))?.to_u64()
+    let timeout = poe_number(p, "--timeout-s", .Some(60))?.to_u64()
+    let goal = p.flag("--goal")
+    let title = p.flag("--title")
+    if title.is_empty() { title = goal[..goal.floor_char_boundary(std.num.min(goal.len(), 80))].clone() }
+    // The same request gives the same preview, so asking twice cannot make two jobs.
+    let spec = std.text.join([project.clone(), base.clone(), std.text.join(argv, "\0"), model.clone(), goal.clone(), title.clone(), "$turns", "$timeout", p.flag("--deadline")], "\0")
+    let preview = wire.PoeHandoffPreview {
+        preview_id: poe_sha256(spec)[..32].clone(), project_dir: project, destination_label: "This computer / isolated project copy",
+        base_revision: base, title, goal, check_argv: argv, allowed_effects: [.ReadInput, .PreparePatch, .RunCheck],
+        never_do: ["commit, push or open a pull request", "write to the original project", "use the network from a check"],
+        model, limits: wire.PoeLimits { max_turns: turns, deadline_ms: deadline }, timeout_s: timeout, created_at_ms: now,
+    }
+    let dir = poe_dir(p)?
+    let lock = poe_lock(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let (store, saved) = PoeStore.open(dir)?
+    let runtime = agent.PoeRuntime.from_snapshot(saved ?? wire.PoeSnapshot {})
+    // An unconfirmed card whose default deadline passed is renewed under a new id.
+    let renewing = true
+    while renewing {
+        renewing = false
+        for old in runtime.previews {
+            if old.preview_id != preview.preview_id { continue }
+            if old.confirmed_job_id.is_some() || now < old.limits.deadline_ms || !p.flag("--deadline").is_empty() {
+                return front.render_poe_handoff_preview(old, true)
+            }
+            preview.preview_id = poe_sha256("${preview.preview_id}\0${old.limits.deadline_ms}")[..32].clone()
+            renewing = true
+            break
+        }
+    }
+    let next = runtime.clone()
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    match try next.create_handoff_preview(preview, home) {
+        .Ok(_) => {}
+        .Err(.Capacity) => fail .Refused { reason: "Poe state has no room for another preview" },
+        .Err(_) => fail .Refused { reason: "Poe refuses this handoff: check the project folder, the model name (provider/id), the limits and deadline, and that no text holds a credential" },
+    }
+    store.commit(mut runtime, next)?
+    front.render_poe_handoff_preview(preview, true)
+}
+
+priv fn poe_confirm(dir: str, preview_id: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { PoeFault } {
+    let lock = poe_lock(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let (store, saved) = PoeStore.open(dir)?
+    let runtime = agent.PoeRuntime.from_snapshot(saved ?? wire.PoeSnapshot {})
+    let found: Option<wire.PoeHandoffPreview> = .None
+    for p in runtime.previews { if p.preview_id == preview_id { found = .Some(p.clone()) } }
+    let .Some(preview) = found else { fail .Refused { reason: "Unknown preview $preview_id" } }
+    if preview.confirmed_job_id is .Some(id) { return "Already confirmed: $id\n" }
+    let head = poe_git_head(preview.project_dir)?
+    let next = runtime.clone()
+    let id = match try next.confirm_handoff_preview(preview_id, head, poe_wall_ms()) {
+        .Ok(id) => id,
+        .Err(.Stale) => fail .Refused { reason: "The project moved or the deadline passed since the preview. Make a new preview." },
+        .Err(_) => fail .Refused { reason: "This preview cannot be confirmed" },
+    }
+    store.commit(mut runtime, next)?
+    "Queued $id. Start it: bloodborne poe work $id\n"
+}
+
+priv fn poe_job_page(dir: str, page: str, job_id: str) -> str needs { std.sys.Fs } fails { PoeFault } {
+    let .Some(snap) = load_snapshot_readonly(dir)? else { fail .Refused { reason: "No Poe state yet at $dir." } }
+    let found: Option<wire.PoeJob> = .None
+    for job in snap.jobs { if job.id == job_id { found = .Some(job.clone()) } }
+    let .Some(job) = found else { fail .Refused { reason: "Unknown job $job_id" } }
+    if page == "receipts" {
+        let receipts: Vec<wire.PoeExecutionReceipt> = []
+        for receipt in snap.receipts { if receipt.job_id == job_id { receipts.push(receipt.clone()) } }
+        let out = front.render_poe_receipts(job_id, receipts, true)
+        // Runs the worker asked for are kept as files only: they never count as evidence.
+        let others: u64 = 0
+        let interrupted: Vec<wire.PoeExecutionReceipt> = []
+        for saved in load_poe_receipts_for_job(dir, job_id)? {
+            if job.receipt_ids.contains(saved.id) { continue }
+            if saved.id.ends_with("-base") || saved.id.ends_with("-patched") { interrupted.push(saved.clone()) } else { others += 1 }
+        }
+        if !interrupted.is_empty() {
+            out.push("\nRun by the host for an attempt that was never saved, so NOT evidence:\n")
+            out.push(front.render_poe_receipts(job_id, interrupted, true))
+        }
+        if !job.uncertainties.is_empty() {
+            out.push("\nUncertain:\n")
+            for text in job.uncertainties { out.push("  - ${front.safe_one(text)}\n") }
+        }
+        if others > 0 { out.push("\nThe worker also ran the check $others time(s); see receipts/ in the state folder.\n") }
+        return out
+    }
+    let latest: Option<wire.PoeArtifact> = .None
+    for artifact in job.artifacts { if artifact.kind == "patch" { latest = .Some(artifact.clone()) } }
+    let .Some(artifact) = latest else { fail .Refused { reason: "$job_id has no patch yet" } }
+    let text = load_poe_patch(dir, PoePatchKey { job_id: job_id.clone(), artifact_id: artifact.id.clone() }, artifact.sha256)?
+    let stats = agent.poe_patch_stats(text) catch { e => fail .Refused { reason: poe_patch_reason(e) } }
+    front.render_poe_diff(job_id, stats, text, true)
+}
+
+priv fn poe_work(args: Vec<str>) -> u8
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Random } fails { PoeFault } {
+    let p = poe_words(args)?
+    if !poe_shape_ok(p, 2, ["--model"]) { return poe_bad_usage() }
+    let job_id = p.words[1].clone()
+    let dir = poe_dir(p)?
+    let .Some(snap) = load_snapshot_readonly(dir)? else { fail .Refused { reason: "No Poe state yet at $dir." } }
+    let pinned = ""
+    for job in snap.jobs { if job.id == job_id { pinned = job.model.clone() } }
+    if pinned.is_empty() { fail .Refused { reason: "$job_id is not a confirmed handoff" } }
+    let asked = p.flag("--model")
+    if !asked.is_empty() && asked != pinned {
+        fail .Refused { reason: "$job_id was confirmed for $pinned, not $asked. Make a new preview to use another model." }
+    }
+    let wanted = pinned
+    let place = here(Args {})
+    let settings = agent.settings_from("{}", "{}")
+    let notices: Vec<str> = []
+    let .Ok(config) = try provider_config(Args {}, place, settings, mut notices) else { fail .Refused { reason: "Cannot load the model catalog" } }
+    provide { PoeStopWatch(dir.clone(), job_id.clone()), ai.Transport.Curl, ai.Provider.Live(config), agent.Pause.Live } {
+        let found: Option<wire.Model> = .None
+        for m in wire.Provider.models() {
+            if ai.is_ported(m.api) && "${m.provider}/${m.id}" == wanted { found = .Some(m.clone()) }
+        }
+        let .Some(model) = found else { fail PoeFault.Refused { reason: "No credentials or no such model: $wanted (see --list-models)" } }
+        let job = run_poe_worker_chain(dir, job_id, model, PoeChainOptions {})?
+        let report = "${front.safe_one(job.id)}: ${job.state.label()}\n"
+        if job.attempts.len() > 0 && job.attempts[job.attempts.len() - 1].result is .Some(result) {
+            report.push("${front.safe_one(result.summary)}\n")
+        }
+        report.push("See: bloodborne poe receipts $job_id | poe diff $job_id\n")
+        poe_print_saved(report)?
+        if job.state == .ReadyForReview { 0u8 } else { 1u8 }
+    }
+}
+
+/// The walkthrough stays offline. Desktop access is local and explicit.
+pub fn run_poe(args: Vec<str>) -> u8
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll } {
+    if args.is_empty() { return poe_bad_usage() }
+    if args[0] == "-h" || args[0] == "--help" {
+        say("$POE_USAGE\n")
+        return 0
+    }
+    if args[0] == "desktop" { return poe_desktop_command(args) }
+    if args[0] == "demo" {
+        if args.len() > 1 {
+            complain("Unexpected argument \"${args[1]}\". $POE_USAGE")
+            return 1
+        }
+        let report = agent.run_poe_demo()
+        say(front.render_poe_demo(report, std.sys.Stdio.is_tty(1)))
+        return 0
+    }
+    let known: Vec<str> = ["run", "inbox", "brief", "status", "pause", "resume", "stop", "remind", "source", "decide", "snooze", "handoff", "work", "diff", "receipts"]
+    if !known.contains(args[0]) {
+        complain("Unknown poe subcommand \"${args[0]}\". $POE_USAGE")
+        return 1
+    }
+    try {
+        if args[0] == "work" {
+            poe_work(args)?
+        } else if args[0] == "handoff" && args.len() > 1 && args[1] == "preview" {
+            poe_print_saved(poe_handoff_preview(args.slice(2, args.len()))?)?
+            0u8
+        } else {
+            poe_state_command(args)?
+        }
+    } catch {
+        fault => {
+            complain(fault.message())
+            1
+        }
+    }
+}

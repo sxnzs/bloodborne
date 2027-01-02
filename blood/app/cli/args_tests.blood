@@ -129,3 +129,18 @@ test "the help page has the words of the plain one" {
     let shown = help_page(Ink { on: true })
     assert shown.contains("\x1b[1;38;5;203mCommands:\x1b[0m") && shown.replace("\x1b[1;38;5;203m", "").replace("\x1b[2m", "").replace("\x1b[0m", "") == HELP
 }
+
+test "the help page lists every poe command" {
+    for line in ["poe demo", "poe run|inbox|brief|status", "poe pause|resume|stop", "poe remind|source|decide", "poe snooze",
+        "poe handoff preview|confirm", "poe work|diff|receipts", "poe desktop"] {
+        assert HELP.contains("  $line ")
+    }
+}
+
+test "parse_args routes poe subcommand words untouched" {
+    let a = parse_args(["poe", "demo"])
+    assert a.errors.is_empty() && a.poe_args == .Some(["demo"])
+    let bad = parse_args(["poe", "run", "--foo"])
+    assert bad.errors.is_empty() && bad.poe_args == .Some(["run", "--foo"])
+    assert parse_args(["--", "poe"]).poe_args.is_none() && parse_args(["--", "poe"]).messages == ["poe"]
+}

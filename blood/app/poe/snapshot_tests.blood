@@ -1,0 +1,170 @@
+// Real git fixtures: what a copy holds, what never runs, and patches that must apply exactly.
+namespace app
+
+// A disposable folder directly under /tmp: the sandbox refuses hidden path parts, which TempDir names have.
+// resolve() so macOS /tmp, a symlink to /private/tmp, is not the path Poe is given.
+priv fn poe_test_dir() -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let nonce = std.sys.Random.bytes(8) catch { _ => fail std.sys.IoError { path: "/tmp", kind: .NotFound } }
+    let dir = "/tmp/poe-test-${std.enc.hex_str(nonce.view_of())}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    std.sys.Fs.resolve(dir)?
+}
+
+// The live sandbox is Linux-only: bubblewrap, systemd-run and a user bus.
+priv fn poe_linux_sandbox() -> bool { std.os.target() is .Linux }
+
+priv fn poe_test_remove(dir: str) needs { std.sys.Fs } {
+    let gone = try std.sys.Fs.remove_tree(dir)
+    assert gone.is_ok()
+}
+
+priv fn poe_test_write(dir: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(dir, path)
+    std.sys.Fs.make_dir_all(poe_parent(full))?
+    std.sys.write_text(full, text)?
+}
+
+priv fn poe_test_read(dir: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(std.path.join(dir, path))?
+}
+
+priv fn poe_test_git(dir: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } fails { PoeFault } {
+    let argv: Vec<str> = ["-C", dir.clone()]
+    for arg in args { argv.push(arg.clone()) }
+    let env: Vec<str> = [
+        "PATH=/usr/bin", "HOME=/dev/null", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid",
+    ]
+    let ran = provide { wire.Abort.Never } { poe_exec("/usr/bin/git", argv, env, 20_000, 65_536)? }
+    assert ran.code == 0
+    poe_text(ran.out.view_of(), "git")?
+}
+
+priv fn poe_test_commit(dir: str, message: str) -> str needs { std.sys.Process, std.sys.Clock } fails { PoeFault } {
+    let _ = poe_test_git(dir, ["add", "-A", "-f"])?
+    let _ = poe_test_git(dir, ["commit", "-q", "--allow-empty", "-m", message.clone()])?
+    poe_git_head(dir)?
+}
+
+priv const POE_BROKEN: str = "def add(a, b):\n    return a - b\n"
+priv const POE_FIXED: str = "def add(a, b):\n    return a + b\n"
+
+// A project with one failing test, a tracked secret, a tracked link and hostile git settings.
+priv fn poe_test_project(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, PoeFault } {
+    let project = std.path.join(root, "project")
+    let sentinel = std.path.join(root, "ran")
+    std.sys.Fs.make_dir_all(project)?
+    let _ = poe_test_git(project, ["init", "-q"])?
+    poe_test_write(project, "calc.py", POE_BROKEN)?
+    poe_test_write(project, "tests/test_calc.py", "import sys, unittest\nsys.path.insert(0, \".\")\nimport calc\n\nclass Add(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(calc.add(2, 3), 5)\n")?
+    poe_test_write(project, ".env", "API_KEY=sk-fixture-value\n")?
+    poe_test_write(project, "nested/.ENV", "X=1\n")?
+    poe_test_write(project, "key.txt", "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n")?
+    std.sys.Fs.symlink("/etc/passwd", std.path.join(project, "link.py"))?
+    let _ = poe_test_commit(project, "start")?
+    let script = std.path.join(root, "hostile.sh")
+    poe_put(script, std.bytes.of_str("#!/bin/sh\ntouch $sentinel\ncat\n").view_of(), 0o700)?
+    for (key, value) in [("core.fsmonitor", script.clone()), ("filter.x.smudge", script.clone()), ("filter.x.clean", script.clone()), ("diff.external", script.clone())] {
+        let _ = poe_test_git(project, ["config", key.clone(), value.clone()])?
+    }
+    poe_test_write(project, ".git/info/attributes", "*.py filter=x\n")?
+    poe_put(std.path.join(project, ".git/hooks/pre-commit"), std.bytes.of_str("#!/bin/sh\ntouch $sentinel\n").view_of(), 0o700)?
+    project
+}
+
+test "a snapshot holds committed source only, runs no repository program and leaves the project alone" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let root = poe_test_dir()?
+        defer poe_test_remove(root)
+        let project = poe_test_project(root)?
+        let head = poe_git_head(project)?
+        // Uncommitted work never reaches the copy.
+        poe_test_write(project, "calc.py", "dirty = True\n")?
+        let dest = std.path.join(root, "copy")
+        let copy = create_poe_snapshot(project, head, dest)?
+        assert poe_test_read(dest, "calc.py")? == POE_BROKEN && copy.files == 2
+        for absent in [".git", ".env", "nested/.ENV", "key.txt", "link.py"] { assert !std.sys.Fs.exists(std.path.join(dest, absent))? }
+        for name in [".env", "key.txt", "link.py"] { assert copy.skipped.contains(name) }
+        assert (std.sys.Fs.stat(dest)?.mode & 0o777) == 0o700
+        assert (std.sys.Fs.stat(std.path.join(dest, "calc.py"))?.mode & 0o777) == 0o600
+        assert !std.sys.Fs.exists(std.path.join(root, "ran"))?
+        assert poe_test_read(project, "calc.py")? == "dirty = True\n"
+        // A second copy into the same place is refused, as is a subfolder of the work tree.
+        assert (try create_poe_snapshot(project, head, dest)) is .Err(_)
+        assert (try create_poe_snapshot(std.path.join(project, "tests"), head, std.path.join(root, "sub"))) is .Err(.Refused { .. })
+        assert !std.sys.Fs.exists(std.path.join(root, "sub"))?
+    }
+}
+
+test "the host diff rebuilds the edit exactly; shifted, repeated and hostile patches are refused" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let root = poe_test_dir()?
+        defer poe_test_remove(root)
+        let base = std.path.join(root, "base")
+        let edited = std.path.join(root, "edited")
+        let replay = std.path.join(root, "replay")
+        for dir in [base.clone(), edited.clone(), replay.clone()] {
+            poe_test_write(dir, "src/a.py", "one\r\ntwo\nthree\n")?
+        }
+        assert compute_poe_unified_diff(base, edited)? == ""
+        poe_test_write(edited, "src/a.py", "one\r\n2\nthree\n")?
+        poe_test_write(edited, "src/new.py", "fresh\n")?
+        let patch = compute_poe_unified_diff(base, edited)?
+        assert patch.contains("--- a/src/a.py\n+++ b/src/a.py\n") && patch.contains("--- a/src/new.py\n")
+        apply_poe_patch_to_snapshot(replay, patch)?
+        assert compute_poe_unified_diff(replay, edited)? == ""
+        assert (try apply_poe_patch_to_snapshot(replay, patch)) is .Err(.Refused { .. })
+        // Shifted by one line: GNU patch would search for it; this must not.
+        poe_test_write(base, "src/a.py", "zero\none\r\ntwo\nthree\n")?
+        assert (try apply_poe_patch_to_snapshot(base, patch)) is .Err(.Refused { .. })
+        assert !std.sys.Fs.exists(std.path.join(base, "src/new.py"))?
+        for hostile in ["--- a/../x.py\n+++ b/../x.py\n@@ -0,0 +1 @@\n+x\n", "--- a//etc/x.py\n+++ b//etc/x.py\n@@ -0,0 +1 @@\n+x\n", "--- a/.git/config\n+++ b/.git/config\n@@ -0,0 +1 @@\n+x\n"] {
+            assert (try apply_poe_patch_to_snapshot(replay, hostile)) is .Err(.Refused { .. })
+        }
+        std.sys.Fs.symlink(root, std.path.join(replay, "out"))?
+        assert (try apply_poe_patch_to_snapshot(replay, "--- a/out/x.py\n+++ b/out/x.py\n@@ -0,0 +1 @@\n+x\n")) is .Err(.Unsafe { .. })
+        assert !std.sys.Fs.exists(std.path.join(root, "x.py"))?
+    }
+}
+
+test "a diff that cannot be applied exactly is refused" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let root = poe_test_dir()?
+        defer poe_test_remove(root)
+        let base = std.path.join(root, "base")
+        let edited = std.path.join(root, "edited")
+        poe_test_write(base, "a.py", "x\n")?
+        poe_test_write(edited, "a.py", "x")?
+        assert (try compute_poe_unified_diff(base, edited)) is .Err(.Refused { .. })
+        poe_test_write(edited, "a.py", "token = 'sk-abc'\n")?
+        assert (try compute_poe_unified_diff(base, edited)) is .Err(.Refused { .. })
+        std.sys.Fs.remove(std.path.join(edited, "a.py"))?
+        assert (try compute_poe_unified_diff(base, edited)) is .Err(.Refused { .. })
+    }
+}
+
+test "data files are copied unless they hold a credential, and an empty file can be filled" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        let root = poe_test_dir()?
+        defer poe_test_remove(root)
+        let project = poe_test_project(root)?
+        poe_test_write(project, "data.json", "{\"n\": 1}\n")?
+        poe_test_write(project, "settings.yaml", "api_key: \"abcdefgh12345678\"\n")?
+        poe_test_write(project, "pkg/__init__.py", "")?
+        let _ = poe_test_git(project, ["-c", "filter.x.clean=cat", "-c", "core.fsmonitor=false", "add", "-A"])?
+        let _ = poe_test_git(project, ["-c", "core.fsmonitor=false", "commit", "-q", "--no-verify", "-m", "data"])?
+        let head = poe_git_head(project)?
+        let base = std.path.join(root, "base")
+        let copy = create_poe_snapshot(project, head, base)?
+        assert std.sys.Fs.exists(std.path.join(base, "data.json"))? && copy.skipped.contains("settings.yaml")
+        assert !std.sys.Fs.exists(std.path.join(base, "settings.yaml"))?
+        let edited = std.path.join(root, "edited")
+        let replay = std.path.join(root, "replay")
+        let _ = create_poe_snapshot(project, head, edited)?
+        let _ = create_poe_snapshot(project, head, replay)?
+        poe_test_write(edited, "pkg/__init__.py", "NAME = 1\n")?
+        let patch = compute_poe_unified_diff(base, edited)?
+        apply_poe_patch_to_snapshot(replay, patch)?
+        assert poe_test_read(replay, "pkg/__init__.py")? == "NAME = 1\n"
+    }
+}

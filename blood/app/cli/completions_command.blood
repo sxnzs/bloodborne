@@ -46,7 +46,7 @@ _bloodborne() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     cword=$COMP_CWORD
 
-    local subcommands="serve attach auth claude-go mcp doctor completions"
+    local subcommands="serve attach auth claude-go mcp doctor poe completions"
     local opts="-p --print --mode --model --provider --models --api-key --thinking --agent --plan --ask --list-models -c --continue -r --resume --session --export --session-id --fork --session-dir --no-session -n --name -t --tools -xt --exclude-tools -nt --no-tools -nbt --no-builtin-tools --system-prompt --append-system-prompt --skill -ns --no-skills --prompt-template -np --no-prompt-templates --theme --use-theme --no-themes --tui-mode --verbose --offline -nc --no-context-files -a --approve -na --no-approve --no-mcp --agent-dir -h --help -v --version"
 
     if [[ $cword -eq 1 ]]; then
@@ -71,6 +71,45 @@ _bloodborne() {
             if [[ $cword -eq 2 ]]; then
                 COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
                 return 0
+            fi
+            return 0
+            ;;
+        poe)
+            if [[ $cword -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "demo desktop run inbox brief status pause resume stop remind source decide snooze handoff work diff receipts" -- "$cur") )
+                return 0
+            fi
+            local flags="--state-dir --profile"
+            case "${COMP_WORDS[2]}" in
+                demo) return 0 ;;
+                desktop) flags="--model --control --help" ;;
+                run) flags="$flags --once --events --poll-ms" ;;
+                brief) flags="$flags --mark-visited" ;;
+                remind) flags="$flags --due --every --deadline --title --notes" ;;
+                source) flags="$flags --path --stale-ms" ;;
+                decide) flags="$flags --id --revision --effect --target --op --reason" ;;
+                snooze) flags="$flags --until --revision" ;;
+                handoff) if [[ "${COMP_WORDS[3]}" == preview ]]; then flags="$flags --project --goal --check --check-arg --model --title --max-turns --timeout-s --deadline"; fi ;;
+                work) flags="$flags --model" ;;
+            esac
+            if [[ "$prev" == --effect ]]; then
+                COMPREPLY=( $(compgen -W "read_input prepare_patch run_check send_external push_branch delete_data desktop_control" -- "$cur") )
+            elif [[ "$prev" == --events || "$prev" == --path ]]; then
+                COMPREPLY=( $(compgen -f -- "$cur") )
+            elif [[ "$prev" == --state-dir || "$prev" == --project ]]; then
+                COMPREPLY=( $(compgen -d -- "$cur") )
+            elif [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "$flags" -- "$cur") )
+            elif [[ $cword -eq 3 && "${COMP_WORDS[2]}" == remind ]]; then
+                COMPREPLY=( $(compgen -W "add reschedule cancel" -- "$cur") )
+            elif [[ $cword -eq 3 && "${COMP_WORDS[2]}" == source ]]; then
+                COMPREPLY=( $(compgen -W "add list" -- "$cur") )
+            elif [[ $cword -eq 3 && "${COMP_WORDS[2]}" == handoff ]]; then
+                COMPREPLY=( $(compgen -W "preview confirm" -- "$cur") )
+            elif [[ $cword -eq 3 && "${COMP_WORDS[2]}" == desktop ]]; then
+                COMPREPLY=( $(compgen -W "status" -- "$cur") )
+            elif [[ $cword -eq 4 && "${COMP_WORDS[2]}" == decide ]]; then
+                COMPREPLY=( $(compgen -W "approve deny cancel request-changes reconcile complete" -- "$cur") )
             fi
             return 0
             ;;
@@ -133,6 +172,7 @@ _bloodborne() {
         'claude-go:Run Claude Code on an OpenCode Go plan'
         'mcp:Inspect or edit configured MCP servers'
         'doctor:Check runtime dependencies and configuration'
+        'poe:Run Poe companion commands'
         'completions:Print shell completion script'
     )
 
@@ -156,6 +196,44 @@ _bloodborne() {
         completions)
             if (( CURRENT == 3 )); then
                 compadd bash zsh fish
+            fi
+            return
+            ;;
+        poe)
+            if (( CURRENT == 3 )); then
+                compadd demo desktop run inbox brief status pause resume stop remind source decide snooze handoff work diff receipts
+                return
+            fi
+            local -a flags
+            flags=(--state-dir --profile)
+            case "${words[3]}" in
+                demo) return ;;
+                desktop) flags=(--model --control --help) ;;
+                run) flags+=(--once --events --poll-ms) ;;
+                brief) flags+=(--mark-visited) ;;
+                remind) flags+=(--due --every --deadline --title --notes) ;;
+                source) flags+=(--path --stale-ms) ;;
+                decide) flags+=(--id --revision --effect --target --op --reason) ;;
+                snooze) flags+=(--until --revision) ;;
+                handoff) [[ "${words[4]}" == preview ]] && flags+=(--project --goal --check --check-arg --model --title --max-turns --timeout-s --deadline) ;;
+                work) flags+=(--model) ;;
+            esac
+            if [[ "${words[CURRENT-1]}" == --effect ]]; then
+                compadd read_input prepare_patch run_check send_external push_branch delete_data desktop_control
+            elif [[ "${words[CURRENT-1]}" == (--events|--path|--state-dir|--project) ]]; then
+                _files
+            elif [[ "${words[CURRENT]}" == -* ]]; then
+                compadd -- $flags
+            elif (( CURRENT == 4 )) && [[ "${words[3]}" == remind ]]; then
+                compadd add reschedule cancel
+            elif (( CURRENT == 4 )) && [[ "${words[3]}" == source ]]; then
+                compadd add list
+            elif (( CURRENT == 4 )) && [[ "${words[3]}" == handoff ]]; then
+                compadd preview confirm
+            elif (( CURRENT == 4 )) && [[ "${words[3]}" == desktop ]]; then
+                compadd status
+            elif (( CURRENT == 5 )) && [[ "${words[3]}" == decide ]]; then
+                compadd approve deny cancel request-changes reconcile complete
             fi
             return
             ;;
@@ -216,7 +294,7 @@ _bloodborne "$@"
 "#
 
 const FISH_COMPLETIONS: str = r#"# fish completion for bloodborne
-set -l subcommands serve attach auth claude-go mcp doctor completions
+set -l subcommands serve attach auth claude-go mcp doctor poe completions
 
 complete -c bloodborne -n "not __fish_seen_subcommand_from $subcommands" -a serve -d "Serve the agent over HTTP with a built-in web UI"
 complete -c bloodborne -n "not __fish_seen_subcommand_from $subcommands" -a attach -d "Attach a client to a running serve instance"
@@ -224,10 +302,50 @@ complete -c bloodborne -n "not __fish_seen_subcommand_from $subcommands" -a auth
 complete -c bloodborne -n "not __fish_seen_subcommand_from $subcommands" -a claude-go -d "Run Claude Code on an OpenCode Go plan"
 complete -c bloodborne -n "not __fish_seen_subcommand_from $subcommands" -a mcp -d "Inspect or edit configured MCP servers"
 complete -c bloodborne -n "not __fish_seen_subcommand_from $subcommands" -a doctor -d "Check runtime dependencies and configuration"
+complete -c bloodborne -n "not __fish_seen_subcommand_from $subcommands" -a poe -d "Run Poe companion commands"
 complete -c bloodborne -n "not __fish_seen_subcommand_from $subcommands" -a completions -d "Print shell completion script"
 
 complete -c bloodborne -n "__fish_seen_subcommand_from auth" -a "list login logout"
 complete -c bloodborne -n "__fish_seen_subcommand_from mcp" -a "list add remove"
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and not __fish_seen_subcommand_from demo desktop run inbox brief status pause resume stop remind source decide snooze handoff work diff receipts" -a "demo desktop run inbox brief status pause resume stop remind source decide snooze handoff work diff receipts"
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from remind; and not __fish_seen_subcommand_from add reschedule cancel" -a "add reschedule cancel"
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from source; and not __fish_seen_subcommand_from add list" -a "add list"
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from desktop" -a "status"
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from decide" -a "approve deny cancel request-changes reconcile complete"
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and not __fish_seen_subcommand_from demo desktop" -l state-dir -r -d "State folder"
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and not __fish_seen_subcommand_from demo desktop" -l profile -x -d "State profile"
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from run" -l once
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from run" -l events -r
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from run" -l poll-ms -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from brief" -l mark-visited
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from remind" -l due -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from remind" -l every -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from remind" -l deadline -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from remind" -l title -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from remind" -l notes -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from source" -l path -r
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from source" -l stale-ms -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from decide" -l id -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from decide" -l revision -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from decide" -l effect -x -a "read_input prepare_patch run_check send_external push_branch delete_data desktop_control"
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from decide" -l target -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from decide" -l op -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from decide" -l reason -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from snooze" -l until -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from snooze" -l revision -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from desktop" -l model -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from desktop" -l control
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from handoff; and not __fish_seen_subcommand_from preview confirm" -a "preview confirm"
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from handoff; and __fish_seen_subcommand_from preview" -l project -r
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from handoff; and __fish_seen_subcommand_from preview" -l goal -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from handoff; and __fish_seen_subcommand_from preview" -l check -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from handoff; and __fish_seen_subcommand_from preview" -l check-arg -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from handoff; and __fish_seen_subcommand_from preview" -l model -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from handoff; and __fish_seen_subcommand_from preview" -l title -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from handoff; and __fish_seen_subcommand_from preview" -l max-turns -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from handoff; and __fish_seen_subcommand_from preview" -l timeout-s -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from handoff; and __fish_seen_subcommand_from preview" -l deadline -x
+complete -c bloodborne -n "__fish_seen_subcommand_from poe; and __fish_seen_subcommand_from work" -l model -x
 complete -c bloodborne -n "__fish_seen_subcommand_from completions" -a "bash zsh fish"
 
 complete -c bloodborne -s p -l print -d "Answer prompts, print last reply and exit"

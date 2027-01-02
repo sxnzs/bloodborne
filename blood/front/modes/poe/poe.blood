@@ -1,0 +1,255 @@
+// Pure renderers for Poe's pages.
+// `front` never calls a provider, tool, or OS service here.
+namespace front
+
+/// Renders a `wire.PoeDemoReport` into concise plain text for stdout or terminals.
+pub fn render_poe_demo(report: wire.PoeDemoReport, sanitize: bool) -> str {
+    let out: str = ""
+    let restart_note = match report.restarted_at_stage {
+        .Some(stage) => "restarted at ${stage.name()}",
+        .None => "no restart",
+    }
+    out.push("Poe — Offline Failed-Build Demo\n")
+    out.push("Job: ${clean(report.job.title, sanitize)} (${clean(report.job.id, sanitize)})\n")
+    out.push("Project: ${clean(report.job.project, sanitize)} @ ${clean(report.job.base_revision, sanitize)}\n")
+    out.push("State: ${report.job.state.label()} | $restart_note | fixture provider calls: ${report.provider_calls}\n")
+    push_section(mut out, "What Poe did", report.did, sanitize)
+    push_section(mut out, "What Poe verified", report.verified, sanitize)
+    push_section(mut out, "Still uncertain", report.uncertain, sanitize)
+    push_section(mut out, "Needs you", report.needs_me, sanitize)
+    out.push("\nTimeline:\n")
+    for entry in report.timeline {
+        let rev = "r${entry.job_revision}"
+        let att = if entry.attempt == 0 { "-" } else { "a${entry.attempt}" }
+        out.push("  [${entry.at_ms} $rev $att] ${clean(entry.kind, sanitize)}: ${clean(entry.summary, sanitize)}\n")
+    }
+    out
+}
+
+priv fn push_section(mut out: str, heading: str, items: Vec<str>, sanitize: bool) {
+    out.push("\n$heading:\n")
+    if items.is_empty() {
+        out.push("  - (none)\n")
+        return
+    }
+    for item in items {
+        out.push("  - ${clean(item, sanitize)}\n")
+    }
+}
+
+priv fn clean(text: str, sanitize: bool) -> str {
+    if sanitize { safe_one(text) } else { text.clone() }
+}
+
+/// Cards for what waits on the user. Coverage problems are named even when no card exists.
+pub fn render_poe_inbox(brief: wire.PoeBrief, sanitize: bool) -> str {
+    let out = "Poe inbox\n"
+    push_banner(mut out, brief)
+    push_cards(mut out, "Needs you", brief.needs_you, brief.more_needs_you, sanitize)
+    push_cards(mut out, "Ready for review", brief.ready_for_review, brief.more_review, sanitize)
+    push_cards(mut out, "Also open", brief.also_open, brief.more_open, sanitize)
+    push_coverage(mut out, brief, sanitize)
+    out
+}
+
+/// The `Today` page. It says nothing needs you only when `all_clear` is set.
+pub fn render_poe_brief(brief: wire.PoeBrief, sanitize: bool) -> str {
+    let out = "Poe — Today (${poe_when(brief.at_ms)})\n"
+    push_banner(mut out, brief)
+    push_cards(mut out, "Needs you", brief.needs_you, brief.more_needs_you, sanitize)
+    push_cards(mut out, "Ready for review", brief.ready_for_review, brief.more_review, sanitize)
+    push_cards(mut out, "Also open", brief.also_open, brief.more_open, sanitize)
+
+    out.push("\nUpcoming reminders:\n")
+    if brief.upcoming_reminders.is_empty() { out.push("  - (none)\n") }
+    for item in brief.upcoming_reminders { push_reminder(mut out, item, sanitize) }
+    push_more(mut out, brief.more_reminders)
+
+    let since = match brief.since_ms {
+        .Some(at) => "since ${poe_when(at)}",
+        .None => "no earlier visit",
+    }
+    out.push("\nUnattended work ($since):\n")
+    if brief.unattended_since_last_visit.is_empty() { out.push("  - (none)\n") }
+    for entry in brief.unattended_since_last_visit {
+        out.push("  - ${poe_when(entry.at_ms)} ${clean(entry.kind, sanitize)}: ${clean(entry.summary, sanitize)}\n")
+    }
+    push_more(mut out, brief.more_unattended)
+
+    if !brief.monitoring_gaps.is_empty() {
+        out.push("\nMonitoring gaps:\n")
+        for gap in brief.monitoring_gaps {
+            out.push("  - ${poe_when(gap.from_ms)} to ${poe_when(gap.to_ms)}: ${clean(gap.reason, sanitize)}\n")
+        }
+        push_more(mut out, brief.more_gaps)
+    }
+    push_coverage(mut out, brief, sanitize)
+
+    let quiet = if !brief.quiet.enabled { "off" } else {
+        let now = if brief.quiet_now { ", active now" } else { "" }
+        "${brief.quiet.start_hour}:00-${brief.quiet.end_hour}:00$now"
+    }
+    let day = if brief.cap.day.is_empty() { "no interruptions yet" } else { "on ${clean(brief.cap.day, sanitize)}" }
+    out.push("\nQuiet hours: $quiet. Interruptions: ${brief.cap.used}/${brief.cap.limit} $day. Deferred decisions: ${brief.deferred_decisions}.\n")
+    out.push("model calls: 0\n")
+    out
+}
+
+/// What the store holds. It describes saved state and never claims that a runtime is alive.
+pub fn render_poe_status(snap: wire.PoeSnapshot, sanitize: bool) -> str {
+    let paused = if snap.paused { "yes" } else { "no" }
+    let seen = match snap.last_wall_ms {
+        .Some(at) => poe_when(at),
+        .None => "never",
+    }
+    let out = "Poe status\nPaused: $paused\nLast monitored: $seen\n"
+    out.push("\nJobs (${snap.jobs.len()}):\n")
+    if snap.jobs.is_empty() { out.push("  - (none)\n") }
+    for job in snap.jobs {
+        out.push("  - ${clean(job.id, sanitize)} r${job.revision} [${job.state.name()}] ${clean(job.title, sanitize)}\n")
+        if job.pending_effect is .Some(effect) {
+            out.push("    awaiting approval: ${effect.name()} on ${clean(job.pending_target, sanitize)} op ${clean(job.pending_approval_op_id ?? "", sanitize)}\n")
+        }
+    }
+    out.push("\nReminders (${snap.reminders.len()}):\n")
+    if snap.reminders.is_empty() { out.push("  - (none)\n") }
+    for item in snap.reminders { push_reminder(mut out, item, sanitize) }
+    out.push("\nSources:\n")
+    if snap.sources.is_empty() { out.push("  - (none configured)\n") }
+    for source in snap.sources { push_source(mut out, source, sanitize) }
+    out
+}
+
+/// One source, with the health saved in it.
+pub fn render_poe_source(source: wire.PoeSourceStatus, sanitize: bool) -> str {
+    let out: str = ""
+    push_source(mut out, source, sanitize)
+    out
+}
+
+/// The card shown before a handoff starts. Nothing runs until the user confirms this exact preview.
+pub fn render_poe_handoff_preview(preview: wire.PoeHandoffPreview, sanitize: bool) -> str {
+    let state = match preview.confirmed_job_id {
+        .Some(id) => "Confirmed as ${clean(id, sanitize)}",
+        .None => "Not started",
+    }
+    let out = "${clean(preview.title, sanitize)}    $state\n"
+    out.push("Project:     ${clean(preview.project_dir, sanitize)}\n")
+    out.push("Destination: ${clean(preview.destination_label, sanitize)}\n")
+    out.push("Base:        ${clean(preview.base_revision, sanitize)} (committed files only; uncommitted changes are not included)\n")
+    out.push("Goal:        ${clean(preview.goal, sanitize)}\n")
+    let effects: Vec<str> = []
+    for effect in preview.allowed_effects { effects.push(effect.name()) }
+    out.push("Allowed:     ${std.text.join(effects, ", ")}\n")
+    // The argument list as it will run, so that no word boundary is hidden.
+    let argv: Vec<str> = []
+    for arg in preview.check_argv { argv.push("\"${clean(arg, sanitize)}\"") }
+    out.push("Check:       [${std.text.join(argv, ", ")}], ${preview.timeout_s} s limit, in a sandbox without network\n")
+    out.push("Model:       ${clean(preview.model, sanitize)}\n")
+    out.push("Limits:      ${preview.limits.max_turns} turns, ${preview.limits.max_attempts} attempts per stage, until ${poe_when(preview.limits.deadline_ms)}\n")
+    out.push("Never:\n")
+    if preview.never_do.is_empty() { out.push("  - (none listed)\n") }
+    for item in preview.never_do { out.push("  - ${clean(item, sanitize)}\n") }
+    if preview.confirmed_job_id.is_none() {
+        out.push("\nStart once: bloodborne poe handoff confirm ${clean(preview.preview_id, sanitize)}\n")
+    }
+    out
+}
+
+/// The saved patch of a job. The text keeps its lines; escapes are removed when `sanitize` is set.
+pub fn render_poe_diff(job_id: str, stats: wire.PoeDiffStats, patch_text: str, sanitize: bool) -> str {
+    let out = "Poe patch for ${clean(job_id, sanitize)}: ${stats.files_changed} file(s), +${stats.added_lines} -${stats.removed_lines}\n"
+    out.push("The original project is unchanged.\n\n")
+    out.push(if sanitize { safe(patch_text) } else { patch_text.clone() })
+    out
+}
+
+/// What the host itself ran. A receipt with a patch digest ran with that patch applied.
+pub fn render_poe_receipts(job_id: str, receipts: Vec<wire.PoeExecutionReceipt>, sanitize: bool) -> str {
+    let out = "Poe receipts for ${clean(job_id, sanitize)}\n"
+    if receipts.is_empty() { out.push("  - (none)\n") }
+    for receipt in receipts {
+        let ended = if receipt.timed_out { "timed out" } else { "exit ${receipt.exit_code}" }
+        let tree = if receipt.patch_sha256.is_empty() { "base" } else { "base + patch ${clean(receipt.patch_sha256, sanitize)}" }
+        out.push("\n${clean(receipt.id, sanitize)} [${receipt.stage.name()}] $ended after ${receipt.duration_ms} ms at ${poe_when(receipt.created_at_ms)}\n")
+        out.push("  Ran: ${clean(std.text.join(receipt.argv, " "), sanitize)}\n")
+        out.push("  On:  ${clean(receipt.base_revision, sanitize)} ($tree)\n")
+        for (name, text) in [("stdout", receipt.stdout_excerpt.clone()), ("stderr", receipt.stderr_excerpt.clone())] {
+            if text.is_empty() { continue }
+            out.push("  $name:\n")
+            for line in text.trim().split("\n") { out.push("    ${clean(line, sanitize)}\n") }
+        }
+    }
+    out
+}
+
+priv fn poe_when(ms: i64) -> str {
+    let ns = std.i64.checked_mul(ms, 1_000_000) catch { std.Overflow => return "(invalid time)" }
+    std.time.format_datetime_utc(std.time.utc(std.time.Timestamp { ns }))
+}
+
+priv fn poe_health(health: wire.PoeSourceHealth) -> str {
+    match health { .Healthy => "healthy", .Unavailable => "unavailable", .Stale => "stale", .Corrupt => "corrupt" }
+}
+
+priv fn push_source(mut out: str, source: wire.PoeSourceStatus, sanitize: bool) {
+    let checked = match source.last_checked_at_ms {
+        .Some(at) => "checked ${poe_when(at)}",
+        .None => "never checked",
+    }
+    out.push("  - ${clean(source.id, sanitize)} [${poe_health(source.health)}] ${clean(source.path, sanitize)} ($checked)\n")
+    if !source.detail.is_empty() { out.push("    ${clean(source.detail, sanitize)}\n") }
+}
+
+priv fn push_reminder(mut out: str, item: wire.PoeReminder, sanitize: bool) {
+    let status = match item.status { .Pending => "pending", .Fired => "fired", .Canceled => "canceled", .Expired => "expired" }
+    let every = if item.interval_ms == 0 { "" } else { ", every ${item.interval_ms} ms" }
+    out.push("  - ${clean(item.id, sanitize)} [$status] ${poe_when(item.due_at_ms)}$every: ${clean(item.title, sanitize)}\n")
+    if !item.notes.is_empty() { out.push("    ${clean(item.notes, sanitize)}\n") }
+}
+
+priv fn push_banner(mut out: str, brief: wire.PoeBrief) {
+    if brief.untrusted { out.push("STORE UNTRUSTED: the last save failed. Do not rely on this page.\n") }
+    if brief.paused { out.push("PAUSED: reminders are held until resume.\n") }
+}
+
+priv fn push_more(mut out: str, count: u64) {
+    if count > 0 { out.push("  ... $count more\n") }
+}
+
+priv fn push_cards(mut out: str, heading: str, cards: Vec<wire.PoeInboxItem>, more: u64, sanitize: bool) {
+    out.push("\n$heading:\n")
+    if cards.is_empty() { out.push("  - (none)\n") }
+    for card in cards {
+        out.push("  - ${clean(card.title, sanitize)} [${card.state.name()}] (${clean(card.job_id, sanitize)} r${card.job_revision})\n")
+        out.push("    Changed: ${clean(card.changed, sanitize)}\n")
+        out.push("    Why now: ${clean(card.reason, sanitize)}\n")
+        out.push("    Next: ${clean(card.next, sanitize)}\n")
+        if !card.artifact_ids.is_empty() {
+            out.push("    Artifacts: ${clean(std.text.join(card.artifact_ids, ", "), sanitize)}\n")
+        }
+        if card.snoozed_until_ms is .Some(until) { out.push("    Snoozed until ${poe_when(until)}\n") }
+        if card.held_for_quiet { out.push("    Held: quiet hours\n") }
+        if card.held_for_cap { out.push("    Held: daily interruption cap\n") }
+    }
+    push_more(mut out, more)
+}
+
+priv fn push_coverage(mut out: str, brief: wire.PoeBrief, sanitize: bool) {
+    if !brief.unavailable_or_stale_sources.is_empty() {
+        out.push("\nSources not current:\n")
+        for source in brief.unavailable_or_stale_sources { push_source(mut out, source, sanitize) }
+    }
+    if brief.all_clear { out.push("\nNothing needs you.\n"); return }
+    if brief.coverage_complete { return }
+    let why: Vec<str> = []
+    if brief.untrusted { why.push("store untrusted") }
+    if brief.sources.is_empty() { why.push("no event source configured") }
+    if !brief.unavailable_or_stale_sources.is_empty() { why.push("sources not current") }
+    if !brief.monitoring_gaps.is_empty() { why.push("monitoring gaps") }
+    if !brief.paused && !brief.upcoming_reminders.is_empty() && brief.upcoming_reminders[0].due_at_ms <= brief.at_ms {
+        why.push("overdue reminders")
+    }
+    if why.is_empty() { why.push("older history was trimmed") }
+    out.push("\nCoverage is incomplete (${std.text.join(why, ", ")}), so other items may be waiting.\n")
+}

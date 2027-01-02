@@ -163,9 +163,10 @@ test "health, page and state are answered and a command changes the state" {
             let page = answer_to(port, get("/"))
             wrong.unless(page.starts_with("HTTP/1.1 200 ") && page.contains("Content-Type: text/html") && page.ends_with("</html>\n"), page)
             wrong.unless(page.contains("Referrer-Policy: no-referrer\r\n"), page)
-            for ui_part in ["--ground: #090909", "id=\"model-select\"", "id=\"thinking-select\"", "id=\"ctx-fill\"", "diff-add"] {
+            for ui_part in ["--ground: #090909", "id=\"model-select\"", "id=\"thinking-select\"", "id=\"ctx-fill\"", "diff-add", "const rawQuery = location.search.replace", "decodeURIComponent(value)"] {
                 wrong.unless(page.contains(ui_part), "$ui_part in page")
             }
+            wrong.unless(!page.contains("URLSearchParams(location.search)"), "token parsed as a form query")
             let state = answer_to(port, get("/state"))
             wrong.unless(state.contains("Referrer-Policy: no-referrer\r\n"), state)
             for part in ["\"agentMode\":\"build\"", "\"thinkingLevel\":", "\"model\":{\"id\":\"one\"", "\"sessionId\":\"", "\"busy\":false", "\"todos\":[]"] {
@@ -213,7 +214,8 @@ test "a token guards everything but health and the page" {
             }
             wrong.unless(answer_to(port, get("/health")).starts_with("HTTP/1.1 200 "), "health")
             wrong.unless(answer_to(port, get("/")).starts_with("HTTP/1.1 200 "), "page")
-            wrong.unless(answer_to(port, get("/state?token=s3%2Bcret")).contains("\"agentMode\":\"build\""), "a refused command had an effect")
+            wrong.unless(answer_to(port, get("/state?token=s3+cret")).contains("\"agentMode\":\"build\""), "a raw plus token was read as a space")
+            wrong.unless(answer_to(port, get("/state?token=s3%2Bcret")).contains("\"agentMode\":\"build\""), "an encoded plus token was refused")
         }
         // The helper that quits the server sent the token in a header.
         assert wrong == []
@@ -543,5 +545,71 @@ test "a stalled listener is cut off without slowing health or other listeners" {
         Server.close(move server)
         for w in wrong.list { std.sys.Stdio.eprintln("wrong: $w") }
         assert wrong.list == []
+    }
+}
+
+priv fn data_frames(text: str) -> u64 { text.split("data: ").len() - 1 }
+
+test "a catch-up turn takes at most 256 events" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let events: std.sync.Channel<wire.Event> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move events)
+        for _ in 0..300 { let _ = events.send(.Notice { text: "n", is_error: false }) }
+        let hub = Hub.new()
+        let first = hub.catch_up(events, 0)
+        assert data_frames(std.text.from_utf8_lossy(first.view_of())) == 256
+        let second = hub.catch_up(events, 0)
+        assert data_frames(std.text.from_utf8_lossy(second.view_of())) == 44
+    }
+}
+
+test "a catch-up turn stops after 64 KiB" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        let events: std.sync.Channel<wire.Event> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move events)
+        let big = std.text.repeat("x", 2_000)
+        for _ in 0..100 { let _ = events.send(.Notice { text: big.clone(), is_error: false }) }
+        let hub = Hub.new()
+        let first = hub.catch_up(events, 0)
+        let count = data_frames(std.text.from_utf8_lossy(first.view_of()))
+        assert first.len() >= 65_536
+        assert count > 0 && count < 100
+        let second = hub.catch_up(events, 0)
+        assert !second.is_empty()
+    }
+}
+
+test "a trickling request is cut at the read deadline" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let opened = try std.sim.SimNet.pair()
+        let pair = match move opened {
+            .Ok(pair) => pair,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let (client, peer) = pair
+        let armed = try std.sys.Net.set_nonblocking(client, true)
+        assert armed.is_ok()
+        let commands: std.sync.Channel<wire.Command> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move commands)
+        let hub = Hub.new()
+        let c = Client { fd: move client, touched: 0, opened: 0 }
+        let bytes = "GET /"
+        let times: Vec<u64> = [0, 10_000_000_000, 20_000_000_000, 29_000_000_000]
+        for i in 0..times.len() {
+            let sent = try std.sys.Net.send(peer, std.bytes.of_str(bytes[i..i + 1].clone()).view_of())
+            assert sent.is_ok()
+            let step = c.step(hub, commands, "", times[i], 1_000_000)
+            assert !(step is .Over)
+        }
+        let sent = try std.sys.Net.send(peer, std.bytes.of_str(bytes[4..5].clone()).view_of())
+        assert sent.is_ok()
+        let ended = c.step(hub, commands, "", 30_000_000_000, 1_000_000)
+        assert ended is .Over
+        let Client { fd, .. } = c
+        std.sys.Net.close_quiet(move fd)
+        std.sys.Net.close_quiet(move peer)
     }
 }

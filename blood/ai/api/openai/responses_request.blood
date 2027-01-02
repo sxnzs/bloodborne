@@ -75,7 +75,7 @@ priv enum Dialect {
 
 /// Whether the credential is a ChatGPT sign-in token, whose endpoint refuses some fields.
 pub fn is_chatgpt_sign_in(model: wire.Model, key: str) -> bool {
-    model.provider == "openai" && model.base_url == "https://api.openai.com/v1" && !key.is_empty()
+    model.provider == "openai" && without_trailing_slash(model.base_url) == "https://api.openai.com/v1" && !key.is_empty()
         && !key.starts_with("sk-")
 }
 
