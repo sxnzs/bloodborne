@@ -55,6 +55,7 @@ pub fn final_report(last: Option<wire.Message>) -> Report {
 priv struct Run {
     records: RecordStream = RecordStream.new()
     last: Option<wire.Message> = .None
+    notice: str = ""
     status: Option<wire.Status> = .None
     header_sent: bool = false
     closed: bool = false
@@ -72,15 +73,21 @@ pub fn run_print(
 ) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     let run = Run {}
     for prompt in options.prompts {
-        if run.closed || run.broken { break }
+        run.last = .None
+        run.notice = ""
         let sent = commands.send(.Prompt { text: prompt.text.clone(), images: prompt.images.clone() })
         if sent.is_err() {
             run.closed = true
             break
         }
         pump(mut run, commands, events, options)
+        if run.closed || run.broken || run.failed { break }
     }
-    let report = final_report(run.last.clone())
+    if run.closed {
+        run.failed = true
+        std.sys.Stdio.eprintln("The agent stopped before it finished")
+    }
+    let report = final_report(run.last)
     let _ = commands.send(.Quit)
     drain(mut run, events, options)
     if options.format == .Json {
@@ -97,17 +104,22 @@ pub fn run_print(
 priv fn pump(mut run: Run, commands: std.sync.Channel<wire.Command>, events: std.sync.Channel<wire.Event>, options: PrintOptions) needs { std.sys.Stdio, std.sys.Clock } {
     loop {
         let event: wire.Event = events.recv() catch { std.sync.ChannelClosed => .Closed }
-        let settled = event is .Settled { .. }
         if event is .Closed {
             run.closed = true
-            run.failed = true
-            std.sys.Stdio.eprintln("The agent stopped before it finished")
             return
         }
         // Nobody is there to ask.
         if event is .CallWaits { request_id, .. } { let _ = commands.send(.AnswerCall { request_id: request_id.clone(), answer: .No }) }
         take(mut run, event, options)
-        if settled { return }
+        let .Settled { aborted } = event else { continue }
+        if run.last is .Some(.Assistant(_)) { return }
+        run.failed = true
+        if run.notice.is_empty() {
+            std.sys.Stdio.eprintln(if aborted { "Request aborted" } else { "The agent finished without a reply" })
+        } else if !options.verbose {
+            std.sys.Stdio.eprintln(safe(run.notice))
+        }
+        return
     }
 }
 
@@ -123,13 +135,14 @@ priv fn drain(mut run: Run, events: std.sync.Channel<wire.Event>, options: Print
     }
 }
 
-priv fn take(mut run: Run, move event: wire.Event, options: PrintOptions) needs { std.sys.Stdio, std.sys.Clock } {
+priv fn take(mut run: Run, event: wire.Event, options: PrintOptions) needs { std.sys.Stdio, std.sys.Clock } {
+    // Reset replays session history. Only MessageEnd can supply this prompt's reply.
     if event is .MessageEnd(message) { run.last = .Some(message.clone()) }
-    if event is .Reset { messages } && !messages.is_empty() {
-        run.last = messages.get_cloned(messages.len() - 1)
-    }
     if event is .Status(status) { run.status = .Some(status.clone()) }
-    if event is .Notice { text, is_error } && is_error && options.verbose { std.sys.Stdio.eprintln(safe(text)) }
+    if event is .Notice { text, is_error } && is_error {
+        if run.status is .Some(status) && status.busy { run.notice = text.clone() }
+        if options.verbose { std.sys.Stdio.eprintln(safe(text)) }
+    }
     if options.format == .Json {
         let lines = run.records.encode(event, std.sys.Clock.now() / 1_000_000)
         if !lines.is_empty() { send_header(mut run, options) }
