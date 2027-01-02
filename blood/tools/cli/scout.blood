@@ -339,7 +339,7 @@ priv fn is_blood_not_found(reason: str) -> bool {
 
 priv fn collect_decl_items(
     list: std.json.Value, symbol: str,
-    mut decl_lines: Vec<str>, mut seen_names: Vec<str>, mut qualified_names: Vec<str>, mut total_unique_decls: u64,
+    mut decl_lines: Vec<str>, mut seen_names: Vec<str>, mut qualified_names: Vec<str>,
 ) {
     let .List { items } = list else { return }
     for i in 0u64..items.len() {
@@ -352,10 +352,7 @@ priv fn collect_decl_items(
         decl_lines.push("$file: $sig")
         if !seen_names.contains(name.clone()) {
             seen_names.push(name.clone())
-            total_unique_decls += 1
-            if qualified_names.len() < 2 {
-                qualified_names.push(name.clone())
-            }
+            qualified_names.push(name.clone())
         }
     }
 }
@@ -374,7 +371,6 @@ priv fn query_blood_compiler(setup: Setup, ws_root: str, rel_in: str, symbol: st
     let decl_lines: Vec<str> = []
     let seen_names: Vec<str> = []
     let qualified_names: Vec<str> = []
-    let total_unique_decls: u64 = 0
     let sig_not_found = false
     match run_blood_query(setup, binary, ws_root, map_args, deadline) {
         .Ok(raw) => {
@@ -389,7 +385,7 @@ priv fn query_blood_compiler(setup: Setup, ws_root: str, rel_in: str, symbol: st
             if !(sigs is .List { .. }) {
                 return CompilerResult { header: "Compiler query failed (malformed sigs in blood map output); falling back to bgrep/bfd.\n" }
             }
-            collect_decl_items(sigs, symbol, mut decl_lines, mut seen_names, mut qualified_names, mut total_unique_decls)
+            collect_decl_items(sigs, symbol, mut decl_lines, mut seen_names, mut qualified_names)
         }
         .Err(reason) => {
             if !is_blood_not_found(reason) {
@@ -409,7 +405,7 @@ priv fn query_blood_compiler(setup: Setup, ws_root: str, rel_in: str, symbol: st
         match run_blood_query(setup, binary, ws_root, outline_args, deadline) {
             .Ok(raw) => {
                 if (try std.json.Value.parse(raw)) is .Ok(list) && list is .List { .. } {
-                    collect_decl_items(list, symbol, mut decl_lines, mut seen_names, mut qualified_names, mut total_unique_decls)
+                    collect_decl_items(list, symbol, mut decl_lines, mut seen_names, mut qualified_names)
                 }
             }
             .Err(reason) => {
@@ -432,12 +428,8 @@ priv fn query_blood_compiler(setup: Setup, ws_root: str, rel_in: str, symbol: st
             for qname in qualified_names { caller_lines.push("$qname: caller query failed ($reason)") }
         }
     }
-    let extra = total_unique_decls - qualified_names.len()
     let decls = sample_section("Compiler declarations:", std.text.join(decl_lines, "\n"), 9, 1400)
     let callers = sample_section("Compiler callers:", std.text.join(caller_lines, "\n"), 12, 1400)
-    if extra > 0u64 {
-        callers.push("(+$extra more declarations not queried for callers; pass a narrower path)\n")
-    }
     CompilerResult { decls, callers, found_decls: true }
 }
 
@@ -637,18 +629,12 @@ priv fn await_search(mut child: std.sys.IoChild, mut pipes: Pipes, deadline: u64
 }
 
 priv fn shape_search(code: u64, pipes: Pipes) -> CliResult {
-    let stdout = std.text.from_utf8_lossy(pipes.out.view_of())
-    let stderr = std.text.from_utf8_lossy(pipes.err.view_of())
-    let empty = code == 1 && stderr == "" && stdout == ""
-    let joined = if stderr == "" {
-        stdout.clone()
-    } else {
-        let head = stderr.trim_end()
-        "$head\n$stdout"
-    }
-    let cut = truncate_head(joined, MAX_LINES, MAX_BYTES)
+    let err_view = pipes.err.view_of()
+    let out_view = pipes.out.view_of()
+    let empty = code == 1 && err_view.len() == 0 && out_view.len() == 0
+    let (output, truncated) = truncate_head_bytes(err_view, out_view, MAX_LINES, MAX_BYTES)
     CliResult {
-        output: cut.content.clone(), exit_code: code, truncated: cut.truncated(), is_error: code != 0 && !empty,
+        output, exit_code: code, truncated, is_error: code != 0 && !empty,
     }
 }
 

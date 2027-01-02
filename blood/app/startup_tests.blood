@@ -127,7 +127,7 @@ test "PI_OFFLINE counts as --offline" {
 }
 
 test "--list-models says on stderr why models are missing" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.awslc.Sys } {
         let temp = std.test.TempDir.with_prefix("app-list-models")?
         defer std.test.TempDir.close_quiet(move temp)
         let dir = temp.path()

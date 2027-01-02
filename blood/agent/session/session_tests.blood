@@ -192,3 +192,57 @@ test "a failed append rolls back memory and leaves the session file untouched" {
         assert after.starts_with(before) && after.contains("\"parentId\":\"b1\"") && after.contains("\"name\":\"Kept\"")
     }
 }
+
+test "save_if_conversation and fork_file stream sessions past 64 KiB including oversized lines" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = Session.start("/work", .Some("/sdir"), "stream-1", .None)
+        let path = s.path ?? ""
+        let big = "abcdefgh".repeat(9000) // 72 KiB (> SESSION_WRITE_CHUNK)
+        let huge_msg = user_text(big, 1).to_json()
+        let _ = s.append("message") { mut w => w.field_raw("message", huge_msg) ?? () }?
+        for i in 0..8 {
+            let chunk = "01234567".repeat(1200) // 9.6 KiB each, pushes total well past 128 KiB
+            let msg = user_text("$i:$chunk", i + 2).to_json()
+            let _ = s.append("message") { mut w => w.field_raw("message", msg) ?? () }?
+        }
+        let disk = std.sys.Fs.read_text(path)?
+        assert disk == s.whole_text()
+        let forked = fork_file(path, "/work", "/fdir", "stream-2")?
+        let fpath = forked.path ?? ""
+        let fdisk = std.sys.Fs.read_text(fpath)?
+        assert fdisk == forked.whole_text()
+        let back = Session.read(fpath)?
+        assert back.entries.len() == 9
+        for i in 0..9u64 { assert back.line(i) == s.line(i) }
+    }
+}
+
+test "session_header reuses a 4 KiB buffer across non-JSON preambles and multiple files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/h")?
+        let junk = "not json ".repeat(120) // > 1 KiB per line
+        let preamble: str = ""
+        for _ in 0..8 { preamble.push("$junk\n") } // > 8 KiB (> HEADER_CHUNK)
+        std.sys.write_text("/h/a.jsonl", "$preamble  $HEAD  \n$USER\n")?
+        std.sys.write_text("/h/b.jsonl", "{\"type\":\"session\",\"version\":3,\"id\":\"s-2\",\"timestamp\":\"2024-12-03T14:00:00.000Z\",\"cwd\":\"/other\"}\n")?
+        std.sys.write_text("/h/c.jsonl", "still not json\n")?
+        let buf = std.bytes.Bytes.with_capacity(HEADER_CHUNK)
+        let ha = session_header_with("/h/a.jsonl", mut buf)
+        assert ha is .Some(h) && h.id == "s-1" && h.cwd == "/work"
+        let hb = session_header_with("/h/b.jsonl", mut buf)
+        assert hb is .Some(h) && h.id == "s-2" && h.cwd == "/other"
+        assert session_header_with("/h/c.jsonl", mut buf) is .None
+        assert find_session_by_id("/h", "s-2", .Some("/other")) == .Some("/h/b.jsonl")
+        assert find_session_by_id("/h", "s-1", .Some("/other")) is .None
+    }
+}
+
+test "Session.read stores trimmed Loaded slices for CRLF and padded lines" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.write_text("/pad.jsonl", "\r\n  $HEAD  \r\n\t $USER \t\r\n  $ANSWER\r\n")?
+        let s = Session.read("/pad.jsonl")?
+        assert s.entries.len() == 2
+        assert s.line(0) == USER && s.line(1) == ANSWER
+    }
+}
+

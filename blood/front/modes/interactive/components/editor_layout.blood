@@ -8,36 +8,63 @@ pub struct Row {
     pub end: u64
 }
 
+priv fn is_plain_ascii_range(text: str, from: u64, to: u64) -> bool {
+    let b: [u8] = text
+    for i in from..to {
+        if b[i] < 0x20u8 || b[i] >= 0x7Fu8 { return false }
+    }
+    true
+}
+
 /// The rows of `text` wrapped to `width` cells. There is always at least one.
 pub fn layout_rows(text: str, width: u64) -> Vec<Row> {
     let room = if width < 1 { 1 } else { width }
     let rows: Vec<Row> = []
+    let bytes: [u8] = text
+    let len = bytes.len()
     let start: u64 = 0
     loop {
-        let end = (std.text.find_from(text, "\n", start) catch { std.NotFound { .. } => text.len() })
-        let at = start
-        loop {
-            let cut = ui.tokens.wrap_break_with(text, at, end, room, .Unicode)
-            let next = if cut.next > at { cut.next } else { end }
-            if next >= end {
-                rows.push(Row { start: at, end })
-                break
+        let end = std.bytes.find_byte(bytes, start, len, '\n')
+        if end - start <= room && is_plain_ascii_range(text, start, end) {
+            rows.push(Row { start, end })
+        } else {
+            let at = start
+            loop {
+                let cut = ui.tokens.wrap_break_with(text, at, end, room, .Unicode)
+                let next = if cut.next > at { cut.next } else { end }
+                if next >= end {
+                    rows.push(Row { start: at, end })
+                    break
+                }
+                rows.push(Row { start: at, end: next })
+                at = next
             }
-            rows.push(Row { start: at, end: next })
-            at = next
         }
-        if end >= text.len() { break }
+        if end >= len { break }
         start = end + 1
     }
     rows
 }
 
+// Updates `editor.layout_cache` if text revision or width changed.
+priv fn ensure_layout(mut editor: Editor, width: u64) {
+    let room = if width < 1 { 1 } else { width }
+    if !editor.layout_cache.is_empty() && editor.layout_rev == editor.rev && editor.layout_width == room {
+        return
+    }
+    editor.layout_cache = layout_rows(editor.text, room)
+    editor.layout_rev = editor.rev
+    editor.layout_width = room
+}
+
 /// The row holding byte `cursor`, and the cell column in it.
 pub fn cursor_at(text: str, rows: Vec<Row>, cursor: u64) -> (u64, u64) {
-    let found: u64 = 0
-    for i in 0..rows.len() {
-        if rows[i].start <= cursor { found = i }
+    let (low, high) = (0u64, rows.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if rows[middle].start <= cursor { low = middle + 1 } else { high = middle }
     }
+    let found = low.saturating_sub(1)
     let row = rows[found]
     let to = if cursor < row.end { cursor } else { row.end }
     (found, cells(text[row.start..to]))
@@ -45,6 +72,10 @@ pub fn cursor_at(text: str, rows: Vec<Row>, cursor: u64) -> (u64, u64) {
 
 // The offset in a row closest to column `column`.
 priv fn offset_at(text: str, row: Row, column: u64) -> u64 {
+    if is_plain_ascii_range(text, row.start, row.end) {
+        let want = row.start.saturating_add(column)
+        return if want < row.end { want } else { row.end }
+    }
     let at = row.start
     let used: u64 = 0
     while at < row.end {
@@ -58,10 +89,10 @@ priv fn offset_at(text: str, row: Row, column: u64) -> u64 {
 
 /// Moves the cursor one row up; at the first row, to the start and then into history.
 pub fn Editor.up(mut editor: Editor, width: u64) {
-    let rows = layout_rows(editor.text, width)
-    let (row, column) = cursor_at(editor.text, rows, editor.cursor)
+    ensure_layout(mut editor, width)
+    let (row, column) = cursor_at(editor.text, editor.layout_cache, editor.cursor)
     if row > 0 {
-        editor.move_to(offset_at(editor.text, rows[row - 1], column))
+        editor.move_to(offset_at(editor.text, editor.layout_cache[row - 1], column))
     } else if editor.is_empty() || editor.cursor == 0 || editor.is_browsing() {
         editor.history_back()
     } else {
@@ -71,10 +102,10 @@ pub fn Editor.up(mut editor: Editor, width: u64) {
 
 /// Moves the cursor one row down; past the last row, forward in history.
 pub fn Editor.down(mut editor: Editor, width: u64) {
-    let rows = layout_rows(editor.text, width)
-    let (row, column) = cursor_at(editor.text, rows, editor.cursor)
-    if row + 1 < rows.len() {
-        editor.move_to(offset_at(editor.text, rows[row + 1], column))
+    ensure_layout(mut editor, width)
+    let (row, column) = cursor_at(editor.text, editor.layout_cache, editor.cursor)
+    if row + 1 < editor.layout_cache.len() {
+        editor.move_to(offset_at(editor.text, editor.layout_cache[row + 1], column))
     } else if editor.is_browsing() {
         editor.history_forward()
     } else {

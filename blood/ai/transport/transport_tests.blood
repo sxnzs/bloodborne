@@ -165,6 +165,7 @@ test "native transport delivers requests intact and responses as they arrive" {
         std.sys.Host,
         std.tasks.PoolTasks,
         http.DnsLookup,
+        tls.Disabled,
         AbortSwitch,
         Transport.Native,
     } {
@@ -200,7 +201,7 @@ test "curl takes an idle limit of zero as no limit" {
 
 // #8: Refuse an unknown method before attempting to connect.
 test "the native transport refuses an unknown method" {
-    provide { std.sys.Host, http.DnsLookup, AbortSwitch, Transport.Native } {
+    provide { std.sys.Host, http.DnsLookup, tls.Disabled, AbortSwitch, Transport.Native } {
         let (seen, how) = exchange(HttpCall { method: "PATCH", url: "http://127.0.0.1:1/" }, 0)
         assert how == "network: Unsupported HTTP method: PATCH"
         assert seen.status == 0
@@ -212,6 +213,7 @@ test "the native transport takes an idle limit of zero as no limit" {
         std.sys.Host,
         std.tasks.PoolTasks,
         http.DnsLookup,
+        tls.Disabled,
         AbortSwitch,
         Transport.Native,
     } {

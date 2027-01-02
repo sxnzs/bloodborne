@@ -241,7 +241,7 @@ test "over curl a signed Bedrock reply streams, fails and aborts" {
 }
 
 test "over the native transport a signed Bedrock reply streams, fails and aborts" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, AbortSwitch, Transport.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, AbortSwitch, Transport.Native } {
         let (listener, base) = listen_local()?
         defer { std.sys.Net.close(move listener) ?? () }
         let stop = std.sync.Atomic.new(false)

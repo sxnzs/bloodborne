@@ -60,7 +60,7 @@ See [the full runtime requirements table](blood/README.md#what-the-binary-needs-
 
 ### Build from source
 
-You need the [Blood toolchain](https://blood-lang.org/) v0.0.24, Clang 16 or newer, and `lld`. Prebuilt Linux (`x64`, `arm64`) and macOS (`arm64`) archives are published on releases, or you can build from source:
+You need the [Blood toolchain](https://blood-lang.org/) v0.0.30, Clang 16 or newer (Clang 18+ on Linux `arm64`, Apple Clang 17+ on macOS `arm64`), and `lld`. Prebuilt Linux (`x64`, `arm64`) and macOS (`arm64`) archives are published on releases, or you can build from source:
 
 ```bash
 git clone https://github.com/sxnzs/bloodborne.git

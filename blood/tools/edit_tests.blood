@@ -197,18 +197,28 @@ test "written bytes normalize to what was diffed, for mixed line endings" {
     }
 }
 
+priv layer DenyWrite(locked: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let writes = match how {
+            .Read | .ReadNonBlock | .ReadNonBlockNoFollow => false,
+            _ => true,
+        }
+        if path == locked && writes { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
 test "non-UTF-8, missing and read-only files are refused" {
-    provide { std.sys.Host, wire.Abort.Never } {
-        let temp = std.test.TempDir.with_prefix("tools-edit-refuse")?
-        defer std.test.TempDir.close_quiet(move temp)
-        let dir = temp.path().clone()
-        assert settled(run_edit_raw(dir, edit_json("nope.txt", [("a", "b")]))) == "Could not edit file: nope.txt. Error code: ENOENT."
-        std.sys.Fs.write("$dir/bin", [0x61u8, 0xFFu8])?
-        assert settled(run_edit_raw(dir, edit_json("bin", [("a", "b")]))) == "Cannot safely edit non-UTF-8 file bin."
-        put("$dir/locked", "hello\n")?
-        chmod("0444", "$dir/locked")?
-        assert settled(run_edit_raw(dir, edit_json("locked", [("hello", "bye")]))) == "Could not edit file: locked. Error code: EACCES."
-        assert contents("$dir/locked") == "hello\n"
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, wire.Abort.Never } {
+        assert settled(run_edit_raw("/", edit_json("nope.txt", [("a", "b")]))) == "Could not edit file: nope.txt. Error code: ENOENT."
+        std.sys.Fs.write("/bin", [0x61u8, 0xFFu8])?
+        assert settled(run_edit_raw("/", edit_json("bin", [("a", "b")]))) == "Cannot safely edit non-UTF-8 file bin."
+        put("/locked", "hello\n")?
+        provide { DenyWrite("/locked") } {
+            assert settled(run_edit_raw("/", edit_json("locked", [("hello", "bye")]))) == "Could not edit file: locked. Error code: EACCES."
+            assert contents("/locked") == "hello\n"
+        }
     }
 }
 

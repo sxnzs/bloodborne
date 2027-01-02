@@ -234,7 +234,7 @@ priv fn program_read(setup: Setup, callable: Vec<str>, arguments: Vec<str>) -> s
         if limit is .Some(n) { w.field_u64("limit", n) }
     }
     let args = decode_args("read", READ_SCHEMA, w.finish())?
-    let (outcome, range) = read_with_range(setup, args) { _path, _bytes => () }?
+    let (outcome, range) = read_range_digest(setup, args, false) { _path, _hex => () }?
     let truncated = outcome.details != "null"
     if range is .Some(lines) {
         return lines.clone()

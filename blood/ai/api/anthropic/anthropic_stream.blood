@@ -40,7 +40,7 @@ priv fn apply(mut d: Decoder, json: str, mut out: Vec<wire.Delta>) fails { std.j
         block_delta(mut d, key, event.field("delta")?, mut out)?
     } else if kind == "content_block_stop" {
         let key = "${event.u64_or("index", 0)?}"
-        if d.slots.get_view(key) is .Some(at) { out.push(.BlockEnd { index: at.to_owned() }) }
+        if d.slots.get_view(key) is .Some(at) { out.push(.BlockEnd { index: at }) }
         let _ = d.slots.remove(key)
     } else if kind == "message_delta" {
         message_delta(mut d, event)?
@@ -128,7 +128,7 @@ priv fn block_start(mut d: Decoder, index: u64, block: std.json.Cursor, mut out:
 priv fn block_delta(mut d: Decoder, key: str, delta: std.json.Cursor, mut out: Vec<wire.Delta>)
     fails { std.json.Bad } {
     let .Some(slot) = d.slots.get_view(key) else { return }
-    let at = slot.to_owned()
+    let at = slot
     let kind = delta.str_or("type", "")?
     let block = d.reply.drafts[at].kind
     if kind == "text_delta" && block == .Text {
@@ -167,6 +167,8 @@ priv fn stop_for(mut reply: Reply, reason: str, delta: std.json.Cursor) fails { 
         reply.fail_with(if why.is_empty() { "The model refused to complete the request" } else { why })
     } else if reason == "sensitive" {
         reply.fail_with("Provider stopped with: sensitive")
+    } else if reason == "schema_enforcement_failed" {
+        reply.fail_with("Claude's output did not match a strict schema (schema_enforcement_failed); the request can be sent again")
     } else {
         reply.fail_with("Unhandled stop reason: $reason")
     }

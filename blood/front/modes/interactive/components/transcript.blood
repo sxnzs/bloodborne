@@ -85,9 +85,9 @@ priv fn Cached.grow(mut cached: Cached, reply: Reply, layout: Layout) -> Option<
     let lines = live.text.next_appended(text)?
     if lines.settled.is_empty() && lines.open.is_empty() && !live.text.gave_lines() { return .None }
     cached.rows.truncate(live.settled)
-    for row in move padded(lines.settled, layout.width, .Plain, .Plain) { cached.rows.push(move row) }
+    for row in move padded(move lines.settled, layout.width, .Plain, .Plain) { cached.rows.push(move row) }
     live.settled = cached.rows.len()
-    for row in move padded(lines.open, layout.width, .Plain, .Plain) { cached.rows.push(move row) }
+    for row in move padded(move lines.open, layout.width, .Plain, .Plain) { cached.rows.push(move row) }
     cached.live = .Some(move live)
     .Some(from)
 }
@@ -202,7 +202,8 @@ priv fn Transcript.ends_lone(transcript: Transcript, at: u64) -> bool {
 
 /// Copies the rows `from..from + count` of the whole transcript.
 pub fn Transcript.window(transcript: Transcript, from: u64, count: u64) -> Vec<Line> {
-    let out: Vec<Line> = []
+    let want = std.num.min<u64>(count, transcript.total.saturating_sub(from))
+    let out: Vec<Line> = Vec.with_capacity(want)
     // The last entry that starts at or above `from`.
     let (low, high) = (0u64, transcript.starts.len())
     while low < high {
@@ -219,6 +220,39 @@ pub fn Transcript.window(transcript: Transcript, from: u64, count: u64) -> Vec<L
         }
     }
     out
+}
+
+/// Appends the plain text of every transcript row without cloning `Line` or `Span`.
+pub fn Transcript.push_plain(transcript: Transcript, mut out: Vec<str>) {
+    out.reserve(transcript.total)
+    for i in 0..transcript.cache.len() {
+        let skip = transcript.cache[i].skip()
+        let height = transcript.cache[i].height()
+        for r in 0..height {
+            out.push(transcript.cache[i].rows[skip + r].plain())
+        }
+    }
+}
+
+/// Visits the cached rows `from..from + count` without allocating or cloning a window vector.
+pub fn Transcript.each_row(transcript: Transcript, from: u64, count: u64, visit: (Line) -> ()) {
+    if count == 0 || from >= transcript.total { return }
+    let (low, high) = (0u64, transcript.starts.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if transcript.starts[middle] <= from { low = middle + 1 } else { high = middle }
+    }
+    let seen: u64 = 0
+    for i in low.saturating_sub(1)..transcript.cache.len() {
+        if seen >= count { break }
+        let skip = transcript.cache[i].skip()
+        let at = transcript.starts[i]
+        for r in from.saturating_sub(at)..transcript.cache[i].height() {
+            if seen >= count { break }
+            visit(transcript.cache[i].rows[skip + r])
+            seen += 1
+        }
+    }
 }
 
 // The rows of an entry, with its pictures knowing where they belong.
@@ -259,8 +293,8 @@ pub fn entry_rows(entry: Entry, layout: Layout) -> Vec<Line> {
 }
 
 // Rows wrapped to the content width and moved to the content column.
-priv fn padded(lines: Vec<Line>, width: u64, bg: Tok, rail: Tok) -> Vec<Line> {
-    let wrapped = wrap_all(lines, content_width(width))
+priv fn padded(move lines: Vec<Line>, width: u64, bg: Tok, rail: Tok) -> Vec<Line> {
+    let wrapped = wrap_all(move lines, content_width(width))
     let out: Vec<Line> = Vec.with_capacity(wrapped.len())
     for row in move wrapped { out.push(inset_move(move row, bg, rail)) }
     out
@@ -269,7 +303,7 @@ priv fn padded(lines: Vec<Line>, width: u64, bg: Tok, rail: Tok) -> Vec<Line> {
 priv fn user_rows(text: str, images: u64, layout: Layout) -> Vec<Line> {
     let lines = markdown(text, .UserMessageText, 0, content_width(layout.width))
     if images > 0 { lines.push(line("[$images image(s)]", .Muted)) }
-    let body = padded(lines, layout.width, .UserMessageBg, .BorderAccent)
+    let body = padded(move lines, layout.width, .UserMessageBg, .BorderAccent)
     let out: Vec<Line> = Vec.with_capacity(body.len() + 2)
     out.push(top_edge(.UserMessageBg))
     for row in move body { out.push(move row) }
@@ -301,7 +335,7 @@ priv fn reply_rows(reply: Reply, layout: Layout) -> Vec<Line> {
         }
         if block.is_empty() { continue }
         if !out.is_empty() { out.push(blank()) }
-        for row in move padded(block, layout.width, .Plain, .Plain) { out.push(move row) }
+        for row in move padded(move block, layout.width, .Plain, .Plain) { out.push(move row) }
     }
     // Calls of a failed reply carry the reason themselves.
     let note: str = ""
@@ -328,7 +362,7 @@ priv fn summary_rows(text: str, layout: Layout) -> Vec<Line> {
         let keys = layout.expand_keys.clone()
         lines.push(line("Earlier messages were summarized · $keys", .CustomMessageText))
     }
-    let body = padded(lines, layout.width, .CustomMessageBg, .Plain)
+    let body = padded(move lines, layout.width, .CustomMessageBg, .Plain)
     let out: Vec<Line> = Vec.with_capacity(body.len() + 2)
     out.push(top_edge(.CustomMessageBg))
     for row in move body { out.push(move row) }
@@ -339,5 +373,5 @@ priv fn summary_rows(text: str, layout: Layout) -> Vec<Line> {
 priv fn notice_rows(text: str, color: Tok, layout: Layout) -> Vec<Line> {
     let lines: Vec<Line> = []
     for row in std.text.split(safe(text), "\n") { lines.push(line(row, color)) }
-    padded(lines, layout.width, .Plain, .Plain)
+    padded(move lines, layout.width, .Plain, .Plain)
 }

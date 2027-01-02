@@ -1,0 +1,111 @@
+// Offline unit tests for verify/upstream.blood (zero live network).
+namespace verify
+
+priv const TEST_MANIFEST: str = """
+    {
+      "pi": {
+        "repo": "earendil-works/pi",
+        "tag": "v1.12.0",
+        "excluded_prefixes": ["apps/", "packages/chord", "packages/durable", "packages/env", "packages/evals", "pi-roam"],
+        "excluded_topics": ["radius", "copilot", "typescript extension"]
+      },
+      "blood": { "repo": "anomalyco/blood", "tag": "v0.0.30" },
+      "blood_tools": { "repo": "anomalyco/blood", "tag": "blood-tools-v0.3.0" }
+    }
+    """
+
+test "parse_manifest reads pinned repos and exclusions" {
+    let m = parse_manifest(TEST_MANIFEST) catch { std.json.Bad { .. } => return assert(false) }
+    assert(m.pi.repo == "earendil-works/pi")
+    assert(m.pi.tag == "v1.12.0")
+    assert(m.pi.excluded_prefixes.len() == 6)
+    assert(m.pi.excluded_topics.len() == 3)
+    assert(m.blood.tag == "v0.0.30")
+    assert(m.blood_tools.tag == "blood-tools-v0.3.0")
+}
+
+test "semver parsing and comparison handle pi, blood, and blood-tools tags" {
+    assert(compare_semver_tags("v1.12.0", "v1.11.0") == Ordering.Greater)
+    assert(compare_semver_tags("v1.9.1", "v1.10.0") == Ordering.Less)
+    assert(compare_semver_tags("v0.0.30", "v0.0.30") == Ordering.Equal)
+    assert(is_newer_tag("blood-tools-v0.3.1", "blood-tools-v0.3.0"))
+    assert(!is_newer_tag("blood-tools-v0.3.0", "blood-tools-v0.3.0"))
+    assert(is_blood_compiler_tag("v0.0.31"))
+    assert(!is_blood_compiler_tag("bjq-v0.1.3"))
+    assert(is_blood_tools_tag("blood-tools-v0.3.1"))
+    assert(!is_blood_tools_tag("bwc-v0.1.0"))
+}
+
+test "classify_pi_item filters exclusions and maps packages" {
+    let m = parse_manifest(TEST_MANIFEST) catch { std.json.Bad { .. } => return assert(false) }
+    let (k1, t1, _) = classify_pi_item("Changed the Radius MCP install description", m.pi)
+    assert(k1 == "skip")
+    assert(t1 == "")
+
+    let (k2, t2, _) = classify_pi_item("Fix packages/durable checkpoint retry", m.pi)
+    assert(k2 == "skip")
+    assert(t2 == "")
+
+    let (k3, t3, _) = classify_pi_item("Reduced session open RSS memory by 20%", m.pi)
+    assert(k3 == "perf-benchmark")
+    assert(t3 == "blood/verify")
+
+    let (k4, t4, _) = classify_pi_item("Changed Google AI Ultra sign-in wording", m.pi)
+    assert(k4 == "port")
+    assert(t4 == "blood/ai")
+
+    let (k5, t5, _) = classify_pi_item("Fixed bash tool timeout message", m.pi)
+    assert(k5 == "port")
+    assert(t5 == "blood/tools")
+
+    let (k6, t6, _) = classify_pi_item("Fixed MCP resource discovery", m.pi)
+    assert(k6 == "port")
+    assert(t6 == "blood/mcp")
+}
+
+test "analyze_upstream skips unrelated blood app releases and emits JSON/Markdown" {
+    let m = parse_manifest(TEST_MANIFEST) catch { std.json.Bad { .. } => return assert(false) }
+    let pi_json = """
+        [
+          {"tag_name":"v1.13.0","name":"v1.13.0","body":"- Changed Radius setup\\n- Fixed Anthropic thinking retry\\n- Faster startup latency","published_at":"2027-01-05T00:00:00Z","html_url":"https://example.com/pi/v1.13.0","prerelease":false,"draft":false},
+          {"tag_name":"v1.12.0","name":"v1.12.0","body":"- old","published_at":"2026-12-25T00:00:00Z","html_url":"https://example.com/pi/v1.12.0","prerelease":false,"draft":false}
+        ]
+        """
+    let blood_json = """
+        [
+          {"tag_name":"bwc-v0.1.0","name":"bwc","body":"","published_at":"2027-01-01T00:00:00Z","html_url":"https://example.com/bwc","prerelease":false,"draft":false},
+          {"tag_name":"blood-tools-v0.4.0","name":"tools","body":"","published_at":"2027-01-03T00:00:00Z","html_url":"https://example.com/tools","prerelease":false,"draft":false},
+          {"tag_name":"v0.0.31","name":"v0.0.31","body":"","published_at":"2027-01-04T00:00:00Z","html_url":"https://example.com/v0.0.31","prerelease":false,"draft":false}
+        ]
+        """
+    let commits_json = """
+        [
+          {"sha":"abcdef1234567890","html_url":"https://example.com/c1","commit":{"message":"fix: session resume\\n\\ndetails","author":{"date":"2027-01-05T01:00:00Z"}}}
+        ]
+        """
+    let pi_rels = parse_releases_json(pi_json) catch { std.json.Bad { .. } => return assert(false) }
+    let blood_rels = parse_releases_json(blood_json) catch { std.json.Bad { .. } => return assert(false) }
+    let commits = parse_commits_json(commits_json) catch { std.json.Bad { .. } => return assert(false) }
+
+    let report = analyze_upstream(m, pi_rels, blood_rels, commits)
+    assert(report.has_updates)
+    assert(report.pi_latest == "v1.13.0")
+    assert(report.blood_latest == "v0.0.31")
+    assert(report.blood_tools_latest == "blood-tools-v0.4.0")
+    assert(report.new_releases.len() == 3)
+    // 3 Pi bullets + 1 compiler-upgrade + 1 blood-tools
+    assert(report.items.len() == 5)
+    assert(report.recent_pi_commits.len() == 1)
+    assert(report.recent_pi_commits[0].sha == "abcdef12")
+    assert(report.recent_pi_commits[0].message == "fix: session resume")
+
+    let md = format_upstream_markdown(report)
+    assert(md.contains("update available"))
+    assert(md.contains("`compiler-upgrade`"))
+    assert(md.contains("`blood/workspace.blood`"))
+    assert(md.contains("`blood/ai`"))
+
+    let js = format_upstream_json(report)
+    let cur = std.json.Cursor.new(std.bytes.of_str(js).view_of())
+    assert((cur.bool_or("has_updates", false) catch { std.json.Bad { .. } => false }))
+}

@@ -1,0 +1,552 @@
+// Native Blood benchmark suite: RPC session scaling, cold startup latency/RSS, and --base parity.
+namespace verify
+
+priv const BENCH_JOBS: u64 = 20
+priv const BENCH_MB: u64 = 1_000_000
+priv const BENCH_MIB: f64 = 1_048_576.0
+
+priv struct Subject {
+    name: str
+    bin: str
+}
+
+priv struct BenchSession {
+    path: str
+    name: str
+    bytes: u64
+}
+
+priv struct RpcMeasure {
+    answers: Vec<str>
+    open_ns: u64
+    peak_bytes: u64
+    rest_ns: u64
+}
+
+@derive(Copy)
+priv struct StartupSample {
+    elapsed_ns: u64
+    peak_rss_bytes: Option<u64>
+}
+
+priv struct RpcTarget {
+    bin: str
+    cwd: str
+    home: str
+    session_path: str
+}
+
+priv fn bench_die(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bench: $msg")
+    1
+}
+
+priv fn resolve_default_bin(blood_dir: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODBORNE_BIN") is .Some(b) {
+        if !b.is_empty() {
+            return b
+        }
+    }
+    join_rel(blood_dir, "out/bloodborne")
+}
+
+priv fn resolve_abs_path(p: str) -> str needs { std.sys.Fs } {
+    if p.starts_with("/") {
+        return p.clone()
+    }
+    std.sys.Fs.resolve(p) catch { std.sys.IoError { .. } => p.clone() }
+}
+
+priv fn rpc_session(target: RpcTarget, requests: [str], last: [str]) -> RpcMeasure needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let start_timer = std.time.Timer.start()
+    let cmd = std.sys.command(target.bin)
+    std.sys.in_dir(mut cmd, target.cwd)
+    std.sys.arg(mut cmd, "--mode")
+    std.sys.arg(mut cmd, "rpc")
+    std.sys.arg(mut cmd, "--session")
+    std.sys.arg(mut cmd, target.session_path)
+    cmd.env = .Some(minimal_env(target.home, ["PI_OFFLINE=1", "ANTHROPIC_API_KEY=benchmark"]))
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, opts)?
+    let res = try { drive_rpc_child(mut child, start_timer, target, requests, last)? }
+    match res {
+        .Ok(measured) => {
+            let exit = child.wait()?
+            match exit {
+                .Code { code } => {
+                    if code != 0 {
+                        fail std.sys.IoError { kind: .Other { code: code.to_i32() }, path: target.bin.clone() }
+                    }
+                }
+                _ => fail std.sys.IoError { kind: .Other { code: 1 }, path: target.bin.clone() },
+            }
+            measured
+        }
+        .Err(err) => {
+            child.abort()
+            fail err
+        }
+    }
+}
+
+priv fn drive_rpc_child(mut child: std.sys.IoChild, start_timer: std.time.Timer, target: RpcTarget, requests: [str], last: [str]) -> RpcMeasure needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let pid = child.pid()
+
+    let req_bytes = std.bytes.Bytes.with_capacity(256)
+    let id: u64 = 0
+    for r in requests {
+        // r is JSON object without trailing brace or id: inject id before final `}`.
+        let trimmed = r.trim()
+        if trimmed.ends_with("}") {
+            req_bytes.push_str(trimmed[0..trimmed.len() - 1])
+            req_bytes.push_str(",\"id\":\"")
+            req_bytes.push_u64(id)
+            req_bytes.push_str("\"}\n")
+        }
+        id += 1
+    }
+    child.write_all(req_bytes.view_of())?
+
+    let answers: Vec<str> = []
+    let open_ns: u64 = 0
+    let peak_bytes: u64 = 0
+    let rest_timer = std.time.Timer.start()
+    let closed = false
+
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let pending = std.bytes.Bytes.with_capacity(65536)
+    while !closed {
+        chunk.clear()
+        let n = child.read_stdout_some(mut chunk)?
+        if n == 0 {
+            break
+        }
+        pending.push_bytes(chunk.view_of())
+        loop {
+            let view = pending.view_of()
+            let nl: Option<u64> = .None
+            let idx: u64 = 0
+            while idx < view.len() {
+                if view[idx] == '\n' {
+                    nl = .Some(idx)
+                    break
+                }
+                idx += 1
+            }
+            let .Some(pos) = nl else { break }
+            let line = str.from_utf8_lossy(view[0..pos]).clone()
+            let tail = view[pos + 1..view.len()].to_vec()
+            pending.clear()
+            pending.push_bytes(tail.view_of())
+
+            if is_rpc_response_line(line) {
+                if !line.contains("\"success\":true") {
+                    fail std.sys.IoError { kind: .Other { code: 1 }, path: target.bin.clone() }
+                }
+                answers.push(line)
+                if answers.len() == 1 {
+                    open_ns = start_timer.elapsed_ns()
+                }
+                if answers.len() >= requests.len() {
+                    peak_bytes = read_proc_vmhwm_kb(pid) * 1024
+                    rest_timer = std.time.Timer.start()
+                    if !last.is_empty() {
+                        let last_bytes = std.bytes.Bytes.with_capacity(last.len() * 48)
+                        for l in last {
+                            last_bytes.push_str(l)
+                            last_bytes.push_byte('\n')
+                        }
+                        child.write_all(last_bytes.view_of())?
+                    }
+                    child.close_stdin()
+                    closed = true
+                    break
+                }
+            }
+        }
+    }
+    if !closed {
+        fail std.sys.IoError { kind: .BrokenPipe, path: target.session_path.clone() }
+    }
+    while true {
+        chunk.clear()
+        let n = child.read_stdout_some(mut chunk)?
+        if n == 0 {
+            break
+        }
+    }
+    let rest_ns = rest_timer.elapsed_ns()
+    RpcMeasure { answers, open_ns, peak_bytes, rest_ns }
+}
+
+/// Returns true when a JSONL line is an RPC response object.
+pub fn is_rpc_response_line(line: str) -> bool {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("{") {
+        return false
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let kind: Option<str> = cur.opt_str("type") catch {
+        std.json.Bad { .. } => .None,
+    }
+    match kind {
+        .Some(t) => t == "response",
+        .None => false,
+    }
+}
+
+priv fn run_cli_capture(bin: str, cwd: str, home: str, args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin)
+    std.sys.in_dir(mut cmd, cwd)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.env = .Some(minimal_env(home, ["PI_OFFLINE=1", "ANTHROPIC_API_KEY=benchmark"]))
+    let out = std.sys.Process.run_status(cmd)?
+    match out.status {
+        .Code { code } => {
+            if code != 0 {
+                fail std.sys.IoError { kind: .Other { code: code.to_i32() }, path: bin.clone() }
+            }
+        }
+        _ => fail std.sys.IoError { kind: .Other { code: 1 }, path: bin.clone() },
+    }
+    out.stdout
+}
+
+priv fn measure_startup_once(bin: str, cwd: str, home: str, args: [str]) -> StartupSample needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin)
+    std.sys.in_dir(mut cmd, cwd)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.env = .Some(minimal_env(home, ["PI_OFFLINE=1", "ANTHROPIC_API_KEY=benchmark"]))
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let timer = std.time.Timer.start()
+    let child = std.sys.spawn_io(cmd, opts)?
+    let pid: u32 = match child.detach() {
+        .Ok(p) => p,
+        .Err(std.sys.IoDetachError { child: detached_child, error }) => {
+            detached_child.abort()
+            fail error
+        }
+    }
+    let waited = std.perf.wait4_rusage(pid.to_i32()) catch {
+        std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: bin.clone() },
+    }
+    let elapsed_ns = timer.elapsed_ns()
+    let exit = waited.0
+    let usage = waited.1
+    match exit {
+        .Code { code } => {
+            if code != 0 {
+                fail std.sys.IoError { kind: .Other { code: code.to_i32() }, path: bin.clone() }
+            }
+        }
+        _ => fail std.sys.IoError { kind: .Other { code: 1 }, path: bin.clone() },
+    }
+    StartupSample { elapsed_ns, peak_rss_bytes: usage.peak_rss_bytes }
+}
+
+priv fn ordered_subjects(subjects: [Subject], round: u64) -> Vec<Subject> {
+    let out: Vec<Subject> = []
+    if round % 2 == 0 {
+        for s in subjects {
+            out.push(Subject { name: s.name.clone(), bin: s.bin.clone() })
+        }
+    } else {
+        let i = subjects.len()
+        while i > 0 {
+            i -= 1
+            out.push(Subject { name: subjects[i].name.clone(), bin: subjects[i].bin.clone() })
+        }
+    }
+    out
+}
+
+priv fn build_startup_table(subjects: [Subject], cwd: str, home: str, runs: u64) -> str needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let cmds: [(str, Vec<str>)] = [
+        ("--version", ["--version"]),
+        ("--help", ["--help"]),
+        ("--list-models", ["--list-models"]),
+    ]
+    let rows: Vec<str> = [
+        "| Command | Binary | Median (ms) | p95 (ms) | Peak RSS (MiB) |",
+        "| --- | --- | ---: | ---: | ---: |",
+    ]
+    for entry in cmds {
+        let times_by_subj: Vec<Vec<u64>> = []
+        let rss_by_subj: Vec<Vec<u64>> = []
+        for _ in subjects {
+            times_by_subj.push([])
+            rss_by_subj.push([])
+        }
+        let round: u64 = 0
+        while round <= runs {
+            let order = ordered_subjects(subjects, round)
+            for s in order {
+                let idx = subject_index(subjects, s.name)
+                let sample = measure_startup_once(s.bin, cwd, home, entry.1.view_of())?
+                if round > 0 {
+                    times_by_subj[idx].push(sample.elapsed_ns)
+                    if sample.peak_rss_bytes is .Some(b) {
+                        rss_by_subj[idx].push(b)
+                    }
+                }
+            }
+            round += 1
+        }
+        let i: u64 = 0
+        while i < subjects.len() {
+            let med = fmt_ns_ms(median_u64(times_by_subj[i].view_of()), 2)
+            let p95 = fmt_ns_ms(p95_u64(times_by_subj[i].view_of()), 2)
+            let rss_s = if rss_by_subj[i].is_empty() {
+                "n/a"
+            } else {
+                fmt_fixed(median_u64(rss_by_subj[i].view_of()).to_f64() / BENCH_MIB, 1)
+            }
+            rows.push("| `${entry.0}` | ${subjects[i].name} | $med | $p95 | $rss_s |")
+            i += 1
+        }
+    }
+    std.text.join(rows, "\n")
+}
+
+priv fn subject_index(subjects: [Subject], name: str) -> u64 {
+    let i: u64 = 0
+    while i < subjects.len() {
+        if subjects[i].name == name {
+            return i
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn build_session_table(subjects: [Subject], sessions: [BenchSession], cwd: str, home: str, runs: u64, include_list_models: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let rows: Vec<str> = [
+        "| Session | Binary | Open (ms) | Peak RSS (MiB) | Peak / file | Engine job (ms) |",
+        "| --- | --- | ---: | ---: | ---: | ---: |",
+    ]
+    let state_reqs: [str] = ["{\"type\":\"get_state\"}"]
+    let jobs: Vec<str> = []
+    let j: u64 = 0
+    while j < BENCH_JOBS {
+        let enabled = if j % 2 == 1 { "true" } else { "false" }
+        jobs.push("{\"type\":\"set_auto_compaction\",\"enabled\":$enabled}")
+        j += 1
+    }
+
+    if include_list_models {
+        let open_by_subj: Vec<Vec<u64>> = []
+        for _ in subjects { open_by_subj.push([]) }
+        let round: u64 = 0
+        while round <= runs {
+            for s in ordered_subjects(subjects, round) {
+                let idx = subject_index(subjects, s.name)
+                let t = std.time.Timer.start()
+                let _ = run_cli_capture(s.bin, cwd, home, ["--list-models"])?
+                let elapsed = t.elapsed_ns()
+                if round > 0 {
+                    open_by_subj[idx].push(elapsed)
+                }
+            }
+            round += 1
+        }
+        let i: u64 = 0
+        while i < subjects.len() {
+            let med = fmt_ns_ms(median_u64(open_by_subj[i].view_of()), 1)
+            rows.push("| `--list-models` | ${subjects[i].name} | $med | | | |")
+            i += 1
+        }
+    }
+
+    for sess in sessions {
+        let open_by_subj: Vec<Vec<u64>> = []
+        let peak_by_subj: Vec<Vec<u64>> = []
+        let job_by_subj: Vec<Vec<f64>> = []
+        for _ in subjects {
+            open_by_subj.push([])
+            peak_by_subj.push([])
+            job_by_subj.push([])
+        }
+        let round: u64 = 0
+        while round <= runs {
+            for s in ordered_subjects(subjects, round) {
+                let idx = subject_index(subjects, s.name)
+                let target = RpcTarget {
+                    bin: s.bin.clone(),
+                    cwd: cwd.clone(),
+                    home: home.clone(),
+                    session_path: sess.path.clone(),
+                }
+                let opened = rpc_session(target, state_reqs, [])?
+                let worked = rpc_session(target, state_reqs, jobs.view_of())?
+                if round > 0 {
+                    open_by_subj[idx].push(opened.open_ns)
+                    peak_by_subj[idx].push(opened.peak_bytes)
+                    let delta_ns = worked.rest_ns.to_f64() - opened.rest_ns.to_f64()
+                    let per_job_ms = (delta_ns / 1_000_000.0) / BENCH_JOBS.to_f64()
+                    job_by_subj[idx].push(per_job_ms)
+                }
+            }
+            round += 1
+        }
+        let i: u64 = 0
+        while i < subjects.len() {
+            let open_ms = fmt_ns_ms(median_u64(open_by_subj[i].view_of()), 1)
+            let peak_med = median_u64(peak_by_subj[i].view_of()).to_f64()
+            let mib = fmt_fixed(peak_med / BENCH_MIB, 0)
+            let ratio = if sess.bytes > 0 { fmt_fixed(peak_med / sess.bytes.to_f64(), 1) } else { "0.0" }
+            let job_ms = fmt_fixed(median_f64(job_by_subj[i].view_of()), 3)
+            rows.push("| ${sess.name} | ${subjects[i].name} | $open_ms | $mib | ${ratio}x | $job_ms |")
+            i += 1
+        }
+    }
+    std.text.join(rows, "\n")
+}
+
+priv fn compare_same(subjects: [Subject], sessions: [BenchSession], cwd: str, home: str, scratch: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    for sess in sessions {
+        let base_html = "$scratch/base.html"
+        let cur_html = "$scratch/cur.html"
+        let _ = run_cli_capture(subjects[0].bin, cwd, home, ["--export", sess.path.clone(), base_html.clone()])?
+        let _ = run_cli_capture(subjects[1].bin, cwd, home, ["--export", sess.path.clone(), cur_html.clone()])?
+        let a = std.sys.Fs.read_text(base_html) catch {
+            std.Malformed { .. } => return .Some("base export invalid UTF-8"),
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        let b = std.sys.Fs.read_text(cur_html) catch {
+            std.Malformed { .. } => return .Some("current export invalid UTF-8"),
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        if a != b {
+            return .Some("--export ${sess.name}: output differs")
+        }
+        let reqs: [str] = ["{\"type\":\"get_state\"}", "{\"type\":\"get_messages\"}", "{\"type\":\"get_session_stats\"}"]
+        let t0 = RpcTarget { bin: subjects[0].bin.clone(), cwd: cwd.clone(), home: home.clone(), session_path: sess.path.clone() }
+        let t1 = RpcTarget { bin: subjects[1].bin.clone(), cwd: cwd.clone(), home: home.clone(), session_path: sess.path.clone() }
+        let m0 = rpc_session(t0, reqs, [])?
+        let m1 = rpc_session(t1, reqs, [])?
+        if m0.answers.len() != m1.answers.len() {
+            return .Some("rpc ${sess.name}: answer count differs")
+        }
+        let i: u64 = 0
+        while i < m0.answers.len() {
+            if m0.answers[i] != m1.answers[i] {
+                return .Some("rpc ${sess.name}: answer $i differs")
+            }
+            i += 1
+        }
+    }
+    let l0 = run_cli_capture(subjects[0].bin, cwd, home, ["--list-models"])?
+    let l1 = run_cli_capture(subjects[1].bin, cwd, home, ["--list-models"])?
+    if l0 != l1 {
+        return .Some("--list-models: output differs")
+    }
+    .None
+}
+
+/// Runs the native benchmark suite.
+pub fn run_bench(opts: BenchOptions) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let blood_dir = resolve_blood_dir()
+    let current_bin = resolve_abs_path(opts.bin ?? resolve_default_bin(blood_dir))
+    let subjects: Vec<Subject> = []
+    if opts.base is .Some(base_raw) {
+        subjects.push(Subject { name: "base", bin: resolve_abs_path(base_raw) })
+    }
+    subjects.push(Subject { name: "current", bin: current_bin })
+
+    let tmp = std.r#test.TempDir.with_prefix("bloodborne-bench-") catch {
+        std.sys.IoError { path, kind, .. } => return bench_die("temp dir failed (${kind.message()} at $path)"),
+    }
+    let scratch = tmp.path().clone()
+    let code = run_bench_in(opts, subjects, blood_dir, scratch)
+    close_temp_dir(move tmp)
+    code
+}
+
+priv fn run_bench_in(opts: BenchOptions, subjects: [Subject], blood_dir: str, scratch: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let home = "$scratch/home"
+    let cwd = "$scratch/cwd"
+    std.sys.Fs.create_dir(home) catch { std.sys.IoError { path, kind, .. } => return bench_die("${kind.message()} at $path") }
+    std.sys.Fs.create_dir(cwd) catch { std.sys.IoError { path, kind, .. } => return bench_die("${kind.message()} at $path") }
+
+    let sessions: Vec<BenchSession> = []
+    for shape in opts.shapes {
+        let i: u64 = 0
+        while i < opts.sizes.len() {
+            let label = opts.size_labels[i]
+            let target_bytes = (opts.sizes[i] * BENCH_MB.to_f64()).to_u64()
+            let path = "$scratch/$shape-$label.jsonl"
+            let spec = BenchSessionSpec {
+                path: path.clone(),
+                cwd: cwd.clone(),
+                shape: shape.clone(),
+                size_label: label.clone(),
+                target_bytes,
+            }
+            let bytes = write_bench_session(spec) catch {
+                std.sys.IoError { path: p, kind, .. } => return bench_die("write session failed (${kind.message()} at $p)"),
+            }
+            sessions.push(BenchSession { path, name: "$shape $label MB", bytes })
+            i += 1
+        }
+    }
+
+    if opts.same {
+        let diff = compare_same(subjects, sessions, cwd, home, scratch) catch {
+            std.sys.IoError { path, kind, .. } => return bench_die("parity check failed (${kind.message()} at $path)"),
+        }
+        if diff is .Some(msg) {
+            return bench_die(msg)
+        }
+        stdout_ln("same: every output matches") catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+
+    let sections: Vec<str> = []
+    if opts.startup {
+        let st = build_startup_table(subjects, cwd, home, opts.runs) catch {
+            std.sys.IoError { path, kind, .. } => return bench_die("startup bench failed (${kind.message()} at $path)"),
+        }
+        sections.push(st)
+    }
+
+    let sess_table = build_session_table(subjects, sessions, cwd, home, opts.runs, !opts.startup) catch {
+        std.sys.IoError { path, kind, .. } => return bench_die("session bench failed (${kind.message()} at $path)"),
+    }
+    sections.push(sess_table)
+
+    let output = std.text.join(sections, "\n\n")
+    stdout_ln(output) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+
+    if opts.write {
+        let repo_root = if blood_dir == "blood" { "." } else { ".." }
+        let report_dir = join_rel(repo_root, "artifacts/verify")
+        std.sys.Fs.make_dir_all(report_dir) catch {
+            std.sys.IoError { path, kind, .. } => return bench_die("mkdir failed (${kind.message()} at $path)"),
+        }
+        let report_path = join_rel(report_dir, "native-session-benchmark.md")
+        let base_flag = if opts.base.is_some() { " --base <earlier binary>" } else { "" }
+        let report = """
+            # Native Blood port: cost by session length
+
+            Generated by `blood run verify -- bench$base_flag --runs ${opts.runs} --write`.
+
+            $output
+
+            - Medians of ${opts.runs} runs after one warmup, with the binaries interleaved. The sessions are synthetic and the same on every run.
+            - Open is the time from process start to the first RPC answer. Peak RSS is `VmHWM` at that point.
+            - Engine job is what $BENCH_JOBS `set_auto_compaction` commands add to the time from the open session to the exit, divided by $BENCH_JOBS.
+            """
+        std.sys.write_text(report_path, report) catch {
+            std.sys.IoError { path, kind, .. } => return bench_die("write report failed (${kind.message()} at $path)"),
+        }
+    }
+    0
+}

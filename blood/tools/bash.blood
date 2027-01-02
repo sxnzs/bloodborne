@@ -48,16 +48,17 @@ pub fn bash_tool(setup: Setup, args: std.json.Value, on: str -> ()) -> wire.Tool
     let shell = resolve_shell(setup)?
     on("")
     let capture = new_capture(setup.tmp_dir, "pi-bash")
+    let spawned = try start_shell(shell, full, setup)
+    let child = match move spawned {
+        .Ok(child) => child,
+        .Err(error) => { fail Refusal { message: fs_message(error.kind, "spawn", shell) } }
+    }
     let started = std.sys.Clock.now()
     let limit = match timeout {
         .Some(seconds) => Option.Some(started + (seconds * 1000000000.0).to_u64()),
         .None => Option.None<u64>,
     }
-    let spawned = try start_shell(shell, full, setup)
-    let ending = match move spawned {
-        .Ok(child) => run_to_end(move child, mut capture, limit, on),
-        .Err(error) => { fail Refusal { message: fs_message(error.kind, "spawn", shell) } }
-    }
+    let ending = run_to_end(move child, mut capture, limit, on)
     end_output(mut capture)
     let cut = capture.shown()
     if cut.truncated() { save_full_output(mut capture) }
@@ -108,13 +109,14 @@ priv fn native_route(setup: Setup, command: str, timeout: Option<f64>, on: str -
     let .Some(result) = run_native(setup, route.tool, route.args, "", seconds) else { return .None }
     // A truncated result is the shell's to show, with its last 2000 lines and saved output.
     if result.truncated { return .None }
-    // Exit 2 and up is the tool refusing the command line: the shell may still accept it. A
-    // blood-bank route gives every non-zero exit to the shell.
-    if route.any_exit_to_shell {
-        if result.exit_code != 0 { return .None }
-    } else if result.exit_code > 1 {
-        return .None
+    // Exit 2 and up is the tool refusing the command line: the shell may still accept it.
+    // bjq uses exit 3 for missing builtins or uncompilable filters; blood-bank routes replay any non-zero exit.
+    let should_replay = match route.replay {
+        .AnyNonZero => result.exit_code != 0,
+        .Exit2Or3 => result.exit_code == 2 || result.exit_code == 3,
+        .Exit2 => result.exit_code > 1,
     }
+    if should_replay { return .None }
     on("")
     let text = if result.output == "" { "(no output)" } else { result.output.clone() }
     on(text.clone())

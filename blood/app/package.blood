@@ -11,6 +11,8 @@ Package {
         Dep { name: "tools", source: .Path { path: "../tools" }, allow_ffi: true }
         Dep { name: "front", source: .Path { path: "../front" }, caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio, .Tty, .Process], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
     ]
 }

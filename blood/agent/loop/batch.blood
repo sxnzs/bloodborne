@@ -32,18 +32,11 @@ pub fn run_tools(calls: Vec<wire.ToolCall>, sequential: bool, context: wire.Tool
             for i in 0..n { chunk.push(calls[at + i].clone()) }
             // Every start is shown before any tool runs. Ends are shown as tools finish.
             for c in chunk { Host.emit(.ToolStart(c.clone())) }
-            let offset: u64 = 0
-            while offset < chunk.len() {
-                let end = offset + MAX_PARALLEL_TOOLS
-                if end > chunk.len() { end = chunk.len() }
-                let sub: Vec<wire.ToolCall> = []
-                for j in offset..end { sub.push(chunk[j].clone()) }
-                let out = std.tasks.par_map(sub) { c => run_one(c, context) }
-                for r in out {
-                    announce(r.result)
-                    batch.add(r)
-                }
-                offset = end
+            let limit = if chunk.len() < MAX_PARALLEL_TOOLS { chunk.len() } else { MAX_PARALLEL_TOOLS }
+            let out = std.tasks.for_n_bounded(chunk.len(), limit) { i => run_one(chunk[i].clone(), context) }
+            for r in out {
+                announce(r.result)
+                batch.add(r)
             }
         } else {
             let c = calls[at].clone()
@@ -64,13 +57,17 @@ priv fn Batch.add(mut b: Batch, r: Ran) {
 
 priv fn parallel_flags(calls: Vec<wire.ToolCall>) -> Vec<bool> needs { wire.Toolbox } {
     let specs = wire.Toolbox.specs()
+    let seq_names: Set<str> = Set.new()
+    for t in specs {
+        if t.mode != .Parallel { let _ = seq_names.insert(t.name.clone()) }
+    }
     let out: Vec<bool> = []
+    if seq_names.is_empty() {
+        for _ in calls { out.push(true) }
+        return out
+    }
     for c in calls {
-        let parallel = true
-        for t in specs {
-            if t.mode != .Parallel && t.name == c.name { parallel = false }
-        }
-        out.push(parallel)
+        out.push(!seq_names.contains_str(c.name))
     }
     out
 }

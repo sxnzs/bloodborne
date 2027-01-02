@@ -25,15 +25,6 @@ priv fn fixed3(value: f64) -> str {
     "$whole.$zeros$part"
 }
 
-// How many providers the known models come from: with more than one, the footer says which.
-priv fn provider_count(models: Vec<wire.Model>) -> u64 {
-    let seen: Vec<str> = []
-    for model in models {
-        if !seen.contains(model.provider) { seen.push(model.provider.clone()) }
-    }
-    seen.len()
-}
-
 // How much of a line `width` cells wide the context fills, in half cells.
 priv fn context_halves(status: wire.Status, width: u64) -> u64 {
     let window = if status.model is .Some(model) { model.context_window } else { 0 }
@@ -81,14 +72,13 @@ pub fn footer_rows(view: View, branch: Option<str>, home: str, width: u64) -> Ve
 
 // On a narrow screen the provider goes first, then the context readout.
 priv fn status_bar(view: View, width: u64) -> Line {
-    let status = view.status.clone()
-    let readout = context_readout(status)
-    if status.model is .Some(model) && provider_count(view.models.items) > 1 {
+    let readout = context_readout(view.status)
+    if view.status.model is .Some(model) && view.provider_count > 1 {
         let provider = safe_one(model.provider)
-        let named = mode_and_model(status, "$provider/")
+        let named = mode_and_model(view.status, "$provider/")
         if named.flush_right(readout, width) { return named }
     }
-    let bar = mode_and_model(status, "")
+    let bar = mode_and_model(view.status, "")
     if bar.flush_right(readout, width) { return bar }
     bar.clip_to(width)
     bar
@@ -134,7 +124,7 @@ priv fn context_readout(status: wire.Status) -> Line {
 }
 
 priv fn session_row(view: View, branch: Option<str>, home: str, width: u64) -> Line {
-    let status = view.status.clone()
+    let status = view.status
     let row = Line {}
     let path = short_path(safe_one(status.cwd), home)
     row.add("  $path", .Dim)

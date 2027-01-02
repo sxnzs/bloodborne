@@ -86,3 +86,46 @@ test "an error or abort ends the run and leaves the queues alone" {
         assert line(s).ends_with("reply.,turn.0,agent.")
     }
 }
+
+priv layer QuietHost: Host {
+    fn emit(move e: wire.Event) {}
+    fn take_steering() -> Vec<Queued> { [] }
+    fn take_follow_up() -> Vec<Queued> { [] }
+}
+
+priv layer BarrierBox(slot8_ran: std.sync.Shared<std.sync.Atomic<bool>>): wire.Toolbox needs { std.sys.Clock } {
+    fn specs() -> Vec<wire.ToolSpec> { [] }
+    fn run(call: wire.ToolCall, _ctx: wire.ToolContext, _on: str -> ()) -> wire.ToolOutcome {
+        if call.id == "c8" {
+            slot8_ran.with { a => a.store(true, .Release) }
+        } else if call.id == "c0" {
+            // Waits for c8 to start and finish; a fixed wave-of-8 barrier would stall for the full bound.
+            let waited: u64 = 0
+            while !slot8_ran.with({ a => a.load(.Acquire) }) && waited < 2000 {
+                std.sys.Clock.sleep(std.time.millis(1))
+                waited += 1
+            }
+            if !slot8_ran.with({ a => a.load(.Acquire) }) {
+                return wire.ToolOutcome { content: [.Text { text: "wave-stalled" }], is_error: true }
+            }
+        }
+        wire.ToolOutcome { content: [.Text { text: call.id.clone() }] }
+    }
+}
+
+test "parallel batch dispatches past slot 8 without a wave barrier and keeps result order" {
+    let calls: Vec<wire.ToolCall> = []
+    for i in 0u64..10u64 {
+        calls.push(wire.ToolCall { id: "c$i", name: "t", args: "{}" })
+    }
+    let slot8_ran = std.sync.Shared.new_atomic(false)
+    let batch = provide { QuietHost, BarrierBox(slot8_ran), wire.Abort.Never, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        run_tools(calls, false, wire.ToolContext {})
+    }
+    std.sync.Shared.release_atomic(move slot8_ran)
+    assert batch.results.len() == 10
+    for i in 0u64..10u64 {
+        assert batch.results[i].call_id == "c$i"
+        assert !batch.results[i].is_error
+    }
+}

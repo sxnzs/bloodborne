@@ -135,8 +135,17 @@ pub fn Line.width(l: Line) -> u64 {
     total
 }
 
+priv fn is_plain_ascii(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len() {
+        if b[i] < 0x20u8 || b[i] >= 0x7Fu8 { return false }
+    }
+    true
+}
+
 /// Cells `text` takes on screen.
 pub fn cells(text: str) -> u64 {
+    if is_plain_ascii(text) { return text.len() }
     ui.tokens.str_width_with(text, .Unicode)
 }
 

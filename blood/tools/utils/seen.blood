@@ -22,10 +22,9 @@ priv fn Seen.settle(mut s: Seen, reply: str) {
     s.read = .None
 }
 
-/// Notes that `read` found `bytes` in the file at `path`.
-pub fn note_read(turns: view std.sync.Mutex<Turns>, setup: Setup, path: str, bytes: [u8]) needs { std.sys.Fs } {
+/// Notes that `read` found a file with hex SHA-256 digest `now` at `path`.
+pub fn note_read_digest(turns: view std.sync.Mutex<Turns>, setup: Setup, path: str, now: str) needs { std.sys.Fs } {
     let key = seen_key(setup, path)
-    let now = digest(bytes)
     turns.with { mut t =>
         let s = t.seen.get_cloned(key) ?? Seen {}
         s.settle(setup.reply)
@@ -36,6 +35,11 @@ pub fn note_read(turns: view std.sync.Mutex<Turns>, setup: Setup, path: str, byt
             let _ = t.seen.insert(key.clone(), s)
         }
     }
+}
+
+/// Notes that `read` found `bytes` in the file at `path`.
+pub fn note_read(turns: view std.sync.Mutex<Turns>, setup: Setup, path: str, bytes: [u8]) needs { std.sys.Fs } {
+    note_read_digest(turns, setup, path, digest(bytes))
 }
 
 /// Notes that the conversation itself made the file at `path` hold `bytes`.

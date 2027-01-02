@@ -62,3 +62,16 @@ test "codex responses decode through the shared Responses stream decoder" {
     let m = d.message(1)
     assert m.stop == .Stop && !d.failed() && m.usage.input == 5 && m.usage.output == 2
 }
+
+test "codex gpt-6.3-astra omits none effort on off and maps minimal to low" {
+    let model = codex_model("https://chatgpt.com/backend-api")
+    model.id = "gpt-6.3-astra"
+    model.thinking_map = r#"{"off":null,"minimal":"low","low":"low","medium":"medium","high":"high","xhigh":"xhigh","max":"max"}"#
+    let off_req = wire.Request { model: model.clone(), system: "", messages: [user("a")], thinking: .Off }
+    let off_call = codex_request(off_req, model, Options { api_key: codex_jwt("acct_1") }, "acct_1")
+    assert !off_call.body.contains("\"reasoning\"")
+    let min_req = wire.Request { model: model.clone(), system: "", messages: [user("a")], thinking: .Minimal }
+    let min_call = codex_request(min_req, model, Options { api_key: codex_jwt("acct_1") }, "acct_1")
+    assert min_call.body.contains("\"effort\":\"low\"")
+    assert !min_call.body.contains("\"effort\":\"minimal\"")
+}

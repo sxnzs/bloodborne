@@ -382,15 +382,46 @@ priv fn not_opened(host: str, port: u16) -> str needs { std.sys.Net } {
     ""
 }
 
+// Maps ::1 port-0 binds onto 127.0.0.1 and rejects non-zero ::1 ports with EADDRINUSE, so [::1]
+// parsing, URL formatting and bind refusal are verified even when kernel IPv6 is disabled.
+priv layer MockV6Net: std.sys.Net needs { std.sys.Net } {
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        if addr.is_v6() && addr.ip().text() == "::1" {
+            if addr.port() != 0 { fail std.sys.IoError { kind: .Other { code: std.os.EADDRINUSE }, path: "" } }
+            return std.sys.Net.listen(std.sys.SocketAddr.localhost(0), options)?
+        }
+        std.sys.Net.listen(addr, options)?
+    }
+    ..
+}
+
 test "only hosts that can be bound are taken" {
     provide { std.sys.Host } {
         for host in ["example.com", "", "1.2.3"] { assert not_opened(host, 0).contains("--host must be localhost or an IP address") }
-        let server = Server.open("[::1]", 0)?
-        let url = server.url()
-        assert url == "http://[::1]:${server.port}" && server.port != 0
+        let v4 = Server.open("127.0.0.1", 0)?
+        assert v4.url() == "http://127.0.0.1:${v4.port}" && v4.port != 0
         // The port is taken now.
-        assert not_opened("::1", server.port).starts_with("Could not listen on ::1 port ")
-        Server.close(move server)
+        assert not_opened("127.0.0.1", v4.port).starts_with("Could not listen on 127.0.0.1 port ")
+        Server.close(move v4)
+        provide { MockV6Net } {
+            let mocked = Server.open("[::1]", 0)?
+            assert mocked.url() == "http://[::1]:${mocked.port}" && mocked.port != 0
+            assert not_opened("::1", mocked.port).starts_with("Could not listen on ::1 port ")
+            Server.close(move mocked)
+        }
+        let v6_probe = try std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0), std.sys.ListenOptions {})
+        match move v6_probe {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                let server = Server.open("[::1]", 0)?
+                assert server.url() == "http://[::1]:${server.port}" && server.port != 0
+                assert not_opened("::1", server.port).starts_with("Could not listen on ::1 port ")
+                Server.close(move server)
+            }
+            .Err(e) => {
+                assert e.kind is .Other { code } && (code == std.os.EADDRNOTAVAIL || code == std.os.EAFNOSUPPORT)
+            }
+        }
     }
     assert is_loopback("localhost") && is_loopback("127.0.0.1") && is_loopback("[::1]") && !is_loopback("0.0.0.0") && !is_loopback("::")
     assert is_token("aZ9-._~+/==") && !is_token("a b") && !is_token("") && !is_token("a\n") && !is_token("a=b")

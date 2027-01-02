@@ -85,8 +85,8 @@ priv fn TextSelection.text(s: TextSelection, frame: Frame) -> str {
     let lines: Vec<str> = []
     for i in first.row..=last.row {
         let (left, right) = s.columns(frame, i)
-        let (_, rest) = split_at(frame.rows[i].spans, left)
-        let (selected, _) = split_at(rest, right.saturating_sub(left))
+        let (_, rest) = split_at(frame.rows[i].spans.clone(), left)
+        let (selected, _) = split_at(move rest, right.saturating_sub(left))
         let row = Line { spans: selected }
         lines.push(safe_one(row.plain()).trim_end())
     }

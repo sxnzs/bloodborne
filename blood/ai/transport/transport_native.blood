@@ -11,7 +11,7 @@ const CONNECT_MS: u64 = 30_000
 /// Sends over sockets and, for `https`, Blood's TLS. Redirects are not followed. A private address
 /// is dialled only for a plain `http` URL or one that names it.
 pub layer Transport.Native: Transport
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, wire.Abort } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup, wire.Abort } {
     fn send(call: HttpCall, on: Received -> bool) fails { TransportError } {
         native_send(call, on)?
     }
@@ -38,7 +38,7 @@ priv struct Patience {
 }
 
 priv fn native_send(call: HttpCall, on: Received -> bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, wire.Abort }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup, wire.Abort }
     fails { TransportError } {
     if wire.Abort.requested() { fail .Aborted }
     check_headers(call.headers)?
@@ -151,12 +151,12 @@ priv fn dial(host: str, addresses: Vec<str>, port: u16, public_only: bool) -> st
 
 priv fn handshake(move fd: std.os.Fd, host: str) -> Link
     needs { std.sys.Net, std.sys.Clock, http.Tls, wire.Abort } fails { TransportError } {
-    let raw = std.os.into_raw(move fd)
     let config = http.TlsConnectConfig { server_name: host.clone(), alpn_h2: false, timeout_ms: CONNECT_MS }
-    let stream = try { http.Tls.connect_start(raw.to_u64(), config)? } catch {
-        _ => {
+    let stream = match http.Tls.connect_start(move fd, config) {
+        .Ok(s) => s,
+        .Err(http.TlsConnectError { fd: back, .. }) => {
             // The descriptor stays ours when the handshake cannot start.
-            std.sys.Net.close(std.os.from_raw(raw)) ?? ()
+            std.sys.Net.close(move back) ?? ()
             fail .Network { detail: "TLS failed for $host" }
         }
     }

@@ -1,0 +1,321 @@
+// Synthetic v3 JSONL session generator shared by verify scaling checks and bench.
+namespace verify
+
+priv const SCALING_BASE_WORDS: str = "The hunter reads the file and finds two faults in the way it keeps the light. "
+priv const BENCH_WORDS: str = "The hunter reads `src/lantern.blood` and finds **two** faults: é, 漢字 and a \\\"quoted\\\" path.\\n"
+
+/// Repeats `unit` `times` times into a new string.
+pub fn repeat_str(unit: str, times: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(unit.len() * times)
+    let i: u64 = 0
+    while i < times {
+        out.push_str(unit)
+        i += 1
+    }
+    str.from_utf8_lossy(out.view_of()).clone()
+}
+
+/// Builds the pair of JSONL lines (user + assistant) for one scaling-gate turn.
+pub fn build_scaling_turn_jsonl(turn: u64, parent_json: str, words: str) -> str {
+    let time = "\"timestamp\":\"2026-01-01T00:00:00.000Z\""
+    let out = std.bytes.Bytes.with_capacity((words.len() * 2) + 512)
+    out.push_str("{\"type\":\"message\",\"id\":\"u")
+    out.push_u64(turn)
+    out.push_str("\",\"parentId\":")
+    out.push_str(parent_json)
+    out.push_str(",")
+    out.push_str(time)
+    out.push_str(",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"")
+    out.push_str(words)
+    out.push_str("\"}],\"timestamp\":1}}\n")
+    out.push_str("{\"type\":\"message\",\"id\":\"a")
+    out.push_u64(turn)
+    out.push_str("\",\"parentId\":\"u")
+    out.push_u64(turn)
+    out.push_str("\",")
+    out.push_str(time)
+    out.push_str(",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"")
+    out.push_str(words)
+    out.push_str("\"}],\"api\":\"x\",\"provider\":\"p\",\"model\":\"m\",\"usage\":{\"input\":")
+    out.push_u64(turn)
+    out.push_str(",\"output\":5,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":")
+    out.push_u64(turn + 5)
+    out.push_str(",\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"stop\",\"timestamp\":1}}\n")
+    str.from_utf8_lossy(out.view_of()).clone()
+}
+
+/// Streams a synthetic version 3 session with `turns` user/assistant pairs to `path`.
+pub fn write_scaling_session(path: str, cwd: str, turns: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let words = repeat_str(SCALING_BASE_WORDS, 16)
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+    let res = try { write_scaling_fd(fd, cwd, turns, words)? }
+    match res {
+        .Ok(written) => {
+            std.sys.Fs.close(move fd)?
+            written
+        }
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail err
+        }
+    }
+}
+
+priv fn write_scaling_fd(fd: std.os.Fd, cwd: str, turns: u64, words: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let written: u64 = 0
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let header = std.bytes.Bytes.with_capacity(256)
+    header.push_str("{\"type\":\"session\",\"version\":3,\"id\":\"scaling\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":")
+    std.json.push_str(mut header, cwd)
+    header.push_str("}\n")
+    buf.push_bytes(header.view_of())
+
+    let parent: str = "null"
+    let i: u64 = 1
+    while i <= turns {
+        let turn_text = build_scaling_turn_jsonl(i, parent, words)
+        buf.push_str(turn_text)
+        parent = "\"a$i\""
+        if buf.len() >= 49152 {
+            std.sys.Fs.write_all(fd, buf.view_of())?
+            written += buf.len()
+            buf.clear()
+        }
+        i += 1
+    }
+    if !buf.is_empty() {
+        std.sys.Fs.write_all(fd, buf.view_of())?
+        written += buf.len()
+    }
+    written
+}
+
+/// Validates scaling bounds matching scripts/verify-native.sh:
+/// - peak memory increase <= 4x added file size + 40,000 KB
+/// - 200-job elapsed time <= 3x small elapsed time + 100 ms
+/// Returns `.None` when within bounds, or an error description.
+pub fn check_scaling_bounds(added_kb: i64, added_rss_kb: i64, small_ms: u64, large_ms: u64) -> Option<str> {
+    let mem_limit = (4 * added_kb) + 40_000
+    if added_rss_kb > mem_limit {
+        return .Some("opening a session takes more than 4 times its size and 40 MB in memory (added ${added_rss_kb} KB for ${added_kb} KB session, limit ${mem_limit} KB)")
+    }
+    let time_limit = (3 * small_ms) + 100
+    if large_ms > time_limit {
+        return .Some("an engine job gets slower as the session grows (small ${small_ms} ms, large ${large_ms} ms, limit ${time_limit} ms)")
+    }
+    .None
+}
+
+/// Generates deterministic base64 payload matching `Buffer.alloc(300_000, "lantern").toString("base64")`.
+priv fn make_bench_picture_b64() -> str {
+    let raw_len: u64 = 300_000
+    let pat = "lantern"
+    let raw = Vec.with_capacity<u8>(raw_len)
+    let i: u64 = 0
+    while i < raw_len {
+        raw.push(pat.byte(i % pat.len()))
+        i += 1
+    }
+    std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+}
+
+priv fn push_hex8(mut out: std.bytes.Bytes, n: u64) {
+    let hex = "0123456789abcdef"
+    let shift: u64 = 28
+    while true {
+        let nib = (n >> shift) & 0xF
+        out.push_byte(hex.byte(nib))
+        if shift == 0 {
+            break
+        }
+        shift -= 4
+    }
+}
+
+priv fn push_bench_entry_prefix(mut out: std.bytes.Bytes, count: u64, parent_count: u64, entry_type: str) {
+    out.push_str("{\"type\":\"")
+    out.push_str(entry_type)
+    out.push_str("\",\"id\":\"")
+    push_hex8(mut out, count)
+    out.push_str("\",\"parentId\":")
+    if parent_count == 0 {
+        out.push_str("null")
+    } else {
+        out.push_str("\"")
+        push_hex8(mut out, parent_count)
+        out.push_str("\"")
+    }
+    out.push_str(",\"timestamp\":\"2026-01-01T00:00:00.000Z\",")
+}
+
+/// Parameters describing a synthetic benchmark session file.
+pub struct BenchSessionSpec {
+    pub path: str
+    pub cwd: str
+    pub shape: str
+    pub size_label: str
+    pub target_bytes: u64
+}
+
+priv struct BenchPayloads {
+    is_few: bool
+    words_3: str
+    words_4: str
+    words_8: str
+    long_output: str
+    picture: str
+}
+
+/// Streams a synthetic version 3 session of approximately `spec.target_bytes` bytes.
+/// `spec.shape` is `"many"` (small entries) or `"few"` (large tool results and images).
+pub fn write_bench_session(spec: BenchSessionSpec) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let is_few = spec.shape == "few"
+    let payloads = BenchPayloads {
+        is_few,
+        words_3: repeat_str(BENCH_WORDS, 3),
+        words_4: repeat_str(BENCH_WORDS, 4),
+        words_8: repeat_str(BENCH_WORDS, 8),
+        long_output: if is_few { repeat_str(BENCH_WORDS, 500) } else { "" },
+        picture: if is_few { make_bench_picture_b64() } else { "" },
+    }
+    let fd = std.sys.Fs.open(spec.path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+    let res = try { write_bench_fd(fd, spec, payloads)? }
+    match res {
+        .Ok(written) => {
+            std.sys.Fs.close(move fd)?
+            written
+        }
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail err
+        }
+    }
+}
+
+priv fn write_bench_fd(fd: std.os.Fd, spec: BenchSessionSpec, payloads: BenchPayloads) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let is_few = payloads.is_few
+    let words_3 = payloads.words_3
+    let words_4 = payloads.words_4
+    let words_8 = payloads.words_8
+    let long_output = payloads.long_output
+    let picture = payloads.picture
+    let cwd = spec.cwd
+    let shape = spec.shape
+    let size_label = spec.size_label
+    let target_bytes = spec.target_bytes
+    let written: u64 = 0
+    let buf = std.bytes.Bytes.with_capacity(65536)
+
+    buf.push_str("{\"type\":\"session\",\"version\":3,\"id\":")
+    std.json.push_str(mut buf, "bench-$shape-$size_label")
+    buf.push_str(",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":")
+    std.json.push_str(mut buf, cwd)
+    buf.push_str("}\n")
+
+    let count: u64 = 0
+    let parent: u64 = 0
+    let turn: u64 = 0
+    while written + buf.len() < target_bytes {
+        let ts = 1767225600000 + turn
+        // User message
+        count += 1
+        push_bench_entry_prefix(mut buf, count, parent, "message")
+        buf.push_str("\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Turn ")
+        buf.push_u64(turn)
+        buf.push_str(". ")
+        buf.push_str(BENCH_WORDS)
+        buf.push_str("\"}],\"timestamp\":")
+        buf.push_u64(ts)
+        buf.push_str("}}\n")
+        parent = count
+
+        // Assistant tool call
+        count += 1
+        push_bench_entry_prefix(mut buf, count, parent, "message")
+        buf.push_str("\"message\":{\"role\":\"assistant\",\"api\":\"anthropic-messages\",\"provider\":\"anthropic\",\"model\":\"claude-sonnet-5-6\",\"content\":[{\"type\":\"text\",\"text\":\"")
+        buf.push_str(words_3)
+        buf.push_str("\"},{\"type\":\"toolCall\",\"id\":\"call-")
+        buf.push_u64(turn)
+        buf.push_str("\",\"name\":\"read\",\"arguments\":{\"path\":\"src/")
+        buf.push_u64(turn)
+        buf.push_str(".blood\"}}],\"usage\":{\"input\":")
+        buf.push_u64(100 + turn)
+        buf.push_str(",\"output\":50,\"cacheRead\":1000,\"cacheWrite\":10,\"totalTokens\":")
+        buf.push_u64(1160 + turn)
+        buf.push_str(",\"cost\":{\"input\":0.001,\"output\":0.002,\"cacheRead\":0.0001,\"cacheWrite\":0,\"total\":0.0031}},\"stopReason\":\"toolUse\",\"timestamp\":")
+        buf.push_u64(ts)
+        buf.push_str("}}\n")
+        parent = count
+
+        // Flush before large tool result if needed
+        if buf.len() >= 49152 {
+            std.sys.Fs.write_all(fd, buf.view_of())?
+            written += buf.len()
+            buf.clear()
+        }
+
+        // Tool result
+        count += 1
+        push_bench_entry_prefix(mut buf, count, parent, "message")
+        buf.push_str("\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"call-")
+        buf.push_u64(turn)
+        buf.push_str("\",\"toolName\":\"read\",\"content\":[{\"type\":\"text\",\"text\":\"")
+        if is_few {
+            buf.push_str(long_output)
+        } else {
+            buf.push_str(words_8)
+        }
+        buf.push_str("\"}")
+        if is_few && turn % 4 == 0 {
+            buf.push_str(",{\"type\":\"image\",\"data\":\"")
+            buf.push_str(picture)
+            buf.push_str("\",\"mimeType\":\"image/png\"}")
+        }
+        buf.push_str("],\"isError\":false,\"timestamp\":")
+        buf.push_u64(ts)
+        buf.push_str("}}\n")
+        parent = count
+
+        if buf.len() >= 49152 {
+            std.sys.Fs.write_all(fd, buf.view_of())?
+            written += buf.len()
+            buf.clear()
+        }
+
+        // Assistant stop message
+        count += 1
+        push_bench_entry_prefix(mut buf, count, parent, "message")
+        buf.push_str("\"message\":{\"role\":\"assistant\",\"api\":\"anthropic-messages\",\"provider\":\"anthropic\",\"model\":\"claude-sonnet-5-6\",\"content\":[{\"type\":\"text\",\"text\":\"")
+        buf.push_str(words_4)
+        buf.push_str("\"}],\"usage\":{\"input\":")
+        buf.push_u64(100 + turn)
+        buf.push_str(",\"output\":50,\"cacheRead\":1000,\"cacheWrite\":10,\"totalTokens\":")
+        buf.push_u64(1160 + turn)
+        buf.push_str(",\"cost\":{\"input\":0.001,\"output\":0.002,\"cacheRead\":0.0001,\"cacheWrite\":0,\"total\":0.0031}},\"stopReason\":\"stop\",\"timestamp\":")
+        buf.push_u64(ts)
+        buf.push_str("}}\n")
+        parent = count
+
+        if turn % 25 == 24 {
+            count += 1
+            push_bench_entry_prefix(mut buf, count, parent, "thinking_level_change")
+            let level = if turn % 2 == 1 { "high" } else { "low" }
+            buf.push_str("\"thinkingLevel\":\"")
+            buf.push_str(level)
+            buf.push_str("\"}\n")
+            parent = count
+        }
+
+        if buf.len() >= 49152 {
+            std.sys.Fs.write_all(fd, buf.view_of())?
+            written += buf.len()
+            buf.clear()
+        }
+        turn += 1
+    }
+    if !buf.is_empty() {
+        std.sys.Fs.write_all(fd, buf.view_of())?
+        written += buf.len()
+    }
+    written
+}

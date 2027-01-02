@@ -170,19 +170,29 @@ priv fn long_talk(window: u64, prompt: u64) -> Served {
     served(Stage { replies }, setup, commands)
 }
 
-test "a small window leaves room for the instructions, so not every turn is compacted" {
-    for (window, prompt, most) in [(8000u64, 3000u64, 5u64), (12000, 3000, 3), (16000, 9000, 6)] {
-        let s = long_talk(window, prompt)
-        let times = compactions(s).split(" ").len()
-        assert times <= most && times > 0
-        assert notices(s) == ""
-        // The context itself never outgrew the window.
-        for req in s.stage.requests {
-            let size = req.system.len() / 4
-            for m in req.messages { size += message_tokens(m) }
-            assert size < window
-        }
+priv fn check_small_window(window: u64, prompt: u64, most: u64) needs { std.test.Asserts } {
+    let s = long_talk(window, prompt)
+    let times = compactions(s).split(" ").len()
+    assert times <= most && times > 0
+    assert notices(s) == ""
+    // The context itself never outgrew the window.
+    for req in s.stage.requests {
+        let size = req.system.len() / 4
+        for m in req.messages { size += message_tokens(m) }
+        assert size < window
     }
+}
+
+test "a small window (8000/3000) leaves room for the instructions, so not every turn is compacted" {
+    check_small_window(8000, 3000, 5)
+}
+
+test "a small window (12000/3000) leaves room for the instructions, so not every turn is compacted" {
+    check_small_window(12000, 3000, 3)
+}
+
+test "a small window (16000/9000) leaves room for the instructions, so not every turn is compacted" {
+    check_small_window(16000, 9000, 6)
 }
 
 test "a window that the instructions nearly fill is named as the problem, once" {

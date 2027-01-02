@@ -306,3 +306,16 @@ test "the installed binaries run on real files" {
         assert contents("$dir/pwned") == "<missing>"
     }
 }
+
+test "truncate_head_bytes trims stderr and truncates without decoding full buffer" {
+    let (e, et) = truncate_head_bytes([], [], 2000, 51200)
+    assert e == "" && !et
+    let (both, bt) = truncate_head_bytes(std.bytes.of_str("bad filter\n  ").view_of(), std.bytes.of_str("partial\n").view_of(), 2000, 51200)
+    assert both == "bad filter\npartial\n" && !bt
+    let (line_cut, lt) = truncate_head_bytes(std.bytes.of_str("a\nb\n").view_of(), std.bytes.of_str("c\n").view_of(), 2, 51200)
+    assert line_cut == "a\nb" && lt
+    let (first_over, fot) = truncate_head_bytes([], std.bytes.of_str(std.text.repeat("x", 100)).view_of(), 2000, 50)
+    assert first_over == "" && fot
+    let (byte_cut, byt) = truncate_head_bytes([], std.bytes.of_str("line1\nline2\nline3\n").view_of(), 2000, 12)
+    assert byte_cut == "line1\nline2" && byt
+}

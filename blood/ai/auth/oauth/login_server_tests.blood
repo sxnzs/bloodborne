@@ -24,7 +24,7 @@ priv fn serve_logins(listener: std.os.Fd, stop: std.sync.Atomic<bool>) needs { s
         try { std.sys.Net.set_nonblocking(conn, false)? } catch { std.sys.IoError { .. } => {} }
         let asked = read_request(conn)
         let nth = 1u64
-        if hits.get_view(asked.path) is .Some(before) { nth = before.to_owned() + 1 }
+        if hits.get_view(asked.path) is .Some(before) { nth = before + 1 }
         hits.insert(asked.path.clone(), nth)
         // Slow enough that a second renewal not held back by the lock would reach the server too.
         if asked.body.contains("refresh_token=") { std.sys.Clock.sleep(std.time.millis(300)) }

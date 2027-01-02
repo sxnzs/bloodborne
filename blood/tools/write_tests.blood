@@ -29,7 +29,7 @@ test "a replacement cannot recreate a file deleted since it was read" {
         let before = std.sys.Fs.read("/note")?
         std.sys.Fs.remove("/note")?
         let after = std.bytes.of_str("after")
-        let result = try write_replacing("/note", after.view_of(), .Some(before))
+        let result = try write_replacing("/note", after.view_of(), .Some(before.view_of()))
         assert result is .Err(refusal) && refusal.message.contains("changed in the meantime")
         assert !std.sys.Fs.exists("/note")?
     }

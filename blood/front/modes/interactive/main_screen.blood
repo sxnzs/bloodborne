@@ -123,7 +123,7 @@ priv fn rewrite(mut screen: Scrollback, mut out: str, before: u64, from: u64) {
 
 /// One row as text and color sequences, no wider than the terminal. A rail takes the place of the
 /// row's first cell. Edges are whole rows here, so that text copied from the scrollback stays clean.
-pub fn encode_row(theme: Theme, depth: terminal.ColorDepth, row: Line, width: u64) -> str {
+pub fn encode_row(theme: Theme, depth: std.sys.ColorDepth, row: Line, width: u64) -> str {
     let out = std.bytes.Bytes.with_capacity(width + 64)
     let surface: Tok = match row.edge {
         .None => row.bg,
@@ -148,19 +148,70 @@ pub fn encode_row(theme: Theme, depth: terminal.ColorDepth, row: Line, width: u6
             }
         }
     } else {
-        let (visible, _) = split_at(row.spans, width)
-        let (_, spans) = split_at(visible, used)
-        for span in spans {
-            push_sgr(mut out, depth, theme.color(span.color), background, span.attr)
-            // Nothing with a control or escape byte reaches the terminal, whatever built the row.
-            if terminal.has_term_hazard(span.text) {
-                let safe_text = safe_one(span.text)
-                used += cells(safe_text)
-                out.push_str(safe_text)
-            } else {
-                used += cells(span.text)
-                out.push_str(span.text)
+        // Skip `used` leading columns (for the rail) and stop at `width` without cloning spans via split_at.
+        let skip = used
+        let col: u64 = 0
+        for span in row.spans {
+            if col >= width { break }
+            let raw: view str = span.text
+            let hazard = terminal.has_term_hazard(raw)
+            let owned_safe: str = if hazard { safe_one(raw.to_owned()) } else { "" }
+            let text: view str = if hazard { owned_safe } else { raw }
+            let ascii = is_plain_ascii(text)
+            let sw: u64 = if ascii { text.len() } else { ui.tokens.str_width_with(text, .Unicode) }
+            if col + sw <= skip {
+                col += sw
+                continue
             }
+            if ascii && col >= skip && col + sw <= width {
+                push_sgr(mut out, depth, theme.color(span.color), background, span.attr)
+                out.push_str(text)
+                col += sw
+                used += sw
+                continue
+            }
+            if ascii {
+                let from = skip.saturating_sub(col)
+                let to = std.num.min<u64>(sw, width - col)
+                if from < to {
+                    push_sgr(mut out, depth, theme.color(span.color), background, span.attr)
+                    out.push_str(text[from..to])
+                    used += to - from
+                }
+                col += sw
+                continue
+            }
+            // Non-ASCII boundary fallback: slice by grapheme.
+            let slice: str = ""
+            let gcol = col
+            let i: u64 = 0
+            while i < text.len() && gcol < width {
+                let next = std.text.next_grapheme(text, i)
+                let piece: view str = text[i..next]
+                let gw = cells(piece)
+                if gcol + gw <= skip {
+                    // fully covered by rail
+                } else if gcol < skip {
+                    let pad = gcol + gw - skip
+                    let fit = std.num.min<u64>(pad, width - skip)
+                    for _ in 0..fit { slice.push(" ") }
+                    used += fit
+                } else if gcol + gw <= width {
+                    slice.push(piece)
+                    used += gw
+                } else {
+                    let pad = width - gcol
+                    for _ in 0..pad { slice.push(" ") }
+                    used += pad
+                }
+                gcol += gw
+                i = next
+            }
+            if !slice.is_empty() {
+                push_sgr(mut out, depth, theme.color(span.color), background, span.attr)
+                out.push_str(slice)
+            }
+            col += sw
         }
     }
     if surface != .Plain && used < width {
@@ -171,7 +222,7 @@ pub fn encode_row(theme: Theme, depth: terminal.ColorDepth, row: Line, width: u6
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-priv fn push_sgr(mut out: std.bytes.Bytes, depth: terminal.ColorDepth, fg: terminal.Color, bg: terminal.Color, attr: u64) {
+priv fn push_sgr(mut out: std.bytes.Bytes, depth: std.sys.ColorDepth, fg: terminal.Color, bg: terminal.Color, attr: u64) {
     out.push_str("\x1b[0")
     if (attr & BOLD) != 0 { out.push_str(";1") }
     if (attr & ITALIC) != 0 { out.push_str(";3") }
@@ -184,7 +235,7 @@ priv fn push_sgr(mut out: std.bytes.Bytes, depth: terminal.ColorDepth, fg: termi
 }
 
 // `lead` is 38 for the text color and 48 for the background.
-priv fn push_color_code(mut out: std.bytes.Bytes, depth: terminal.ColorDepth, color: terminal.Color, lead: u64) {
+priv fn push_color_code(mut out: std.bytes.Bytes, depth: std.sys.ColorDepth, color: terminal.Color, lead: u64) {
     if depth == .Mono || depth == .C16 { return }
     match color {
         .Default => {},

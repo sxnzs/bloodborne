@@ -40,7 +40,7 @@ priv fn root_pem(tag: u8) -> Vec<u8> fails { tls.CertWriteError } {
 }
 
 // A server holding a certificate for `host`, signed by root 1.
-priv fn tls_server(host: str, until: i64) -> std.Result<tls.TlsServer, str> {
+priv fn tls_server(host: str, until: i64) -> std.Result<tls.Server, str> needs { tls.Tls } {
     try {
         let root: Vec<u8> = authority(1u8)?
         let leaf: Vec<u8> = tls.cert_leaf_p256(
@@ -50,7 +50,7 @@ priv fn tls_server(host: str, until: i64) -> std.Result<tls.TlsServer, str> {
         chain.push_bytes(tls.cert_pem(root.view_of()).view_of())
         let key: Vec<u8> = tls.p256_pkcs8_pem(key_of_byte(2u8))?
         let identity: tls.ServerIdentity = tls.ServerIdentity.from_pem(chain.view_of(), key.view_of(), ["localhost"])?
-        let server: tls.TlsServer = tls.TlsServer.from_config(
+        let server: tls.Server = tls.Tls.open_server(
             tls.ServerConfig { identities: [identity], alpn: ["http/1.1"] },
         )?
         .Ok(server)
@@ -94,11 +94,11 @@ priv fn accept_one(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net
 
 // Serves one TLS connection; a client that refuses the certificate ends it in the handshake.
 priv fn serve_tls(listener: std.os.Fd, host: str, until: i64, location: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let made = tls_server(host, until)
     let .Ok(server) = made else { return }
     let .Some(conn) = accept_one(listener) else {
-        server.close()
+        tls.Tls.close_server(move server)
         return
     }
     let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
@@ -112,7 +112,7 @@ priv fn serve_tls(listener: std.os.Fd, host: str, until: i64, location: str)
             .Http2 { peer } => http.H2Socket.close(move peer),
         }
     } catch { _ => {} }
-    server.close()
+    tls.Tls.close_server(move server)
 }
 
 // Answers in plain text to whatever arrives.
@@ -137,7 +137,7 @@ priv fn told(url: str) -> (Seen, str)
 
 // One request to a TLS server with a certificate for `host`.
 priv fn over_tls(host: str, until: i64, location: str) -> (Seen, str)
-    needs { Transport, Switch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { Transport, Switch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks }
     fails { std.sys.IoError } {
     let (listener, base) = listen_local()?
     defer { std.sys.Net.close(move listener) ?? () }
@@ -190,8 +190,9 @@ test "the native transport refuses certificates it should not trust" {
             // A client keeps the roots it first loaded, so each case gets its own.
             provide {
                 std.sys.TlsRoots.Test,
+                tls.Unaudited,
                 http.DnsLookup,
-                        AbortSwitch,
+                AbortSwitch,
                 Transport.Native,
             } {
                 std.sys.TlsRoots.TestControl.set_pem(root_pem(trusted)?.view_of())
@@ -211,8 +212,9 @@ test "the native transport does not go from https to http" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         provide {
             std.sys.TlsRoots.Test,
+            tls.Unaudited,
             http.DnsLookup,
-                AbortSwitch,
+            AbortSwitch,
             Transport.Native,
         } {
             std.sys.TlsRoots.TestControl.set_pem(root_pem(1u8)?.view_of())
@@ -239,7 +241,7 @@ priv layer LoopbackLookup: http.HostLookup {
 
 test "the native transport does not let a public name point inward" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { std.sys.TlsRoots.Test, LoopbackLookup, AbortSwitch, Transport.Native } {
+        provide { std.sys.TlsRoots.Test, tls.Unaudited, LoopbackLookup, AbortSwitch, Transport.Native } {
             let (listener, base) = listen_local()?
             defer { std.sys.Net.close(move listener) ?? () }
             let url = std.text.replace(base, "http://127.0.0.1", "https://api.example.test")

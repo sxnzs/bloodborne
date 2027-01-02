@@ -30,6 +30,11 @@ pub fn Panel.raise(mut panel: Panel) {
 /// A row of a list, in line with the title. It was laid out for `choice_width` cells.
 pub fn Panel.choice(mut panel: Panel, row: Line) { panel.rows.push(inset(row, row.bg, .Plain)) }
 
+fn Panel.choice_move(mut panel: Panel, move row: Line) {
+    let bg = row.bg
+    panel.rows.push(inset_move(move row, bg, .Plain))
+}
+
 /// The cells a row of a list has, with a column left free at the end.
 pub fn choice_width(width: u64) -> u64 { content_width(width) }
 

@@ -194,7 +194,7 @@ test "blood_scout returns compiler declarations and callers in a real Blood pack
         setup.shell_env = ["PATH=$blood_dir:/usr/bin:/bin"]
         let report = run_scout(setup, "{\"symbol\":\"helper\",\"path\":\"src\"}", ["bgrep", "bfd"])
         assert report.contains("Compiler declarations:\n")
-        assert report.contains("pub fn helper() -> i64")
+        assert report.contains("pub fn demo.helper() -> i64")
         assert report.contains("Compiler callers:\n")
         assert report.contains("demo.helper <- demo.caller_fn")
         assert report.contains("Lexical references (may include definitions):")
@@ -235,7 +235,7 @@ test "blood_scout parses batched multi-symbol blood show items responses" {
     assert out == ["a.fn1: no direct callers", "b.fn1 <- b.use  b.blood:9"]
 }
 
-test "blood_scout notes declarations it did not query for callers" {
+test "blood_scout queries all unique declarations in one callers batch" {
     provide { std.sys.Host, wire.Abort.Never } {
         let temp = std.test.TempDir.with_prefix("tools-scout-many")?
         defer std.test.TempDir.close_quiet(move temp)
@@ -260,8 +260,8 @@ test "blood_scout notes declarations it did not query for callers" {
         assert report.contains("src/c.blood: pub fn target_fn() -> i64")
         assert report.contains("demo.target_fn <- caller_fn  src/caller.blood:1")
         assert report.contains("other.target_fn <- caller_fn  src/caller.blood:1")
-        assert !report.contains("third.target_fn <-")
-        assert report.contains("[sample clipped; 20 lines returned by tool]\n(+1 more declarations not queried for callers; pass a narrower path)")
+        assert report.contains("[sample clipped; 30 lines returned by tool]")
+        assert !report.contains("more declarations not queried for callers")
     }
 }
 

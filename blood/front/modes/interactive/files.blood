@@ -45,15 +45,15 @@ priv fn find_bfd() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 }
 
 priv fn walk_list_files(root: str) -> Vec<str> needs { std.sys.Fs } {
-    let options = walk.Options.new([root.clone()])
+    let options = walk.Options.from_strs([root.clone()])
     options.hidden = true
-    let walker = walk.Walk.new(options)
+    let walker = walk.Walk.new(move options)
     let out: Vec<str> = []
     while out.len() < FILES_MAX {
         let next = walker.next()
         let .Some(entry) = next else { break }
-        if entry.rel.is_empty() || entry.rel == "." { continue }
-        let path = entry.rel.clone()
+        let path = entry.rel.to_str_lossy()
+        if path.is_empty() || path == "." { continue }
         if entry.kind == .Dir { path.push("/") }
         out.push(path)
     }

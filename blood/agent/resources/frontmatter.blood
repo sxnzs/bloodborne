@@ -16,7 +16,7 @@ pub fn read_markdown(text: str) -> Markdown fails { yaml.Error } {
     let rest = all[3..all.len()].clone()
     let .Some(at) = (try rest.find("\n---")).ok() else { return Markdown { body: all } }
     let out = Markdown { body: rest[at + 4..rest.len()].trim() }
-    let doc = yaml.parse(rest[0..at].clone())?
+    let doc = yaml.Doc.parse(rest[0..at].clone())?
     let .Some(root) = doc.root_id() else { return out }
     if doc.get(root, "name") is .Some(id) { out.name = doc.as_str(id) }
     if doc.get(root, "description") is .Some(id) { out.description = doc.as_str(id) ?? "" }

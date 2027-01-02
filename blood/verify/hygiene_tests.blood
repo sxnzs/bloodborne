@@ -1,0 +1,75 @@
+// Offline unit tests for verify/hygiene.blood.
+namespace verify
+
+test "check_vm_map_sig detects needs clauses" {
+    assert(check_vm_map_sig("fn vm.eval(code: str) -> str\n").is_none())
+    let hit = check_vm_map_sig("fn vm.bad() needs { std.sys.Fs }\n")
+    assert(hit.is_some())
+}
+
+test "find_vm_forbidden_refs ignores comments and test files" {
+    let src = """
+        // comment mentioning std.sys.Fs
+        pub fn ok() -> str {
+            let s = "std.os.args" // trailing std.sys.Env
+            s
+        }
+        pub fn bad() {
+            let _ = std.sys.Fs.exists("x")
+        }
+        """
+    let hits = find_vm_forbidden_refs("vm/eval.blood", src)
+    // Line 3 has std.os.args inside a string literal — intentionally flagged by conservative scan.
+    assert(hits.len() == 2)
+    assert(hits[0].starts_with("vm/eval.blood:3:"))
+    assert(hits[1].starts_with("vm/eval.blood:7:"))
+    assert(find_vm_forbidden_refs("vm/eval_tests.blood", src).is_empty())
+}
+
+test "find_emojis_in_text detects emoji UTF-8 without literal emojis in source" {
+    // U+1F600 (grinning face) encoded as UTF-8 bytes: F0 9F 98 80
+    let emoji_bytes: [u8] = [0xF0, 0x9F, 0x98, 0x80]
+    let emoji_str = std.text.from_utf8_slice(emoji_bytes) catch { std.Malformed { .. } => return assert(false) }
+    let src = "let ok = \"✓ ✕ ✗\"\nlet bad = \"$emoji_str\"\n"
+    let hits = find_emojis_in_text("app/main.blood", src)
+    assert(hits.len() == 1)
+    assert(hits[0].contains("app/main.blood:2:"))
+    assert(hits[0].contains("U+1F600"))
+}
+
+test "is_emoji_codepoint allows typographic marks and catches pictographs" {
+    assert(!is_emoji_codepoint(0x2713))
+    assert(!is_emoji_codepoint(0x2715))
+    assert(!is_emoji_codepoint(0x2603))
+    assert(is_emoji_codepoint(0x1F600))
+    assert(is_emoji_codepoint(0x1F1FA))
+    assert(is_emoji_codepoint(0xFE0F))
+}
+
+test "scan_vm_dir and scan_emojis_dir work on MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/vm") catch { std.sys.IoError { .. } => return assert(false) }
+        std.sys.write_text("repo/vm/ok.blood", "pub fn id(x: u64) -> u64 { x }\n") catch { std.sys.IoError { .. } => return assert(false) }
+        std.sys.write_text("repo/vm/bad.blood", "pub fn f() { std.sys.Fs.exists(\"a\") }\n") catch { std.sys.IoError { .. } => return assert(false) }
+        std.sys.write_text("repo/vm/bad_tests.blood", "test \"ok\" { std.sys.Fs.exists(\"a\") }\n") catch { std.sys.IoError { .. } => return assert(false) }
+        let vm_hits = scan_vm_dir("repo/vm") catch {
+            std.sys.IoError { .. } => return assert(false),
+            std.Malformed { .. } => return assert(false),
+        }
+        assert(vm_hits.len() == 1)
+        assert(vm_hits[0].starts_with("vm/bad.blood:1:"))
+
+        let emoji_hits = scan_emojis_dir("repo") catch {
+            std.sys.IoError { .. } => return assert(false),
+            std.Malformed { .. } => return assert(false),
+        }
+        assert(emoji_hits.is_empty())
+
+        std.sys.write_text("./root_ok.blood", "pub fn ok() -> u64 { 1 }\n") catch { std.sys.IoError { .. } => return assert(false) }
+        let dot_hits = scan_emojis_dir(".") catch {
+            std.sys.IoError { .. } => return assert(false),
+            std.Malformed { .. } => return assert(false),
+        }
+        assert(dot_hits.is_empty())
+    }
+}

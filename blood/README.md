@@ -6,7 +6,7 @@ Pi's TypeScript is the reference. Paths here that start with `packages/`, `codin
 
 ## Build and Run
 
-You need the Blood toolchain v0.0.24, Clang 16 or newer, and `lld`. Run these in this directory. `blood pkg fetch` is needed once on a new machine.
+You need the Blood toolchain v0.0.30, Clang 16 or newer (Clang 18+ on Linux `arm64`, Apple Clang 17+ on macOS `arm64`), and `lld`. Run these in this directory. `blood pkg fetch` is needed once on a new machine.
 
 ```bash
 blood pkg fetch

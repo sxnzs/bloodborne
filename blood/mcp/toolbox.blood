@@ -60,8 +60,34 @@ pub fn Manager.start(
             for i in 0u64..config.servers.len() {
                 pending.push_linear(fork { start_slot(config.servers[i].clone(), version, inherited_env) })
             }
-            std.Vec.drain_with(move pending) { move task =>
-                slots.push_linear(std.tasks.Task.join_ok(move task))
+            let reversed: Vec<ServerSlot> = Vec.new_linear()
+            loop {
+                let .Ok(task) = try std.Vec.pop_linear(mut pending) else { break }
+                reversed.push_linear(std.tasks.Task.join_ok(move task))
+            }
+            match std.Vec.into_empty(move pending) {
+                .Ok(()) => {},
+                .Err(rest) => std.Vec.drain_with(move rest) { move task => {
+                    let ServerSlot { conn, .. } = std.tasks.Task.join_ok(move task)
+                    match move conn {
+                        .Some(c) => c.close(),
+                        .None => {},
+                    }
+                } },
+            }
+            loop {
+                let .Ok(slot) = try std.Vec.pop_linear(mut reversed) else { break }
+                slots.push_linear(move slot)
+            }
+            match std.Vec.into_empty(move reversed) {
+                .Ok(()) => {},
+                .Err(rest) => std.Vec.drain_with(move rest) { move slot => {
+                    let ServerSlot { conn, .. } = move slot
+                    match move conn {
+                        .Some(c) => c.close(),
+                        .None => {},
+                    }
+                } },
             }
         }
     } else {

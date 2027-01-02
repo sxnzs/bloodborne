@@ -32,7 +32,7 @@ pub fn resolve_target(path: str) -> Target needs { std.sys.Fs } fails { Refusal 
 
 /// Replaces the file at `path` with `bytes` in one rename. `unchanged` is what the file must still
 /// hold, so a change computed from stale bytes is refused.
-pub fn write_replacing(path: str, bytes: [u8], unchanged: Option<Vec<u8>>)
+pub fn write_replacing(path: str, bytes: [u8], unchanged: Option<[u8]>)
     needs { std.sys.Fs, std.sys.Random } fails { Refusal } {
     let target = resolve_target(path)?
     if target.mode is .None {
@@ -82,7 +82,7 @@ priv fn create_new(target: str, bytes: [u8]) needs { std.sys.Fs } fails { Refusa
 }
 
 // Copying the old file first keeps its mode exactly; the copy is then overwritten.
-priv fn fill_copy(temp: str, bytes: [u8], unchanged: Option<Vec<u8>>, path: str, target: str)
+priv fn fill_copy(temp: str, bytes: [u8], unchanged: Option<[u8]>, path: str, target: str)
     needs { std.sys.Fs } fails { Refusal } {
     let options = std.sys.CopyOptions { overwrite: .FailIfExists }
     let copied = try std.sys.Fs.copy_file_with(target, temp, options)
@@ -99,7 +99,7 @@ priv fn fill_copy(temp: str, bytes: [u8], unchanged: Option<Vec<u8>>, path: str,
         let again = resolve_target(path)?
         if again.path != target || again.mode is .None { fail changed_file(path) }
         let .Ok(current) = try std.sys.Fs.read(target) else { fail changed_file(path) }
-        if !std.bytes.eq(current.view_of(), original.view_of()) { fail changed_file(path) }
+        if !std.bytes.eq(current.view_of(), original) { fail changed_file(path) }
     }
 }
 

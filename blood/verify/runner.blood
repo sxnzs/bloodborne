@@ -1,0 +1,417 @@
+// Full native verification pipeline replacing scripts/verify-native.sh.
+namespace verify
+
+priv const SCALING_JOBS: u64 = 200
+priv const SCALING_SMALL_TURNS: u64 = 400
+priv const SCALING_LARGE_TURNS: u64 = 4000
+
+priv fn die_msg(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("verify: $msg")
+    1
+}
+
+priv fn detect_low_mem_jobs() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("BLOOD_JOBS").is_some() {
+        return .None
+    }
+    let meminfo: Option<str> = try std.sys.Fs.read_text("/proc/meminfo")
+    if meminfo is .Some(text) {
+        if parse_mem_total_kb(text) is .Some(kb) {
+            if should_limit_jobs(kb) {
+                return .Some(LOW_MEM_JOBS)
+            }
+            return .None
+        }
+    }
+    let cmd = std.sys.command("sysctl")
+    std.sys.arg(mut cmd, "-n")
+    std.sys.arg(mut cmd, "hw.memsize")
+    let out: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    if out is .Some(o) && o.status is (.Code { code: 0 }) {
+        let bytes: Option<u64> = try std.num.parse_u64(o.stdout.trim())
+        if bytes is .Some(b) && b <= 17_179_869_184 {
+            return .Some(LOW_MEM_JOBS)
+        }
+    }
+    .None
+}
+
+priv fn make_blood_cmd(blood_dir: str, sub_args: [str], db_override: Option<str>, env_vars: [(str, str)], jobs_cap: Option<str>) -> std.sys.Command {
+    let cmd = std.sys.command("blood")
+    std.sys.in_dir(mut cmd, blood_dir)
+    if db_override is .Some(db) {
+        std.sys.arg(mut cmd, "--db")
+        std.sys.arg(mut cmd, db)
+    }
+    for a in sub_args {
+        std.sys.arg(mut cmd, a)
+    }
+    if jobs_cap is .Some(j) {
+        cmd.env = .Some(env_with_override(env_vars, "BLOOD_JOBS", j))
+    }
+    cmd
+}
+
+priv fn run_checked(cmd: std.sys.Command, label: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { path, kind, .. } => {
+            std.sys.Stdio.eprintln("verify: $label failed to start (${kind.message()} at $path)")
+            return false
+        }
+    }
+    if !out.stdout.is_empty() {
+        stdout_str(out.stdout) catch {
+            std.sys.IoError { path, kind, .. } => {
+                std.sys.Stdio.eprintln("verify: stdout write failed (${kind.message()} at $path)")
+            }
+        }
+    }
+    if !out.stderr.is_empty() {
+        std.sys.Stdio.eprintln(out.stderr.trim())
+    }
+    match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+priv fn run_isolated_smoke(bin_path: str, home: str, args: [str], label: str) -> str needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin_path)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.env = .Some(minimal_env(home, []))
+    let out = std.sys.Process.run_status(cmd)?
+    match out.status {
+        .Code { code } => {
+            if code != 0 {
+                std.sys.Stdio.eprintln("verify: $label exited with code $code: ${out.stderr.trim()}")
+                fail std.sys.IoError { kind: .Other { code: code.to_i32() }, path: bin_path.clone() }
+            }
+        }
+        _ => {
+            std.sys.Stdio.eprintln("verify: $label terminated abnormally")
+            fail std.sys.IoError { kind: .Other { code: 1 }, path: bin_path.clone() }
+        }
+    }
+    out.stdout
+}
+
+/// Opens a session in RPC mode, waits for `get_state` response, samples `/proc/<pid>/status` `VmHWM`,
+/// sends `SCALING_JOBS` `set_auto_compaction` commands, closes stdin, and returns `(peak_kb, elapsed_ms)`.
+priv fn measure_scaling_session(bin_path: str, home: str, session_path: str) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin_path)
+    std.sys.arg(mut cmd, "--mode")
+    std.sys.arg(mut cmd, "rpc")
+    std.sys.arg(mut cmd, "--session")
+    std.sys.arg(mut cmd, session_path)
+    cmd.env = .Some(minimal_env(home, ["ANTHROPIC_API_KEY=x"]))
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, opts)?
+    let res = try { drive_scaling_child(mut child, session_path)? }
+    match res {
+        .Ok(pair) => {
+            let exit = child.wait()?
+            match exit {
+                .Code { code } => {
+                    if code != 0 {
+                        fail std.sys.IoError { kind: .Other { code: code.to_i32() }, path: session_path.clone() }
+                    }
+                }
+                _ => fail std.sys.IoError { kind: .Other { code: 1 }, path: session_path.clone() },
+            }
+            pair
+        }
+        .Err(err) => {
+            child.abort()
+            fail err
+        }
+    }
+}
+
+priv fn drive_scaling_child(mut child: std.sys.IoChild, session_path: str) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let pid = child.pid()
+    let open_req = "{\"type\":\"get_state\",\"id\":\"open\"}\n"
+    child.write_all(std.bytes.of_str(open_req).view_of())?
+
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let accum = std.bytes.Bytes.with_capacity(65536)
+    let seen_open = false
+    while !seen_open {
+        buf.clear()
+        let n = child.read_stdout_some(mut buf)?
+        if n == 0 {
+            break
+        }
+        accum.push_bytes(buf.view_of())
+        let text = str.from_utf8_lossy(accum.view_of())
+        if text.contains("\"id\":\"open\"") {
+            seen_open = true
+        }
+        // Keep only the trailing partial line so memory stays bounded.
+        if !seen_open {
+            let keep_from: u64 = 0
+            let v = accum.view_of()
+            let i = v.len()
+            while i > 0 {
+                i -= 1
+                if v[i] == '\n' {
+                    keep_from = i + 1
+                    break
+                }
+            }
+            if keep_from > 0 {
+                let tail = v[keep_from..v.len()].to_vec()
+                accum.clear()
+                accum.push_bytes(tail.view_of())
+            }
+        }
+    }
+    if !seen_open {
+        fail std.sys.IoError { kind: .BrokenPipe, path: session_path.clone() }
+    }
+
+    let peak_kb = read_proc_vmhwm_kb(pid)
+
+    let batch = std.bytes.Bytes.with_capacity(SCALING_JOBS * 44)
+    let j: u64 = 0
+    while j < SCALING_JOBS {
+        batch.push_str("{\"type\":\"set_auto_compaction\",\"enabled\":true}\n")
+        j += 1
+    }
+    let timer = std.time.Timer.start()
+    child.write_all(batch.view_of())?
+    child.close_stdin()
+    // Drain stdout so the child never blocks on a full pipe.
+    while true {
+        buf.clear()
+        let n = child.read_stdout_some(mut buf)?
+        if n == 0 {
+            break
+        }
+    }
+    let took_ms = timer.elapsed_ms()
+    (peak_kb, took_ms)
+}
+
+/// Runs the full native Blood verification sequence.
+pub fn run_verify(opts: VerifyOptions) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let blood_dir = resolve_blood_dir()
+    let env_vars = current_env_pairs()
+    let parallel = opts.parallel || (std.sys.Env.var("VERIFY_PARALLEL") ?? "") == "1"
+    let db_override: Option<str> = std.sys.Env.var("BLOOD_DB")
+    let jobs_cap = detect_low_mem_jobs()
+
+    // 1. Check Blood version
+    let ver_cmd = std.sys.command("blood")
+    std.sys.arg(mut ver_cmd, "--version")
+    let ver_out = std.sys.Process.run_status(ver_cmd) catch {
+        std.sys.IoError { .. } => return die_msg("blood is not on PATH; install v$EXPECTED_BLOOD_VERSION from https://github.com/anomalyco/blood/releases"),
+    }
+    let found_ver = ver_out.stdout.trim()
+    if !blood_version_matches(found_ver, EXPECTED_BLOOD_VERSION) {
+        return die_msg("needs blood $EXPECTED_BLOOD_VERSION, found: $found_ver")
+    }
+
+    // 2. Fetch locked dependencies & type-check
+    if !run_checked(make_blood_cmd(blood_dir, ["pkg", "fetch"], db_override, env_vars, jobs_cap), "blood pkg fetch") {
+        return die_msg("blood pkg fetch failed")
+    }
+    if !run_checked(make_blood_cmd(blood_dir, ["check"], db_override, env_vars, jobs_cap), "blood check") {
+        return die_msg("blood check failed")
+    }
+
+    // 3. vm/ capability isolation checks
+    let map_cmd = make_blood_cmd(blood_dir, ["map", "--sig", "--in", "vm", "*"], db_override, env_vars, jobs_cap)
+    let map_out = std.sys.Process.run_status(map_cmd) catch {
+        std.sys.IoError { path, kind, .. } => return die_msg("blood map failed (${kind.message()} at $path)"),
+    }
+    if check_vm_map_sig(map_out.stdout) is .Some(offending) {
+        return die_msg("vm must stay capability-free (found needs clause: $offending)")
+    }
+    let vm_refs = scan_vm_dir(join_rel(blood_dir, "vm")) catch {
+        std.sys.IoError { path, kind, .. } => return die_msg("vm scan failed (${kind.message()} at $path)"),
+        std.Malformed { .. } => return die_msg("vm scan encountered invalid UTF-8"),
+    }
+    if !vm_refs.is_empty() {
+        for r in vm_refs {
+            std.sys.Stdio.eprintln(r)
+        }
+        return die_msg("vm must not reference std.sys or std.os")
+    }
+
+    // 4. Emoji hygiene check across non-test .blood files
+    let emoji_hits = scan_emojis_dir(blood_dir) catch {
+        std.sys.IoError { path, kind, .. } => return die_msg("emoji scan failed (${kind.message()} at $path)"),
+        std.Malformed { .. } => return die_msg("emoji scan encountered invalid UTF-8"),
+    }
+    if !emoji_hits.is_empty() {
+        for h in emoji_hits {
+            std.sys.Stdio.eprintln(h)
+        }
+        return die_msg("found emoji codepoint(s) in .blood source files")
+    }
+
+    // 5. Temp workspace for build logs, smoke home, scaling sessions, and front harness binary
+    let tmp = std.r#test.TempDir.with_prefix("bloodborne-verify-") catch {
+        std.sys.IoError { path, kind, .. } => return die_msg("failed to create temp dir (${kind.message()} at $path)"),
+    }
+    let tmp_path = tmp.path().clone()
+    let code = run_verify_with_tmp(blood_dir, tmp_path, parallel, db_override, env_vars, jobs_cap)
+    close_temp_dir(move tmp)
+    code
+}
+
+priv fn run_verify_with_tmp(
+    blood_dir: str,
+    tmp: str,
+    parallel: bool,
+    db_override: Option<str>,
+    env_vars: [(str, str)],
+    jobs_cap: Option<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    // Tests + release build
+    if parallel {
+        let build_log = "$tmp/build.log"
+        let build_cmd = make_blood_cmd(blood_dir, ["build", "app", "--release", "-o", "out/bloodborne"], .Some(".blood/store-release"), env_vars, jobs_cap)
+        let build_opts = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: build_log.clone(), append: false }, stderr: .MergeStdout, own_group: false, reset_sigpipe: true }
+        let build_child = std.sys.spawn_io(build_cmd, build_opts) catch {
+            std.sys.IoError { path, kind, .. } => return die_msg("failed to spawn release build (${kind.message()} at $path)"),
+        }
+        let tests_ok = run_checked(make_blood_cmd(blood_dir, ["test"], db_override, env_vars, jobs_cap), "blood test")
+        let built = build_child.wait() catch {
+            std.sys.IoError { .. } => std.sys.Exit.Unknown,
+        }
+        let log_bytes = std.sys.Fs.read(build_log) catch {
+            std.sys.IoError { path, kind, .. } => {
+                std.sys.Stdio.eprintln("verify: could not read build log $path (${kind.message()})")
+                []
+            }
+        }
+        if !log_bytes.is_empty() {
+            stdout_str(str.from_utf8_lossy(log_bytes.view_of())) catch {
+                std.sys.IoError { path, kind, .. } => {
+                    std.sys.Stdio.eprintln("verify: stdout write failed (${kind.message()} at $path)")
+                }
+            }
+        }
+        if !tests_ok {
+            return die_msg("blood test failed")
+        }
+        match built {
+            .Code { code } => {
+                if code != 0 { return die_msg("the release build failed") }
+            }
+            _ => return die_msg("the release build failed"),
+        }
+    } else {
+        if !run_checked(make_blood_cmd(blood_dir, ["test"], db_override, env_vars, jobs_cap), "blood test") {
+            return die_msg("blood test failed")
+        }
+        if !run_checked(make_blood_cmd(blood_dir, ["build", "app", "--release", "-o", "out/bloodborne"], db_override, env_vars, jobs_cap), "blood build app --release") {
+            return die_msg("the release build failed")
+        }
+    }
+
+    // Smoke checks in an isolated empty HOME
+    let home = "$tmp/home"
+    std.sys.Fs.create_dir(home) catch {
+        std.sys.IoError { path, kind, .. } => return die_msg("mkdir failed (${kind.message()} at $path)"),
+    }
+    let bin = join_rel(blood_dir, "out/bloodborne")
+    let pkg_text = std.sys.Fs.read_text(join_rel(blood_dir, "app/package.blood")) catch {
+        std.sys.IoError { path, kind, .. } => return die_msg("read app/package.blood failed (${kind.message()} at $path)"),
+        std.Malformed { .. } => return die_msg("app/package.blood is not valid UTF-8"),
+    }
+    let expected_ver = parse_version_from_package(pkg_text) ?? ""
+    if expected_ver.is_empty() {
+        return die_msg("could not parse version from app/package.blood")
+    }
+
+    let got_ver = (run_isolated_smoke(bin, home, ["--version"], "--version") catch {
+        std.sys.IoError { .. } => return 1,
+    }).trim()
+    if got_ver != expected_ver {
+        return die_msg("the binary reports version '$got_ver', which is not '$expected_ver' in app/package.blood")
+    }
+
+    let help = run_isolated_smoke(bin, home, ["--help"], "--help") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    if !help.contains("Usage: bloodborne ") {
+        return die_msg("bloodborne --help prints no usage")
+    }
+
+    let doctor = run_isolated_smoke(bin, home, ["doctor"], "doctor") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    if !doctor.contains("[ok] bloodborne $got_ver") || !doctor.contains("claude-go:") {
+        return die_msg("bloodborne doctor output looks wrong")
+    }
+
+    let bash_comp = run_isolated_smoke(bin, home, ["completions", "bash"], "completions bash") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    if !bash_comp.contains("complete -F _bloodborne bloodborne") {
+        return die_msg("bloodborne completions bash failed")
+    }
+
+    let zsh_comp = run_isolated_smoke(bin, home, ["completions", "zsh"], "completions zsh") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    if !zsh_comp.contains("#compdef bloodborne") {
+        return die_msg("bloodborne completions zsh failed")
+    }
+
+    let fish_comp = run_isolated_smoke(bin, home, ["completions", "fish"], "completions fish") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    if !fish_comp.contains("complete -c bloodborne") {
+        return die_msg("bloodborne completions fish failed")
+    }
+
+    // Native RPC session scaling gate (Linux /proc)
+    if path_exists("/proc/self/status") {
+        let small_path = "$tmp/small.jsonl"
+        let large_path = "$tmp/large.jsonl"
+        let small_bytes = write_scaling_session(small_path, tmp, SCALING_SMALL_TURNS) catch {
+            std.sys.IoError { path, kind, .. } => return die_msg("write small session failed (${kind.message()} at $path)"),
+        }
+        let large_bytes = write_scaling_session(large_path, tmp, SCALING_LARGE_TURNS) catch {
+            std.sys.IoError { path, kind, .. } => return die_msg("write large session failed (${kind.message()} at $path)"),
+        }
+        let (small_peak, small_ms) = measure_scaling_session(bin, home, small_path) catch {
+            std.sys.IoError { path, kind, .. } => return die_msg("bloodborne failed on small session (${kind.message()} at $path)"),
+        }
+        let (large_peak, large_ms) = measure_scaling_session(bin, home, large_path) catch {
+            std.sys.IoError { path, kind, .. } => return die_msg("bloodborne failed on large session (${kind.message()} at $path)"),
+        }
+        let added_kb = (large_bytes.to_i64() - small_bytes.to_i64()) / 1024
+        let added_rss_kb = large_peak.to_i64() - small_peak.to_i64()
+        stdout_ln("verify: $added_kb KB more session took $added_rss_kb KB more memory; $SCALING_JOBS jobs took $small_ms ms and $large_ms ms") catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        if check_scaling_bounds(added_kb, added_rss_kb, small_ms, large_ms) is .Some(reason) {
+            return die_msg(reason)
+        }
+    }
+
+    // Live PTY harness
+    let harness_bin = "$tmp/front-harness"
+    if !run_checked(make_blood_cmd(blood_dir, ["build", "front_harness.main", "-o", harness_bin.clone()], db_override, env_vars, jobs_cap), "blood build front_harness.main") {
+        return die_msg("failed to build front_harness.main")
+    }
+    let drive_cmd = std.sys.command(harness_bin)
+    std.sys.arg(mut drive_cmd, "drive")
+    if !run_checked(drive_cmd, "front-harness drive") {
+        return die_msg("front-harness drive failed")
+    }
+
+    let bin_stat = std.sys.Fs.stat(bin) catch {
+        std.sys.IoError { path, kind, .. } => return die_msg("stat binary failed (${kind.message()} at $path)"),
+    }
+    stdout_ln("verify: ok (bloodborne $got_ver, ${bin_stat.len} bytes)") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}

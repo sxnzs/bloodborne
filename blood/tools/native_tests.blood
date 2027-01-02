@@ -265,3 +265,12 @@ test "a quoted word keeps its spaces and quotes" {
     assert route.args[route.args.len() - 2u64] == "a \"b\" c"
     assert route.args[route.args.len() - 1u64] == "dir"
 }
+
+test "route replay policy uses Exit2Or3 for bjq and AnyNonZero for blood-bank" {
+    let .Some(jq) = route_command("jq -r .name package.json") else { assert false }
+    assert jq.tool == "bjq" && jq.replay == .Exit2Or3
+    let .Some(grep) = route_command("grep -n foo a.txt") else { assert false }
+    assert grep.tool == "bgrep" && grep.replay == .Exit2
+    let .Some(cat) = route_command("cat a.txt") else { assert false }
+    assert cat.tool == "bbat" && cat.replay == .AnyNonZero
+}

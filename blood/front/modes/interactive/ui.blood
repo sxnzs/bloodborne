@@ -65,6 +65,8 @@ pub struct Ui {
     pub queued: Vec<Queued> = []
     /// Transcript rows of the last frame, so that a scrolled view stays where it is.
     pub seen_rows: u64 = 0
+    /// Content width of the last fullscreen frame, so width changes rescale `scroll` instead of adding wrapped growth.
+    pub seen_width: u64 = 0
     /// The first transcript row of the last frame.
     pub first_row: u64 = 0
     pub home: str = ""
@@ -117,7 +119,10 @@ pub fn Ui.event(mut ui: Ui, move event: wire.Event) -> Vec<Effect> {
     match event {
         .Queue { steering, follow_up } => ui.queued = queued_from(steering, follow_up),
         .Dequeued { steering, follow_up } => dequeued(mut ui, steering, follow_up),
-        .Draft { text } => ui.editor.set_text(text),
+        .Draft { text } => {
+            ui.editor.set_text(text)
+            close_completion(mut ui)
+        }
         .Status(status) => { if status.agent_mode != .Plan { ui.work_mode = status.agent_mode } }
         .TrustRequest { cwd } => open_trust(mut ui, cwd),
         .CallWaits { request_id, call, always } => {
@@ -138,7 +143,10 @@ pub fn Ui.event(mut ui: Ui, move event: wire.Event) -> Vec<Effect> {
         .Reset { messages: _ } => {
             ui.queued = []
             ui.scroll = 0
+            ui.seen_rows = 0
+            ui.seen_width = 0
             ui.welcome_since = .None
+            close_completion(mut ui)
         }
         .Closed => ui.quit = true,
         _ => {},
@@ -225,7 +233,10 @@ pub fn Ui.set_files(mut ui: Ui, move files: Vec<str>) {
 /// The answer to `Effect.EditExternally`.
 pub fn Ui.edited(mut ui: Ui, result: Edited) {
     match result {
-        .Text(text) => ui.editor.set_text(text),
+        .Text(text) => {
+            ui.editor.set_text(text)
+            close_completion(mut ui)
+        }
         .Failed(reason) => ui.view.note(reason.clone(), false),
     }
 }

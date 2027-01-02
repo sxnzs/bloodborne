@@ -485,3 +485,51 @@ test "the installed Blood CLI tools answer routed shell commands" {
         assert str_arg(details_of(shelled_du), "routedThrough") == ""
     }
 }
+
+test "bjq exit 3 replays in shell while exit 4 stays with bjq" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-bjq-replay")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put("$dir/data.json", "{\"name\":\"ok\"}\n")?
+        let exit3 = native_bin_setup(dir, "bjq", "echo compile error >&2; exit 3")?
+        let replayed = runoff(exit3, "jq -r .name data.json")?
+        assert said(replayed) == "ok\n"
+        assert str_arg(details_of(replayed), "routedThrough") == ""
+        let exit4 = native_bin_setup(dir, "bjq", "echo no output; exit 4")?
+        let kept = runoff(exit4, "jq -r .name data.json")?
+        assert kept.is_error
+        assert str_arg(details_of(kept), "routedThrough") == "bjq"
+        assert kept.exit_code == .Some(4)
+    }
+}
+
+priv layer CountClock(hits: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 {
+        let _ = hits.with { a => a.fetch_add(1u64, .SeqCst) }
+        std.sys.Clock.now()
+    }
+    ..
+}
+
+// Pi v1.12.0 #11613: timeout clock starts only after spawn() succeeds.
+test "bash timeout clock does not start before spawn returns" {
+    provide { std.sys.Host, wire.Abort.Never } {
+        let temp = std.test.TempDir.with_prefix("tools-bash-spawn-clock")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        // A regular file without execute permission passes resolve_shell but fails spawn_io.
+        put("$dir/not-exec", "nope\n")?
+        chmod("644", "$dir/not-exec")?
+        let setup = setup_in(dir)
+        setup.shell = "$dir/not-exec"
+        let hits = std.sync.Shared.new_atomic(0u64)
+        provide { CountClock(hits) } {
+            let res = run_bash(setup, "{\"command\":\"echo hi\",\"timeout\":1}", { _ => {} })
+            assert res is .Err(_)
+        }
+        let seen = hits.with { a => a.load(.SeqCst) }
+        std.sync.Shared.release_atomic(move hits)
+        assert seen == 0u64
+    }
+}

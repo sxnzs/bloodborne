@@ -25,6 +25,9 @@ pub struct Overlay {
     pub loading: bool = false
     /// Theme active when `/theme` opened, restored if the user cancels.
     pub saved_theme: str = ""
+    /// Cached max note rows at `note_cache_width` for `overlay.picker.items`.
+    priv note_cache_width: u64 = 0
+    priv note_cache_rows: u64 = 0
 }
 
 /// Opens the model list, filtered by `query`, and asks the core for the current one.
@@ -163,6 +166,8 @@ pub fn refresh_overlay(mut ui: Ui) {
     let overlay = open.clone()
     let chosen = if overlay.picker.current() is .Some(item) { item.value.clone() } else { "" }
     overlay.loading = false
+    overlay.note_cache_width = 0
+    overlay.note_cache_rows = 0
     match overlay.kind {
         .Models => overlay.picker.set_items(model_items(ui.view)),
         .Fork => overlay.picker.set_items(fork_items(ui.view)),

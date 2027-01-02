@@ -53,6 +53,19 @@ test "thinking off sends the off effort and a ChatGPT token leaves out what it r
         "#)?
 }
 
+test "gpt-6.3-astra omits none effort on off and clamps minimal to low" {
+    let model = responses_model()
+    model.id = "gpt-6.3-astra"
+    model.thinking_map = r#"{"off":null,"minimal":null,"low":"low","medium":"medium","high":"high","xhigh":"xhigh","max":"max"}"#
+    let off_req = wire.Request { model: model.clone(), system: "", messages: [user("a")], thinking: .Off }
+    let off_http = responses_request(off_req, model, Options { api_key: "sk-made-up" })
+    assert !off_http.body.contains("\"reasoning\"")
+    let min_req = wire.Request { model: model.clone(), system: "", messages: [user("a")], thinking: .Minimal }
+    let min_http = responses_request(min_req, model, Options { api_key: "sk-made-up" })
+    assert min_http.body.contains("\"effort\":\"low\"")
+    assert !min_http.body.contains("\"effort\":\"minimal\"")
+}
+
 priv fn event(json: str) -> str {
     "data: $json\n\n"
 }

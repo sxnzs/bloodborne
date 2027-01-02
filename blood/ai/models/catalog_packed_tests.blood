@@ -96,3 +96,25 @@ test "models.json changes a provider in place and leaves the models of the other
         assert changed.entries[plain.entries.len()].model.id == "mine"
     }
 }
+
+test "unpack_catalog_bytes matches unpack_catalog_raw and handles whitespace and damaged inputs" {
+    let (gen_b, raw_b, body_b) = unpack_catalog_bytes(PACKED_CATALOG)?
+    let (gen_t, text_t, body_t) = unpack_catalog_raw(PACKED_CATALOG)?
+    assert gen_b == gen_t && body_b == body_t
+    assert std.bytes.eq(raw_b.view_of(), text_t)
+
+    let data = ModelData { generated_ms: .Some(1_700_000_000_123), files: [
+        ModelFile { provider: "p", json: "{\"api\":{\"chat:m\":{\"id\":\"m\"}}}" },
+    ] }
+    let packed = pack_catalog(data)?
+    let spaced = " \r\n\t${packed[0..12]}\r\n ${packed[12..packed.len()]}\t\n "
+    let back = unpack_catalog(spaced)?
+    assert back.generated_ms == .Some(1_700_000_000_123) && back.files.len() == 1
+    assert (try unpack_catalog("!!!not-base64!!!")).is_err()
+
+    // Non-numeric suffix on the first line leaves generated_ms as None.
+    let bad_ts = std.enc.base64_str(std.compress.deflate.deflate_zlib("123abc\np {}\n"), .Standard)
+    let (parsed_ts, _, _) = unpack_catalog_bytes(bad_ts)?
+    assert parsed_ts is .None
+}
+

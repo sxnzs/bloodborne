@@ -88,6 +88,13 @@ test "stop reasons, refusals and unknown reasons" {
     let odd = claude()
     let _ = play(mut odd, "${opening()}${finished("new_reason")}")
     assert odd.message(0).error is .Some(o) && o == "Unhandled stop reason: new_reason"
+
+    let schema = claude()
+    let _ = play(mut schema, "${opening()}${finished("schema_enforcement_failed")}")
+    assert schema.message(0).stop == .Error
+    assert schema.reply.raw_stop == .Some("schema_enforcement_failed")
+    assert schema.message(0).error is .Some(s)
+        && s == "Claude's output did not match a strict schema (schema_enforcement_failed); the request can be sent again"
 }
 
 test "an error event, a cut stream and bad JSON fail with their reasons" {

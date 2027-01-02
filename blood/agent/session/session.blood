@@ -116,10 +116,28 @@ pub fn Session.read(path: str) -> Session needs { std.sys.Fs } fails { SessionEr
     s
 }
 
+priv fn read_file_bytes(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = (try std.sys.Fs.size(fd)).ok() ?? 0
+    let into = std.bytes.Bytes.with_capacity(size)
+    if size > 0 {
+        let off: u64 = 0
+        while off < size {
+            let got = std.sys.Fs.read_at(fd, off, size - off, mut into)?
+            if got == 0 { break }
+            off += got
+        }
+    } else {
+        while std.sys.Fs.read_some(fd, mut into)? > 0 {}
+    }
+    into
+}
+
 // The session, for an older version the text it should become, and whether a final newline is missing.
 priv fn read_session(path: str) -> (Session, Option<str>, bool) needs { std.sys.Fs } fails { SessionError } {
-    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), reason: kind.message() } }
-    let text = std.bytes.Bytes.from_vec(move bytes).into_str_lossy()
+    let buf = try { read_file_bytes(path)? } catch { std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), reason: kind.message() } }
+    let text = buf.into_str_lossy()
     let needs_nl = !text.is_empty() && text.byte(text.len() - 1) != '\n'
     let (header_line, after_header) = first_header_line(text, path)?
     let header = header_from(header_line, path)?
@@ -174,7 +192,7 @@ priv fn session_from_after(move text: str, path: str, move header_line: str, mov
         let end = std.bytes.find_byte(raw, pos, total, '\n')
         let (a, b) = trim_span(raw, pos, end)
         if a < b && raw[a] == '{' {
-            let read = try entry_from_bytes(raw[a..b], .Loaded { from: pos, to: end }, mut cached_ts, mut cached_ms)
+            let read = try entry_from_bytes(raw[a..b], .Loaded { from: a, to: b }, mut cached_ts, mut cached_ms)
             if move read is .Ok(e) { remember(mut s, move e) }
         }
         pos = if end < total { end + 1 } else { total }
@@ -219,6 +237,11 @@ pub fn Session.header_text(s: Session) -> str { s.header_line.clone() }
 
 /// Reads a header line, refusing files that are not sessions.
 pub fn header_from(line: str, path: str) -> Header fails { SessionError } {
+    header_from_bytes(line, path)?
+}
+
+/// Reads a header line from raw UTF-8 bytes without allocating a line copy.
+pub fn header_from_bytes(line: [u8], path: str) -> Header fails { SessionError } {
     let c = std.json.Cursor.new(line)
     let kind = c.str_or("type", "") ?? ""
     let id = c.str_or("id", "") ?? ""
@@ -275,12 +298,12 @@ pub fn Session.entry(s: Session, id: str) -> Option<view Entry> {
 pub fn Session.line(s: Session, i: u64) -> view str from { s } {
     match s.entries[i].text {
         .Own(line) => line,
-        .Loaded { from, to } => std.text.trim_view(s.loaded[from..to]),
+        .Loaded { from, to } => s.loaded[from..to],
     }
 }
 
 priv fn Session.position(s: Session, id: str) -> Option<u64> {
-    if s.by_id.get_view(id) is .Some(i) { .Some(i.to_owned()) } else { .None }
+    if s.by_id.get_view(id) is .Some(i) { .Some(i) } else { .None }
 }
 
 /// Positions in `entries` from the root to the leaf.
@@ -358,30 +381,54 @@ priv fn Session.persist(mut s: Session, line: str) needs { std.sys.Fs } fails { 
 pub fn Session.save_if_conversation(mut s: Session) needs { std.sys.Fs } fails { SessionError } {
     let .Some(path) = s.path else { return }
     if s.flushed || !s.has_conversation() { return }
-    write_new(path, s.whole_text())?
+    write_session_new(s, path)?
     s.flushed = true
 }
 
 /// The session as its file holds it: the header line, then every entry line.
 pub fn Session.whole_text(s: Session) -> str {
-    let out = "${s.header_line}\n"
+    let buf = std.bytes.Bytes.with_capacity(s.loaded.len() + s.header_line.len() + 1)
+    buf.push_str(s.header_line)
+    buf.push_byte('\n')
     for i in 0..s.entries.len() {
-        out.push(s.line(i))
-        out.push("\n")
+        buf.push_str(s.line(i))
+        buf.push_byte('\n')
     }
-    out
+    buf.into_str_lossy()
+}
+
+priv const SESSION_WRITE_CHUNK: u64 = 65_536
+
+// Streams the header and entry lines to a new file using a 64 KiB buffer, avoiding a full-session string copy.
+// `CreateNew` refuses to replace a file another process made under the same name.
+priv fn write_session_new(s: Session, path: str) needs { std.sys.Fs } fails { SessionError } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let buf = std.bytes.Bytes.with_capacity(SESSION_WRITE_CHUNK)
+        buf.push_str(s.header_line)
+        buf.push_byte('\n')
+        for i in 0..s.entries.len() {
+            let line = s.line(i)
+            if buf.len() + line.len() + 1 > SESSION_WRITE_CHUNK && !buf.is_empty() {
+                std.sys.Fs.write_all(fd, buf.view_of())?
+                buf.clear()
+            }
+            if line.len() + 1 > SESSION_WRITE_CHUNK {
+                std.sys.Fs.write_all(fd, line)?
+                std.sys.Fs.write_all(fd, b"\n")?
+            } else {
+                buf.push_str(line)
+                buf.push_byte('\n')
+            }
+        }
+        if !buf.is_empty() { std.sys.Fs.write_all(fd, buf.view_of())? }
+    } catch { std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), reason: kind.message() } }
 }
 
 priv fn append_text(path: str, text: str) needs { std.sys.Fs } fails { SessionError } {
     try { write_with(path, .Append, text)? } catch { std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), reason: kind.message() } }
-}
-
-// `CreateNew` refuses to replace a file another process made under the same name.
-priv fn write_new(path: str, text: str) needs { std.sys.Fs } fails { SessionError } {
-    try {
-        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
-        write_with(path, .CreateNew, text)?
-    } catch { std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), reason: kind.message() } }
 }
 
 priv fn write_with(path: str, how: std.sys.OpenHow, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {

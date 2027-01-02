@@ -85,3 +85,23 @@ test "mixing next_appended then next falls back cleanly" {
     assert mixed.next_appended("one\n\ntwo\n\nthree\n\nfour") is .Some(_)
     assert mixed.next("one\n\nCHANGED\n\nthree\n\nfour") is .None
 }
+
+test "a streaming fenced code block matches full render before and after closing" {
+    let code = "intro\n\n```rust\n${"let x = 1;\n".repeat(20)}```\n\nafter\n\n~~~py\npass\n~~~\n\ndone"
+    let (differs, whole) = compare_steps(code, 3)
+    assert differs is .None && whole == 0
+    // Also verify next_appended path matches full render on unclosed -> closed fence.
+    let live = LiveMarkdown.new(.Text, 0, NO_LIMIT)
+    let settled: Vec<Line> = []
+    let at: u64 = 0
+    while at < code.len() {
+        at = std.num.min<u64>(at + 7, code.len())
+        let text = code[..at].trim()
+        let want = markdown(text, .Text, 0, NO_LIMIT)
+        let .Some(lines) = live.next_appended(text) else { assert false; return }
+        for l in move lines.settled { settled.push(move l) }
+        let got: Vec<Line> = settled.clone()
+        for l in move lines.open { got.push(move l) }
+        assert same_lines(got, want)
+    }
+}

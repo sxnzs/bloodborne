@@ -94,7 +94,7 @@ priv fn live_models(config: ProviderConfig) -> Vec<wire.Model> needs { std.sys.F
             let ready = has_auth(provider, setup_for(config, provider), credentials_of(config, provider, stored))
             usable.insert(provider.clone(), ready)
         }
-        if usable.get_view(provider) is .Some(yes) && yes.to_owned() { out.push(entry.model.clone()) }
+        if usable.get_view(provider) is .Some(yes) && yes { out.push(entry.model.clone()) }
     }
     out
 }

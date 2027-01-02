@@ -1,0 +1,210 @@
+// CLI argument types and parser for verify, bench, and upstream subcommands.
+namespace verify
+
+pub struct BadArgs {
+    pub message: str
+}
+
+@derive(Copy)
+pub struct VerifyOptions {
+    pub parallel: bool = false
+}
+
+pub struct BenchOptions {
+    pub base: Option<str> = .None
+    pub bin: Option<str> = .None
+    pub runs: u64 = 10
+    pub sizes: Vec<f64> = []
+    pub size_labels: Vec<str> = []
+    pub shapes: Vec<str> = []
+    pub startup: bool = false
+    pub same: bool = false
+    pub write: bool = false
+}
+
+pub struct UpstreamOptions {
+    pub manifest: str = ""
+    pub json: bool = false
+}
+
+pub enum Command {
+    Verify { opts: VerifyOptions }
+    Bench { opts: BenchOptions }
+    Upstream { opts: UpstreamOptions }
+    Help
+}
+
+pub const USAGE: str = """
+    Usage: blood run verify -- [subcommand] [options]
+
+    Subcommands:
+      verify [--parallel]             Run full native verification (default)
+      bench [options]                 Benchmark RPC session scaling and cold startup
+        --base BIN                    Compare interleaved against an earlier binary
+        --bin BIN                     Binary to measure (default BLOODBORNE_BIN or out/bloodborne)
+        --runs N                      Timed runs per case after 1 warmup (default 10)
+        --sizes L                     Comma-separated session sizes in MB (default 0.1,4,13)
+        --shapes L                    Comma-separated shapes: many,few (default many,few)
+        --startup                     Benchmark cold startup (--version, --help, --list-models)
+        --same                        Assert output parity with --base instead of timing
+        --write                       Write report to artifacts/verify/native-session-benchmark.md
+      upstream [options]              Check pinned upstream releases/commits
+        --manifest PATH               Path to upstream.json (default upstream.json)
+        --json                        Output machine-readable JSON
+      help                            Show this help text
+    """
+
+/// Parses CLI arguments (excluding argv[0], matching `std.os.args()`).
+pub fn parse_args(args: [str]) -> Command fails { BadArgs } {
+    if args.len() == 0 {
+        return .Verify { opts: VerifyOptions {} }
+    }
+    let first = args[0]
+    match first {
+        "--help" | "-h" | "help" => .Help,
+        "verify" => parse_verify_args(args[1..args.len()])?,
+        "bench" => parse_bench_args(args[1..args.len()])?,
+        "upstream" => parse_upstream_args(args[1..args.len()])?,
+        _ => {
+            if first.starts_with("-") {
+                parse_verify_args(args)?
+            } else {
+                fail BadArgs { message: "unknown subcommand '$first'" }
+            }
+        }
+    }
+}
+
+priv fn parse_verify_args(args: [str]) -> Command fails { BadArgs } {
+    let parallel = false
+    for arg in args {
+        if arg == "--parallel" {
+            parallel = true
+        } else if arg == "--help" || arg == "-h" {
+            return .Help
+        } else {
+            fail BadArgs { message: "unknown verify option '$arg'" }
+        }
+    }
+    .Verify { opts: VerifyOptions { parallel } }
+}
+
+priv fn parse_bench_args(args: [str]) -> Command fails { BadArgs } {
+    let opts = BenchOptions {
+        sizes: [0.1, 4.0, 13.0],
+        size_labels: ["0.1", "4", "13"],
+        shapes: ["many", "few"],
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            return .Help
+        } else if arg == "--base" {
+            i += 1
+            if i >= args.len() { fail BadArgs { message: "--base requires a binary path" } }
+            opts.base = .Some(args[i].clone())
+        } else if arg == "--bin" {
+            i += 1
+            if i >= args.len() { fail BadArgs { message: "--bin requires a binary path" } }
+            opts.bin = .Some(args[i].clone())
+        } else if arg == "--runs" {
+            i += 1
+            if i >= args.len() { fail BadArgs { message: "--runs requires a positive integer" } }
+            let raw = args[i]
+            let n = std.num.parse_u64(raw) catch {
+                std.Malformed { .. } => fail BadArgs { message: "--runs must be a positive integer, got '$raw'" },
+                std.Overflow { .. } => fail BadArgs { message: "--runs overflowed: '$raw'" },
+            }
+            if n == 0 {
+                fail BadArgs { message: "--runs must be a positive integer, got '$raw'" }
+            }
+            opts.runs = n
+        } else if arg == "--sizes" {
+            i += 1
+            if i >= args.len() { fail BadArgs { message: "--sizes requires a comma-separated list" } }
+            let (vals, labels) = parse_sizes_list(args[i])?
+            opts.sizes = vals
+            opts.size_labels = labels
+        } else if arg == "--shapes" {
+            i += 1
+            if i >= args.len() { fail BadArgs { message: "--shapes requires a comma-separated list" } }
+            opts.shapes = parse_shapes_list(args[i])?
+        } else if arg == "--startup" {
+            opts.startup = true
+        } else if arg == "--same" {
+            opts.same = true
+        } else if arg == "--write" {
+            opts.write = true
+        } else {
+            fail BadArgs { message: "unknown bench option '$arg'" }
+        }
+        i += 1
+    }
+    if opts.same && opts.base.is_none() {
+        fail BadArgs { message: "--same requires --base" }
+    }
+    .Bench { opts }
+}
+
+priv fn parse_sizes_list(raw: str) -> (Vec<f64>, Vec<str>) fails { BadArgs } {
+    let vals: Vec<f64> = []
+    let labels: Vec<str> = []
+    for part in raw.split(",") {
+        let s = part.trim()
+        if s.is_empty() {
+            continue
+        }
+        let v = std.num.parse_f64(s) catch {
+            std.Malformed { .. } => fail BadArgs { message: "invalid size '$s' in --sizes" },
+        }
+        if v <= 0.0 {
+            fail BadArgs { message: "size must be positive in --sizes: '$s'" }
+        }
+        vals.push(v)
+        labels.push(s.clone())
+    }
+    if vals.is_empty() {
+        fail BadArgs { message: "--sizes must contain at least one size" }
+    }
+    (vals, labels)
+}
+
+priv fn parse_shapes_list(raw: str) -> Vec<str> fails { BadArgs } {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let s = part.trim()
+        if s.is_empty() {
+            continue
+        }
+        if s != "many" && s != "few" {
+            fail BadArgs { message: "unknown shape '$s' (expected 'many' or 'few')" }
+        }
+        out.push(s.clone())
+    }
+    if out.is_empty() {
+        fail BadArgs { message: "--shapes must contain at least one shape" }
+    }
+    out
+}
+
+priv fn parse_upstream_args(args: [str]) -> Command fails { BadArgs } {
+    let opts = UpstreamOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            return .Help
+        } else if arg == "--manifest" {
+            i += 1
+            if i >= args.len() { fail BadArgs { message: "--manifest requires a file path" } }
+            opts.manifest = args[i].clone()
+        } else if arg == "--json" {
+            opts.json = true
+        } else {
+            fail BadArgs { message: "unknown upstream option '$arg'" }
+        }
+        i += 1
+    }
+    .Upstream { opts }
+}

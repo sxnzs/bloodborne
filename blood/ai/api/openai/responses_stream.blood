@@ -60,7 +60,7 @@ priv fn remember_id(mut d: Decoder, response: std.json.Value) {
 
 priv fn slot_of(d: Decoder, key: str, kind: DraftKind) -> Option<u64> {
     let .Some(found) = d.slots.get_view(key) else { return .None }
-    let at = found.to_owned()
+    let at = found
     if d.reply.drafts[at].kind != kind { return .None }
     .Some(at)
 }
@@ -170,7 +170,7 @@ priv fn backfill(mut d: Decoder, output: std.json.Value) {
         let secret = word(item, "encrypted_content", "")
         if word(item, "type", "") != "reasoning" || secret.is_empty() { continue }
         let .Some(slot) = d.slots.get_view("r:${word(item, "id", "")}") else { continue }
-        let at = slot.to_owned()
+        let at = slot
         let stored = d.reply.drafts[at].signature.clone()
         if stored.is_empty() || !word(settings(stored), "encrypted_content", "").is_empty() { continue }
         d.reply.drafts[at].signature = merge_members(stored, "{\"encrypted_content\":${quoted(secret)}}")

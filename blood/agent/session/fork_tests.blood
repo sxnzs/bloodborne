@@ -121,3 +121,45 @@ test "session_info bounds summary text to 8 KiB identically in fast and legacy p
         }
     }
 }
+
+test "single-pass scan_message_summary handles reversed >8 KiB user prompt, >8 KiB toolResult, and empty text blocks" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = session_dir("/a", "/work")
+        std.sys.Fs.make_dir_all(dir)?
+        let big_user = "U".repeat(10000)
+        let big_tool = "T".repeat(10000)
+        let lines = [
+            F_HEAD,
+            "{\"type\":\"message\",\"id\":\"t0\",\"timestamp\":\"2024-12-03T14:00:00.000Z\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"$big_tool\"}],\"toolCallId\":\"c0\",\"toolName\":\"read\",\"isError\":false,\"role\":\"toolResult\",\"timestamp\":1733234400000}}",
+            "{\"type\":\"message\",\"id\":\"u1\",\"timestamp\":\"2024-12-03T14:00:01.000Z\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"$big_user\"}],\"timestamp\":1733234401000,\"role\":\"user\"}}",
+            r#"{"type":"message","id":"a1","timestamp":"2024-12-03T14:00:02.000Z","message":{"content":[{"type":"text","text":"a"},{"type":"text","text":""},{"type":"text","text":"b"}],"timestamp":1733234402000,"role":"assistant"}}"#,
+            "{\"type\":\"message\",\"id\":\"u2\",\"timestamp\":\"2024-12-03T14:00:03.000Z\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"$big_tool\"}],\"timestamp\":1733234403000,\"role\":\"user\"}}",
+        ]
+        let path = "$dir/edge.jsonl"
+        std.sys.write_text(path, "${std.text.join(lines.to_vec(), "\n")}\n")?
+        let fast = session_info(path)
+        let full = session_info_legacy(path)
+        assert fast is .Some(a) && full is .Some(b)
+        if fast is .Some(a) && full is .Some(b) {
+            assert a.messages == b.messages && a.messages == 4
+            assert a.first_prompt.len() == 10000 && a.first_prompt == b.first_prompt
+            assert a.text.len() <= MAX_SESSION_INFO_TEXT_BYTES && a.text == b.text
+            assert !a.text.contains("TTTT")
+        }
+
+        // Empty text block separator parity when content precedes role.
+        let sep_lines = [
+            F_HEAD,
+            r#"{"type":"message","id":"a1","timestamp":"2024-12-03T14:00:02.000Z","message":{"content":[{"type":"text","text":"a"},{"type":"text","text":""},{"type":"text","text":"b"}],"timestamp":1733234402000,"role":"assistant"}}"#,
+        ]
+        let sep_path = "$dir/sep.jsonl"
+        std.sys.write_text(sep_path, "${std.text.join(sep_lines.to_vec(), "\n")}\n")?
+        let sf = session_info(sep_path)
+        let sl = session_info_legacy(sep_path)
+        assert sf is .Some(x) && sl is .Some(y)
+        if sf is .Some(x) && sl is .Some(y) {
+            assert x.text == "a  b" && x.text == y.text
+        }
+    }
+}
+
