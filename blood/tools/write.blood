@@ -33,9 +33,13 @@ priv fn write_file(setup: Setup, turns: view std.sync.Mutex<Turns>, path: str, s
         .Err(error) => { fail Refusal { message: fs_message(error.kind, "mkdir", dir) } }
     }
     check_abort()?
-    let bytes = std.bytes.of_str(content)
-    write_replacing(path, bytes.view_of(), known_content(setup, turns, path, shown, bytes.view_of())?)?
-    note_written(turns, setup, path, bytes.view_of())
+    let bytes: [u8] = content
+    let prior = known_content(setup, turns, path, shown, bytes)?
+    match prior {
+        .Some(v) => write_replacing(path, bytes, .Some(v.view_of()))?,
+        .None => write_replacing(path, bytes, .None)?,
+    }
+    note_written(turns, setup, path, bytes)
 }
 
 // What the file holds now, or nothing if it is new or cannot be read. Refuses if the conversation knows an older

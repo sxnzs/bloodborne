@@ -1,0 +1,34 @@
+{
+  "pi": {
+    "repo": "earendil-works/pi",
+    "tag": "v1.12.0",
+    "excluded_prefixes": [
+      "apps/",
+      "packages/chord",
+      "packages/durable",
+      "packages/env",
+      "packages/evals",
+      "pi-roam"
+    ],
+    "excluded_topics": [
+      "radius",
+      "copilot",
+      "typescript extension",
+      "ts extension",
+      "pi-roam",
+      "packages/chord",
+      "packages/durable",
+      "packages/env",
+      "packages/evals",
+      "apps/"
+    ]
+  },
+  "blood": {
+    "repo": "anomalyco/blood",
+    "tag": "v0.0.30"
+  },
+  "blood_tools": {
+    "repo": "anomalyco/blood",
+    "tag": "blood-tools-v0.3.0"
+  }
+}

@@ -33,7 +33,11 @@ priv struct Writer {
 /// in `width` cells; other lines can be longer.
 pub fn markdown(source: str, base: Tok, base_attr: u64 = 0, width: u64 = NO_LIMIT) -> Vec<Line> {
     let out = Writer { base, base_attr, width }
-    write_blocks(mut out, safe(source))
+    if terminal.has_term_hazard(source) {
+        write_blocks(mut out, safe(source))
+    } else {
+        write_blocks(mut out, source)
+    }
     trim_end_gaps(mut out)
     out.lines
 }
@@ -106,16 +110,22 @@ priv fn block(mut out: Writer, event: md.Block, batch: md.Batch, mut inlines: md
 // Writes one row behind the container prefix.
 priv fn put(mut out: Writer, move spans: Vec<Span>) {
     let row = Line {}
-    for i in 0..out.prefix.len() {
-        let span = out.prefix[i].clone()
-        row.cont.push(span.clone())
-        row.spans.push(span)
+    let plen = out.prefix.len()
+    if plen > 0 {
+        row.cont.reserve(plen)
+        row.spans.reserve(plen + spans.len() + 1)
+        for i in 0..plen {
+            let span = out.prefix[i].clone()
+            row.cont.push(out.prefix[i].clone())
+            row.spans.push(move span)
+        }
+    } else {
+        row.spans.reserve(spans.len() + 1)
     }
-    if out.marker is .Some(marker) {
+    if out.marker is .Some(_) {
         // The marker replaces the indent that continuation rows keep.
         if !row.spans.is_empty() { row.spans.truncate(row.spans.len() - 1) }
-        row.spans.push(marker.clone())
-        out.marker = .None
+        if std.mem.replace(mut out.marker, .None) is .Some(marker) { row.spans.push(move marker) }
     }
     for span in move spans { row.spans.push(move span) }
     out.lines.push(move row)
@@ -194,7 +204,7 @@ priv fn heading(mut out: Writer, level: u64, source: [u8], mut inlines: md.Inlin
     // Two weights are enough to tell sections from what is inside them.
     let attr = if level > 2 { BOLD | ITALIC } else { BOLD }
     let rows = inline_rows(out, source, .MdHeading, attr, false, mut inlines)
-    for row in rows { put(mut out, row.clone()) }
+    for row in move rows { put(mut out, move row) }
     gap(mut out)
 }
 
@@ -203,12 +213,12 @@ priv fn code_block(mut out: Writer, info: str, code: str) {
     let language = if parts.is_empty() { "" } else { parts[0].clone() }
     // The indent and the colors set code apart, so the fences are left out.
     if !language.is_empty() { put(mut out, [Span { text: language.clone(), color: .MdCodeBlockBorder }]) }
-    let body: str = code.clone()
-    if body.ends_with("\n") { body = body[..body.len() - 1].clone() }
-    for source in highlight_safe(body, language, .MdCodeBlock) {
-        let spans: Vec<Span> = [Span { text: "  " }]
-        for span in source.spans { spans.push(span.clone()) }
-        put(mut out, spans)
+    let body: str = if code.ends_with("\n") { code[..code.len() - 1].clone() } else { code }
+    for source in move highlight_safe(body, language, .MdCodeBlock) {
+        let spans: Vec<Span> = Vec.with_capacity(source.spans.len() + 1)
+        spans.push(Span { text: "  " })
+        for span in move source.spans { spans.push(move span) }
+        put(mut out, move spans)
     }
     gap(mut out)
 }
@@ -217,7 +227,7 @@ priv fn table(mut out: Writer, source: [u8], body_at: u64, columns: [md.TableCol
     let rows: Vec<Vec<Vec<Span>>> = []
     let header: Vec<Vec<Span>> = []
     for column in columns { header.push(cell(out, column.cell.slice(source), BOLD, mut inlines)) }
-    rows.push(header)
+    rows.push(move header)
     let body = bytes_text(source[body_at..])
     for text in std.text.split(body, "\n") {
         if text.trim().is_empty() { continue }
@@ -232,16 +242,16 @@ priv fn table(mut out: Writer, source: [u8], body_at: u64, columns: [md.TableCol
                 row.push([])
             }
         }
-        rows.push(row)
+        rows.push(move row)
     }
-    write_table(mut out, rows)
+    write_table(mut out, move rows)
 }
 
 priv fn cell(out: Writer, source: [u8], attr: u64, mut inlines: md.Inlines) -> Vec<Span> {
     let rows = inline_rows(out, source, out.base, out.base_attr | attr, true, mut inlines)
     let spans: Vec<Span> = []
-    for row in rows {
-        for span in row { spans.push(span.clone()) }
+    for row in move rows {
+        for span in move row { spans.push(move span) }
     }
     spans
 }
@@ -275,7 +285,7 @@ priv fn fit_columns(natural: Vec<u64>, room: u64) -> Option<Vec<u64>> {
     .Some(widths)
 }
 
-priv fn write_table(mut out: Writer, rows: Vec<Vec<Vec<Span>>>) {
+priv fn write_table(mut out: Writer, move rows: Vec<Vec<Vec<Span>>>) {
     let natural: Vec<u64> = []
     for row in rows {
         for i in 0..row.len() {
@@ -291,9 +301,10 @@ priv fn write_table(mut out: Writer, rows: Vec<Vec<Vec<Span>>>) {
     }
     // Rows of several lines need an empty one between them to be told apart.
     let airy = widths != natural
-    for r in 0..rows.len() {
+    let r: u64 = 0
+    for row in move rows {
         if r > 1 && airy { gap(mut out) }
-        table_row(mut out, rows[r], widths)
+        table_row(mut out, move row, widths)
         if r == 0 {
             let rule: str = ""
             for i in 0..widths.len() {
@@ -302,18 +313,21 @@ priv fn write_table(mut out: Writer, rows: Vec<Vec<Vec<Span>>>) {
             }
             put(mut out, [Span { text: rule, color: .MdCodeBlockBorder }])
         }
+        r += 1
     }
     gap(mut out)
 }
 
 // One row of a table, on as many lines as its longest cell needs.
-priv fn table_row(mut out: Writer, row: Vec<Vec<Span>>, widths: Vec<u64>) {
-    let wrapped: Vec<Vec<Line>> = []
+priv fn table_row(mut out: Writer, move row: Vec<Vec<Span>>, widths: Vec<u64>) {
+    let wrapped: Vec<Vec<Line>> = Vec.with_capacity(row.len())
     let high: u64 = 1
-    for i in 0..row.len() {
-        let lines = wrap(Line { spans: row[i].clone() }, widths[i])
+    let ci: u64 = 0
+    for cell_spans in move row {
+        let lines = wrap_move(Line { spans: move cell_spans }, widths[ci])
         high = std.num.max<u64>(high, lines.len())
         wrapped.push(move lines)
+        ci += 1
     }
     for n in 0..high {
         let spans: Vec<Span> = []
@@ -322,11 +336,11 @@ priv fn table_row(mut out: Writer, row: Vec<Vec<Span>>, widths: Vec<u64>) {
             let width: u64 = 0
             if n < wrapped[i].len() {
                 width = wrapped[i][n].width()
-                for span in wrapped[i][n].spans { spans.push(span.clone()) }
+                for span in move std.mem.take(mut wrapped[i][n].spans) { spans.push(move span) }
             }
             if width < widths[i] { spans.push(Span { text: " ".repeat(widths[i] - width) }) }
         }
-        put(mut out, spans)
+        put(mut out, move spans)
     }
 }
 
@@ -343,7 +357,7 @@ priv fn write_records(mut out: Writer, rows: Vec<Vec<Vec<Span>>>) {
                 spans.push(Span { text: ": ", color: .Muted })
             }
             for span in rows[r][i] { spans.push(span.clone()) }
-            put(mut out, spans)
+            put(mut out, move spans)
         }
         gap(mut out)
     }
@@ -362,7 +376,7 @@ priv fn inline_rows(out: Writer, source: [u8], base: Tok, base_attr: u64, is_cel
     } else {
         inlines.parse(source) { event => inline_event(mut rows, mut row, mut marks, event, color, attr) }
     }
-    rows.push(row)
+    rows.push(move row)
     rows
 }
 
@@ -393,7 +407,7 @@ priv fn mark(mut marks: Marks, tag: md.Tag, open: bool) {
     }
 }
 
-priv fn word(mut row: Vec<Span>, mut marks: Marks, text: str, color: Tok, base_attr: u64) {
+priv fn word(mut row: Vec<Span>, mut marks: Marks, move text: str, color: Tok, base_attr: u64) {
     let attr = base_attr
     if marks.bold > 0 { attr |= BOLD }
     if marks.italic > 0 { attr |= ITALIC }
@@ -404,7 +418,7 @@ priv fn word(mut row: Vec<Span>, mut marks: Marks, text: str, color: Tok, base_a
         shown = .MdLink
         attr |= UNDERLINE
     }
-    row.push(Span { text: text.clone(), color: shown, attr })
+    row.push(Span { text: move text, color: shown, attr })
 }
 
 // A link whose text is not its address shows the address after it.

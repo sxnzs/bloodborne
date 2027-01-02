@@ -335,7 +335,8 @@ priv fn use_protocol_on_link(move client: McpClient, version: str) -> McpClient 
             updated.use_protocol(version)
             .Some(.Http(updated))
         }
-        other => other,
+        .Some(.Stdio(s)) => .Some(.Stdio(move s)),
+        .None => .None,
     }
     McpClient { config, instructions, has_resources, tools, connected, error, next_id, link: move next_link }
 }

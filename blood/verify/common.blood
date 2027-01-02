@@ -1,0 +1,280 @@
+// Shared helpers for the verify CLI: version checks, /proc parsers, statistics, and formatting.
+namespace verify
+
+pub const EXPECTED_BLOOD_VERSION: str = "0.0.30"
+pub const LOW_MEM_LIMIT_KB: u64 = 16_777_216
+pub const LOW_MEM_JOBS: str = "4"
+
+/// Returns true when `blood --version` matches the expected release string.
+pub fn blood_version_matches(output: str, expected: str) -> bool {
+    let trimmed = output.trim()
+    let prefix = "blood $expected"
+    trimmed == prefix || trimmed.starts_with("$prefix ")
+}
+
+/// Extracts `version: "X.Y.Z"` from a `package.blood` file.
+pub fn parse_version_from_package(text: str) -> Option<str> {
+    parse_quoted_field(text, "version:")
+}
+
+/// Extracts `toolchain: "X.Y.Z"` from a `workspace.blood` file.
+pub fn parse_toolchain_from_workspace(text: str) -> Option<str> {
+    parse_quoted_field(text, "toolchain:")
+}
+
+priv fn parse_quoted_field(text: str, key: str) -> Option<str> {
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.starts_with(key) {
+            let rest = line[key.len()..line.len()].trim()
+            if rest.len() >= 2 && rest.starts_with("\"") && rest.ends_with("\"") {
+                return .Some(rest[1..rest.len() - 1].clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Parses `MemTotal: <N> kB` from Linux `/proc/meminfo`.
+pub fn parse_mem_total_kb(meminfo: str) -> Option<u64> {
+    for raw_line in meminfo.lines() {
+        let line = raw_line.trim()
+        if line.starts_with("MemTotal:") {
+            let rest = line[9..line.len()].trim()
+            let digits = first_token(rest)
+            let parsed: Option<u64> = try std.num.parse_u64(digits)
+            if parsed.is_some() {
+                return parsed
+            }
+        }
+    }
+    .None
+}
+
+/// Returns true when host memory is at or below 16 GiB and BLOOD_JOBS should be capped.
+pub fn should_limit_jobs(mem_kb: u64) -> bool {
+    mem_kb <= LOW_MEM_LIMIT_KB
+}
+
+/// Returns the first whitespace-delimited token of `s`.
+pub fn first_token(s: str) -> str {
+    let trimmed = s.trim()
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            return trimmed[0..i].clone()
+        }
+        i += 1
+    }
+    trimmed.clone()
+}
+
+/// Copies and sorts a slice of `u64`, returning its median (0 when empty).
+pub fn median_u64(values: [u64]) -> u64 {
+    if values.len() == 0 {
+        return 0
+    }
+    let sorted = values.to_vec()
+    sorted.sort()
+    let mid = sorted.len() / 2
+    if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        (sorted[mid - 1] + sorted[mid]) / 2
+    }
+}
+
+/// Returns the nearest-rank 95th percentile of `values` (0 when empty).
+pub fn p95_u64(values: [u64]) -> u64 {
+    if values.len() == 0 {
+        return 0
+    }
+    let sorted = values.to_vec()
+    sorted.sort()
+    let idx = ((sorted.len() * 95) + 99) / 100
+    let pos = if idx == 0 { 0 } else if idx > sorted.len() { sorted.len() - 1 } else { idx - 1 }
+    sorted[pos]
+}
+
+/// Copies and sorts a slice of `f64`, returning its median (0.0 when empty).
+pub fn median_f64(values: [f64]) -> f64 {
+    if values.len() == 0 {
+        return 0.0
+    }
+    let sorted = values.to_vec()
+    sort_f64(mut sorted)
+    let mid = sorted.len() / 2
+    if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        (sorted[mid - 1] + sorted[mid]) / 2.0
+    }
+}
+
+priv fn sort_f64(mut xs: Vec<f64>) {
+    xs.sort_by { a, b =>
+        if a < b {
+            Ordering.Less
+        } else if a > b {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+}
+
+/// Formats a non-negative floating-point number with `decimals` fractional digits.
+pub fn fmt_fixed(val: f64, decimals: u64) -> str {
+    let neg = val < 0.0
+    let abs = if neg { -val } else { val }
+    let scale: u64 = 1
+    let d: u64 = 0
+    while d < decimals {
+        scale *= 10
+        d += 1
+    }
+    let scaled_f = (abs * scale.to_f64()) + 0.5
+    let scaled: u64 = scaled_f.to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let out: str = if neg { "-$whole" } else { "$whole" }
+    if decimals > 0 {
+        out.push(".")
+        let frac_s = "$frac"
+        let pad: u64 = 0
+        if frac_s.len() < decimals {
+            pad = decimals - frac_s.len()
+        }
+        let p: u64 = 0
+        while p < pad {
+            out.push("0")
+            p += 1
+        }
+        out.push(frac_s)
+    }
+    out
+}
+
+/// Formats nanoseconds as milliseconds with `decimals` fractional digits.
+pub fn fmt_ns_ms(ns: u64, decimals: u64) -> str {
+    fmt_fixed(ns.to_f64() / 1_000_000.0, decimals)
+}
+
+/// Builds a minimal isolated environment with HOME, PATH, and optional extra `KEY=VAL` entries.
+pub fn minimal_env(home: str, extra: [str]) -> Vec<str> {
+    let env: Vec<str> = ["HOME=$home", "PATH=/usr/bin:/bin"]
+    for item in extra {
+        env.push(item.clone())
+    }
+    env
+}
+
+/// Builds a child environment inheriting the current process environment plus overrides.
+pub fn env_with_override(base_vars: [(str, str)], key: str, val: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let found = false
+    for pair in base_vars {
+        if pair.0 == key {
+            out.push("$key=$val")
+            found = true
+        } else {
+            out.push("${pair.0}=${pair.1}")
+        }
+    }
+    if !found {
+        out.push("$key=$val")
+    }
+    out
+}
+
+/// Returns the environment as `KEY=VAL` strings from the current process.
+pub fn current_env_pairs() -> Vec<(str, str)> needs { std.sys.Env } {
+    std.sys.Env.vars()
+}
+
+/// Writes text to stdout.
+pub fn stdout_str(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s))?
+}
+
+/// Writes a line to stdout.
+pub fn stdout_ln(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    stdout_str("$s\n")?
+}
+
+/// Renders a readable message for `std.sys.IoError`.
+pub fn format_io_error(err: std.sys.IoError) -> str {
+    let what = match err.kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .WouldBlock => "would block",
+        .Other { code } => "os error $code",
+        _ => "io error",
+    }
+    "$what at ${err.path}"
+}
+
+/// Returns true when the given path exists on disk.
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+/// Resolves a path relative to the workspace root, supporting running from either `blood/` or repo root.
+pub fn resolve_blood_dir() -> str needs { std.sys.Fs } {
+    if path_exists("workspace.blood") && path_exists("app/package.blood") {
+        "."
+    } else if path_exists("blood/workspace.blood") && path_exists("blood/app/package.blood") {
+        "blood"
+    } else {
+        "."
+    }
+}
+
+/// Detaches `child`, reaps it with `wait4(2)` (portable on Linux and macOS), asserts exit code 0,
+/// and returns its peak RSS in bytes from `rusage.ru_maxrss`.
+pub fn wait_child_peak_rss(move child: std.sys.IoChild, path: str) -> Option<u64> needs { std.sys.Process } fails { std.sys.IoError } {
+    let pid: u32 = match child.detach() {
+        .Ok(p) => p,
+        .Err(std.sys.IoDetachError { child: detached_child, error }) => {
+            detached_child.abort()
+            fail error
+        }
+    }
+    let (exit, usage) = std.perf.wait4_rusage(pid.to_i32()) catch {
+        std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: path.clone() },
+    }
+    match exit {
+        .Code { code } => {
+            if code != 0 {
+                fail std.sys.IoError { kind: .Other { code: code.to_i32() }, path: path.clone() }
+            }
+        }
+        _ => fail std.sys.IoError { kind: .Other { code: 1 }, path: path.clone() },
+    }
+    usage.peak_rss_bytes
+}
+
+/// Closes a temporary directory, logging any cleanup error to stderr instead of discarding it.
+pub fn close_temp_dir(move dir: std.r#test.TempDir) needs { std.sys.Fs, std.sys.Stdio } {
+    std.r#test.TempDir.close(move dir) catch {
+        std.sys.IoError { path, kind, .. } => {
+            std.sys.Stdio.eprintln("warn: failed to remove temp dir $path (${kind.message()})")
+        }
+    }
+}
+
+/// Returns `a/b`, avoiding double slashes when `a` is `"."` or ends with `"/"`.
+pub fn join_rel(dir: str, name: str) -> str {
+    if name.is_empty() {
+        dir.clone()
+    } else if dir == "." || dir.is_empty() {
+        name.clone()
+    } else if dir.ends_with("/") {
+        "$dir$name"
+    } else {
+        "$dir/$name"
+    }
+}

@@ -121,13 +121,24 @@ priv fn edit_file(
 ) -> wire.ToolOutcome
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } fails { Refusal } {
     check_abort()?
-    check_editable(path, shown)?
-    let raw = read_utf8(path, shown)?
+    let raw = open_and_read_utf8(path, shown)?
     check_abort()?
     // The model does not write an invisible BOM in oldText.
-    let marked = raw.starts_with(BOM)
-    let text = if marked { raw[BOM.len..raw.len].clone() } else { raw.clone() }
-    let content = normalize_to_lf(text)
+    if raw.starts_with(BOM) {
+        edit_loaded(setup, turns, path, shown, pairs, raw, raw[BOM.len..raw.len], true)?
+    } else {
+        edit_loaded(setup, turns, path, shown, pairs, raw, raw, false)?
+    }
+}
+
+priv fn edit_loaded(
+    setup: Setup, turns: view std.sync.Mutex<Turns>, path: str, shown: str, pairs: Vec<EditPair>,
+    raw: str, text: str, marked: bool,
+) -> wire.ToolOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, wire.Abort } fails { Refusal } {
+    let has_cr = text.contains("\r")
+    let lf_buf = if has_cr { normalize_to_lf(text) } else { "" }
+    let content = if has_cr { lf_buf } else { text }
     let matched = try match_edits(content, pairs, shown)
     let found = match matched {
         .Ok(found) => found,
@@ -137,31 +148,57 @@ priv fn edit_file(
     // Diff first, so nothing can fail between the write and the answer.
     let details = edit_details(shown, content, changed)
     check_abort()?
-    let assembled = if text == content { changed.clone() } else { apply_to_original(text, found) }
-    let final = if marked { "$BOM$assembled" } else { assembled.clone() }
-    let before = std.bytes.of_str(raw)
-    let after = std.bytes.of_str(final)
+    let assembled = if !has_cr { changed } else { apply_to_original(text, found) }
+    let final = if marked { "$BOM$assembled" } else { assembled }
+    let before: [u8] = raw
+    let after: [u8] = final
     // After a change the model has not seen, it still does not know the whole file.
-    let known = !changed_unseen(turns, setup, path, before.view_of())
-    write_replacing(path, after.view_of(), .Some(before))?
-    if known { note_written(turns, setup, path, after.view_of()) }
+    let known = !changed_unseen(turns, setup, path, before)
+    write_replacing(path, after, .Some(before))?
+    if known { note_written(turns, setup, path, after) }
     let count = pairs.len()
     detailed_outcome("Successfully replaced $count block(s) in $shown.", details)
 }
 
-// Readable and writable, as the TypeScript checks before reading.
-priv fn check_editable(path: str, shown: str) needs { std.sys.Fs } fails { Refusal } {
-    let stat = try std.sys.Fs.stat(path)
-    let kind = match stat {
-        .Ok(stat) => stat.kind,
-        .Err(error) => { fail edit_refused(shown, error.kind) }
+// Single open(ReadWrite) + stat_fd + read: enforces writability (including DenyWrite layers)
+// without a redundant open/close/stat round-trip or TOCTOU gap.
+priv fn open_and_read_utf8(path: str, shown: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    let fd = match try std.sys.Fs.open(path, .ReadWrite) {
+        .Ok(fd) => fd,
+        .Err(error) => {
+            if error.kind is .IsDir { fail Refusal { message: fs_message(error.kind, "read", path) } }
+            fail edit_refused(shown, error.kind)
+        }
     }
-    if kind is .Dir { return }
-    let opened = try std.sys.Fs.open(path, .ReadWrite)
-    match opened {
-        .Ok(fd) => std.sys.Fs.close_quiet(move fd),
-        .Err(error) => { fail edit_refused(shown, error.kind) }
+    let loaded = try read_fd_bytes(fd, path, shown)
+    std.sys.Fs.close_quiet(move fd)
+    let bytes = match move loaded {
+        .Ok(b) => b,
+        .Err(refusal) => { fail refusal }
     }
+    try { std.bytes.Bytes.into_str(move bytes)? } catch {
+        std.Malformed => fail Refusal { message: "Cannot safely edit non-UTF-8 file $shown." },
+    }
+}
+
+priv fn read_fd_bytes(fd: std.os.Fd, path: str, shown: str) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { Refusal } {
+    let st = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(stat) => stat,
+        .Err(error) => { fail Refusal { message: fs_message(error.kind, "read", path) } }
+    }
+    if st.kind is .Dir { fail Refusal { message: fs_message(.IsDir, "read", path) } }
+    check_file_size(st.len, MAX_TOOL_FILE_BYTES, shown)?
+    let out = std.bytes.Bytes.with_capacity(st.len)
+    loop {
+        let got = match try std.sys.Fs.read_some(fd, mut out) {
+            .Ok(n) => n,
+            .Err(error) => { fail Refusal { message: fs_message(error.kind, "read", path) } }
+        }
+        if got == 0 { break }
+        check_file_size(out.len(), MAX_TOOL_FILE_BYTES, shown)?
+    }
+    out
 }
 
 // A missing oldText refusal, plus the lines `bgrep` found holding its longest line. A line
@@ -213,22 +250,6 @@ priv fn add_needle(mut out: Vec<str>, raw: str) {
 priv fn edit_refused(shown: str, kind: std.sys.IoKind) -> Refusal {
     let code = error_code(kind)
     Refusal { message: "Could not edit file: $shown. Error code: $code." }
-}
-
-priv fn read_utf8(path: str, shown: str) -> str needs { std.sys.Fs } fails { Refusal } {
-    let st = match try std.sys.Fs.stat(path) {
-        .Ok(stat) => stat,
-        .Err(error) => { fail Refusal { message: fs_message(error.kind, "read", path) } }
-    }
-    check_file_size(st.len, MAX_TOOL_FILE_BYTES, shown)?
-    let loaded = try std.sys.Fs.read(path)
-    let bytes = match loaded {
-        .Ok(bytes) => bytes,
-        .Err(error) => { fail Refusal { message: fs_message(error.kind, "read", path) } }
-    }
-    try { std.text.from_utf8_slice(bytes.view_of())? } catch {
-        std.Malformed => fail Refusal { message: "Cannot safely edit non-UTF-8 file $shown." },
-    }
 }
 
 priv fn edit_details(shown: str, old: str, new: str) -> str {

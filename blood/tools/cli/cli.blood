@@ -202,19 +202,150 @@ priv fn command_failed(program: str, argv: Vec<str>, pipes: Pipes) -> Refusal {
     Refusal { message: "Command failed: $program $line\n$stderr" }
 }
 
-priv fn shape_result(name: str, code: u64, pipes: Pipes) -> CliResult {
-    let stdout = std.text.from_utf8_lossy(pipes.out.view_of())
-    let stderr = std.text.from_utf8_lossy(pipes.err.view_of())
-    let empty = name == "bgrep" && code == 1 && stderr == "" && stdout == ""
-    let joined = if stderr == "" {
-        stdout.clone()
-    } else {
-        let head = stderr.trim_end()
-        "$head\n$stdout"
+/// Truncates `err_bytes` (trimmed) + `\n` + `out_bytes` to at most `max_lines` / `max_bytes`
+/// without decoding or concatenating multi-megabyte buffers upfront.
+pub fn truncate_head_bytes(err_bytes: [u8], out_bytes: [u8], max_lines: u64, max_bytes: u64) -> (str, bool) {
+    let err_end = err_bytes.len()
+    while err_end > 0 {
+        let b = err_bytes[err_end - 1]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8 {
+            err_end -= 1
+        } else {
+            break
+        }
     }
-    let cut = truncate_head(joined, MAX_LINES, MAX_BYTES)
+    let has_err = err_end > 0
+    let head = err_bytes[0u64..err_end]
+    let total_len = (if has_err { err_end + 1 } else { 0u64 }) + out_bytes.len()
+    let kept = std.bytes.Bytes.with_capacity(if total_len < max_bytes { total_len } else { max_bytes })
+    if total_len == 0 { return ("", false) }
+    let lines: u64 = 0
+    let used: u64 = 0
+    let truncated = false
+    // Track line-by-line across up to 3 segments: trimmed stderr, optional "\n", stdout.
+    let seg_bytes: u64 = 0
+    let line_open = false
+    let first_line_done = false
+    let over_first = false
+    let done = false
+    // Segment 0: head, Segment 1: "\n", Segment 2: out_bytes.
+    for seg_idx in 0u64..3u64 {
+        if done { break }
+        let sep: [u8; 1] = ['\n']
+        let seg: [u8] = if seg_idx == 0 {
+            if !has_err { continue }
+            head
+        } else if seg_idx == 1 {
+            if !has_err { continue }
+            sep
+        } else {
+            out_bytes
+        }
+        let n = seg.len()
+        let pos: u64 = 0
+        while pos < n {
+            let nl = std.bytes.find_byte(seg, pos, n, '\n')
+            let piece_len = nl - pos
+            seg_bytes += piece_len
+            line_open = true
+            if !first_line_done && seg_bytes > max_bytes {
+                over_first = true
+                truncated = true
+                done = true
+                break
+            }
+            if nl == n { break }
+            // Completed a line ending at `nl`.
+            let extra = seg_bytes + if lines > 0 { 1u64 } else { 0u64 }
+            if lines >= max_lines || used + extra > max_bytes {
+                truncated = true
+                done = true
+                break
+            }
+            if lines > 0 { kept.push_byte('\n') }
+            append_line_slice(mut kept, head, has_err, out_bytes, seg_idx, pos, nl)
+            used += extra
+            lines += 1
+            first_line_done = true
+            seg_bytes = 0
+            line_open = false
+            pos = nl + 1
+            // Peek: if nothing remains after this newline, it is a trailing newline, not another line.
+            let more_in_seg = pos < n
+            let more_later = (seg_idx == 0 && has_err) || (seg_idx == 1 && out_bytes.len() > 0)
+            if !more_in_seg && !more_later {
+                done = true
+                break
+            }
+        }
+    }
+    if over_first { return ("", true) }
+    if !done && line_open {
+        let extra = seg_bytes + if lines > 0 { 1u64 } else { 0u64 }
+        if lines >= max_lines || used + extra > max_bytes {
+            truncated = true
+        } else {
+            if lines > 0 { kept.push_byte('\n') }
+            append_tail_bytes(mut kept, head, has_err, out_bytes, seg_bytes)
+        }
+    }
+    if !truncated {
+        // When nothing was cut, return exact bytes (including any trailing newline).
+        let full = std.bytes.Bytes.with_capacity(total_len)
+        if has_err {
+            full.push_bytes(head)
+            full.push_byte('\n')
+        }
+        full.push_bytes(out_bytes)
+        return (std.text.from_utf8_lossy(full.view_of()), false)
+    }
+    (std.text.from_utf8_lossy(kept.view_of()), true)
+}
+
+priv fn append_line_slice(
+    mut kept: std.bytes.Bytes, head: [u8], has_err: bool, out_bytes: [u8],
+    seg_idx: u64, pos: u64, nl: u64,
+) {
+    if seg_idx == 0 {
+        kept.push_bytes(head[pos..nl])
+    } else if seg_idx == 1 {
+        if has_err && pos == 0 {
+            // The newline itself terminates the last stderr line (already pushed or carried across).
+            // Since seg_idx == 0 had no trailing '\n', all of `head`'s last line wasn't pushed yet.
+            let start = match std.bytes.rfind_byte(head, '\n') {
+                .Some(at) => at + 1,
+                .None => 0u64,
+            }
+            kept.push_bytes(head[start..head.len()])
+        }
+    } else {
+        kept.push_bytes(out_bytes[pos..nl])
+    }
+}
+
+priv fn append_tail_bytes(
+    mut kept: std.bytes.Bytes, head: [u8], has_err: bool, out_bytes: [u8], tail_len: u64,
+) {
+    if out_bytes.len() >= tail_len {
+        kept.push_bytes(out_bytes[out_bytes.len() - tail_len..out_bytes.len()])
+        return
+    }
+    if has_err {
+        let need_head = tail_len - out_bytes.len()
+        if need_head <= head.len() {
+            kept.push_bytes(head[head.len() - need_head..head.len()])
+        }
+    }
+    kept.push_bytes(out_bytes)
+}
+
+priv fn shape_result(name: str, code: u64, pipes: Pipes) -> CliResult {
+    let err_view = pipes.err.view_of()
+    let out_view = pipes.out.view_of()
+    let empty = name == "bgrep" && code == 1 && err_view.len() == 0 && out_view.len() == 0
+    let (output, truncated) = truncate_head_bytes(err_view, out_view, MAX_LINES, MAX_BYTES)
     CliResult {
-        output: cut.content.clone(), exit_code: code, truncated: cut.truncated(),
+        output, exit_code: code, truncated,
         is_error: code != 0 && !empty,
     }
 }

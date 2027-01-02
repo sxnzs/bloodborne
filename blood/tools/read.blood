@@ -8,33 +8,283 @@ pub const READ_SCHEMA: str = "{\"type\":\"object\",\"required\":[\"path\"],\"pro
 // How much of a file is searched for a NUL, the same as Git.
 priv const BINARY_SNIFF_BYTES: u64 = 8000
 
+// How much of a file is read per streaming chunk.
+priv const STREAM_CHUNK_BYTES: u64 = 65536
+
 /// Reads `path`. Text comes truncated with a note on how to continue.
 pub fn read_tool(setup: Setup, turns: view std.sync.Mutex<Turns>, args: std.json.Value) -> wire.ToolOutcome
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
-    let (outcome, _range) = read_with_range(setup, args) { path, bytes => note_read(turns, setup, path, bytes) }?
+    let (outcome, _range) = read_range_digest(setup, args, true) { path, hex => note_read_digest(turns, setup, path, hex) }?
     outcome
 }
 
 /// What `read_tool` answers and, when its text ends in a note about the lines a `limit` left out, the
-/// lines without the note. `loaded` gets the file's path and all its bytes, whatever part is asked for.
-pub fn read_with_range(setup: Setup, args: std.json.Value, loaded: (str, [u8]) -> ()) -> (wire.ToolOutcome, Option<str>)
+/// lines without the note. Streams text files in 64 KiB chunks instead of loading up to 32 MiB into RAM;
+/// when `track_digest` is true, `on_digest` receives the path and its full-file hex SHA-256 digest.
+pub fn read_range_digest(setup: Setup, args: std.json.Value, track_digest: bool, on_digest: (str, str) -> ())
+    -> (wire.ToolOutcome, Option<str>)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
     let shown = str_arg(args, "path")
     check_abort()?
     let path = resolve_read_path(shown, setup.cwd, setup.home)
     if is_directory(path) { return (directory_outcome(setup, shown, path)?, .None) }
-    let bytes = read_bytes(setup, path)?
-    loaded(path, bytes.view_of())
-    check_abort()?
-    if detect_image_type(bytes.view_of()) is .Some(mime) {
-        let shown = image_outcome(bytes.view_of(), mime, setup.resize_images)
-        if shown.content.len() > 1 && !setup.blind_model.is_empty() { shown.details = blind_details(setup.blind_model) }
-        return (shown, .None)
+    let file_len = stat_regular_file(setup, path)?
+    let fd = match try std.sys.Fs.open(path, .Read) {
+        .Ok(fd) => fd,
+        .Err(error) => {
+            let message = fs_message(error.kind, "access", path)
+            if error.kind is .NotFound { fail Refusal { message: with_similar(setup, path, message) } }
+            fail Refusal { message }
+        }
     }
-    if is_binary(bytes.view_of()) {
+    let result = try stream_opened_file(fd, file_len, setup, path, shown, args, track_digest, on_digest)
+    std.sys.Fs.close_quiet(move fd)
+    match result {
+        .Ok(pair) => pair,
+        .Err(refusal) => { fail refusal }
+    }
+}
+
+priv fn stream_opened_file(
+    fd: std.os.Fd, file_len: u64, setup: Setup, path: str, shown: str, args: std.json.Value,
+    track_digest: bool, on_digest: (str, str) -> (),
+) -> (wire.ToolOutcome, Option<str>)
+    needs { std.sys.Fs, wire.Abort } fails { Refusal } {
+    let chunk = std.bytes.Bytes.with_capacity(if file_len < STREAM_CHUNK_BYTES { file_len } else { STREAM_CHUNK_BYTES })
+    let head = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while head.len() < BINARY_SNIFF_BYTES {
+        chunk.clear()
+        let want = STREAM_CHUNK_BYTES
+        let got = read_chunk_at(fd, path, pos, want, mut chunk)?
+        if got == 0 { break }
+        head.push_bytes(chunk.view_of())
+        pos += got
+    }
+    check_abort()?
+    if detect_image_type(head.view_of()) is .Some(mime) {
+        while true {
+            chunk.clear()
+            let got = read_chunk_at(fd, path, pos, STREAM_CHUNK_BYTES, mut chunk)?
+            if got == 0 { break }
+            head.push_bytes(chunk.view_of())
+            pos += got
+            check_file_size(pos, MAX_TOOL_FILE_BYTES, path)?
+            check_abort()?
+        }
+        if track_digest {
+            on_digest(path, std.enc.hex_str(std.crypto.sha256(head.view_of())))
+        }
+        let image = image_outcome(shown, head.view_of(), mime, setup.resize_images)
+        if image.content.len() > 1 && !setup.blind_model.is_empty() { image.details = blind_details(setup.blind_model) }
+        return (image, .None)
+    }
+    if is_binary(head.view_of()) {
+        if track_digest {
+            let hasher = std.crypto.Sha256.new()
+            hasher.update(head.view_of())
+            while true {
+                chunk.clear()
+                let got = read_chunk_at(fd, path, pos, STREAM_CHUNK_BYTES, mut chunk)?
+                if got == 0 { break }
+                hasher.update(chunk.view_of())
+                pos += got
+                check_file_size(pos, MAX_TOOL_FILE_BYTES, path)?
+                check_abort()?
+            }
+            on_digest(path, std.enc.hex_str(hasher.finish()))
+        }
         fail Refusal { message: "Cannot read binary file: $shown. Inspect it with bash (`file`, `od`), or convert it with `iconv` if it is text." }
     }
-    text_range(bytes.view_of(), shown, num_arg(args, "offset"), num_arg(args, "limit"))?
+    let offset = num_arg(args, "offset")
+    let limit = num_arg(args, "limit")
+    let asked = offset ?? 0.0
+    let start = if asked >= 1.0 { asked.to_i64() - 1 } else { 0i64 }
+    let negative_end = match limit {
+        .Some(wanted) => {
+            let count = clamp_count(wanted)
+            count < 0 && start + count < 0
+        }
+        .None => false,
+    }
+    if negative_end {
+        while true {
+            chunk.clear()
+            let got = read_chunk_at(fd, path, pos, STREAM_CHUNK_BYTES, mut chunk)?
+            if got == 0 { break }
+            head.push_bytes(chunk.view_of())
+            pos += got
+            check_file_size(pos, MAX_TOOL_FILE_BYTES, path)?
+            check_abort()?
+        }
+        if track_digest {
+            on_digest(path, std.enc.hex_str(std.crypto.sha256(head.view_of())))
+        }
+        return text_range(head.view_of(), shown, offset, limit)?
+    }
+    let has_end = limit.is_some()
+    let end_bound = match limit {
+        .Some(wanted) => start + clamp_count(wanted),
+        .None => 0i64,
+    }
+    let hasher = std.crypto.Sha256.new()
+    let selected = std.bytes.Bytes.new()
+    let scan = ScanState {
+        start, has_end, end_bound,
+        selected_bytes: 0, selected_started: false, selected_lines: 0,
+        first_line_bytes: 0, line_idx: 0, stop_buffering: false,
+    }
+    scan_bytes(head.view_of(), mut scan, mut selected)
+    if track_digest { hasher.update(head.view_of()) }
+    head.clear()
+    while true {
+        chunk.clear()
+        let got = read_chunk_at(fd, path, pos, STREAM_CHUNK_BYTES, mut chunk)?
+        if got == 0 { break }
+        pos += got
+        check_file_size(pos, MAX_TOOL_FILE_BYTES, path)?
+        scan_bytes(chunk.view_of(), mut scan, mut selected)
+        if track_digest { hasher.update(chunk.view_of()) }
+        check_abort()?
+    }
+    if track_digest {
+        on_digest(path, std.enc.hex_str(hasher.finish()))
+    }
+    let total = scan.line_idx + 1
+    if start >= total {
+        let given = show_number(asked)
+        fail Refusal { message: "Offset $given is beyond end of file ($total lines total)" }
+    }
+    let end = total
+    let limited: Option<i64> = .None
+    if has_end {
+        let stop = if end_bound < total { end_bound } else { total }
+        limited = .Some(stop - start)
+        end = if stop >= 0 { stop } else { 0i64 }
+    }
+    let text = if end <= start { "" } else { std.text.from_utf8_lossy(selected.view_of()) }
+    let cut = truncate_head(text, MAX_LINES, MAX_BYTES)
+    if end > start && scan.selected_started {
+        cut.total_lines = scan.selected_lines
+        cut.total_bytes = scan.selected_bytes
+    }
+    let first = start + 1
+    let limit_text = format_size(MAX_BYTES)
+    if cut.first_line_too_long {
+        let size = format_size(scan.first_line_bytes)
+        let noted = detailed_outcome(
+            "[Line $first is $size, exceeds $limit_text limit. Use bawk: bawk -safe 'NR==$first{print substr($$0,1,$MAX_BYTES)}' '$shown']",
+            truncation_details(cut),
+        )
+        return (noted, .None)
+    }
+    if cut.truncated() {
+        let last = first + cut.output_lines.to_i64() - 1
+        let next = last + 1
+        let why = if cut.by == "lines" { "" } else { " ($limit_text limit)" }
+        let content = cut.content
+        let partial = detailed_outcome(
+            "$content\n\n[Showing lines $first-$last of $total$why. Use offset=$next to continue.]",
+            truncation_details(cut),
+        )
+        return (partial, .None)
+    }
+    if limited is .Some(shown_lines) && start + shown_lines < total {
+        let remaining = total - (start + shown_lines)
+        let next = start + shown_lines + 1
+        let content = cut.content
+        let noted = text_outcome("$content\n\n[$remaining more lines in file. Use offset=$next to continue.]")
+        return (noted, .Some(content.clone()))
+    }
+    (text_outcome(cut.content), .None)
+}
+
+@derive(Copy)
+priv struct ScanState {
+    start: i64
+    has_end: bool
+    end_bound: i64
+    line_idx: i64
+    selected_bytes: u64
+    selected_started: bool
+    selected_lines: u64
+    first_line_bytes: u64
+    stop_buffering: bool
+}
+
+priv fn scan_bytes(data: [u8], mut s: ScanState, mut selected: std.bytes.Bytes) {
+    let n = data.len()
+    let i: u64 = 0
+    while i < n {
+        // Fast skip when we are completely before `start` or already past `end_bound`.
+        if s.line_idx < s.start || (s.has_end && s.line_idx >= s.end_bound) {
+            let nl = std.bytes.find_byte(data, i, n, '\n')
+            if nl == n { return }
+            s.line_idx += 1
+            i = nl + 1
+            continue
+        }
+        // Fast count when we are still inside the range for totals, but already buffered past limits.
+        if s.stop_buffering {
+            let nl = std.bytes.find_byte(data, i, n, '\n')
+            let seg = nl - i
+            if s.line_idx == s.start { s.first_line_bytes += seg }
+            if !s.selected_started {
+                s.selected_started = true
+                s.selected_lines = 1
+            }
+            s.selected_bytes += seg
+            if nl == n { return }
+            if !s.has_end || s.line_idx + 1 < s.end_bound {
+                s.selected_bytes += 1
+                s.selected_lines += 1
+            }
+            s.line_idx += 1
+            i = nl + 1
+            continue
+        }
+        let nl = std.bytes.find_byte(data, i, n, '\n')
+        let seg = nl - i
+        if s.line_idx == s.start { s.first_line_bytes += seg }
+        if !s.selected_started {
+            s.selected_started = true
+            s.selected_lines = 1
+        }
+        s.selected_bytes += seg
+        if seg > 0 {
+            let room = (MAX_BYTES + 2).saturating_sub(selected.len())
+            if room > 0 {
+                let take = if seg < room { seg } else { room }
+                selected.push_bytes(data[i..i + take])
+            }
+        }
+        if selected.len() >= MAX_BYTES + 2 || s.selected_lines > MAX_LINES {
+            s.stop_buffering = true
+        }
+        if nl == n { return }
+        if !s.has_end || s.line_idx + 1 < s.end_bound {
+            if !s.stop_buffering {
+                selected.push_byte('\n')
+                if selected.len() >= MAX_BYTES + 2 {
+                    s.stop_buffering = true
+                }
+            }
+            s.selected_bytes += 1
+            s.selected_lines += 1
+        } else {
+            s.stop_buffering = true
+        }
+        s.line_idx += 1
+        i = nl + 1
+    }
+}
+
+priv fn read_chunk_at(fd: std.os.Fd, path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64
+    needs { std.sys.Fs } fails { Refusal } {
+    match try std.sys.Fs.read_at(fd, at, len, mut into) {
+        .Ok(n) => n,
+        .Err(error) => { fail Refusal { message: fs_message(error.kind, "access", path) } }
+    }
 }
 
 priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
@@ -67,7 +317,7 @@ pub fn check_file_size(len: u64, limit: u64, path: str) fails { Refusal } {
     }
 }
 
-priv fn read_bytes(setup: Setup, path: str) -> Vec<u8>
+priv fn stat_regular_file(setup: Setup, path: str) -> u64
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Abort } fails { Refusal } {
     let found = try std.sys.Fs.stat(path)
     let (kind, len) = match found {
@@ -82,11 +332,7 @@ priv fn read_bytes(setup: Setup, path: str) -> Vec<u8>
     // A pipe or device could block forever or never end.
     if !(kind is .File) { fail Refusal { message: "Cannot read a non-regular file: $path" } }
     check_file_size(len, MAX_TOOL_FILE_BYTES, path)?
-    let loaded = try std.sys.Fs.read(path)
-    match loaded {
-        .Ok(bytes) => bytes,
-        .Err(error) => { fail Refusal { message: fs_message(error.kind, "access", path) } }
-    }
+    len
 }
 
 // `ENOENT` plus the paths `bfd` found with a name close to the one asked for.
@@ -124,11 +370,11 @@ priv fn blind_details(model: str) -> str {
     w.finish()
 }
 
-priv fn image_outcome(bytes: [u8], mime: str, resize: bool) -> wire.ToolOutcome {
+priv fn image_outcome(shown: str, bytes: [u8], mime: str, resize: bool) -> wire.ToolOutcome {
     let prepared = try prepare_image(bytes, mime, resize)
     match prepared {
         .Ok(picture) => {
-            let note = "Read image file [${picture.mime}]"
+            let note = "Read image file $shown [${picture.mime}]"
             for line in picture.notes { note.push("\n$line") }
             wire.ToolOutcome {
                 content: [
@@ -139,7 +385,7 @@ priv fn image_outcome(bytes: [u8], mime: str, resize: bool) -> wire.ToolOutcome 
         }
         .Err(omitted) => {
             let message = omitted.message
-            text_outcome("Read image file [$mime]\n$message")
+            text_outcome("Read image file $shown [$mime]\n$message")
         }
     }
 }
@@ -154,6 +400,7 @@ priv fn is_binary(bytes: [u8]) -> bool {
 }
 
 // Lines are what `split("\n")` gives, so a final newline is followed by one empty line.
+// Used only for negative-limit slice semantics where `end` depends on `total`.
 priv fn text_range(bytes: [u8], shown: str, offset: Option<f64>, limit: Option<f64>)
     -> (wire.ToolOutcome, Option<str>) fails { Refusal } {
     let starts: Vec<u64> = [0]

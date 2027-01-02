@@ -1,12 +1,14 @@
 // How model paths resolve, and the macOS spelling fallbacks.
 namespace tools
 
-test "tilde, at-prefix and odd spaces" {
+test "tilde expansion preserves leading at-prefix and Unicode spaces" {
     assert resolve_path("~", "/w", "/h/u") == "/h/u"
     assert resolve_path("~/Documents/file.txt", "/w", "/h/u") == "/h/u/Documents/file.txt"
     assert resolve_path("~draft.md", "/w", "/h/u") == "/w/~draft.md"
-    assert resolve_path("@~draft.md", "/w", "/h/u") == "/w/~draft.md"
-    assert resolve_path("file\u{A0}name.txt", "/w", "/h/u") == "/w/file name.txt"
+    assert resolve_path("@~draft.md", "/w", "/h/u") == "/w/@~draft.md"
+    assert resolve_path("@scoped/pkg.json", "/w", "/h/u") == "/w/@scoped/pkg.json"
+    assert resolve_path("file\u{A0}name.txt", "/w", "/h/u") == "/w/file\u{A0}name.txt"
+    assert resolve_path("shot\u{202F}am.png", "/w", "/h/u") == "/w/shot\u{202F}am.png"
 }
 
 test "relative and absolute paths are normalized" {

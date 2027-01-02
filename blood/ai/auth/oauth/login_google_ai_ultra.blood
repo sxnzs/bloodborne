@@ -4,7 +4,7 @@ namespace ai
 priv const ULTRA_ID_VARIABLE: str = "BLOODBORNE_ULTRA_CLIENT_ID"
 pub const ULTRA_SECRET_VARIABLE: str = "BLOODBORNE_ULTRA_CLIENT_SECRET"
 priv const ULTRA_SETUP: str = "Set BLOODBORNE_ULTRA_CLIENT_ID and BLOODBORNE_ULTRA_CLIENT_SECRET for a Desktop app client approved by Google for Bloodborne's AI Ultra access."
-priv const ULTRA_RECONNECT: str = "Reconnect Google AI Ultra with /login."
+priv const ULTRA_RECONNECT: str = "Your Google AI Ultra plan sign-in is no longer valid. Please sign in again."
 priv const ULTRA_AUTHORIZE: str = "https://accounts.google.com/o/oauth2/v2/auth"
 priv const ULTRA_TOKEN: str = "https://oauth2.googleapis.com/token"
 priv const ULTRA_REVOKE: str = "https://oauth2.googleapis.com/revoke"
@@ -56,7 +56,7 @@ priv fn ultra_login(hosts: OAuthHosts, show: wire.LoginStep -> (), reply: () -> 
         ])?
         if grant.status == 200 {
             if !word(grant.json, "scope", "").split(" ").contains(ULTRA_QUOTA) {
-                return .Err("Google did not grant access to the Google AI Ultra plan.")
+                return .Err("Google did not grant access to the Google AI Ultra plan. Try signing in again.")
             }
             if !ultra_identity(word(grant.json, "id_token", ""), hosts.ultra_id, nonce) {
                 return .Err("Google sign-in returned an invalid ID token")

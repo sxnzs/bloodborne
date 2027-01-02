@@ -1,0 +1,177 @@
+// Static hygiene checks: vm/ capability isolation and zero-emoji scanning across .blood files.
+namespace verify
+
+/// Checks output of `blood map --sig --in vm '*'`. Returns the first offending line if any.
+pub fn check_vm_map_sig(sig_output: str) -> Option<str> {
+    for raw_line in sig_output.lines() {
+        let line = raw_line.trim()
+        if line.contains("needs {") {
+            return .Some(line.clone())
+        }
+    }
+    .None
+}
+
+/// Finds non-comment references to `std.sys.` or `std.os.` in a `vm/` source file.
+/// Test files (`*_tests.blood`) are excluded.
+pub fn find_vm_forbidden_refs(rel_path: str, source: str) -> Vec<str> {
+    let hits: Vec<str> = []
+    if rel_path.ends_with("_tests.blood") {
+        return hits
+    }
+    let line_no: u64 = 1
+    for raw_line in source.lines() {
+        let trimmed = raw_line.trim()
+        if !trimmed.starts_with("//") {
+            let code = strip_line_comment(raw_line)
+            if code.contains("std.sys.") || code.contains("std.os.") {
+                hits.push("$rel_path:$line_no: $trimmed")
+            }
+        }
+        line_no += 1
+    }
+    hits
+}
+
+priv fn strip_line_comment(line: str) -> str {
+    let in_str = false
+    let escaped = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else if b == '"' {
+            in_str = true
+        } else if b == '/' && i + 1 < line.len() && line.byte(i + 1) == '/' {
+            return line[0..i].clone()
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+/// Returns true for modern emoji pictographs, emoticons, flags, and emoji variation selector-16.
+/// Standard typographic check/cross marks (U+2713, U+2715, U+2717) and non-emoji test symbols are allowed.
+pub fn is_emoji_codepoint(cp: u32) -> bool {
+    (cp >= 0x1F1E6 && cp <= 0x1F1FF)
+        || (cp >= 0x1F300 && cp <= 0x1FAFF)
+        || cp == 0xFE0F
+}
+
+/// Scans source text for emoji codepoints, returning `path:line:col U+XXXX` diagnostics.
+pub fn find_emojis_in_text(rel_path: str, source: str) -> Vec<str> {
+    let hits: Vec<str> = []
+    let line_no: u64 = 1
+    for raw_line in source.lines() {
+        let offset: u64 = 0
+        let col: u64 = 1
+        while offset < raw_line.len() {
+            let dec = std.text.decode_char_bounded(raw_line, offset, raw_line.len())
+            let cp: u32 = dec.c
+            if is_emoji_codepoint(cp) {
+                let hex = format_u32_hex(cp)
+                hits.push("$rel_path:$line_no:$col: U+$hex")
+            }
+            let step = if dec.len == 0 { 1 } else { dec.len }
+            offset += step
+            col += 1
+        }
+        line_no += 1
+    }
+    hits
+}
+
+priv fn format_u32_hex(val: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let rev = Vec.with_capacity<u8>(8)
+    let n = val
+    if n == 0 {
+        return "0000"
+    }
+    while n > 0 {
+        let nib = (n % 16).to_u64()
+        rev.push(digits.byte(nib))
+        n /= 16
+    }
+    let out = std.bytes.Bytes.with_capacity(8)
+    let pad: u64 = if rev.len() < 4 { 4 - rev.len() } else { 0 }
+    let p: u64 = 0
+    while p < pad {
+        out.push_byte('0')
+        p += 1
+    }
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(rev[i])
+    }
+    str.from_utf8_lossy(out.view_of()).clone()
+}
+
+/// Walks a directory recursively, returning relative paths of `.blood` files.
+/// Skips build/store directories (`.blood`, `.git`, `out`, `target`).
+pub fn collect_blood_files(root: str, skip_tests: bool) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    walk_blood_dir(root, "", skip_tests, mut out)?
+    out.sort()
+    out
+}
+
+priv fn walk_blood_dir(root: str, rel_dir: str, skip_tests: bool, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full_dir = join_rel(root, rel_dir)
+    let entries = std.sys.Fs.list(full_dir)?
+    for entry in entries {
+        if entry.name == ".blood" || entry.name == ".git" || entry.name == "out" || entry.name == "target" {
+            continue
+        }
+        let rel = join_rel(rel_dir, entry.name)
+        match entry.kind {
+            .Dir => walk_blood_dir(root, rel, skip_tests, mut out)?,
+            .File => {
+                if entry.name.ends_with(".blood") {
+                    if !skip_tests || !entry.name.ends_with("_tests.blood") {
+                        out.push(rel)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Scans `vm/` for forbidden `std.sys.`/`std.os.` references outside `*_tests.blood`.
+pub fn scan_vm_dir(vm_dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let files = collect_blood_files(vm_dir, true)?
+    let hits: Vec<str> = []
+    for rel in files {
+        let full = join_rel(vm_dir, rel)
+        let text = std.sys.Fs.read_text(full)?
+        let found = find_vm_forbidden_refs("vm/$rel", text)
+        for h in found {
+            hits.push(h.clone())
+        }
+    }
+    hits
+}
+
+/// Scans non-test `.blood` files under `root` for emoji codepoints.
+pub fn scan_emojis_dir(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let files = collect_blood_files(root, true)?
+    let hits: Vec<str> = []
+    for rel in files {
+        let full = join_rel(root, rel)
+        let text = std.sys.Fs.read_text(full)?
+        let found = find_emojis_in_text(rel, text)
+        for h in found {
+            hits.push(h.clone())
+        }
+    }
+    hits
+}

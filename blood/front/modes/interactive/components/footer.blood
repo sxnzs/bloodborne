@@ -25,15 +25,6 @@ priv fn fixed3(value: f64) -> str {
     "$whole.$zeros$part"
 }
 
-// How many providers the known models come from: with more than one, the footer says which.
-priv fn provider_count(models: Vec<wire.Model>) -> u64 {
-    let seen: Vec<str> = []
-    for model in models {
-        if !seen.contains(model.provider) { seen.push(model.provider.clone()) }
-    }
-    seen.len()
-}
-
 // How much of a line `width` cells wide the context fills, in half cells.
 priv fn context_halves(status: wire.Status, width: u64) -> u64 {
     let window = if status.model is .Some(model) { model.context_window } else { 0 }
@@ -81,14 +72,13 @@ pub fn footer_rows(view: View, branch: Option<str>, home: str, width: u64) -> Ve
 
 // On a narrow screen the provider goes first, then the context readout.
 priv fn status_bar(view: View, width: u64) -> Line {
-    let status = view.status.clone()
-    let readout = context_readout(status)
-    if status.model is .Some(model) && provider_count(view.models.items) > 1 {
+    let readout = context_readout(view.status)
+    if view.status.model is .Some(model) && view.provider_count > 1 {
         let provider = safe_one(model.provider)
-        let named = mode_and_model(status, "$provider/")
+        let named = mode_and_model(view.status, "$provider/")
         if named.flush_right(readout, width) { return named }
     }
-    let bar = mode_and_model(status, "")
+    let bar = mode_and_model(view.status, "")
     if bar.flush_right(readout, width) { return bar }
     bar.clip_to(width)
     bar
@@ -134,12 +124,13 @@ priv fn context_readout(status: wire.Status) -> Line {
 }
 
 priv fn session_row(view: View, branch: Option<str>, home: str, width: u64) -> Line {
-    let status = view.status.clone()
+    let status = view.status
     let row = Line {}
     let path = short_path(safe_one(status.cwd), home)
     row.add("  $path", .Dim)
     let checked_out: Option<str> = if status.git_branch is .Some(name) { .Some(name.clone()) } else { branch.clone() }
-    if checked_out is .Some(name) { row.add(" (${safe_one(name)})", .Dim) }
+    let branch_name: Option<str> = if checked_out is .Some(name) { .Some(safe_one(name)) } else { .None }
+    if branch_name is .Some(name) { row.add(" ($name)", .Dim) }
     if status.session_name is .Some(name) { row.add(" · ${safe_one(name)}", .Muted) }
     let parts = usage_parts(view)
     // The cost, which is last, stays the longest.
@@ -148,8 +139,30 @@ priv fn session_row(view: View, branch: Option<str>, home: str, width: u64) -> L
         for i in skipped..parts.len() { kept.push(parts[i].clone()) }
         if row.flush_right(line("${std.text.join(kept, " · ")} ", .Dim), width) { return row }
     }
-    row.clip_to(width)
-    row
+    if row.width() <= width { return row }
+    let .Some(name) = branch_name else {
+        row.clip_to(width)
+        return row
+    }
+    // Keep the git branch intact when a long cwd overflows; clip the cwd from the left.
+    if 5 + cells(path) + cells(name) <= width {
+        row.clip_to(width)
+        return row
+    }
+    let branch_only_width = 4 + cells(name)
+    if width >= branch_only_width + 2 {
+        let room = width - branch_only_width - 1
+        return line("  ${clip_start(path, room)} ($name)", .Dim)
+    }
+    if width >= branch_only_width {
+        return line("  ($name)", .Dim)
+    }
+    if width > 4 {
+        return line("  (${clip(name, width - 4)})", .Dim)
+    }
+    let out = line("($name)", .Dim)
+    out.clip_to(width)
+    out
 }
 
 // Tokens, cache and cost, each left out while there is nothing to say.

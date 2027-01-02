@@ -21,19 +21,37 @@ pub fn context_file_in(dir: str) -> Option<ContextFile> needs { std.sys.Fs } {
     .None
 }
 
+priv fn canonical_path(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(path) ?? path.clone()
+}
+
 /// Every instruction file for `cwd`: the user's own first, then from the root down to `cwd`.
+/// Canonical directory and file paths are deduplicated so symlinks never load the same file twice.
 pub fn context_files(cwd: str, agent_dir: str) -> Vec<ContextFile> needs { std.sys.Fs } {
     let out: Vec<ContextFile> = []
-    if context_file_in(agent_dir) is .Some(f) { out.push(f.clone()) }
+    let seen_dirs: Set<str> = Set.new()
+    let seen_files: Set<str> = Set.new()
+    let _ = seen_dirs.insert(canonical_path(agent_dir))
+    if context_file_in(agent_dir) is .Some(f) {
+        let _ = seen_files.insert(canonical_path(f.path))
+        out.push(f.clone())
+    }
     let shadowed = shadowed_dir(cwd)
     let dirs = with_parents(cwd)
     dirs.reverse()
     for dir in dirs {
-        if dir == agent_dir { continue }
+        let real_dir = canonical_path(dir)
+        if seen_dirs.contains_str(real_dir) { continue }
         if shadowed is .Some(s) {
-            if (std.sys.Fs.resolve(dir) ?? dir.clone()) == s { continue }
+            if real_dir == s { continue }
         }
-        if context_file_in(dir) is .Some(f) { out.push(f.clone()) }
+        let _ = seen_dirs.insert(real_dir)
+        if context_file_in(dir) is .Some(f) {
+            let real_file = canonical_path(f.path)
+            if seen_files.contains_str(real_file) { continue }
+            let _ = seen_files.insert(real_file)
+            out.push(f.clone())
+        }
     }
     out
 }
@@ -48,8 +66,8 @@ priv fn shadowed_dir(cwd: str) -> Option<str> needs { std.sys.Fs } {
         let link = std.text.from_utf8_lossy(std.sys.Fs.read(git) ?? []).trim()
         if !link.starts_with("gitdir: ") { return .None }
         let .Some(cut) = (try link.find("/.git/worktrees/")).ok() else { return .None }
-        let main = link[8..cut].clone()
-        let root = std.sys.Fs.resolve(dir) ?? dir.clone()
+        let main = canonical_path(link[8..cut].clone())
+        let root = canonical_path(dir)
         if !root.starts_with("$main/") { return .None }
         let .Some(own) = context_file_in(dir) else { return .None }
         // Only the file of the same name is a copy.

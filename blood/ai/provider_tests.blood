@@ -131,6 +131,7 @@ test "over the native transport a response streams, retries and reports refusals
         std.sys.Host,
         std.tasks.PoolTasks,
         http.DnsLookup,
+        tls.Disabled,
         AbortSwitch,
         Transport.Native,
     } {

@@ -191,3 +191,24 @@ test "preamble overrides the opening while keeping tools and rules" {
     assert s[1].text.contains("<tools>\n- bgrep: Search")
     assert s[2].text.contains("<rules>\n- Use Blood CLI tools.")
 }
+
+// Pi v1.10.0 #13004: canonical symlink deduplication prevents loading the same AGENTS.md twice.
+test "symlinked agent dir and AGENTS.md files are loaded only once" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("resources-ctx-symlink")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path().clone()
+        std.sys.Fs.make_dir_all("$root/agent")?
+        std.sys.Fs.make_dir_all("$root/proj/sub")?
+        std.sys.write_text("$root/agent/AGENTS.md", "user-rules")?
+        std.sys.write_text("$root/proj/AGENTS.md", "proj-rules")?
+        std.sys.Fs.symlink("$root/agent", "$root/agent-link")?
+        std.sys.Fs.symlink("$root/proj/AGENTS.md", "$root/proj/sub/AGENTS.md")?
+        let got = context_files("$root/proj/sub", "$root/agent-link")
+        assert got.len() == 2
+        assert got[0].text == "user-rules" && got[1].text == "proj-rules"
+        // A cwd traversing a symlink to agent_dir still loads the user's file only once.
+        let nested = context_files("$root/agent", "$root/agent-link")
+        assert nested.len() == 1 && nested[0].text == "user-rules"
+    }
+}

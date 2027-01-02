@@ -5,38 +5,38 @@ const HEADER_CHUNK: u64 = 4096
 const HEADER_LIMIT: u64 = 1_048_576
 
 /// The header of the session file at `path`, reading no further than its first JSON line.
-/// Nothing for a file that is not a session, or whose start is longer than a mebibyte.
+/// Nothing for a file that is not a session, or whose first JSON line is longer than a mebibyte.
 pub fn session_header(path: str) -> Option<Header> needs { std.sys.Fs } {
-    let .Some(line) = first_json_line(path) else { return .None }
-    (try header_from(line, path)).ok()
+    let buf = std.bytes.Bytes.with_capacity(HEADER_CHUNK)
+    session_header_with(path, mut buf)
 }
 
-priv fn first_json_line(path: str) -> Option<str> needs { std.sys.Fs } {
+/// Same as `session_header`, reusing `buf` across calls to avoid per-file buffer allocation.
+pub fn session_header_with(path: str, mut buf: std.bytes.Bytes) -> Option<Header> needs { std.sys.Fs } {
     let .Some(fd) = (try std.sys.Fs.open(path, .Read)).ok() else { return .None }
     defer std.sys.Fs.close_quiet(move fd)
-    let held = std.bytes.Bytes.new()
-    let from: u64 = 0
-    let scan_at: u64 = 0
+    buf.clear()
+    let file_off: u64 = 0
     let ended = false
-    while !ended && held.len() < HEADER_LIMIT {
-        let got = std.sys.Fs.read_at(fd, held.len(), HEADER_CHUNK, mut held) ?? 0
+    while !ended && buf.len() < HEADER_LIMIT {
+        let got = std.sys.Fs.read_at(fd, file_off, HEADER_CHUNK, mut buf) ?? 0
+        file_off += got
         ended = got == 0
-        let bytes = held.view_of()
-        for i in scan_at..bytes.len() {
-            if bytes[i] != '\n' { continue }
-            if json_line(bytes[from..i]) is .Some(line) { return .Some(line.clone()) }
-            from = i + 1
+        let bytes = buf.view_of()
+        let total = bytes.len()
+        let pos: u64 = 0
+        while pos < total {
+            let nl = std.bytes.find_byte(bytes, pos, total, '\n')
+            if nl == total && !ended { break }
+            let (a, b) = trim_span(bytes, pos, nl)
+            if a < b && is_json_bytes(bytes[a..b]) {
+                return (try header_from_bytes(bytes[a..b], path)).ok()
+            }
+            pos = if nl < total { nl + 1 } else { total }
         }
-        scan_at = bytes.len()
+        if pos > 0 { buf.consume(pos) }
     }
-    if !ended { return .None }
-    let bytes = held.view_of()
-    json_line(bytes[from..bytes.len()])
-}
-
-priv fn json_line(bytes: [u8]) -> Option<str> {
-    let (a, b) = trim_span(bytes, 0, bytes.len())
-    if a < b && is_json_bytes(bytes[a..b]) { .Some(std.text.from_utf8_lossy(bytes[a..b])) } else { .None }
+    .None
 }
 
 /// Opens `path` as `--session` does. A missing file becomes a new session there, an empty one gets a
@@ -80,8 +80,9 @@ pub fn sessions_in(dir: str, only_cwd: Option<str>) -> Vec<wire.SessionInfo> nee
 
 /// The file in `dir` whose header has exactly this id.
 pub fn find_session_by_id(dir: str, id: str, only_cwd: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(HEADER_CHUNK)
     for path in session_files(dir) {
-        let .Some(header) = session_header(path) else { continue }
+        let .Some(header) = session_header_with(path, mut buf) else { continue }
         if header.id == id && cwd_matches(header.cwd, only_cwd) { return .Some(path.clone()) }
     }
     .None
@@ -104,7 +105,7 @@ pub fn fork_file(source: str, cwd: str, dir: str, id: str) -> Session needs { st
     out.loaded = loaded
     out.settle_path()
     let .Some(path) = out.path else { return out }
-    write_new(path, out.whole_text())?
+    write_session_new(out, path)?
     out.flushed = true
     out
 }

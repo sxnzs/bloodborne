@@ -13,8 +13,15 @@ pub struct LiveMarkdown {
     priv done_tail: str = ""
     /// Byte length of the trailing sanitized `rest` up to its last `\n` already checked by `last_block_start`.
     priv checked_end: u64 = 0
-    /// The last line with text that was given out and the gaps after it, which a later block can still take away.
-    priv held: Vec<Line> = []
+    /// Byte length of the trailing sanitized `rest` already checked by `may_define_link`.
+    priv checked_link_end: u64 = 0
+    /// Unclosed top-level fenced code block state inside the open tail (0 = none).
+    priv open_fence_byte: u8 = 0
+    priv open_fence_len: u64 = 0
+    priv fence_scan_end: u64 = 0
+    /// Whether any non-gap line was already given out as settled, and trailing gap lines (e.g. blank lines inside code blocks).
+    priv held_text: bool = false
+    priv held_gaps: Vec<Line> = []
     /// Set once the parts of the text no longer stand on their own.
     priv whole: bool = false
 }
@@ -47,36 +54,73 @@ fn LiveMarkdown.next_appended(mut m: LiveMarkdown, source: str) -> Option<LiveLi
     m.step(source, false)
 }
 
+priv fn clone_held_gaps(held_gaps: Vec<Line>) -> Vec<Line> {
+    if held_gaps.is_empty() { return [] }
+    if held_gaps.len() == 1 && held_gaps[0].spans.is_empty() && held_gaps[0].cont.is_empty() { return [blank()] }
+    held_gaps.clone()
+}
+
 priv fn LiveMarkdown.step(mut m: LiveMarkdown, source: str, keep_done: bool) -> Option<LiveLines> {
     let rest: view str = source[m.done_len..]
     let clean = !terminal.has_term_hazard(rest)
     let owned_text: str = if clean { "" } else { safe(rest.to_owned()) }
     let text: view str = if clean { rest } else { owned_text }
     // Escape sequences are cut from the text as a whole, and a link definition changes the blocks before it.
-    if (!clean && text != rest && text != rest.to_owned().replace("\t", "   ")) || may_define_link(text) {
+    let link_from: u64 = if clean && text.len() >= m.checked_link_end { m.checked_link_end.saturating_sub(1) } else { 0 }
+    if (!clean && text != rest && text != rest.to_owned().replace("\t", "   ")) || may_define_link_from(text, link_from) {
         m.whole = true
         return .None
     }
+    if clean { m.checked_link_end = text.len() } else { m.checked_link_end = 0 }
     let out = LiveLines {}
     let text_bytes: [u8] = text
     let end = text_bytes.len()
     while end > 0 && text_bytes[end - 1] != '\n' { end -= 1 }
-    let cut: u64 = if end == 0 || end == m.checked_end {
-        0
-    } else {
-        m.checked_end = end
-        last_block_start(text, end)
+    let cut: u64 = 0
+    if end > 0 && end != m.checked_end {
+        let skip_parse = false
+        if clean && m.open_fence_byte != 0 && end >= m.fence_scan_end {
+            if !fence_closes_in(text_bytes, m.fence_scan_end, end, m.open_fence_byte, m.open_fence_len) {
+                m.fence_scan_end = end
+                m.checked_end = end
+                skip_parse = true
+            } else {
+                m.open_fence_byte = 0
+                m.open_fence_len = 0
+            }
+        }
+        if !skip_parse {
+            m.checked_end = end
+            cut = last_block_start(text, end)
+            if clean && cut == 0 {
+                let (fb, fl) = open_top_fence(text_bytes, end)
+                m.open_fence_byte = fb
+                m.open_fence_len = fl
+                m.fence_scan_end = end
+            } else {
+                m.open_fence_byte = 0
+                m.open_fence_len = 0
+                m.fence_scan_end = 0
+            }
+        }
     }
     let open_start: u64 = 0
     if cut > 0 {
-        let writer = Writer { base: m.base, base_attr: m.base_attr, width: m.width, lines: std.mem.take(mut m.held) }
-        let given: u64 = if has_text(writer.lines) { 1 } else { 0 }
+        let writer = Writer { base: m.base, base_attr: m.base_attr, width: m.width, lines: std.mem.take(mut m.held_gaps) }
         write_blocks(mut writer, text[..cut])
         // A gap can still go. A line with text cannot.
         let keep = writer.lines.len()
         while keep > 0 && is_gap(writer.lines[keep - 1]) { keep -= 1 }
-        for i in given..keep { out.settled.push(writer.lines[i].clone()) }
-        for i in keep.saturating_sub(1)..writer.lines.len() { m.held.push(writer.lines[i].clone()) }
+        if keep > 0 { m.held_text = true }
+        let settled: Vec<Line> = Vec.with_capacity(keep)
+        let gaps: Vec<Line> = Vec.with_capacity(writer.lines.len() - keep)
+        let idx: u64 = 0
+        for line in move writer.lines {
+            if idx < keep { settled.push(move line) } else { gaps.push(move line) }
+            idx += 1
+        }
+        out.settled = move settled
+        m.held_gaps = move gaps
         // Tabs are wider in `text`, so the place in `source` is found by its line.
         let consumed: u64 = if clean {
             cut
@@ -90,19 +134,23 @@ priv fn LiveMarkdown.step(mut m: LiveMarkdown, source: str, keep_done: bool) -> 
         m.done_tail = source[tail_from..m.done_len].clone()
         open_start = cut
         m.checked_end = end - cut
+        m.checked_link_end = if clean { text.len() - cut } else { 0 }
+        if clean {
+            let (fb, fl) = open_top_fence(text_bytes[cut..], end - cut)
+            m.open_fence_byte = fb
+            m.open_fence_len = fl
+            m.fence_scan_end = end - cut
+        }
     }
-    let writer = Writer { base: m.base, base_attr: m.base_attr, width: m.width, lines: m.held.clone() }
-    let given: u64 = if has_text(m.held) { 1 } else { 0 }
+    let writer = Writer { base: m.base, base_attr: m.base_attr, width: m.width, lines: clone_held_gaps(m.held_gaps) }
     write_blocks(mut writer, text[open_start..])
     trim_end_gaps(mut writer)
-    for i in given..writer.lines.len() { out.open.push(writer.lines[i].clone()) }
+    out.open = move writer.lines
     .Some(out)
 }
 
 /// Whether any line has been given out as final.
-pub fn LiveMarkdown.gave_lines(m: LiveMarkdown) -> bool { has_text(m.held) }
-
-priv fn has_text(lines: Vec<Line>) -> bool { !lines.is_empty() && !is_gap(lines[0]) }
+pub fn LiveMarkdown.gave_lines(m: LiveMarkdown) -> bool { m.held_text }
 
 priv fn newlines(text: str) -> u64 { std.bytes.count_byte(text, '\n') }
 
@@ -118,6 +166,63 @@ priv fn first_lines_len(text: str, count: u64) -> u64 {
         left -= 1
     }
     pos
+}
+
+// Checks if `bytes[..end]` starts with a top-level fenced code block that is still unclosed at `end`.
+priv fn open_top_fence(bytes: [u8], end: u64) -> (u8, u64) {
+    let i: u64 = 0
+    let spaces: u64 = 0
+    while i < end && spaces < 3 && bytes[i] == ' ' {
+        i += 1
+        spaces += 1
+    }
+    if i >= end || (bytes[i] != '`' && bytes[i] != '~') { return (0u8, 0u64) }
+    let ch = bytes[i]
+    let run: u64 = 0
+    while i < end && bytes[i] == ch {
+        run += 1
+        i += 1
+    }
+    if run < 3 { return (0u8, 0u64) }
+    let nl = std.bytes.find_byte(bytes, i, end, '\n')
+    if nl >= end { return (0u8, 0u64) }
+    if ch == '`' {
+        for j in i..nl { if bytes[j] == '`' { return (0u8, 0u64) } }
+    }
+    if fence_closes_in(bytes, nl + 1, end, ch, run) { return (0u8, 0u64) }
+    (ch, run)
+}
+
+// True if any complete line in `bytes[from..end]` closes a fence of `(ch, min_len)`.
+priv fn fence_closes_in(bytes: [u8], from: u64, end: u64, ch: u8, min_len: u64) -> bool {
+    let pos = from
+    while pos < end {
+        let nl = std.bytes.find_byte(bytes, pos, end, '\n')
+        let i = pos
+        let spaces: u64 = 0
+        while i < nl && spaces < 3 && bytes[i] == ' ' {
+            i += 1
+            spaces += 1
+        }
+        let run: u64 = 0
+        while i < nl && bytes[i] == ch {
+            run += 1
+            i += 1
+        }
+        if run >= min_len {
+            let rest_ok = true
+            while i < nl {
+                if bytes[i] != ' ' && bytes[i] != '\t' && bytes[i] != '\r' {
+                    rest_ok = false
+                    break
+                }
+                i += 1
+            }
+            if rest_ok { return true }
+        }
+        pos = if nl < end { nl + 1 } else { end }
+    }
+    false
 }
 
 // Where the line starts on which the last top-level block begins, going by complete lines only: `2` can still become
@@ -152,10 +257,17 @@ priv fn last_block_start(text: str, end: u64) -> u64 {
     start
 }
 
-// Whether a line could be or end a link definition, `[label]: address`, also inside a list or a quote.
-priv fn may_define_link(text: str) -> bool {
-    if !text.contains("]:") { return false }
-    for line in std.text.split_views(text, "\n") {
+// Whether a line starting at or containing bytes from `from` could be or end a link definition,
+// `[label]: address`, also inside a list or a quote.
+priv fn may_define_link_from(text: str, from: u64) -> bool {
+    let bytes: [u8] = text
+    let search_from = if from > 0 { from } else { 0 }
+    if search_from >= bytes.len() { return false }
+    if !text[search_from..].contains("]:") { return false }
+    let line_start = search_from
+    while line_start > 0 && bytes[line_start - 1] != '\n' { line_start -= 1 }
+    let tail = text[line_start..].clone()
+    for line in std.text.split_views(tail, "\n") {
         let end = line.find("]:") ?? line.len()
         if end == line.len() { continue }
         let open = line.find("[") ?? line.len()

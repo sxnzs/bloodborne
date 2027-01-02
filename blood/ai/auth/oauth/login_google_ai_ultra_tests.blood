@@ -207,3 +207,12 @@ test "Google AI Ultra authorization code exchange retries DPoP nonce challenges"
         assert word(stored_of(config, model.provider), "access", "") == "first"
     }
 }
+
+test "Google AI Ultra expired sign-in asks to sign in again without naming /login" {
+    let expected = "Your Google AI Ultra plan sign-in is no longer valid. Please sign in again."
+    for code in ["invalid_grant", "unauthorized_client"] {
+        let reply = TokenReply { status: 400, headers: [], json: settings("{\"error\":\"$code\"}") }
+        let msg = ultra_refusal(reply)
+        assert msg == expected && !msg.contains("/login")
+    }
+}

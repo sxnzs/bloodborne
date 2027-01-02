@@ -2,6 +2,17 @@
 // commands one of them replaces, and the word splitting that decides.
 namespace tools
 
+/// When a non-zero exit from a routed Blood CLI tool replays the command in the shell.
+@derive(Copy, Eq)
+pub enum ReplayPolicy {
+    /// Exit 2+ replays (default for `bgrep`, `bfd`, `bdu`, `bawk`).
+    Exit2,
+    /// Exit 2 or 3 replays (`bjq`: exit 3 = missing builtin or uncompilable filter).
+    Exit2Or3,
+    /// Any non-zero exit replays (blood-bank tools and direct CLI invocations other than `bgrep`).
+    AnyNonZero,
+}
+
 /// One shell command a Blood CLI tool runs instead.
 pub struct Route {
     /// `bgrep`, `bfd`, `bdu`, `bjq`, `bawk` or a blood-bank tool.
@@ -9,8 +20,8 @@ pub struct Route {
     pub args: Vec<str> = []
     /// Operands that must be directories for the route to hold; `ls FILE` prints something else.
     pub check_dirs: Vec<str> = []
-    /// Any non-zero exit goes to the shell.
-    pub any_exit_to_shell: bool = false
+    /// Which non-zero exit codes fall back to the shell.
+    pub replay: ReplayPolicy = .Exit2
     /// The command was `ls`, whose output some variables change.
     pub from_ls: bool = false
 }
@@ -64,7 +75,8 @@ pub fn route_command(command: str) -> Option<Route> {
     // Direct invocations of the five Blood CLI binaries bypass the shell too; safety flag refusals
     // or non-zero exits (except bgrep's exit 1 no-match) still fall back cleanly to the shell.
     if is_blood_cli(program) {
-        return .Some(Route { tool: program.clone(), args: rest, any_exit_to_shell: program != "bgrep" })
+        let replay: ReplayPolicy = if program == "bgrep" { .Exit2 } else { .AnyNonZero }
+        return .Some(Route { tool: program.clone(), args: rest, replay })
     }
     if program == "grep" || program == "egrep" || program == "fgrep" {
         return grep_route(program, rest, false)
@@ -207,7 +219,7 @@ priv fn row_route(row: BankRoute, rest: Vec<str>) -> Option<Route> {
         if find_byte(seen, row.needs.byte(at), 0).is_some() { ready = true }
     }
     if !ready { return .None }
-    .Some(Route { tool: row.tool.clone(), args, any_exit_to_shell: true })
+    .Some(Route { tool: row.tool.clone(), args, replay: .AnyNonZero })
 }
 
 // A count for head or tail. For zero, btail prints names that tail leaves out.
@@ -226,7 +238,7 @@ priv fn sed_route(rest: Vec<str>) -> Option<Route> {
     for file in rest.slice(2, rest.len()) {
         if file.starts_with("-") { return .None }
     }
-    .Some(Route { tool: "bsed", args: rest.clone(), any_exit_to_shell: true })
+    .Some(Route { tool: "bsed", args: rest.clone(), replay: .AnyNonZero })
 }
 
 // The directives stat and bstat print alike, without a width or a precision.
@@ -726,7 +738,7 @@ priv fn jq_route(rest: Vec<str>) -> Option<Route> {
         }
         i += 1
     }
-    .Some(Route { tool: "bjq", args })
+    .Some(Route { tool: "bjq", args, replay: .Exit2Or3 })
 }
 
 /// awk as `bawk`, which runs with `-safe`: only its input operands and standard input are read.

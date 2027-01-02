@@ -1,0 +1,52 @@
+// Offline unit tests for verify/session_gen.blood.
+namespace verify
+
+test "build_scaling_turn_jsonl emits valid user and assistant lines" {
+    let block = build_scaling_turn_jsonl(7, "\"a6\"", "hello hunter")
+    let lines = block.trim().lines()
+    assert(lines.len() == 2)
+    let c0 = std.json.Cursor.new(std.bytes.of_str(lines[0]).view_of())
+    assert(c0.str_or("id", "")? == "u7")
+    assert(c0.str_or("parentId", "")? == "a6")
+    let c1 = std.json.Cursor.new(std.bytes.of_str(lines[1]).view_of())
+    assert(c1.str_or("id", "")? == "a7")
+    assert(c1.str_or("parentId", "")? == "u7")
+}
+
+test "check_scaling_bounds enforces memory and time limits" {
+    assert(check_scaling_bounds(10_000, 30_000, 20, 120).is_none())
+    assert(check_scaling_bounds(10_000, -500, 10, 130).is_none())
+    assert(check_scaling_bounds(10_000, 80_001, 20, 20).is_some())
+    assert(check_scaling_bounds(10_000, 10_000, 20, 161).is_some())
+}
+
+test "is_rpc_response_line parses response type accurately" {
+    assert(is_rpc_response_line("{\"type\":\"response\",\"id\":\"0\",\"success\":true}"))
+    assert(!is_rpc_response_line("{\"type\":\"message_update\",\"delta\":\"hi\"}"))
+    assert(!is_rpc_response_line("not json"))
+}
+
+test "write_scaling_session and write_bench_session work on MemFs" {
+    provide { std.sys.MemFs } {
+        let s_bytes = write_scaling_session("small.jsonl", "/tmp/work", 3)?
+        assert(s_bytes > 0)
+        let s_text = std.sys.Fs.read_text("small.jsonl")?
+        // 1 header + 3 * 2 message lines
+        assert(s_text.trim().lines().len() == 7)
+
+        let spec = BenchSessionSpec {
+            path: "bench.jsonl",
+            cwd: "/tmp/work",
+            shape: "many",
+            size_label: "0.01",
+            target_bytes: 8000,
+        }
+        let b_bytes = write_bench_session(spec)?
+        assert(b_bytes >= 8000)
+        let b_text = std.sys.Fs.read_text("bench.jsonl")?
+        let blines = b_text.trim().lines()
+        assert(blines.len() >= 5)
+        let head = std.json.Cursor.new(std.bytes.of_str(blines[0]).view_of())
+        assert(head.str_or("type", "")? == "session")
+    }
+}

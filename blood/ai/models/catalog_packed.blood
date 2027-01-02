@@ -87,26 +87,90 @@ pub fn marked_json(file: std.json.Value) -> str {
 
 priv fn encoded_key(key: str) -> str { std.json.Value.Str { value: key.clone() }.encode() }
 
+const INITIAL_INFLATE_CAP: u64 = 2_097_152
+
+priv fn is_b64_ws(b: u8) -> bool { b == '\n' || b == '\r' || b == ' ' || b == '\t' }
+
+// Decodes standard base64 ignoring ASCII whitespace without allocating a stripped copy.
+// Aligned runs (such as the 120-char lines in `PACKED_CATALOG`) decode directly into `out`.
+priv fn decode_base64_skip_ws(src: [u8]) -> Vec<u8> fails { std.Malformed } {
+    let max_out = (src.len() / 4 + 1) * 3
+    let out = std.Vec.zeroed_u8(max_out)
+    let dst = out.view_of_mut()
+    let written: u64 = 0
+    let quad: [u8; 4] = [0; 4]
+    let qlen: u64 = 0
+    let pos: u64 = 0
+    let total = src.len()
+    let done = false
+    while pos < total {
+        while pos < total && is_b64_ws(src[pos]) { pos += 1 }
+        if pos >= total { break }
+        let start = pos
+        while pos < total && !is_b64_ws(src[pos]) { pos += 1 }
+        let run = src[start..pos]
+        if done { fail std.Malformed { at: start } }
+        let at: u64 = 0
+        if qlen > 0 {
+            while qlen < 4 && at < run.len() {
+                quad[qlen] = run[at]
+                qlen += 1
+                at += 1
+            }
+            if qlen == 4 {
+                let n = std.enc.base64_decode_into(quad, .Standard, mut dst[written..])?
+                written += n
+                if quad[3] == '=' { done = true }
+                qlen = 0
+                if done && at < run.len() { fail std.Malformed { at: start + at } }
+            }
+        }
+        let rem = run.len() - at
+        let aligned = rem - (rem % 4)
+        if aligned > 0 {
+            let chunk = run[at..at + aligned]
+            let n = std.enc.base64_decode_into(chunk, .Standard, mut dst[written..])?
+            written += n
+            at += aligned
+            if chunk[aligned - 1] == '=' { done = true }
+            if done && at < run.len() { fail std.Malformed { at: start + at } }
+        }
+        while at < run.len() {
+            quad[qlen] = run[at]
+            qlen += 1
+            at += 1
+        }
+    }
+    if qlen != 0 { fail std.Malformed { at: total } }
+    out.truncate(written)
+    out
+}
+
+/// Decompresses `packed` once without copying newlines or converting to `str`.
+/// Returns `(generated_ms, raw_bytes, body_start)`.
+priv fn unpack_catalog_bytes(packed: str) -> (Option<i64>, Vec<u8>, u64) fails { BadData } {
+    let raw = try {
+        let bytes = decode_base64_skip_ws(packed)?
+        let cap = std.num.min(std.num.max(bytes.len() * 20, 256), std.num.min(INITIAL_INFLATE_CAP, UNPACKED_LIMIT))
+        let out = Vec.with_capacity<u8>(cap)
+        let _ = std.compress.deflate.inflate_zlib_into(bytes, std.compress.deflate.Options { max_out: UNPACKED_LIMIT }, mut out)?
+        out
+    } catch { _ => fail BadData { reason: "The built-in model data is damaged" } }
+    let view_bytes = raw.view_of()
+    let total = view_bytes.len()
+    let nl = std.bytes.find_byte(view_bytes, 0, total, '\n')
+    let first_end = if nl > 0 && view_bytes[nl - 1] == '\r' { nl - 1 } else { nl }
+    let at: u64 = 0
+    let parsed: Option<i64> = try std.bytes.parse_i64(view_bytes[0..first_end], 10, mut at)
+    let generated_ms: Option<i64> = if parsed is .Some(v) && at == first_end { .Some(v) } else { .None }
+    let body_start = if nl < total { nl + 1 } else { total }
+    (generated_ms, raw, body_start)
+}
+
 /// Decompresses `packed` once without copying each provider line. Returns `(generated_ms, text, body_start)`.
 priv fn unpack_catalog_raw(packed: str) -> (Option<i64>, str, u64) fails { BadData } {
-    let text = try {
-        let src: [u8] = packed
-        let clean = std.bytes.Bytes.with_capacity(src.len())
-        let pos: u64 = 0
-        while pos < src.len() {
-            let nl = std.bytes.find_byte(src, pos, src.len(), '\n')
-            if nl > pos { clean.push_bytes(src[pos..nl]) }
-            pos = if nl < src.len() { nl + 1 } else { src.len() }
-        }
-        let bytes = std.enc.base64_decode_vec(clean.view_of(), .Standard)?
-        std.text.from_utf8(std.compress.deflate.inflate_zlib(bytes, std.compress.deflate.Options { max_out: UNPACKED_LIMIT })?)?
-    } catch { _ => fail BadData { reason: "The built-in model data is damaged" } }
-    let raw: [u8] = text
-    let total = raw.len()
-    let nl = std.bytes.find_byte(raw, 0, total, '\n')
-    let first_end = if nl > 0 && raw[nl - 1] == '\r' { nl - 1 } else { nl }
-    let generated_ms = (try std.num.parse_i64(text[0..first_end])).ok()
-    let body_start = if nl < total { nl + 1 } else { total }
+    let (generated_ms, raw, body_start) = unpack_catalog_bytes(packed)?
+    let text = try { std.Vec.into_str(move raw)? } catch { _ => fail BadData { reason: "The built-in model data is damaged" } }
     (generated_ms, text, body_start)
 }
 

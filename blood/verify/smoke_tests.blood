@@ -1,0 +1,20 @@
+// Offline unit tests for verify/smoke.blood.
+namespace verify
+
+test "archive_binary_relpath and parent_dir_of handle paths" {
+    assert(archive_binary_relpath("0.5.3", "linux", "x64") == "bloodborne-v0.5.3-linux-x64/bloodborne")
+    assert(archive_binary_relpath("0.5.3", "macos", "arm64") == "bloodborne-v0.5.3-macos-arm64/bloodborne")
+    assert(parent_dir_of("out/release/bloodborne-linux-x64.tar.gz") == "out/release")
+    assert(parent_dir_of("bloodborne-linux-x64.tar.gz") == ".")
+}
+
+test "check_archive_smoke_outputs validates version and doctor marker" {
+    let doctor_ok = "[ok] bloodborne 0.5.3\nclaude-go: missing\n"
+    assert(check_archive_smoke_outputs("0.5.3", "0.5.3\n", doctor_ok).is_none())
+
+    let wrong_ver = check_archive_smoke_outputs("0.5.3", "0.5.2\n", doctor_ok)
+    assert(wrong_ver.is_some())
+
+    let bad_doctor = check_archive_smoke_outputs("0.5.3", "0.5.3", "something else")
+    assert(bad_doctor.is_some())
+}

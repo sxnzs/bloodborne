@@ -1,0 +1,25 @@
+// Entrypoint for `blood run verify -- [verify|bloodborne-gates|bench|upstream|smoke-archive|help]`.
+namespace verify
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let args = std.os.args()
+    let cmd = parse_args(args.view_of()) catch {
+        BadArgs { message } => {
+            std.sys.Stdio.eprintln("verify: $message\n\n$USAGE")
+            return 2
+        }
+    }
+    match cmd {
+        .Help => {
+            stdout_ln(USAGE) catch {
+                std.sys.IoError { .. } => return 1,
+            }
+            0
+        }
+        .Verify { opts } => run_verify(opts),
+        .BloodborneGates { opts } => run_bloodborne_gates(opts),
+        .Bench { opts } => run_bench(opts),
+        .Upstream { opts } => run_upstream(opts),
+        .SmokeArchive { opts } => run_smoke_archive(opts),
+    }
+}

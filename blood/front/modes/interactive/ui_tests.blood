@@ -894,3 +894,49 @@ test "plan, build, mode and tab switch agent mode without breaking completion" {
     assert sent(press(mut ui, code_key(terminal.KEY_TAB, 0), 0)).is_empty()
     assert ui.editor.text == "/plan "
 }
+
+// #13255
+test "width change rescales fullscreen scroll instead of adding wrapped growth" {
+    let ui = ready_ui()
+    for i in 0..30u64 { ui.view.note("long line $i ${"word ".repeat(12)}", false) }
+    let cache = Transcript {}
+    let wide = compose(mut ui, mut cache, 100, 20, 0)
+    assert wide.rows.len() == 20
+    let before_total = cache.height()
+    ui.scroll = before_total / 2
+    let _ = compose(mut ui, mut cache, 100, 20, 0)
+    let scroll_wide = ui.scroll
+    assert scroll_wide > 0
+    // Narrowing wraps lines and increases total height; scroll should scale proportionally, not jump by `total - seen_rows`.
+    let _ = compose(mut ui, mut cache, 40, 20, 0)
+    let after_total = cache.height()
+    assert after_total > before_total
+    let expected = scroll_wide.saturating_mul(after_total) / before_total
+    assert ui.scroll == expected
+    // Pinned-to-bottom stays pinned at 0 across width changes.
+    ui.scroll = 0
+    let _ = compose(mut ui, mut cache, 80, 20, 0)
+    assert ui.scroll == 0
+}
+
+// #12758
+test "stale file completion closes on Draft, Reset and external edit" {
+    let ui = ready_ui()
+    let _ = keys_in(mut ui, "open @ma")
+    ui.set_files(["main.rs", "map.rs"])
+    assert ui.completion is .Some(_)
+    let _ = ui.event(.Draft { text: "replaced draft" })
+    assert ui.completion is .None && ui.editor.text == "replaced draft"
+
+    let _ = keys_in(mut ui, " @ma")
+    ui.set_files(["main.rs", "map.rs"])
+    assert ui.completion is .Some(_)
+    ui.edited(.Text("from external editor"))
+    assert ui.completion is .None && ui.editor.text == "from external editor"
+
+    let _ = keys_in(mut ui, " @ma")
+    ui.set_files(["main.rs", "map.rs"])
+    assert ui.completion is .Some(_)
+    let _ = ui.event(.Reset { messages: [] })
+    assert ui.completion is .None
+}

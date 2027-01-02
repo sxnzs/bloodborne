@@ -27,7 +27,7 @@ pub fn main() -> u8 needs {
         let env: Map<str, str> = Map.new()
         for (k, v) in std.sys.Env.vars() { env.insert(k.clone(), v.clone()) }
         if ai.wants_native_transport(env) {
-            return provide { Detach.Flag, NativeByAddress, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } { run_beside(a, place) }
+            return provide { Detach.Flag, tls.awslc.Sys, tls.awslc.Live, NativeByAddress, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } { run_beside(a, place) }
         }
         return provide { Detach.Flag, ai.Transport.Curl, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } { run_beside(a, place) }
     }
@@ -35,7 +35,7 @@ pub fn main() -> u8 needs {
         let out: str = a.messages.get_cloned(0) ?? ""
         return export_file(input, out, place)
     }
-    if a.list_models { return run_list_models(a, place) }
+    if a.list_models { return provide { tls.awslc.Sys } { run_list_models(a, place) } }
     // The picker draws on the terminal, so it gets the same services the interactive mode does.
     provide { std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
         let chosen = try choose_session(mut a, place)
@@ -95,7 +95,7 @@ pub fn main() -> u8 needs {
     provide { std.tasks.PoolTasks, agent.DeskAbort(desk), agent.DeskHost(desk, events) } {
         if native {
             provide {
-                NativeByAddress, ai.Provider.Live(config), tools.Provider.Claude(setup, claude_program), tools.Provider.Antigravity(setup, agy_program, agy_cache), tools.Provider.Acp(setup, acp_settings, models_store), ai.Accounts.Live(config),
+                tls.awslc.Sys, tls.awslc.Live, NativeByAddress, ai.Provider.Live(config), tools.Provider.Claude(setup, claude_program), tools.Provider.Antigravity(setup, agy_program, agy_cache), tools.Provider.Acp(setup, acp_settings, models_store), ai.Accounts.Live(config),
                 tools.Toolbox.Live(setup, active),
                 ai.Toolbox.Web(web_fetch_enabled(a), web_search_enabled(a)),
                 tools.Toolbox.HandOff(setup, hand_off.clone()),
@@ -115,7 +115,7 @@ pub fn main() -> u8 needs {
 
 // `--list-models` skips sessions, resources, desktop tools, MCP and engine setup.
 priv fn run_list_models(a: Args, place: Place) -> u8
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, tls.awslc.Sys, std.sys.Clock, std.sys.Random } {
     let notices = a.warnings.clone()
     let loaded = try load_settings(sources_of(a, place), place.cwd, mut notices)
     let settings = match loaded {
@@ -140,7 +140,7 @@ priv fn run_list_models(a: Args, place: Place) -> u8
     let models_store = std.path.join(place.agent_dir, "models-store.json")
     let agy_cache = std.path.join(place.agent_dir, "antigravity-models.json")
     let models = if ai.wants_native_transport(config.env) {
-        provide { wire.Abort.Never, NativeByAddress, ai.Provider.Live(config), tools.Provider.Claude(setup, claude_program), tools.Provider.Antigravity(setup, agy_program, agy_cache), tools.Provider.Acp(setup, acp_settings, models_store) } {
+        provide { wire.Abort.Never, tls.awslc.Live, NativeByAddress, ai.Provider.Live(config), tools.Provider.Claude(setup, claude_program), tools.Provider.Antigravity(setup, agy_program, agy_cache), tools.Provider.Acp(setup, acp_settings, models_store) } {
             wire.Provider.models()
         }
     } else {

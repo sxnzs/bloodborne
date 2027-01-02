@@ -87,6 +87,19 @@ pub fn match_edits(content: str, edits: Vec<EditPair>, path: str) -> Vec<Replace
 
 /// The LF content with the replacements applied. Refuses when nothing would change.
 pub fn apply_replacements(content: str, found: Vec<Replacement>, path: str) -> str fails { Refusal } {
+    let any_change = for r in found {
+        if r.text != content[r.at..r.at + r.len] { break true }
+    } else {
+        false
+    }
+    if !any_change {
+        let message = if found.len() == 1 {
+            "No changes made to $path. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected."
+        } else {
+            "No changes made to $path. The replacements produced identical content."
+        }
+        fail Refusal { message }
+    }
     let out = ""
     let from: u64 = 0
     for r in found {
@@ -95,14 +108,6 @@ pub fn apply_replacements(content: str, found: Vec<Replacement>, path: str) -> s
         from = r.at + r.len
     }
     out.push(content[from..content.len])
-    if out == content {
-        let message = if found.len() == 1 {
-            "No changes made to $path. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected."
-        } else {
-            "No changes made to $path. The replacements produced identical content."
-        }
-        fail Refusal { message }
-    }
     out
 }
 
@@ -205,8 +210,7 @@ priv fn original_boundary(source: str, fuzzy: str, offset: u64, path: str) -> u6
     let at: u64 = 0
     while at < line.len {
         let next = std.text.next_grapheme(line, at)
-        let grapheme = line[at..next].clone()
-        let folded = plain_typography(nfkc(grapheme))
+        let folded = plain_typography(nfkc(line[at..next].clone()))
         width += folded.len
         if width == column { return start + next }
         if width > column { break }
@@ -238,10 +242,17 @@ priv fn trim_line_end(line: str) -> str {
             break
         }
     }
+    if end == line.len { return line.clone() }
     line[0u64..end].clone()
 }
 
 priv fn plain_typography(line: str) -> str {
+    let ascii = for i in 0u64..line.len {
+        if line.byte(i) >= 0x80u8 { break false }
+    } else {
+        true
+    }
+    if ascii { return line.clone() }
     let out = ""
     let i: u64 = 0
     while i < line.len {

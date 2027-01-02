@@ -311,7 +311,7 @@ priv fn result_rows(tool: ToolView, args: std.json.Value, style: CardStyle, widt
             if !style.expanded && !failed { return [] }
             let language = language_of_path(text_arg(args, "path"))
             let lines = if failed { plain_lines(output, .Error) } else { highlight(output, language, .ToolOutput) }
-            wrap_all(lines, width)
+            wrap_all(move lines, width)
         }
         "bash" | "powershell" => shell_rows(tool, output, style, width),
         "bgrep" | "bfd" | "bdu" | "bjq" | "bawk" | "blood_scout" => cli_rows(tool, output, style, width),
@@ -341,8 +341,8 @@ priv fn hint(hidden: u64, what: str, style: CardStyle) -> Line {
 }
 
 // The first rows of a result, with the number left out.
-priv fn head_rows(lines: Vec<Line>, max: u64, style: CardStyle, width: u64) -> Vec<Line> {
-    let rows = wrap_all(lines, width)
+priv fn head_rows(move lines: Vec<Line>, max: u64, style: CardStyle, width: u64) -> Vec<Line> {
+    let rows = wrap_all(move lines, width)
     if style.expanded || rows.len() <= max { return rows }
     let shown: Vec<Line> = []
     for i in 0..max { shown.push(rows[i].clone()) }
@@ -403,7 +403,7 @@ priv fn cli_rows(tool: ToolView, output: str, style: CardStyle, width: u64) -> V
     let truncated = details.get("truncated") ?? std.json.Value.Null
     if truncated.as_bool() ?? false { badges.push("truncated") }
     if !badges.is_empty() { shown.push(line("[${std.text.join(badges, ", ")}]", .Warning)) }
-    wrap_all(shown, width)
+    wrap_all(move shown, width)
 }
 
 // The program given to the Blood VM, then what it printed.

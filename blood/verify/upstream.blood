@@ -1,0 +1,786 @@
+// Upstream release/commit tracking, exclusion filtering, classification, and digest formatting.
+namespace verify
+
+pub struct PiPin {
+    pub repo: str
+    pub tag: str
+    pub excluded_prefixes: Vec<str>
+    pub excluded_topics: Vec<str>
+}
+
+pub struct RepoPin {
+    pub repo: str
+    pub tag: str
+}
+
+pub struct Manifest {
+    pub pi: PiPin
+    pub blood: RepoPin
+    pub blood_tools: RepoPin
+}
+
+pub struct ReleaseInfo {
+    pub tag: str
+    pub name: str
+    pub body: str
+    pub published_at: str
+    pub url: str
+    pub prerelease: bool
+    pub draft: bool
+}
+
+pub struct CommitInfo {
+    pub sha: str
+    pub message: str
+    pub date: str
+    pub url: str
+}
+
+pub struct ClassifiedItem {
+    pub repo: str
+    pub tag: str
+    pub kind: str
+    pub target: str
+    pub summary: str
+    pub reason: str
+    pub url: str
+}
+
+pub struct UpstreamReport {
+    pub pi_repo: str
+    pub pi_pinned: str
+    pub pi_latest: str
+    pub blood_repo: str
+    pub blood_pinned: str
+    pub blood_latest: str
+    pub blood_tools_pinned: str
+    pub blood_tools_latest: str
+    pub has_updates: bool
+    pub new_releases: Vec<RepoRelease>
+    pub items: Vec<ClassifiedItem>
+    pub recent_pi_commits: Vec<CommitInfo>
+}
+
+pub struct RepoRelease {
+    pub repo: str
+    pub component: str
+    pub tag: str
+    pub url: str
+    pub published_at: str
+}
+
+/// Parses `blood/upstream.json`.
+pub fn parse_manifest(json_text: str) -> Manifest fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(json_text).view_of())
+    let pi_c = cur.field("pi")?
+    let excluded_prefixes = read_str_array(pi_c, "excluded_prefixes")?
+    let excluded_topics = read_str_array(pi_c, "excluded_topics")?
+    let pi = PiPin {
+        repo: pi_c.field("repo")?.as_str()?,
+        tag: pi_c.field("tag")?.as_str()?,
+        excluded_prefixes,
+        excluded_topics,
+    }
+    let blood_c = cur.field("blood")?
+    let blood = RepoPin {
+        repo: blood_c.field("repo")?.as_str()?,
+        tag: blood_c.field("tag")?.as_str()?,
+    }
+    let tools_c = cur.field("blood_tools")?
+    let blood_tools = RepoPin {
+        repo: tools_c.field("repo")?.as_str()?,
+        tag: tools_c.field("tag")?.as_str()?,
+    }
+    Manifest { pi, blood, blood_tools }
+}
+
+priv fn read_str_array(obj: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if obj.opt_field(key)? is .Some(arr) {
+        let iter = arr
+        while iter.next_elem()? is .Some(elem) {
+            out.push(elem.as_str()?)
+        }
+    }
+    out
+}
+
+/// Parses GitHub `/repos/<owner>/<repo>/releases` JSON array.
+pub fn parse_releases_json(json_text: str) -> Vec<ReleaseInfo> fails { std.json.Bad } {
+    let out: Vec<ReleaseInfo> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(json_text).view_of())
+    while cur.next_elem()? is .Some(elem) {
+        let tag = elem.str_or("tag_name", "")?
+        if tag.is_empty() {
+            continue
+        }
+        out.push(ReleaseInfo {
+            tag,
+            name: elem.str_or("name", "")?,
+            body: elem.str_or("body", "")?,
+            published_at: elem.str_or("published_at", "")?,
+            url: elem.str_or("html_url", "")?,
+            prerelease: elem.bool_or("prerelease", false)?,
+            draft: elem.bool_or("draft", false)?,
+        })
+    }
+    out
+}
+
+/// Parses GitHub `/repos/<owner>/<repo>/commits` JSON array.
+pub fn parse_commits_json(json_text: str) -> Vec<CommitInfo> fails { std.json.Bad } {
+    let out: Vec<CommitInfo> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(json_text).view_of())
+    while cur.next_elem()? is .Some(elem) {
+        let sha = elem.str_or("sha", "")?
+        let short_sha = if sha.len() > 8 { sha[0..8].clone() } else { sha }
+        let url = elem.str_or("html_url", "")?
+        let msg = ""
+        let date = ""
+        if elem.opt_field("commit")? is .Some(c) {
+            msg = first_line(c.str_or("message", "")?)
+            if c.opt_field("author")? is .Some(a) {
+                date = a.str_or("date", "")?
+            }
+        }
+        out.push(CommitInfo { sha: short_sha, message: msg, date, url })
+    }
+    out
+}
+
+priv fn first_line(s: str) -> str {
+    for line in s.lines() {
+        return line.trim().clone()
+    }
+    ""
+}
+
+/// Parses numeric `MAJOR.MINOR.PATCH` from tags like `v1.12.0`, `v0.0.30`, or `blood-tools-v0.3.0`.
+pub fn parse_semver(tag: str) -> Option<(u64, u64, u64)> {
+    let s = tag.trim()
+    if s.starts_with("blood-tools-v") {
+        s = s[13..s.len()].clone()
+    } else if s.starts_with("v") {
+        s = s[1..s.len()].clone()
+    }
+    // Strip optional prerelease/build suffix.
+    if (try s.find("-")) is .Ok(pos) {
+        s = s[0..pos].clone()
+    }
+    if (try s.find("+")) is .Ok(pos) {
+        s = s[0..pos].clone()
+    }
+    let parts = s.split(".")
+    if parts.len() != 3 {
+        return .None
+    }
+    let maj: Option<u64> = try std.num.parse_u64(parts[0])
+    let min: Option<u64> = try std.num.parse_u64(parts[1])
+    let pat: Option<u64> = try std.num.parse_u64(parts[2])
+    match (maj, min, pat) {
+        (.Some(a), .Some(b), .Some(c)) => .Some((a, b, c)),
+        _ => .None,
+    }
+}
+
+/// Returns true for Blood compiler release tags (`v<digit>...`).
+pub fn is_blood_compiler_tag(tag: str) -> bool {
+    tag.len() >= 2 && tag.starts_with("v") && is_ascii_digit(tag.byte(1)) && parse_semver(tag).is_some()
+}
+
+/// Returns true for Blood CLI tools bundle tags (`blood-tools-v<semver>`).
+pub fn is_blood_tools_tag(tag: str) -> bool {
+    tag.starts_with("blood-tools-v") && parse_semver(tag).is_some()
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Compares two semver tags. Falls back to lexical comparison if either cannot be parsed.
+pub fn compare_semver_tags(a: str, b: str) -> Ordering {
+    match (parse_semver(a), parse_semver(b)) {
+        (.Some(va), .Some(vb)) => {
+            if va.0 != vb.0 {
+                if va.0 < vb.0 { Ordering.Less } else { Ordering.Greater }
+            } else if va.1 != vb.1 {
+                if va.1 < vb.1 { Ordering.Less } else { Ordering.Greater }
+            } else if va.2 != vb.2 {
+                if va.2 < vb.2 { Ordering.Less } else { Ordering.Greater }
+            } else {
+                Ordering.Equal
+            }
+        }
+        _ => {
+            if a == b { Ordering.Equal } else if a < b { Ordering.Less } else { Ordering.Greater }
+        }
+    }
+}
+
+/// Returns true when `candidate` is strictly newer than `pinned`.
+pub fn is_newer_tag(candidate: str, pinned: str) -> bool {
+    compare_semver_tags(candidate, pinned) == Ordering.Greater
+}
+
+/// Checks whether a Pi release note or commit message hits any excluded prefix or topic.
+pub fn match_pi_exclusion(text: str, pin: PiPin) -> Option<str> {
+    let lower = std.text.ascii_lower_str(text)
+    for prefix in pin.excluded_prefixes {
+        let lp = std.text.ascii_lower_str(prefix)
+        if !lp.is_empty() && lower.contains(lp) {
+            return .Some(prefix.clone())
+        }
+    }
+    for topic in pin.excluded_topics {
+        let lt = std.text.ascii_lower_str(topic)
+        if !lt.is_empty() && lower.contains(lt) {
+            return .Some(topic.clone())
+        }
+    }
+    .None
+}
+
+/// Extracts bullet items (`- ...` or `* ...`) from Markdown release notes.
+pub fn extract_release_bullets(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw_line in body.lines() {
+        let line = raw_line.trim()
+        if line.starts_with("- ") || line.starts_with("* ") {
+            let text = line[2..line.len()].trim()
+            if !text.is_empty() {
+                out.push(text.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Classifies a Pi release bullet or commit message into `(kind, target, reason)`.
+/// `kind` is one of `"port"`, `"perf-benchmark"`, `"compiler-upgrade"`, `"skip"`.
+pub fn classify_pi_item(text: str, pin: PiPin) -> (str, str, str) {
+    if match_pi_exclusion(text, pin) is .Some(excl) {
+        return ("skip", "", "excluded: $excl")
+    }
+    let lower = std.text.ascii_lower_str(text)
+    if contains_any(lower, ["benchmark", "perf ", "performance", "latency", "memory", "rss", "allocation", "speedup", "faster"]) {
+        return ("perf-benchmark", "blood/verify", "performance signal")
+    }
+    if contains_any(lower, ["anthropic", "openai", "codex", "gemini", "google ai", "bedrock", "mistral", "provider", "oauth", "model", "catalog", "models.json", "thinking", "schema_enforcement", "sign-in", "sign in"]) {
+        return ("port", "blood/ai", "provider/model/auth change")
+    }
+    if contains_any(lower, ["mcp", "tool_search", "tool search"]) {
+        return ("port", "blood/mcp", "mcp change")
+    }
+    if contains_any(lower, ["bash", "read tool", "write tool", "edit tool", "grep", "bgrep", "bfd", "shell", "timeout message"]) {
+        return ("port", "blood/tools", "tool change")
+    }
+    if contains_any(lower, ["session", "compact", "fork", "tree", "skill", "prompt", "settings", "subagent", "task tool", "todo", "export", "share", "semver", "redos", "cve-", "ghsa-"]) {
+        return ("port", "blood/agent", "agent/session/security change")
+    }
+    if contains_any(lower, ["tui", "markdown", "theme", "keybind", "rpc", "print mode", "selection", "editor", "footer", "overlay", "terminal", "scroll", "alt-screen"]) {
+        return ("port", "blood/front", "front/tui change")
+    }
+    if contains_any(lower, ["cli", "serve", "attach", "doctor", "completions"]) {
+        return ("port", "blood/app", "cli/server change")
+    }
+    ("port", "blood/", "upstream pi change")
+}
+
+priv fn contains_any(haystack: str, needles: [str]) -> bool {
+    for n in needles {
+        if haystack.contains(n) {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates all fetched Pi and Blood releases against pinned tags.
+pub fn analyze_upstream(
+    manifest: Manifest,
+    pi_releases: [ReleaseInfo],
+    blood_releases: [ReleaseInfo],
+    pi_commits: [CommitInfo],
+) -> UpstreamReport {
+    let pi_latest = manifest.pi.tag.clone()
+    let blood_latest = manifest.blood.tag.clone()
+    let tools_latest = manifest.blood_tools.tag.clone()
+    let new_releases: Vec<RepoRelease> = []
+    let items: Vec<ClassifiedItem> = []
+
+    for rel in pi_releases {
+        if rel.draft || rel.prerelease {
+            continue
+        }
+        if parse_semver(rel.tag).is_none() {
+            continue
+        }
+        if is_newer_tag(rel.tag, pi_latest) {
+            pi_latest = rel.tag.clone()
+        }
+        if is_newer_tag(rel.tag, manifest.pi.tag) {
+            new_releases.push(RepoRelease {
+                repo: manifest.pi.repo.clone(),
+                component: "pi",
+                tag: rel.tag.clone(),
+                url: rel.url.clone(),
+                published_at: rel.published_at.clone(),
+            })
+            let bullets = extract_release_bullets(rel.body)
+            if bullets.is_empty() {
+                let (kind, target, reason) = classify_pi_item(rel.name, manifest.pi)
+                items.push(ClassifiedItem {
+                    repo: manifest.pi.repo.clone(),
+                    tag: rel.tag.clone(),
+                    kind,
+                    target,
+                    summary: if rel.name.is_empty() { rel.tag.clone() } else { rel.name.clone() },
+                    reason,
+                    url: rel.url.clone(),
+                })
+            } else {
+                for b in bullets {
+                    let (kind, target, reason) = classify_pi_item(b, manifest.pi)
+                    items.push(ClassifiedItem {
+                        repo: manifest.pi.repo.clone(),
+                        tag: rel.tag.clone(),
+                        kind,
+                        target,
+                        summary: b.clone(),
+                        reason,
+                        url: rel.url.clone(),
+                    })
+                }
+            }
+        }
+    }
+
+    for rel in blood_releases {
+        if rel.draft || rel.prerelease {
+            continue
+        }
+        if is_blood_compiler_tag(rel.tag) {
+            if is_newer_tag(rel.tag, blood_latest) {
+                blood_latest = rel.tag.clone()
+            }
+            if is_newer_tag(rel.tag, manifest.blood.tag) {
+                new_releases.push(RepoRelease {
+                    repo: manifest.blood.repo.clone(),
+                    component: "blood",
+                    tag: rel.tag.clone(),
+                    url: rel.url.clone(),
+                    published_at: rel.published_at.clone(),
+                })
+                items.push(ClassifiedItem {
+                    repo: manifest.blood.repo.clone(),
+                    tag: rel.tag.clone(),
+                    kind: "compiler-upgrade",
+                    target: "blood/workspace.blood",
+                    summary: "Blood compiler ${rel.tag}",
+                    reason: "compiler release newer than ${manifest.blood.tag}",
+                    url: rel.url.clone(),
+                })
+            }
+        } else if is_blood_tools_tag(rel.tag) {
+            if is_newer_tag(rel.tag, tools_latest) {
+                tools_latest = rel.tag.clone()
+            }
+            if is_newer_tag(rel.tag, manifest.blood_tools.tag) {
+                new_releases.push(RepoRelease {
+                    repo: manifest.blood_tools.repo.clone(),
+                    component: "blood_tools",
+                    tag: rel.tag.clone(),
+                    url: rel.url.clone(),
+                    published_at: rel.published_at.clone(),
+                })
+                items.push(ClassifiedItem {
+                    repo: manifest.blood_tools.repo.clone(),
+                    tag: rel.tag.clone(),
+                    kind: "port",
+                    target: "blood/tools",
+                    summary: "Blood CLI tools ${rel.tag}",
+                    reason: "blood-tools release newer than ${manifest.blood_tools.tag}",
+                    url: rel.url.clone(),
+                })
+            }
+        }
+    }
+
+    let has_updates = !new_releases.is_empty()
+    UpstreamReport {
+        pi_repo: manifest.pi.repo.clone(),
+        pi_pinned: manifest.pi.tag.clone(),
+        pi_latest,
+        blood_repo: manifest.blood.repo.clone(),
+        blood_pinned: manifest.blood.tag.clone(),
+        blood_latest,
+        blood_tools_pinned: manifest.blood_tools.tag.clone(),
+        blood_tools_latest: tools_latest,
+        has_updates,
+        new_releases,
+        items,
+        recent_pi_commits: pi_commits.to_vec(),
+    }
+}
+
+/// Escapes Markdown table cell delimiters and line breaks.
+pub fn escape_md_cell(s: str) -> str {
+    s.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+}
+
+/// Renders an `UpstreamReport` as concise Markdown.
+pub fn format_upstream_markdown(r: UpstreamReport) -> str {
+    let lines: Vec<str> = [
+        "# Upstream Status",
+        "",
+        "| Component | Repo | Pinned | Latest | Status |",
+        "| --- | --- | --- | --- | --- |",
+        "| pi | `${r.pi_repo}` | `${r.pi_pinned}` | `${r.pi_latest}` | ${status_label(r.pi_latest, r.pi_pinned)} |",
+        "| blood | `${r.blood_repo}` | `${r.blood_pinned}` | `${r.blood_latest}` | ${status_label(r.blood_latest, r.blood_pinned)} |",
+        "| blood_tools | `${r.blood_repo}` | `${r.blood_tools_pinned}` | `${r.blood_tools_latest}` | ${status_label(r.blood_tools_latest, r.blood_tools_pinned)} |",
+    ]
+    if !r.items.is_empty() {
+        lines.push("")
+        lines.push("## Classified Changes")
+        lines.push("")
+        lines.push("| Kind | Target | Source | Summary | Reason |")
+        lines.push("| --- | --- | --- | --- | --- |")
+        for item in r.items {
+            let kind = escape_md_cell(item.kind)
+            let target = escape_md_cell(item.target)
+            let summary = escape_md_cell(item.summary)
+            let reason = escape_md_cell(item.reason)
+            lines.push("| `$kind` | `$target` | `${item.tag}` | $summary | $reason |")
+        }
+    }
+    if !r.recent_pi_commits.is_empty() {
+        lines.push("")
+        lines.push("## Recent Pi Commits")
+        lines.push("")
+        for c in r.recent_pi_commits {
+            lines.push("- `${c.sha}` ${c.message} (${c.date})")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn status_label(latest: str, pinned: str) -> str {
+    if is_newer_tag(latest, pinned) { "update available" } else { "current" }
+}
+
+/// Renders an `UpstreamReport` as JSON for `.github/workflows/upstream-watch.yml`.
+pub fn format_upstream_json(r: UpstreamReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"has_updates\":")
+    out.push_str(if r.has_updates { "true" } else { "false" })
+    out.push_str(",\"pi\":{\"repo\":")
+    std.json.push_str(mut out, r.pi_repo)
+    out.push_str(",\"pinned\":")
+    std.json.push_str(mut out, r.pi_pinned)
+    out.push_str(",\"latest\":")
+    std.json.push_str(mut out, r.pi_latest)
+    out.push_str("},\"blood\":{\"repo\":")
+    std.json.push_str(mut out, r.blood_repo)
+    out.push_str(",\"pinned\":")
+    std.json.push_str(mut out, r.blood_pinned)
+    out.push_str(",\"latest\":")
+    std.json.push_str(mut out, r.blood_latest)
+    out.push_str("},\"blood_tools\":{\"repo\":")
+    std.json.push_str(mut out, r.blood_repo)
+    out.push_str(",\"pinned\":")
+    std.json.push_str(mut out, r.blood_tools_pinned)
+    out.push_str(",\"latest\":")
+    std.json.push_str(mut out, r.blood_tools_latest)
+    out.push_str("},\"new_releases\":[")
+    let i: u64 = 0
+    while i < r.new_releases.len() {
+        if i > 0 { out.push_byte(',') }
+        let nr = r.new_releases[i]
+        out.push_str("{\"repo\":")
+        std.json.push_str(mut out, nr.repo)
+        out.push_str(",\"component\":")
+        std.json.push_str(mut out, nr.component)
+        out.push_str(",\"tag\":")
+        std.json.push_str(mut out, nr.tag)
+        out.push_str(",\"url\":")
+        std.json.push_str(mut out, nr.url)
+        out.push_str(",\"published_at\":")
+        std.json.push_str(mut out, nr.published_at)
+        out.push_byte('}')
+        i += 1
+    }
+    out.push_str("],\"items\":[")
+    let j: u64 = 0
+    while j < r.items.len() {
+        if j > 0 { out.push_byte(',') }
+        let it = r.items[j]
+        out.push_str("{\"repo\":")
+        std.json.push_str(mut out, it.repo)
+        out.push_str(",\"tag\":")
+        std.json.push_str(mut out, it.tag)
+        out.push_str(",\"kind\":")
+        std.json.push_str(mut out, it.kind)
+        out.push_str(",\"target\":")
+        std.json.push_str(mut out, it.target)
+        out.push_str(",\"summary\":")
+        std.json.push_str(mut out, it.summary)
+        out.push_str(",\"reason\":")
+        std.json.push_str(mut out, it.reason)
+        out.push_str(",\"url\":")
+        std.json.push_str(mut out, it.url)
+        out.push_byte('}')
+        j += 1
+    }
+    out.push_str("]}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Fetches a GitHub REST API path via `gh api`, falling back to `/usr/bin/curl`.
+priv fn fetch_github_json(api_path: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let gh_cmd = std.sys.command("gh")
+    std.sys.arg(mut gh_cmd, "api")
+    std.sys.arg(mut gh_cmd, api_path)
+    let gh_out: Option<std.sys.Output> = try std.sys.Process.run_status(gh_cmd)
+    if gh_out is .Some(o) && o.status is (.Code { code: 0 }) && !o.stdout.trim().is_empty() {
+        return o.stdout
+    }
+    let curl_cmd = std.sys.command("/usr/bin/curl")
+    std.sys.arg(mut curl_cmd, "-fsSL")
+    std.sys.arg(mut curl_cmd, "-H")
+    std.sys.arg(mut curl_cmd, "Accept: application/vnd.github+json")
+    std.sys.arg(mut curl_cmd, "-H")
+    std.sys.arg(mut curl_cmd, "User-Agent: bloodborne-verify")
+    std.sys.arg(mut curl_cmd, "https://api.github.com/$api_path")
+    let curl_out = std.sys.Process.run_status(curl_cmd)?
+    match curl_out.status {
+        .Code { code } => {
+            if code != 0 {
+                fail std.sys.IoError { kind: .Other { code: code.to_i32() }, path: api_path.clone() }
+            }
+        }
+        _ => fail std.sys.IoError { kind: .Other { code: 1 }, path: api_path.clone() },
+    }
+    curl_out.stdout
+}
+
+pub struct ExistingIssue {
+    pub number: u64
+    pub title: str
+    pub state: str
+}
+
+@derive(Copy)
+pub enum IssueSyncAction {
+    Create
+    Update { number: u64 }
+    SkipClosed { number: u64 }
+}
+
+/// Returns the deduplicated GitHub issue title for an upstream release.
+pub fn format_release_issue_title(rel: RepoRelease) -> str {
+    "upstream: ${rel.repo} ${rel.tag}"
+}
+
+/// Formats the Markdown body for an upstream release issue, escaping `|` in all table cells.
+pub fn format_release_issue_body(rel: RepoRelease, items: [ClassifiedItem]) -> str {
+    let lines: Vec<str> = [
+        "New upstream release detected for `${rel.component}`: `${rel.repo}` `${rel.tag}`",
+        "",
+        if rel.url.is_empty() { "- Release: `${rel.tag}`" } else { "- Release: ${rel.url}" },
+        if rel.published_at.is_empty() { "- Published: unknown" } else { "- Published: ${rel.published_at}" },
+        "",
+    ]
+    let rel_items: Vec<ClassifiedItem> = []
+    for it in items {
+        if it.repo == rel.repo && it.tag == rel.tag {
+            rel_items.push(ClassifiedItem {
+                repo: it.repo.clone(),
+                tag: it.tag.clone(),
+                kind: it.kind.clone(),
+                target: it.target.clone(),
+                summary: it.summary.clone(),
+                reason: it.reason.clone(),
+                url: it.url.clone(),
+            })
+        }
+    }
+    if !rel_items.is_empty() {
+        lines.push("| Kind | Target | Summary | Reason |")
+        lines.push("| --- | --- | --- | --- |")
+        for it in rel_items {
+            let kind = escape_md_cell(it.kind)
+            let target = escape_md_cell(it.target)
+            let summary = escape_md_cell(it.summary)
+            let reason = escape_md_cell(it.reason)
+            lines.push("| `$kind` | `$target` | $summary | $reason |")
+        }
+        lines.push("")
+    }
+    lines.push("Update `blood/upstream.json` once triaged or ported.")
+    std.text.join(lines, "\n")
+}
+
+/// Parses `gh issue list --json number,title,state` output.
+pub fn parse_existing_issues_json(json_text: str) -> Vec<ExistingIssue> fails { std.json.Bad } {
+    let out: Vec<ExistingIssue> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(json_text).view_of())
+    while cur.next_elem()? is .Some(elem) {
+        let number = elem.field("number")?.as_u64()?
+        let title = elem.str_or("title", "")?
+        let state = elem.str_or("state", "")?
+        out.push(ExistingIssue { number, title, state })
+    }
+    out
+}
+
+/// Chooses whether to create, update, or skip a release issue based on exact title match.
+pub fn decide_issue_sync(title: str, existing: [ExistingIssue]) -> IssueSyncAction {
+    for issue in existing {
+        if issue.title == title {
+            if issue.state == "OPEN" {
+                return .Update { number: issue.number }
+            }
+            return .SkipClosed { number: issue.number }
+        }
+    }
+    .Create
+}
+
+priv fn run_gh_checked(args: [str]) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("gh")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { path, kind, .. } => return .Err("gh failed to start (${kind.message()} at $path)"),
+    }
+    match out.status {
+        .Code { code } => {
+            if code == 0 {
+                .Ok(out.stdout)
+            } else {
+                .Err("gh exited with $code: ${out.stderr.trim()}")
+            }
+        }
+        _ => .Err("gh terminated abnormally"),
+    }
+}
+
+priv fn sync_release_issues(report: UpstreamReport, log_to_stderr: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if !report.has_updates {
+        let msg = "No new upstream releases past blood/upstream.json."
+        if log_to_stderr {
+            std.sys.Stdio.eprintln(msg)
+        } else {
+            stdout_ln(msg) catch { std.sys.IoError { .. } => return 1 }
+        }
+        return 0
+    }
+    let tmp = std.r#test.TempDir.with_prefix("bloodborne-upstream-") catch {
+        std.sys.IoError { path, kind, .. } => return upstream_die("failed to create temp dir (${kind.message()} at $path)"),
+    }
+    let tmp_path = tmp.path().clone()
+    let body_path = "$tmp_path/issue-body.md"
+    let rc = sync_release_issues_in(report, body_path, log_to_stderr)
+    close_temp_dir(move tmp)
+    rc
+}
+
+priv fn sync_release_issues_in(report: UpstreamReport, body_path: str, log_to_stderr: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    for rel in report.new_releases {
+        let title = format_release_issue_title(rel)
+        let search = "\"$title\" in:title"
+        let list_raw = match run_gh_checked(["issue", "list", "--state", "all", "--search", search, "--json", "number,title,state", "--limit", "20"]) {
+            .Ok(s) => s,
+            .Err(msg) => return upstream_die(msg),
+        }
+        let existing = parse_existing_issues_json(list_raw) catch {
+            std.json.Bad { .. } => return upstream_die("invalid JSON from gh issue list for '$title'"),
+        }
+        let action = decide_issue_sync(title, existing.view_of())
+        let status_line = match action {
+            .SkipClosed { number } => "Issue #$number already closed for $title; skipping.",
+            .Create => {
+                let body = format_release_issue_body(rel, report.items.view_of())
+                std.sys.write_text(body_path, body) catch {
+                    std.sys.IoError { path, kind, .. } => return upstream_die("write body file failed (${kind.message()} at $path)"),
+                }
+                match run_gh_checked(["issue", "create", "--title", title.clone(), "--body-file", body_path.clone()]) {
+                    .Ok(_) => "Created issue: $title",
+                    .Err(msg) => return upstream_die(msg),
+                }
+            }
+            .Update { number } => {
+                let body = format_release_issue_body(rel, report.items.view_of())
+                std.sys.write_text(body_path, body) catch {
+                    std.sys.IoError { path, kind, .. } => return upstream_die("write body file failed (${kind.message()} at $path)"),
+                }
+                match run_gh_checked(["issue", "edit", "$number", "--body-file", body_path.clone()]) {
+                    .Ok(_) => "Updated open issue #$number: $title",
+                    .Err(msg) => return upstream_die(msg),
+                }
+            }
+        }
+        if log_to_stderr {
+            std.sys.Stdio.eprintln(status_line)
+        } else {
+            stdout_ln(status_line) catch { std.sys.IoError { .. } => return 1 }
+        }
+    }
+    0
+}
+
+priv fn upstream_die(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("upstream: $msg")
+    1
+}
+
+/// Executes the `upstream` subcommand.
+pub fn run_upstream(opts: UpstreamOptions) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let manifest_path = if !opts.manifest.is_empty() {
+        opts.manifest
+    } else {
+        join_rel(resolve_blood_dir(), "upstream.json")
+    }
+    let manifest_text = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { path, kind, .. } => return upstream_die("read manifest failed (${kind.message()} at $path)"),
+        std.Malformed { .. } => return upstream_die("manifest is not valid UTF-8"),
+    }
+    let manifest = parse_manifest(manifest_text) catch {
+        std.json.Bad { .. } => return upstream_die("invalid JSON in $manifest_path"),
+    }
+
+    let pi_rel_json = fetch_github_json("repos/${manifest.pi.repo}/releases?per_page=20") catch {
+        std.sys.IoError { path, kind, .. } => return upstream_die("fetch failed (${kind.message()} at $path)"),
+    }
+    let blood_rel_json = fetch_github_json("repos/${manifest.blood.repo}/releases?per_page=30") catch {
+        std.sys.IoError { path, kind, .. } => return upstream_die("fetch failed (${kind.message()} at $path)"),
+    }
+    let pi_commits_json = fetch_github_json("repos/${manifest.pi.repo}/commits?per_page=5") catch {
+        std.sys.IoError { .. } => "[]",
+    }
+
+    let pi_releases = parse_releases_json(pi_rel_json) catch {
+        std.json.Bad { .. } => return upstream_die("invalid releases JSON for ${manifest.pi.repo}"),
+    }
+    let blood_releases = parse_releases_json(blood_rel_json) catch {
+        std.json.Bad { .. } => return upstream_die("invalid releases JSON for ${manifest.blood.repo}"),
+    }
+    let pi_commits = parse_commits_json(pi_commits_json) catch {
+        std.json.Bad { .. } => [],
+    }
+
+    let report = analyze_upstream(manifest, pi_releases, blood_releases, pi_commits)
+    let output = if opts.json {
+        format_upstream_json(report)
+    } else {
+        format_upstream_markdown(report)
+    }
+    stdout_ln(output) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    if opts.sync_issues {
+        return sync_release_issues(report, opts.json)
+    }
+    0
+}

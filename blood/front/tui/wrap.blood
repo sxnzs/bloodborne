@@ -1,11 +1,18 @@
 // Breaking styled lines into screen rows of a given width.
 namespace front
 
-/// The rows `source` takes at `width` cells. Words stay whole where they fit.
-pub fn wrap(source: Line, width: u64) -> Vec<Line> {
-    if width == 0 { return [source.clone()] }
-    if source.spans.is_empty() { return [source.clone()] }
-    if source.spans.len() == 1 && cells(source.spans[0].text) <= width { return [source.clone()] }
+// Computes whether `source` fits in `width` cells without allocating `source.plain()`.
+priv fn fits_width(source: Line, width: u64) -> bool {
+    let total: u64 = 0
+    for span in source.spans {
+        let sw = cells(span.text)
+        total += sw
+        if total > width { return false }
+    }
+    true
+}
+
+priv fn wrap_body(source: Line, width: u64) -> Vec<Line> {
     let plain = source.plain()
     if cells(plain) <= width { return [source.clone()] }
     let lead: u64 = 0
@@ -14,11 +21,12 @@ pub fn wrap(source: Line, width: u64) -> Vec<Line> {
     let hang = if lead + 8 <= width { lead } else { 0 }
     let rows: Vec<Line> = []
     let start: u64 = 0
-    while start < plain.len() {
+    let plain_len = plain.len()
+    while start < plain_len {
         let room = if rows.is_empty() { width } else { width - hang }
-        let cut = ui.tokens.wrap_break_with(plain, start, plain.len(), room, .Unicode)
+        let cut = ui.tokens.wrap_break_with(plain, start, plain_len, room, .Unicode)
         // A grapheme wider than the room still has to move on.
-        let next = if cut.next > start { cut.next } else { plain.len() }
+        let next = if cut.next > start { cut.next } else { plain_len }
         let end = if cut.end > start { cut.end } else { next }
         let row = Line { bg: source.bg, rail: source.rail }
         if !rows.is_empty() && hang > 0 {
@@ -30,6 +38,22 @@ pub fn wrap(source: Line, width: u64) -> Vec<Line> {
     }
     if rows.is_empty() { rows.push(Line { bg: source.bg, rail: source.rail }) }
     rows
+}
+
+/// The rows `source` takes at `width` cells. Words stay whole where they fit.
+pub fn wrap(source: Line, width: u64) -> Vec<Line> {
+    if width == 0 || source.spans.is_empty() { return [source.clone()] }
+    if source.spans.len() == 1 && cells(source.spans[0].text) <= width { return [source.clone()] }
+    if fits_width(source, width) { return [source.clone()] }
+    wrap_body(source, width)
+}
+
+// Moving variant of `wrap` that avoids cloning lines that already fit.
+priv fn wrap_move(move source: Line, width: u64) -> Vec<Line> {
+    if width == 0 || source.spans.is_empty() { return [move source] }
+    if source.spans.len() == 1 && cells(source.spans[0].text) <= width { return [move source] }
+    if fits_width(source, width) { return [move source] }
+    wrap_body(source, width)
 }
 
 // Appends the bytes `start..end` of the line's text to `row`, keeping their styles.
@@ -45,10 +69,10 @@ priv fn slice_into(mut row: Line, source: Line, start: u64, end: u64) {
 }
 
 /// `wrap` for many lines.
-pub fn wrap_all(lines: Vec<Line>, width: u64) -> Vec<Line> {
+pub fn wrap_all(move lines: Vec<Line>, width: u64) -> Vec<Line> {
     let rows: Vec<Line> = Vec.with_capacity(lines.len())
-    for source in lines {
-        for row in move wrap(source, width) { rows.push(move row) }
+    for source in move lines {
+        for row in move wrap_move(move source, width) { rows.push(move row) }
     }
     rows
 }

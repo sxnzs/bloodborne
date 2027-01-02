@@ -121,22 +121,23 @@ pub fn truncate_tail(text: str, max_lines: u64, max_bytes: u64) -> Truncation {
     let blank = true
     let partial: Option<str> = .None
     while kept < total && kept < max_lines {
-        let cur_start = cur_end
-        while cur_start > 0 && raw[cur_start - 1] != '\n' { cur_start -= 1 }
+        let cur_start = match std.bytes.rfind_byte(raw[0u64..cur_end], '\n') {
+            .Some(nl) => nl + 1,
+            .None => 0u64,
+        }
         let line_len = cur_end - cur_start
         let extra = line_len + if kept > 0 { 1u64 } else { 0u64 }
         if used + extra > max_bytes {
             by = "bytes"
             // Show the end of this line when nothing else was kept, or only blank lines were.
-            let line = text[cur_start..cur_end].clone()
             if kept == 0 {
-                partial = .Some(utf8_tail(line, max_bytes))
-            } else if line.trim() != "" && blank && used + 1 < max_bytes {
-                partial = .Some(utf8_tail(line, max_bytes - used - 1))
+                partial = .Some(utf8_tail_slice(text, cur_start, cur_end, max_bytes))
+            } else if blank && used + 1 < max_bytes && text[cur_start..cur_end].trim() != "" {
+                partial = .Some(utf8_tail_slice(text, cur_start, cur_end, max_bytes - used - 1))
             }
             break
         }
-        if text[cur_start..cur_end].trim() != "" { blank = false }
+        if blank && text[cur_start..cur_end].trim() != "" { blank = false }
         used += extra
         kept += 1
         first_start = cur_start
@@ -150,7 +151,7 @@ pub fn truncate_tail(text: str, max_lines: u64, max_bytes: u64) -> Truncation {
             output_bytes: used, max_lines, max_bytes,
         }
     }
-    let content = if kept == 0 { end_of_line.clone() } else { "$end_of_line\n$rest" }
+    let content = if kept == 0 { end_of_line } else { "$end_of_line\n$rest" }
     Truncation {
         output_bytes: content.len, content, by, total_lines: total, total_bytes: bytes,
         output_lines: kept + 1, partial_line: true, max_lines, max_bytes,
@@ -181,10 +182,9 @@ priv fn whole_text(text: str, total: u64, max_lines: u64, max_bytes: u64) -> Tru
     }
 }
 
-// The last `max_bytes` bytes of `line`, starting on a character.
-priv fn utf8_tail(line: str, max_bytes: u64) -> str {
-    if line.len <= max_bytes { return line.clone() }
-    let from = line.len - max_bytes
-    while from < line.len && (line.byte(from) & 0xC0u8) == 0x80u8 { from += 1 }
-    line[from..line.len].clone()
+// The last `max_bytes` bytes of `text[start..end]`, starting on a character without cloning the whole line.
+priv fn utf8_tail_slice(text: str, start: u64, end: u64, max_bytes: u64) -> str {
+    let from = if end - start <= max_bytes { start } else { end - max_bytes }
+    while from < end && (text.byte(from) & 0xC0u8) == 0x80u8 { from += 1 }
+    text[from..end].clone()
 }

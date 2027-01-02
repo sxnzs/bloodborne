@@ -25,6 +25,10 @@ pub struct Catalog {
     pub setups: Map<str, ProviderSetup> = Map.new(),
     /// Why models.json was ignored, or "".
     pub error: str = "",
+    /// Internal open-addressed `(provider, id) -> entry_index + 1` hash table (0 = empty).
+    pub index_slots: Vec<u64> = [],
+    /// Internal count of entries currently covered by `index_slots`.
+    pub indexed_len: u64 = 0,
 }
 
 /// Where the models come from.
@@ -41,14 +45,15 @@ pub struct CatalogFiles {
 /// A broken models.json is reported in `error` and ignored.
 pub fn load_catalog(files: CatalogFiles) -> Catalog needs { std.sys.Fs } fails { BadData } {
     if files.data_dir is .None {
-        let (generated_ms, text, body_start) = unpack_catalog_raw(PACKED_CATALOG)?
+        let (generated_ms, raw, body_start) = unpack_catalog_bytes(PACKED_CATALOG)?
         let overrides = read_models_store(files.models_store, generated_ms)
         let config = read_models_json(files.models_json)
         if overrides.is_empty() && (config.providers.is_null() || !config.error.is_empty()) {
-            let out = catalog_from_raw_text(text, body_start).ok() ?? Catalog {}
+            let out = catalog_from_raw_bytes(raw.view_of(), body_start).ok() ?? Catalog {}
             out.error = config.error.clone()
             return out
         }
+        let text = try { std.Vec.into_str(move raw)? } catch { _ => fail BadData { reason: "The built-in model data is damaged" } }
         let base = model_data_from_raw(generated_ms, text, body_start)
         let data = if overrides.is_empty() { move base } else { apply_store_overrides(move base, overrides) }
         let error = config.error.clone()
@@ -80,8 +85,7 @@ pub fn load_catalog(files: CatalogFiles) -> Catalog needs { std.sys.Fs } fails {
     out
 }
 
-priv fn catalog_from_raw_text(text: str, body_start: u64) -> std.Result<Catalog, str> {
-    let raw: [u8] = text
+priv fn catalog_from_raw_bytes(raw: [u8], body_start: u64) -> std.Result<Catalog, str> {
     let total = raw.len()
     let out = Catalog {}
     out.entries.reserve(std.bytes.count_byte(raw[body_start..total], '\t') + 8)
@@ -94,12 +98,13 @@ priv fn catalog_from_raw_text(text: str, body_start: u64) -> std.Result<Catalog,
         if sp > pos && sp < line_end {
             if std.bytes.eq(raw[pos..sp], b"google-ai-ultra") { has_ultra = true }
             if (try add_data_slice_fast(mut out, raw[sp + 1..line_end])).is_err() {
-                return .Err("${text[pos..sp]}: the model data is damaged")
+                return .Err("${std.text.from_utf8_lossy(raw[pos..sp])}: the model data is damaged")
             }
         }
         pos = if end < total { end + 1 } else { total }
     }
     if !has_ultra { add_ultra_models(mut out) }
+    out.rebuild_index()
     .Ok(out)
 }
 
@@ -213,6 +218,7 @@ priv fn catalog_with(data: ModelData, providers: std.json.Value, built_in: bool)
             }
         }
         if built_in && !data.files.any({ f => f.provider == "google-ai-ultra" }) { add_ultra_models(mut out) }
+        out.rebuild_index()
         return .Ok(out)
     }
     for (name, config) in members(providers) { out.setups.insert(name.clone(), setup_of(config)) }
@@ -239,7 +245,48 @@ priv fn catalog_with(data: ModelData, providers: std.json.Value, built_in: bool)
         out.keep(configured_entry(changed[next], providers))
         next += 1
     }
+    out.rebuild_index()
     .Ok(out)
+}
+
+priv fn hash_pair(provider: str, id: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    let p: [u8] = provider
+    for i in 0..p.len() { h = (h ^ p[i].to_u64()).wrapping_mul(1099511628211) }
+    h = h.wrapping_mul(1099511628211)
+    let k: [u8] = id
+    for i in 0..k.len() { h = (h ^ k[i].to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+
+priv fn Catalog.rebuild_index(mut c: Catalog) {
+    let n = c.entries.len()
+    if n == 0 {
+        c.index_slots = []
+        c.indexed_len = 0
+        return
+    }
+    let cap: u64 = 16
+    while cap < n * 2 { cap = cap * 2 }
+    let slots = std.Vec.filled<u64>(cap, 0)
+    let mask = cap - 1
+    for i in 0..n {
+        let p = c.entries[i].model.provider
+        let id = c.entries[i].model.id
+        let at = hash_pair(p, id) & mask
+        loop {
+            let cur = slots[at]
+            if cur == 0 {
+                slots[at] = i + 1
+                break
+            }
+            let prev = cur - 1
+            if c.entries[prev].model.provider == p && c.entries[prev].model.id == id { break }
+            at = (at + 1) & mask
+        }
+    }
+    c.index_slots = slots
+    c.indexed_len = n
 }
 
 priv fn Catalog.keep(mut c: Catalog, move entry: Entry) {
@@ -563,7 +610,24 @@ pub fn sampling_for(entry: Entry, level: wire.Thinking) -> str {
 
 /// The entry for `provider/id`.
 pub fn Catalog.find(c: Catalog, provider: str, id: str) -> Option<u64> {
-    for i in 0..c.entries.len() {
+    let n = c.entries.len()
+    if c.index_slots.is_empty() || n < c.indexed_len {
+        for i in 0..n {
+            if c.entries[i].model.provider == provider && c.entries[i].model.id == id { return .Some(i) }
+        }
+        return .None
+    }
+    let mask = c.index_slots.len() - 1
+    let at = hash_pair(provider, id) & mask
+    loop {
+        let cur = c.index_slots[at]
+        if cur == 0 { break }
+        let idx = cur - 1
+        if c.entries[idx].model.provider == provider && c.entries[idx].model.id == id { return .Some(idx) }
+        at = (at + 1) & mask
+    }
+    // Entries appended directly to `c.entries` outside `rebuild_index` (for example in unit tests).
+    for i in c.indexed_len..n {
         if c.entries[i].model.provider == provider && c.entries[i].model.id == id { return .Some(i) }
     }
     .None

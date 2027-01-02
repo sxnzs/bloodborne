@@ -1,0 +1,19 @@
+{
+  "no_caps": ["vm"],
+  "lint": {
+    "mode": "diff",
+    "baseline": 206
+  },
+  "binary": {
+    "package": "app",
+    "out": "out/bloodborne",
+    "version_file": "app/package.blood",
+    "version_match": "exact",
+    "smoke_version": true,
+    "smoke_help": true,
+    "help_expect": "Usage: bloodborne ",
+    "check_cmd": "doctor",
+    "check_expect": "[ok] bloodborne "
+  },
+  "extra_cmd": "blood run verify -- bloodborne-gates"
+}

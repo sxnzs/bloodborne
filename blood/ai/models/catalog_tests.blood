@@ -197,3 +197,75 @@ test "models-store.json refreshes newer providers and stays under models.json" {
         assert fallback.error.is_empty() && ids(fallback) == "anthropic/claude-test-4 anthropic/claude-test-4-20250101 openrouter/vendor/claude-test-4"
     }
 }
+
+test "Catalog.find O(1) index matches every built-in model, duplicates, direct pushes, and clear" {
+    provide { std.sys.MemFs } {
+        let c = load_catalog(CatalogFiles {})?
+        assert c.indexed_len == c.entries.len() && c.entries.len() > 100
+        for i in 0..c.entries.len() {
+            let p = c.entries[i].model.provider
+            let id = c.entries[i].model.id
+            let found = c.find(p, id)
+            assert found is .Some(at) && c.entries[at].model.provider == p && c.entries[at].model.id == id
+        }
+        assert c.find("google-ai-ultra", "gemini-4-hydrogen") is .Some(_)
+        assert c.find("no-such-provider", "claude-opus-5-6") is .None
+        assert c.find("anthropic", "no-such-model") is .None
+
+        // Duplicate entries kept via `Catalog.keep` preserve first-match semantics.
+        let dup_data = ModelData { files: [ModelFile { provider: "anthropic", json: r#"{"anthropic-messages":{
+            "chat:m1":{"id":"m1","name":"first","api":"anthropic-messages","provider":"anthropic","baseUrl":"https://a.example"},
+            "chat:m1-dup":{"id":"m1","name":"second","api":"anthropic-messages","provider":"anthropic","baseUrl":"https://a.example"}
+        }}"# }] }
+        let dup = catalog_with(canonical(dup_data), .Null, false).ok() ?? Catalog {}
+        assert dup.entries.len() == 2
+        assert dup.find("anthropic", "m1") == .Some(0)
+
+        // Direct external push outside `Catalog.keep` is still found via tail scan.
+        dup.entries.push(Entry { model: wire.Model { id: "ext", name: "ext", api: "anthropic-messages", provider: "anthropic", base_url: "https://a.example" } })
+        assert dup.find("anthropic", "ext") == .Some(2)
+        assert dup.find("anthropic", "m1") == .Some(0)
+
+        // Clearing `entries` directly falls back safely instead of returning stale indices.
+        dup.entries.clear()
+        assert dup.find("anthropic", "m1") is .None
+    }
+}
+
+test "models.json override headers win over the last matching model definition" {
+    let c = loaded(r#"
+        {"providers": {
+          "openrouter": {
+            "baseUrl": "https://mine.example/v1",
+            "models": [
+              {"id": "vendor/claude-test-4", "headers": {"x-a": "first-def", "x-stale": "drop"}},
+              {"id": "vendor/claude-test-4", "headers": {"x-a": "last-def", "x-b": "from-def"}}
+            ],
+            "modelOverrides": {
+              "vendor/claude-test-4": {"headers": {"x-a": "from-override", "x-c": "from-override"}}
+            }
+          }
+        }}
+        "#)?
+    let headers = c.entries[2].configured.clone()
+    assert header_value(headers, "x-a") == .Some("from-override")
+    assert header_value(headers, "x-b") == .Some("from-def")
+    assert header_value(headers, "x-c") == .Some("from-override")
+    assert header_value(headers, "x-stale") is .None
+}
+
+test "fuzzy matching ranks word+version queries like opus55 and 55opus with anchor alignment" {
+    let opus55 = "anthropic anthropic/claude-opus-5-5"
+    let sonnet55 = "anthropic anthropic/claude-sonnet-5-5"
+    let opus_score = fuzzy_match("opus55", opus55)
+    let sonnet_score = fuzzy_match("opus55", sonnet55)
+    assert opus_score is .Some(o) && sonnet_score is .Some(s) && o < s
+    let swapped_score = fuzzy_match("55opus", opus55)
+    assert opus_score is .Some(o) && swapped_score == .Some(o + 50)
+
+    let catalog = provide { std.sys.MemFs } { load_catalog(CatalogFiles {})? }
+    assert chosen(catalog, "anthropic", "opus55", "") == "anthropic/claude-opus-5-5"
+    assert chosen(catalog, "anthropic", "opus56", "") == "anthropic/claude-opus-5-6"
+    assert chosen(catalog, "anthropic", "55opus", "") == "anthropic/claude-opus-5-5"
+}
+

@@ -68,7 +68,7 @@ priv struct Session {
     /// Set in the regular mode.
     scrollback: Option<Scrollback>
     /// The colors the terminal had in the last frame of the regular mode.
-    depth: terminal.ColorDepth
+    depth: std.sys.ColorDepth
     pictures: Pictures
     transcript: Transcript
     /// The room of the last frame, which vertical movement works with.
@@ -514,23 +514,62 @@ priv fn cursor_shape(code: u8) -> terminal.CursorShape {
     if code == 1 { terminal.CursorShape.Bar } else { terminal.CursorShape.Default }
 }
 
-priv fn draw_scrollback(mut session: Session, move screen: Scrollback, mut host: terminal.Host, depth: terminal.ColorDepth, width: u64, height: u64, now_ms: u64) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn draw_scrollback(mut session: Session, move screen: Scrollback, mut host: terminal.Host, depth: std.sys.ColorDepth, width: u64, height: u64, now_ms: u64) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     if depth != session.depth {
         session.depth = depth
         session.transcript.redraw()
     }
-    let frame = compose_scrollback(mut session.ui, mut session.transcript, width, height, now_ms, screen.kept())
-    session.room = frame.room
+    session.transcript.update(session.ui.view, card_layout(session.ui, width))
+    session.ui.view.mark_drawn()
+    let panel = bottom_panel(mut session.ui, width, height, now_ms)
+    note_asking(mut session.ui, width, height)
+    note_busy(mut session.ui, now_ms)
+    session.room = Room { editor: content_width(width), transcript: height }
     session.dirty = false
-    let rows: Vec<str> = []
-    for row in frame.rows {
+    let header = header_rows(session.ui, width)
+    let same = session.transcript.take_same()
+    let frame_same: u64 = 0
+    if same > 0 && screen.kept() >= header.len() + same { frame_same = header.len() + same } else { same = 0 }
+    let rows: Vec<str> = Vec.with_capacity(session.transcript.height().saturating_sub(same) + panel.rows.len() + 8)
+    if same == 0 {
+        for row in header {
+            let text = encode_row(session.theme, depth, row, width)
+            if session.ui.images is .Some(protocol) && row.image is .Some(image) {
+                text.push(inline_picture(protocol, session.ui.view, image))
+            }
+            rows.push(text)
+        }
+    }
+    let theme = session.theme
+    let view = session.ui.view
+    let images = session.ui.images
+    session.transcript.each_row(same, session.transcript.height().saturating_sub(same), { row =>
+        let text = encode_row(theme, depth, row, width)
+        if images is .Some(protocol) && row.image is .Some(image) {
+            text.push(inline_picture(protocol, view, image))
+        }
+        rows.push(text)
+    })
+    for row in status_rows(session.ui, width, height, now_ms) {
         let text = encode_row(session.theme, depth, row, width)
         if session.ui.images is .Some(protocol) && row.image is .Some(image) {
             text.push(inline_picture(protocol, session.ui.view, image))
         }
         rows.push(text)
     }
-    let bytes = screen.update_from(frame.same, rows, frame.cursor, width, height)
+    let panel_top = frame_same + rows.len()
+    for row in panel.rows {
+        let text = encode_row(session.theme, depth, row, width)
+        if session.ui.images is .Some(protocol) && row.image is .Some(image) {
+            text.push(inline_picture(protocol, session.ui.view, image))
+        }
+        rows.push(text)
+    }
+    for row in footer_rows(session.ui.view, session.ui.branch, session.ui.home, width) {
+        rows.push(encode_row(session.theme, depth, row, width))
+    }
+    let cursor: Option<(u64, u64)> = if panel.cursor is .Some((column, row)) { .Some((column, panel_top + row)) } else { .None }
+    let bytes = screen.update_from(frame_same, move rows, cursor, width, height)
     session.scrollback = .Some(screen)
     host.write(std.bytes.of_str(bytes))
 }

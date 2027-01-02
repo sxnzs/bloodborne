@@ -35,6 +35,11 @@ pub struct Editor {
     priv draft: str = ""
     priv pastes: Vec<Paste> = []
     priv paste_count: u64 = 0
+    /// Incremented whenever `text` changes, keying `layout_cache`.
+    priv rev: u64 = 0
+    priv layout_rev: u64 = 0
+    priv layout_width: u64 = 0
+    priv layout_cache: Vec<Row> = []
 }
 
 priv fn last_other() -> LastEdit { .Other }
@@ -58,6 +63,7 @@ pub fn Editor.undo(mut editor: Editor) {
     editor.cursor = snapshot.cursor
     editor.last = .Other
     editor.browsing = .None
+    editor.rev += 1
 }
 
 // Puts `piece` at the cursor without touching the undo stack.
@@ -67,6 +73,7 @@ priv fn splice(mut editor: Editor, from: u64, to: u64, piece: str) {
     next.push(editor.text[to..])
     editor.text = next
     editor.cursor = from + piece.len()
+    editor.rev += 1
 }
 
 /// Inserts typed text.
@@ -142,6 +149,7 @@ pub fn Editor.set_text(mut editor: Editor, text: str) {
     editor.cursor = editor.text.len()
     editor.last = .Other
     editor.browsing = .None
+    editor.rev += 1
 }
 
 /// Empties the editor after a submit or a clear.
@@ -152,12 +160,16 @@ pub fn Editor.clear(mut editor: Editor) {
     editor.pastes = []
     editor.last = .Other
     editor.browsing = .None
+    editor.rev += 1
 }
 
 /// Empties the editor and keeps what was written as the last prompt of the history. False if there was nothing to keep.
 pub fn Editor.set_aside(mut editor: Editor) -> bool {
     // While an old prompt is shown, what was written waits in the draft.
-    if editor.browsing is .Some(_) { editor.text = editor.draft.clone() }
+    if editor.browsing is .Some(_) {
+        editor.text = editor.draft.clone()
+        editor.rev += 1
+    }
     let written = editor.expanded().trim()
     editor.add_history(written)
     editor.clear()
@@ -386,6 +398,7 @@ pub fn Editor.history_forward(mut editor: Editor) {
         editor.text = editor.draft.clone()
         editor.cursor = editor.text.len()
         editor.browsing = .None
+        editor.rev += 1
     }
 }
 
@@ -396,4 +409,5 @@ priv fn show(mut editor: Editor, at: u64) {
     editor.cursor = editor.text.len()
     editor.browsing = .Some(at)
     editor.last = .Other
+    editor.rev += 1
 }

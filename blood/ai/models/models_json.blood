@@ -166,16 +166,22 @@ priv fn model_override(model: std.json.Value, change: std.json.Value) -> std.jso
     out
 }
 
-// The headers models.json gives one model: its override's, then its definition's over them.
+// The headers models.json gives one model: the last definition's, then its override's over them.
 priv fn model_headers(providers: std.json.Value, provider: str, id: str) -> Vec<Header> {
     let config = child(providers, provider)
-    let out = headers_of(child(child(child(config, "modelOverrides"), id), "headers"))
+    let out: Vec<Header> = []
     let list = child(config, "models")
-    for i in 0..list.len() {
+    let i = list.len()
+    while i > 0 {
+        i -= 1
         let .Some(found) = list.at_view(i) else { continue }
         let definition = found.to_owned()
         if word(definition, "id", "") != id { continue }
-        for h in headers_of(child(definition, "headers")) { set_header(mut out, h.name, h.value) }
+        out = headers_of(child(definition, "headers"))
+        break
+    }
+    for h in headers_of(child(child(child(config, "modelOverrides"), id), "headers")) {
+        set_header(mut out, h.name, h.value)
     }
     out
 }

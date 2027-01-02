@@ -85,6 +85,8 @@ pub struct View {
     /// Index of the reply that deltas belong to.
     pub open_reply: Option<u64> = .None
     pub models: Answer<wire.Model> = Answer<wire.Model> {}
+    /// Distinct providers present in `models.items`, updated when models arrive.
+    pub provider_count: u64 = 0
     pub sessions: Answer<wire.SessionInfo> = Answer<wire.SessionInfo> {}
     pub tree: Answer<wire.EntryInfo> = Answer<wire.EntryInfo> {}
     pub tree_leaf: Option<str> = .None

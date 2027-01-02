@@ -47,7 +47,7 @@ priv fn serve_one(conn: std.os.Fd, stop: std.sync.Atomic<bool>, mut hits: Map<st
     try { std.sys.Net.set_nonblocking(conn, false)? } catch { std.sys.IoError { .. } => return }
     let asked = read_request(conn)
     let nth = 1u64
-    if hits.get_view(asked.path) is .Some(before) { nth = before.to_owned() + 1 }
+    if hits.get_view(asked.path) is .Some(before) { nth = before + 1 }
     hits.insert(asked.path.clone(), nth)
     if asked.path == "/echo" {
         answer(conn, 200, [Header { name: "x-reply", value: "yes" }], echoed(asked))

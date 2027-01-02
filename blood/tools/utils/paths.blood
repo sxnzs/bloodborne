@@ -1,11 +1,10 @@
 // Path resolution: how a tool reads the path a model wrote.
 namespace tools
 
-/// `input` as an absolute path: odd spaces made plain, one leading "@" dropped, `~` and `file://`
-/// expanded, then joined to `cwd`.
+/// `input` as an absolute path: `~` and `file://` expanded, then joined to `cwd`.
+/// Leading "@" and Unicode spaces are preserved so literal filenames stay addressable.
 pub fn resolve_path(input: str, cwd: str, home: str) -> str {
-    let text = plain_spaces(input)
-    if text.starts_with("@") { text = text[1u64..text.len].clone() }
+    let text = input.clone()
     if text == "~" { return home.clone() }
     if text.starts_with("~/") {
         let rest = text[2u64..text.len]
@@ -46,22 +45,6 @@ priv fn clean_path(path: str) -> str {
     let end = normal.len
     while end > 1 && normal.byte(end - 1) == '/' { end -= 1 }
     normal[0u64..end].clone()
-}
-
-priv fn is_odd_space(cp: u32) -> bool {
-    cp == 0xA0u32 || (cp >= 0x2000u32 && cp <= 0x200Au32) || cp == 0x202Fu32 || cp == 0x205Fu32
-        || cp == 0x3000u32
-}
-
-priv fn plain_spaces(text: str) -> str {
-    let out = ""
-    let i: u64 = 0
-    while i < text.len {
-        let (cp, width) = scalar_at(text, i)
-        if is_odd_space(cp) { out.push(" ") } else { out.push(text[i..i + width]) }
-        i += width
-    }
-    out
 }
 
 priv fn file_url_path(url: str) -> str {

@@ -1,0 +1,101 @@
+// Offline unit tests for verify/args.blood.
+namespace verify
+
+test "parse_args defaults to verify" {
+    let c0 = parse_args([]) catch { BadArgs { .. } => return assert(false) }
+    match c0 {
+        .Verify { opts } => assert(!opts.parallel),
+        _ => assert(false),
+    }
+    let c1 = parse_args(["verify", "--parallel", "--ci"]) catch { BadArgs { .. } => return assert(false) }
+    match c1 {
+        .Verify { opts } => {
+            assert(opts.parallel)
+            assert(opts.ci)
+        }
+        _ => assert(false),
+    }
+    let c2 = parse_args(["--ci"]) catch { BadArgs { .. } => return assert(false) }
+    match c2 {
+        .Verify { opts } => {
+            assert(!opts.parallel)
+            assert(opts.ci)
+        }
+        _ => assert(false),
+    }
+    let g0 = parse_args(["bloodborne-gates"]) catch { BadArgs { .. } => return assert(false) }
+    match g0 {
+        .BloodborneGates { opts } => assert(!opts.ci),
+        _ => assert(false),
+    }
+    let g1 = parse_args(["bloodborne-gates", "--ci"]) catch { BadArgs { .. } => return assert(false) }
+    match g1 {
+        .BloodborneGates { opts } => assert(opts.ci),
+        _ => assert(false),
+    }
+    let bad_g: Option<Command> = try parse_args(["bloodborne-gates", "--parallel"])
+    assert(bad_g.is_none())
+}
+
+test "parse_args parses bench flags and defaults" {
+    let args: [str] = ["bench", "--base", "/tmp/old", "--runs", "3", "--sizes", "0.1,4", "--shapes", "many", "--startup", "--write"]
+    let cmd = parse_args(args) catch { BadArgs { .. } => return assert(false) }
+    match cmd {
+        .Bench { opts } => {
+            assert(opts.base == .Some("/tmp/old"))
+            assert(opts.runs == 3)
+            assert(opts.sizes.len() == 2)
+            assert(opts.size_labels[0] == "0.1")
+            assert(opts.size_labels[1] == "4")
+            assert(opts.shapes.len() == 1)
+            assert(opts.shapes[0] == "many")
+            assert(opts.startup)
+            assert(opts.write)
+            assert(!opts.same)
+        }
+        _ => assert(false),
+    }
+}
+
+test "parse_args rejects invalid bench inputs" {
+    let bad1: Option<Command> = try parse_args(["bench", "--same"])
+    assert(bad1.is_none())
+    let bad2: Option<Command> = try parse_args(["bench", "--runs", "0"])
+    assert(bad2.is_none())
+    let bad3: Option<Command> = try parse_args(["bench", "--shapes", "bogus"])
+    assert(bad3.is_none())
+    let bad4: Option<Command> = try parse_args(["bench", "--sizes", "-1"])
+    assert(bad4.is_none())
+}
+
+test "parse_args parses upstream flags, smoke-archive, and help" {
+    let cmd = parse_args(["upstream", "--manifest", "custom.json", "--json", "--sync-issues"]) catch { BadArgs { .. } => return assert(false) }
+    match cmd {
+        .Upstream { opts } => {
+            assert(opts.manifest == "custom.json")
+            assert(opts.json)
+            assert(opts.sync_issues)
+        }
+        _ => assert(false),
+    }
+    let sm = parse_args(["smoke-archive", "out/release/a.tar.gz", "linux", "x64"]) catch { BadArgs { .. } => return assert(false) }
+    match sm {
+        .SmokeArchive { opts } => {
+            assert(opts.archive == "out/release/a.tar.gz")
+            assert(opts.os_name == "linux")
+            assert(opts.arch == "x64")
+        }
+        _ => assert(false),
+    }
+    let bad_sm1: Option<Command> = try parse_args(["smoke-archive", "only-two", "linux"])
+    assert(bad_sm1.is_none())
+    let bad_sm2: Option<Command> = try parse_args(["smoke-archive", "a", "linux", "x64", "--bogus"])
+    assert(bad_sm2.is_none())
+    let h = parse_args(["--help"]) catch { BadArgs { .. } => return assert(false) }
+    match h {
+        .Help => {}
+        _ => assert(false),
+    }
+    let unknown: Option<Command> = try parse_args(["nope"])
+    assert(unknown.is_none())
+}

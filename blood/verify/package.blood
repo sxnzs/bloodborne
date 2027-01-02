@@ -1,0 +1,7 @@
+// Native verification, benchmarking, and upstream-tracking CLI. The program does not depend on it.
+Package {
+    name: "verify"
+    version: "0.1.0"
+    entry: "verify.main"
+    deps: []
+}

@@ -10,10 +10,11 @@ Bloodborne is an MIT-licensed fork of [Pi](https://pi.dev) v1.9.1 ([`earendil-wo
 - Do not use emojis in commits, issues, pull request comments, or code.
 - Keep provider attribution honest. Do not add upstream Pi, Google AI Ultra, GitHub Copilot, or Claude subscription OAuth spoofing, and do not bundle third-party OAuth client credentials.
 - Keep `blood/` 100% native Blood, with no Node sidecar or JavaScript engine.
+- Do not edit `CHANGELOG.md` or version files (`blood/app/package.blood`, `VERSION` in `blood/wire/model.blood`) in feature or bugfix pull requests.
 
 ## Verification
 
-You need Blood v0.0.24, Clang 16 or newer, and lld. If your Blood is newer, run `blood toolchain install 0.0.24`, then set `BLOOD_TOOLCHAIN=0.0.24` in your terminal.
+You need Blood v0.0.30, lld, and Clang (Clang 16+ on x64, Clang 18+ on Linux arm64, Apple Clang 17+ on macOS arm64). With `BLOOD_TOOLCHAIN_AUTO=1`, Blood automatically selects the pinned toolchain version.
 
 Run the full check before opening a pull request:
 

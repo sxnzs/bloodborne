@@ -116,8 +116,8 @@ priv fn mistral_add_call(mut d: Decoder, call: std.json.Value, mut out: Vec<wire
     let index_key = if u64_of(call, "index") is .Some(n) { "mi:$n" } else { "" }
     let id_key = if id.is_empty() { "" } else { "md:$id" }
     let found: Option<u64> = .None
-    if !index_key.is_empty() && d.slots.get_view(index_key) is .Some(at) { found = .Some(at.to_owned()) }
-    if found is .None && !id_key.is_empty() && d.slots.get_view(id_key) is .Some(at) { found = .Some(at.to_owned()) }
+    if !index_key.is_empty() && d.slots.get_view(index_key) is .Some(at) { found = .Some(at) }
+    if found is .None && !id_key.is_empty() && d.slots.get_view(id_key) is .Some(at) { found = .Some(at) }
     let at = if found is .Some(known) { known } else { d.reply.open_call(id, name, mut out) }
     if !index_key.is_empty() { d.slots.insert(index_key, at) }
     if !id_key.is_empty() { d.slots.insert(id_key, at) }

@@ -3,16 +3,25 @@
 namespace front
 
 // The spans before and from a column. A wide character that straddles it becomes spaces.
-priv fn split_at(spans: Vec<Span>, column: u64) -> (Vec<Span>, Vec<Span>) {
+priv fn split_at(move spans: Vec<Span>, column: u64) -> (Vec<Span>, Vec<Span>) {
     let left: Vec<Span> = []
     let right: Vec<Span> = []
     let at: u64 = 0
-    for span in spans {
-        let width = cells(span.text)
+    for span in move spans {
+        let ascii = is_plain_ascii(span.text)
+        let width: u64 = if ascii { span.text.len() } else { ui.tokens.str_width_with(span.text, .Unicode) }
         if at + width <= column {
-            left.push(span.clone())
+            left.push(move span)
         } else if at >= column {
-            right.push(span.clone())
+            right.push(move span)
+        } else if ascii {
+            let cut = column - at
+            if cut > 0 {
+                left.push(Span { text: span.text[..cut].clone(), color: span.color, attr: span.attr, mark: span.mark, live: span.live })
+            }
+            if cut < span.text.len() {
+                right.push(Span { text: span.text[cut..].clone(), color: span.color, attr: span.attr, mark: span.mark, live: span.live })
+            }
         } else {
             let head: str = ""
             let tail: str = ""
@@ -20,7 +29,7 @@ priv fn split_at(spans: Vec<Span>, column: u64) -> (Vec<Span>, Vec<Span>) {
             let i: u64 = 0
             while i < span.text.len() {
                 let next = std.text.next_grapheme(span.text, i)
-                let piece = span.text[i..next].clone()
+                let piece: view str = span.text[i..next]
                 let size = cells(piece)
                 if used + size <= column {
                     head.push(piece)
@@ -44,36 +53,36 @@ priv fn split_at(spans: Vec<Span>, column: u64) -> (Vec<Span>, Vec<Span>) {
 /// Marks the columns `from..to` of a row.
 pub fn Line.mark(mut l: Line, from: u64, to: u64, mark: Mark) {
     if to <= from { return }
-    let (before, rest) = split_at(l.spans, from)
-    let (middle, after) = split_at(rest, to - from)
-    let spans = before.clone()
-    for span in middle {
-        spans.push(Span { text: span.text.clone(), color: span.color, attr: span.attr, mark })
+    let (before, rest) = split_at(std.mem.take(mut l.spans), from)
+    let (middle, after) = split_at(move rest, to - from)
+    let spans = move before
+    for span in move middle {
+        spans.push(Span { text: move span.text, color: span.color, attr: span.attr, mark, live: span.live })
     }
-    for span in after { spans.push(span.clone()) }
-    l.spans = spans
+    for span in move after { spans.push(move span) }
+    l.spans = move spans
 }
 
 /// Draws the columns `from..to` of a row in `color`. Only for text of narrow characters: a wide one
 /// at either end would become spaces.
 pub fn Line.tint(mut l: Line, from: u64, to: u64, color: Tok) {
     if to <= from { return }
-    let (before, rest) = split_at(l.spans, from)
-    let (middle, after) = split_at(rest, to - from)
-    let spans = before.clone()
-    for span in middle {
-        spans.push(Span { text: span.text.clone(), color, attr: span.attr, mark: span.mark })
+    let (before, rest) = split_at(std.mem.take(mut l.spans), from)
+    let (middle, after) = split_at(move rest, to - from)
+    let spans = move before
+    for span in move middle {
+        spans.push(Span { text: move span.text, color, attr: span.attr, mark: span.mark, live: span.live })
     }
-    for span in after { spans.push(span.clone()) }
-    l.spans = spans
+    for span in move after { spans.push(move span) }
+    l.spans = move spans
 }
 
 /// Draws `over`, `width` columns wide, on top of a row from `column`.
 pub fn Line.overlay(mut l: Line, column: u64, width: u64, over: Vec<Span>) {
-    let (before, rest) = split_at(l.spans, column)
-    let spans = before.clone()
+    let (before, rest) = split_at(std.mem.take(mut l.spans), column)
     let have: u64 = 0
     for span in before { have += cells(span.text) }
+    let spans = move before
     if have < column { spans.push(Span { text: " ".repeat(column - have) }) }
     let used: u64 = 0
     for span in over {
@@ -81,9 +90,9 @@ pub fn Line.overlay(mut l: Line, column: u64, width: u64, over: Vec<Span>) {
         spans.push(span.clone())
     }
     if used < width { spans.push(Span { text: " ".repeat(width - used) }) }
-    let (_, after) = split_at(rest, width)
-    for span in after { spans.push(span.clone()) }
-    l.spans = spans
+    let (_, after) = split_at(move rest, width)
+    for span in move after { spans.push(move span) }
+    l.spans = move spans
     // A picture would be drawn over what is laid here.
     l.image = .None
 }
@@ -103,7 +112,7 @@ pub fn Line.flush_right(mut l: Line, tail: Line, width: u64) -> bool {
 /// Cuts a row to `width` cells, ending in an ellipsis when something was cut.
 pub fn Line.clip_to(mut l: Line, width: u64) {
     if l.width() <= width { return }
-    let (kept, _) = split_at(l.spans, width.saturating_sub(1))
-    l.spans = kept.clone()
+    let (kept, _) = split_at(std.mem.take(mut l.spans), width.saturating_sub(1))
+    l.spans = move kept
     if width > 0 { l.add("…", .Dim) }
 }

@@ -383,6 +383,36 @@ test "the footer names the session and its cost, and gives way without overflowi
     }
 }
 
+// Regression for PR #44 (macOS arm64 CI: long TMPDIR cwd clipped git branch in footer).
+test "the footer elides a long cwd from the left to keep the git branch visible" {
+    let long_cwd = "/private/var/folders/q5/xlpmsm3s0x30clpb_kxky0lr0000gn/T/.tmp.blood-tmp-rn8-2d6q9wbt535gr/work"
+    let view = View.new(long_cwd)
+    view.apply(.Status(wire.Status { cwd: long_cwd.clone() }))
+    let demo = footer_rows(view, .Some("demo"), "/Users/runner", 100)[1]
+    assert demo.width() == 100
+    assert demo.plain().starts_with("  …") && demo.plain().ends_with("/work (demo)")
+    let harness = footer_rows(view, .Some("demo-branch"), "/Users/runner", 100)[1]
+    assert harness.width() == 100
+    assert harness.plain().starts_with("  …") && harness.plain().ends_with("/work (demo-branch)")
+    // A normal short path stays unchanged.
+    let short_view = View.new("/Users/runner/work")
+    short_view.apply(.Status(wire.Status { cwd: "/Users/runner/work" }))
+    let short_row = footer_rows(short_view, .Some("demo"), "/Users/runner", 100)[1]
+    assert short_row.plain() == "  ~/work (demo)"
+    // When even the branch alone exceeds the width, truncate the branch without overflowing.
+    let long_branch = "very-long-branch-name"
+    let just_branch = footer_rows(view, .Some(long_branch.clone()), "/Users/runner", 25)[1]
+    assert just_branch.plain() == "  (very-long-branch-name)" && just_branch.width() == 25
+    let truncated = footer_rows(view, .Some(long_branch.clone()), "/Users/runner", 16)[1]
+    assert truncated.width() == 16 && truncated.plain().starts_with("  (very-long-") && truncated.plain().ends_with("…)")
+    let tiny = footer_rows(view, .Some(long_branch.clone()), "/Users/runner", 4)[1]
+    assert tiny.width() <= 4 && tiny.plain().starts_with("(") && tiny.plain().ends_with("…")
+    for width in 1..40u64 {
+        let row = footer_rows(view, .Some(long_branch.clone()), "/Users/runner", width)[1]
+        assert row.width() <= width
+    }
+}
+
 priv fn row_of(rows: Vec<str>, text: str) -> Option<u64> {
     for i in 0..rows.len() { if rows[i].contains(text) { return .Some(i) } }
     .None

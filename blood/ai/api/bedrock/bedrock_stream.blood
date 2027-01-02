@@ -163,7 +163,7 @@ priv fn bedrock_block_delta(mut d: Decoder, event: std.json.Value, mut out: Vec<
 
 priv fn bedrock_found(d: Decoder, slot: str) -> Option<u64> {
     let .Some(at) = d.slots.get_view(slot) else { return .None }
-    .Some(at.to_owned())
+    .Some(at)
 }
 
 priv fn bedrock_open(mut d: Decoder, slot: str, kind: DraftKind) -> u64 {

@@ -1,0 +1,37 @@
+name: Upstream watch
+
+on:
+  schedule:
+    - cron: "0 14 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: Check upstream Pi and Blood releases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup blood-ci
+        uses: sxnzs/blood-ci/setup-blood-ci@43ed7bf40897d181a08190905e8b8b3b9de3c6b7 # v0.1.1
+        with:
+          version: v0.1.1
+
+      - name: Check upstream releases and sync issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: blood-ci upstream --manifest blood/upstream.json --mode issues

@@ -225,8 +225,9 @@ pub fn apply_completion(mut editor: Editor, completion: Completion) {
             name
         }
     }
+    let start = std.text.floor_char_boundary(editor.text, std.num.min<u64>(completion.start, editor.cursor))
     let after = editor.text[editor.cursor..].clone()
-    let next: str = editor.text[..completion.start].clone()
+    let next: str = editor.text[..start].clone()
     next.push(piece)
     let cursor = next.len()
     next.push(after)

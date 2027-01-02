@@ -49,6 +49,8 @@ pub fn session_info(path: str) -> Option<wire.SessionInfo> needs { std.sys.Fs } 
     let said_bytes: u64 = 0
     let cached_ts: str = ""
     let cached_ms: u64 = 0
+    let msg_buf = std.bytes.Bytes.new()
+    let tmp_buf = std.bytes.Bytes.new()
     loop {
         if !ended {
             let got = std.sys.Fs.read_at(fd, file_off, SESSION_SCAN_CHUNK, mut buf) ?? 0
@@ -65,8 +67,7 @@ pub fn session_info(path: str) -> Option<wire.SessionInfo> needs { std.sys.Fs } 
             let next = if end < total { end + 1 } else { total }
             if header is .None {
                 if a < b && is_json_bytes(raw[a..b]) {
-                    let hline = std.text.from_utf8_lossy(raw[a..b])
-                    let .Ok(h) = try header_from(hline, path) else { return .None }
+                    let .Ok(h) = try header_from_bytes(raw[a..b], path) else { return .None }
                     if h.version < FORMAT_VERSION { return session_info_legacy(path) }
                     info.id = h.id.clone()
                     info.cwd = h.cwd.clone()
@@ -75,7 +76,7 @@ pub fn session_info(path: str) -> Option<wire.SessionInfo> needs { std.sys.Fs } 
                     header = .Some(h)
                 }
             } else if a < b && raw[a] == '{' && raw[b - 1] == '}' {
-                if (try scan_session_info_line(raw[a..b], mut info, mut newest, mut said, mut said_bytes, mut cached_ts, mut cached_ms)).is_err() {
+                if (try scan_session_info_line(raw[a..b], mut info, mut newest, mut said, mut said_bytes, mut cached_ts, mut cached_ms, mut msg_buf, mut tmp_buf)).is_err() {
                     pos = next
                     continue
                 }
@@ -127,7 +128,7 @@ priv fn session_info_legacy(path: str) -> Option<wire.SessionInfo> needs { std.s
 // usage objects, and full Entry structures.
 priv fn scan_session_info_line(
     line: [u8], mut info: wire.SessionInfo, mut newest: u64, mut said: Vec<str>, mut said_bytes: u64,
-    mut cached_ts: str, mut cached_ms: u64,
+    mut cached_ts: str, mut cached_ms: u64, mut msg_buf: std.bytes.Bytes, mut tmp_buf: std.bytes.Bytes,
 ) fails { std.json.Bad } {
     let p = std.json.Pull.new(line)
     p.enter_object()?
@@ -138,8 +139,10 @@ priv fn scan_session_info_line(
     let saw_name = false
     let msg_role: str = ""
     let msg_at: u64 = 0
-    let msg_text: str = ""
     let saw_msg = false
+    msg_buf.clear()
+    let need_first = info.first_prompt.is_empty()
+    let need_said = said_bytes < MAX_SESSION_INFO_TEXT_BYTES
     while p.next_field_key()? is .Some(key) {
         let n = key.len()
         if n == 2 && std.json.key_eq(key, "id") {
@@ -182,7 +185,7 @@ priv fn scan_session_info_line(
         } else if n == 7 && std.json.key_eq(key, "message") {
             if p.peek_kind()? is .Object {
                 saw_msg = true
-                scan_message_summary(line, mut p, mut msg_role, mut msg_at, mut msg_text)?
+                scan_message_summary(line, mut p, mut msg_role, mut msg_at, need_first, need_said, mut msg_buf, mut tmp_buf)?
             } else {
                 p.skip_value()?
             }
@@ -204,22 +207,31 @@ priv fn scan_session_info_line(
     info.messages += 1
     let at = if msg_at > 0 { msg_at } else { entry_at }
     if at > newest { newest = at }
-    if msg_role == "user" && info.first_prompt.is_empty() { info.first_prompt = msg_text.clone() }
-    append_said_bounded(mut said, mut said_bytes, msg_text)
+    if !msg_buf.is_empty() {
+        let msg_text = std.text.from_utf8_lossy(msg_buf.view_of())
+        if msg_role == "user" && need_first { info.first_prompt = msg_text.clone() }
+        append_said_bounded(mut said, mut said_bytes, msg_text)
+    }
 }
 
-priv fn scan_message_summary(line: [u8], mut p: std.json.Pull, mut role: str, mut msg_at: u64, mut snippet: str) fails { std.json.Bad } {
+priv fn scan_message_summary(
+    line: [u8], mut p: std.json.Pull, mut role: str, mut msg_at: u64,
+    need_first: bool, need_said: bool, mut out: std.bytes.Bytes, mut tmp: std.bytes.Bytes,
+) fails { std.json.Bad } {
     p.enter_object()?
     let content_start: u64 = 0
     let saw_content = false
+    let capped = false
+    let max_preview: u64 = MAX_SESSION_INFO_TEXT_BYTES
     while p.next_field_key()? is .Some(key) {
         let n = key.len()
         if n == 4 && std.json.key_eq(key, "role") {
             if p.peek_kind()? is .Str {
                 role = p.read_str()?
-                if role == "toolResult" {
-                    snippet = ""
+                if role != "user" && role != "assistant" {
+                    out.clear()
                     saw_content = false
+                    capped = false
                 }
             } else {
                 p.skip_value()?
@@ -227,59 +239,127 @@ priv fn scan_message_summary(line: [u8], mut p: std.json.Pull, mut role: str, mu
         } else if n == 9 && std.json.key_eq(key, "timestamp") {
             if p.peek_kind()? is .Number { msg_at = p.read_f64()?.to_u64() } else { p.skip_value()? }
         } else if n == 7 && std.json.key_eq(key, "content") {
-            // Skip huge toolResult payloads without allocating strings.
-            if role == "toolResult" {
+            if role == "toolResult" || (!need_first && !need_said) {
                 saw_content = false
+                capped = false
                 p.skip_value()?
-            } else if role.is_empty() {
-                content_start = p.offset()
+            } else if role == "user" {
+                out.clear()
+                let limit: Option<u64> = if need_first { .None } else { .Some(max_preview) }
+                let _ = extract_text_pull_into(mut p, limit, mut out, mut tmp)?
                 saw_content = true
-                p.skip_value()?
+                capped = false
+            } else if role == "assistant" {
+                if !need_said {
+                    saw_content = false
+                    capped = false
+                    p.skip_value()?
+                } else {
+                    out.clear()
+                    let _ = extract_text_pull_into(mut p, .Some(max_preview), mut out, mut tmp)?
+                    saw_content = true
+                    capped = false
+                }
+            } else if role.is_empty() {
+                // Content precedes role: extract once into the bounded scratch buffer so normal user/assistant
+                // messages stay single-pass and huge reversed toolResults never allocate past 8 KiB.
+                content_start = p.offset()
+                out.clear()
+                capped = extract_text_pull_into(mut p, .Some(max_preview), mut out, mut tmp)?
+                saw_content = true
             } else {
                 saw_content = false
-                snippet = extract_text_pull(mut p)?
+                capped = false
+                p.skip_value()?
             }
         } else {
             p.skip_value()?
         }
     }
-    if saw_content && (role == "user" || role == "assistant") {
+    if role != "user" && role != "assistant" {
+        out.clear()
+        return
+    }
+    // Only re-parse if the very first user prompt arrived before role and exceeded 8 KiB.
+    if saw_content && capped && role == "user" && need_first {
+        out.clear()
         let cp = std.json.Pull.new(line[content_start..])
-        snippet = extract_text_pull(mut cp)?
+        let _ = extract_text_pull_into(mut cp, .None, mut out, mut tmp)?
     }
 }
 
-priv fn extract_text_pull(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+priv fn push_bounded_bytes(mut out: std.bytes.Bytes, src: [u8], limit: Option<u64>) -> bool {
+    if src.is_empty() { return false }
+    if limit is .Some(cap) {
+        if out.len() >= cap { return true }
+        let avail = cap - out.len()
+        if src.len() <= avail {
+            out.push_bytes(src)
+            return false
+        }
+        let cut = std.bytes.utf8_rewind_incomplete(src, avail)
+        if cut > 0 { out.push_bytes(src[0..cut]) }
+        return true
+    }
+    out.push_bytes(src)
+    false
+}
+
+// Appends extracted text directly into `out`. Returns true if `limit` stopped further accumulation.
+priv fn extract_text_pull_into(mut p: std.json.Pull, limit: Option<u64>, mut out: std.bytes.Bytes, mut tmp: std.bytes.Bytes) -> bool fails { std.json.Bad } {
     match p.peek_kind()? {
-        .Str => p.read_str()?,
+        .Str => {
+            tmp.clear()
+            let bytes = p.read_str_bytes(mut tmp)?
+            push_bounded_bytes(mut out, bytes, limit)
+        }
         .Array => {
-            let parts: Vec<str> = []
+            let truncated = false
+            let first = true
+            let part = std.bytes.Bytes.new()
             p.enter_array()?
             while p.next_elem_kind()? is .Some(kind) {
-                if !(kind is .Object) {
+                if !(kind is .Object) || truncated {
                     p.skip_value()?
                     continue
                 }
                 p.enter_object()?
                 let is_text = false
-                let val: str = ""
+                let has_text = false
+                part.clear()
                 while p.next_field_key()? is .Some(k) {
                     let kn = k.len()
                     if kn == 4 && std.json.key_eq(k, "type") {
                         if p.peek_kind()? is .Str { is_text = std.json.key_eq(p.read_str_raw()?, "text") } else { p.skip_value()? }
                     } else if kn == 4 && std.json.key_eq(k, "text") {
-                        if p.peek_kind()? is .Str { val = p.read_str()? } else { p.skip_value()? }
+                        if p.peek_kind()? is .Str {
+                            tmp.clear()
+                            part.clear()
+                            let b = p.read_str_bytes(mut tmp)?
+                            part.push_bytes(b)
+                            has_text = true
+                        } else {
+                            p.skip_value()?
+                        }
                     } else {
                         p.skip_value()?
                     }
                 }
-                if is_text { parts.push(val) }
+                if is_text {
+                    if !first {
+                        if push_bounded_bytes(mut out, b" ", limit) { truncated = true }
+                    }
+                    first = false
+                    if has_text && !truncated {
+                        if push_bounded_bytes(mut out, part.view_of(), limit) { truncated = true }
+                    }
+                }
             }
-            std.text.join(parts, " ")
+            truncated
         }
         _ => {
             p.skip_value()?
-            ""
+            false
         }
     }
 }
@@ -310,10 +390,11 @@ pub fn list_all_sessions(agent_dir: str) -> Vec<wire.SessionInfo> needs { std.sy
 pub fn latest_session(dir: str, only_cwd: Option<str>) -> Option<str> needs { std.sys.Fs } {
     let best: Option<str> = .None
     let best_ns: i64 = 0
+    let buf = std.bytes.Bytes.with_capacity(HEADER_CHUNK)
     for path in session_files(dir) {
         let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { continue }
         if best is .Some(_) && st.modified.ns <= best_ns { continue }
-        let .Some(header) = session_header(path) else { continue }
+        let .Some(header) = session_header_with(path, mut buf) else { continue }
         if !cwd_matches(header.cwd, only_cwd) { continue }
         best_ns = st.modified.ns
         best = .Some(path.clone())

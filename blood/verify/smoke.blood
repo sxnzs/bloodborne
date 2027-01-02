@@ -1,0 +1,150 @@
+// Release archive smoke test replacing inline bash in .github/workflows/verify-native.yml.
+namespace verify
+
+/// Returns the parent directory of `archive_path`, or `"."` when it has no slash.
+pub fn parent_dir_of(archive_path: str) -> str {
+    let p = std.path.parent(archive_path) catch {
+        std.NotFound { .. } => ".",
+    }
+    if p.is_empty() { "." } else { p }
+}
+
+/// Returns the expected extracted binary path relative to the extraction directory.
+pub fn archive_binary_relpath(version: str, os_name: str, arch: str) -> str {
+    "bloodborne-v$version-$os_name-$arch/bloodborne"
+}
+
+/// Validates `--version` and `doctor` outputs from an extracted release archive.
+pub fn check_archive_smoke_outputs(expected_ver: str, got_ver: str, doctor_out: str) -> Option<str> {
+    let trimmed = got_ver.trim()
+    if trimmed != expected_ver {
+        return .Some("archive binary reported version '$trimmed', expected '$expected_ver'")
+    }
+    let needle = "[ok] bloodborne $expected_ver"
+    if !doctor_out.contains(needle) {
+        return .Some("unexpected doctor output (missing '$needle')")
+    }
+    .None
+}
+
+priv fn smoke_fail(msg: str, opts: SmokeArchiveOptions, diag: str) -> u8 needs { std.sys.Stdio } {
+    let repro = "cd blood && blood run verify -- smoke-archive ${opts.archive} ${opts.os_name} ${opts.arch}"
+    let step = StepResult { name: "smoke-archive", ok: false, elapsed_ms: 0, detail: msg.clone(), repro }
+    std.sys.Stdio.eprintln(format_step_fail(step, diag))
+    1
+}
+
+priv fn verify_sha256sums(archive_dir: str) -> Result<(), str> needs { std.sys.Process } {
+    let sha_cmd = std.sys.command("sha256sum")
+    std.sys.in_dir(mut sha_cmd, archive_dir)
+    std.sys.arg(mut sha_cmd, "-c")
+    std.sys.arg(mut sha_cmd, "SHA256SUMS")
+    let out: Option<std.sys.Output> = try std.sys.Process.run_status(sha_cmd)
+    let chosen = match out {
+        .Some(o) => o,
+        .None => {
+            let alt = std.sys.command("shasum")
+            std.sys.in_dir(mut alt, archive_dir)
+            std.sys.arg(mut alt, "-a")
+            std.sys.arg(mut alt, "256")
+            std.sys.arg(mut alt, "-c")
+            std.sys.arg(mut alt, "SHA256SUMS")
+            std.sys.Process.run_status(alt) catch {
+                std.sys.IoError { path, kind, .. } => return .Err("failed to run sha256sum/shasum (${kind.message()} at $path)"),
+            }
+        }
+    }
+    match chosen.status {
+        .Code { code } => {
+            if code == 0 {
+                .Ok(())
+            } else {
+                .Err("${chosen.stdout}${chosen.stderr}")
+            }
+        }
+        _ => .Err("checksum command terminated abnormally"),
+    }
+}
+
+/// Verifies `SHA256SUMS`, extracts the archive to a temp dir, runs `--version` and `doctor`, and cleans up.
+pub fn run_smoke_archive(opts: SmokeArchiveOptions) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let blood_dir = resolve_blood_dir()
+    let pkg_text = std.sys.Fs.read_text(join_rel(blood_dir, "app/package.blood")) catch {
+        std.sys.IoError { path, kind, .. } => return smoke_fail("read app/package.blood failed (${kind.message()} at $path)", opts, ""),
+        std.Malformed { .. } => return smoke_fail("app/package.blood is not valid UTF-8", opts, ""),
+    }
+    let expected = parse_version_from_package(pkg_text) ?? ""
+    if expected.is_empty() {
+        return smoke_fail("could not parse version from app/package.blood", opts, "")
+    }
+    if !path_exists(opts.archive) {
+        return smoke_fail("archive not found: ${opts.archive}", opts, "")
+    }
+
+    let archive_dir = parent_dir_of(opts.archive)
+    match verify_sha256sums(archive_dir) {
+        .Ok(()) => {}
+        .Err(diag) => return smoke_fail("SHA256SUMS verification failed", opts, diag),
+    }
+
+    let tmp = std.r#test.TempDir.with_prefix("bloodborne-smoke-") catch {
+        std.sys.IoError { path, kind, .. } => return smoke_fail("failed to create temp dir (${kind.message()} at $path)", opts, ""),
+    }
+    let tmp_path = tmp.path().clone()
+    let extract_dir = "$tmp_path/extract"
+    let smoke_home = "$tmp_path/home"
+    let rc = run_smoke_archive_in(opts, expected, extract_dir, smoke_home)
+    close_temp_dir(move tmp)
+    rc
+}
+
+priv fn run_smoke_archive_in(
+    opts: SmokeArchiveOptions,
+    expected: str,
+    extract_dir: str,
+    smoke_home: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    std.sys.Fs.create_dir(extract_dir) catch {
+        std.sys.IoError { path, kind, .. } => return smoke_fail("mkdir failed (${kind.message()} at $path)", opts, ""),
+    }
+    std.sys.Fs.create_dir(smoke_home) catch {
+        std.sys.IoError { path, kind, .. } => return smoke_fail("mkdir failed (${kind.message()} at $path)", opts, ""),
+    }
+
+    let tar_cmd = std.sys.command("tar")
+    std.sys.arg(mut tar_cmd, "-xzf")
+    std.sys.arg(mut tar_cmd, opts.archive)
+    std.sys.arg(mut tar_cmd, "-C")
+    std.sys.arg(mut tar_cmd, extract_dir)
+    let tar_out = std.sys.Process.run_status(tar_cmd) catch {
+        std.sys.IoError { path, kind, .. } => return smoke_fail("tar failed to start (${kind.message()} at $path)", opts, ""),
+    }
+    match tar_out.status {
+        .Code { code } => {
+            if code != 0 {
+                return smoke_fail("tar extract failed (exit $code)", opts, "${tar_out.stdout}${tar_out.stderr}")
+            }
+        }
+        _ => return smoke_fail("tar extract terminated abnormally", opts, ""),
+    }
+
+    let bin = join_rel(extract_dir, archive_binary_relpath(expected, opts.os_name, opts.arch))
+    if !path_exists(bin) {
+        return smoke_fail("extracted binary missing: $bin", opts, "")
+    }
+
+    let got_ver = run_isolated_smoke(bin, smoke_home, ["--version"], "--version") catch {
+        std.sys.IoError { .. } => return smoke_fail("archive --version failed", opts, ""),
+    }
+    let doctor = run_isolated_smoke(bin, smoke_home, ["doctor"], "doctor") catch {
+        std.sys.IoError { .. } => return smoke_fail("archive doctor failed", opts, ""),
+    }
+    if check_archive_smoke_outputs(expected, got_ver, doctor) is .Some(reason) {
+        return smoke_fail(reason, opts, doctor)
+    }
+
+    stdout_ln("[ok] smoke-archive (bloodborne $expected, ${opts.os_name}-${opts.arch})") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}

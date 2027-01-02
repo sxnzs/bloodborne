@@ -1,0 +1,68 @@
+// Offline unit tests for verify/common.blood.
+namespace verify
+
+test "blood_version_matches accepts exact and build-tagged strings" {
+    assert(blood_version_matches("blood 0.0.30", "0.0.30"))
+    assert(blood_version_matches("blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)\n", "0.0.30"))
+    assert(!blood_version_matches("blood 0.0.301", "0.0.30"))
+    assert(!blood_version_matches("blood 0.0.29", "0.0.30"))
+    assert(!blood_version_matches("other 0.0.30", "0.0.30"))
+}
+
+test "parse_version_from_package extracts quoted version" {
+    let manifest = "Package {\n    name: \"app\"\n    version: \"0.5.3\"\n    entry: \"app.main\"\n}\n"
+    assert(parse_version_from_package(manifest) == .Some("0.5.3"))
+    assert(parse_version_from_package("Package { name: \"app\" }").is_none())
+    let ws = "Workspace {\n    members: [\"app\"]\n    toolchain: \"0.0.30\"\n}\n"
+    assert(parse_toolchain_from_workspace(ws) == .Some("0.0.30"))
+    assert(parse_toolchain_from_workspace("Workspace {}").is_none())
+}
+
+test "parse_mem_total_kb and should_limit_jobs" {
+    let meminfo = "MemTotal:       16384000 kB\nMemFree:        12000000 kB\n"
+    let kb = parse_mem_total_kb(meminfo) ?? 0
+    assert(kb == 16384000)
+    assert(should_limit_jobs(kb))
+    assert(should_limit_jobs(16_777_216))
+    assert(!should_limit_jobs(16_777_217))
+}
+
+test "median and p95 for u64 and f64" {
+    let odd: [u64] = [30, 10, 20]
+    assert(median_u64(odd) == 20)
+    let even: [u64] = [40, 10, 30, 20]
+    assert(median_u64(even) == 25)
+    let many: [u64] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    assert(p95_u64(many) == 19)
+    let fs: [f64] = [3.0, 1.0, 2.0, 4.0]
+    assert(median_f64(fs) == 2.5)
+    assert(median_u64([]) == 0)
+    assert(p95_u64([]) == 0)
+    assert(median_f64([]) == 0.0)
+}
+
+test "fmt_fixed and fmt_ns_ms format decimals cleanly" {
+    assert(fmt_fixed(12.345, 2) == "12.35")
+    assert(fmt_fixed(0.004, 3) == "0.004")
+    assert(fmt_fixed(7.9, 0) == "8")
+    assert(fmt_ns_ms(2_500_000, 1) == "2.5")
+}
+
+test "env_with_override replaces or appends" {
+    let base: [(str, str)] = [("PATH", "/usr/bin"), ("BLOOD_JOBS", "8")]
+    let replaced = env_with_override(base, "BLOOD_JOBS", "4")
+    assert(replaced.len() == 2)
+    assert(replaced[1] == "BLOOD_JOBS=4")
+    let added = env_with_override(base, "BLOOD_DB", "/tmp/db")
+    assert(added.len() == 3)
+    assert(added[2] == "BLOOD_DB=/tmp/db")
+}
+
+test "join_rel preserves dir when name is empty" {
+    assert(join_rel(".", "") == ".")
+    assert(join_rel("vm", "") == "vm")
+    assert(join_rel(".", "vm") == "vm")
+    assert(join_rel("", "vm") == "vm")
+    assert(join_rel("vm", "eval.blood") == "vm/eval.blood")
+    assert(join_rel("vm/", "eval.blood") == "vm/eval.blood")
+}

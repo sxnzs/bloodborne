@@ -111,7 +111,7 @@ test "images are recognised by content and attached" {
         std.sys.Fs.write("/shot.txt", png.clone())?
         let got = blocks("/", "{\"path\":\"shot.txt\"}")
         assert got.len() == 2
-        assert got[0u64] is .Text { text: "Read image file [image/png]", .. }
+        assert got[0u64] is .Text { text: "Read image file shot.txt [image/png]", .. }
         match got[1u64] {
             .Image { data, mime } => {
                 assert mime == "image/png"
@@ -152,7 +152,7 @@ test "a BMP is sent as PNG and a large picture is shrunk" {
     provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live, wire.Abort.Never } {
         std.sys.Fs.write("/a.bmp", image.bmp_encode(pixels(4u32, 3u32))?)?
         let bmp = blocks("/", "{\"path\":\"a.bmp\"}")
-        assert bmp[0u64] is .Text { text: "Read image file [image/png]\n[Image converted from image/bmp to image/png.]", .. }
+        assert bmp[0u64] is .Text { text: "Read image file a.bmp [image/png]\n[Image converted from image/bmp to image/png.]", .. }
         std.sys.Fs.write("/wide.png", image.png_encode(pixels(2400u32, 100u32))?)?
         let wide = blocks("/", "{\"path\":\"wide.png\"}")
         match wide[0u64] {
@@ -160,7 +160,7 @@ test "a BMP is sent as PNG and a large picture is shrunk" {
             _ => assert false,
         }
         std.sys.Fs.write("/bad.gif", std.bytes.of_str("GIF89a but truncated"))?
-        assert read_text_of("/", "{\"path\":\"bad.gif\"}") == "Read image file [image/gif]\n[Image omitted: could not be resized below the inline image size limit.]"
+        assert read_text_of("/", "{\"path\":\"bad.gif\"}") == "Read image file bad.gif [image/gif]\n[Image omitted: could not be resized below the inline image size limit.]"
     }
 }
 
@@ -244,5 +244,34 @@ test "check_file_size allows files at limit and refuses oversized files" {
     if too_big is .Err(r) {
         assert r.message.contains("huge.bin")
         assert r.message.contains("too large")
+    }
+}
+
+test "streaming read slices across chunk boundaries and tracks full SHA-256 digest" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Live, wire.Abort.Never } {
+        let lines: Vec<str> = []
+        let pad = std.text.repeat("a", 40)
+        for i in 1u64..2201 {
+            lines.push("L$i:$pad")
+        }
+        let body = std.text.join(lines, "\n")
+        assert body.len > 90000
+        put("/stream.txt", body)?
+        let got_digest = ""
+        let args = decode_args("read", READ_SCHEMA, "{\"path\":\"stream.txt\",\"offset\":1500,\"limit\":3}")?
+        let (outcome, range) = read_range_digest(setup_in("/"), args, true) { _path, hex =>
+            got_digest = hex.clone()
+        }?
+        let expected_lines = "L1500:$pad\nL1501:$pad\nL1502:$pad"
+        assert range == .Some(expected_lines.clone())
+        assert said(outcome) == "$expected_lines\n\n[698 more lines in file. Use offset=1503 to continue.]"
+        let expected_hex = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(body).view_of()))
+        assert got_digest == expected_hex
+        // Truncated read without limit still reports exact totalLines in details.
+        let full_args = decode_args("read", READ_SCHEMA, "{\"path\":\"stream.txt\"}")?
+        let (full_out, full_range) = read_range_digest(setup_in("/"), full_args, false) { _, _ => () }?
+        assert full_range.is_none()
+        assert full_out.details.contains("\"totalLines\":2200,")
+        assert full_out.details.contains("\"truncatedBy\":\"bytes\",")
     }
 }
