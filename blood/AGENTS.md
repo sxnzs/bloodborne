@@ -18,6 +18,9 @@ Run these in `blood/`:
 
 ## Rules
 
+- Keep Bloodborne faster, more concise, and more token-efficient than vanilla Pi. Reject workarounds; fix root causes and keep cold bugfixes simple.
+- Treat caches, timeouts, limits, and caps as crutches until the underlying code path is fast; keep only genuine security or protocol bounds (such as Hunt Mode VM isolation or external API payload limits).
+- For hot paths and scaling bottlenecks, compute the hardware bound first (memory/disk bandwidth, cycles, cores, 8.33 ms 120 Hz frame budget, token budget), iterate until near it, and keep only measured gains.
 - No function in `vm` may have a `std.sys` service in its `needs`. That is what keeps Hunt Mode programs away from the machine: a program asks for a tool with `vm.Step.Call`, and `tools/cli/blood_tool.blood` decides and runs it. `caps: []` in the manifest does not enforce this in Blood 0.0.19; it only stops a package from providing real layers.
 - `README.md` says which package may depend on which; add no other edge. `front` never calls a provider or a tool; it sends commands and shows events.
 - A folder inside a package is only a place and keeps the package's namespace. A new `package.blood` is for a boundary of capabilities, C code or optional dependencies.

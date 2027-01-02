@@ -12,6 +12,14 @@
 - When the user asks a question, answer it first before making edits or running implementation commands.
 - When responding to user feedback or an analysis, explicitly say whether you agree or disagree before saying what you changed.
 
+## Engineering Doctrine
+
+- Goal: keep Bloodborne faster, more concise, and more token-efficient than vanilla Pi.
+- Reject workarounds; take the hard, right fix and fix root causes.
+- Treat caching, timeouts, limits, and caps as crutches until the underlying code path is fast. Distinguish performance crutches from genuine security or protocol bounds (for example, Hunt Mode VM isolation or external API payload limits).
+- Push hot paths and scaling bottlenecks to the limits of physics: compute the hardware bound first (memory/disk bandwidth, CPU cycles, core count, 8.33 ms 120 Hz frame budget, token budget), iterate until near it, and keep only measured gains.
+- Keep cold bugfixes simple.
+
 ## Code Quality
 
 - Read files in full before wide-ranging changes, before editing files you have not fully inspected, and when asked to investigate or audit. Do not rely on search snippets for broad changes.
