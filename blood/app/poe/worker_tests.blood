@@ -142,10 +142,27 @@ priv fn poe_test_env() -> std.sys.EnvMap needs { std.sys.Env } fails { std.Malfo
     std.sys.EnvMap.from(poe_bus_vars())?
 }
 
+// Without a Linux sandbox the worker must stop before a review, and leave the project alone.
+priv fn poe_assert_worker_refuses() needs { std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, PoeFault } {
+    let f = poe_fixture()?
+    defer poe_test_remove(f.root)
+    let before: str = ""
+    poe_digest(f.project, mut before)?
+    let script = std.sync.Shared.new_mutex(PoeScript { fix: POE_FIXED })
+    defer std.sync.Shared.release_mutex(move script)
+    let job = poe_test_chain(f, script, .None)?
+    assert job.state != .ReadyForReview && job.artifacts.is_empty()
+    assert poe_script_copy(script).stages.is_empty()
+    let after: str = ""
+    poe_digest(f.project, mut after)?
+    assert after == before
+}
+
 test "red before, green after, and the original checkout is byte for byte unchanged" {
     provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
         let vars = poe_test_env()?
         provide { std.sys.Env.Fixed(vars) } {
+            if !poe_linux_sandbox() { poe_assert_worker_refuses()?; return }
             let f = poe_fixture()?
             defer poe_test_remove(f.root)
             let before: str = ""
@@ -179,6 +196,7 @@ test "after a restart behind Prepare, Verify uses the saved patch without anothe
     provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
         let vars = poe_test_env()?
         provide { std.sys.Env.Fixed(vars) } {
+            if !poe_linux_sandbox() { poe_assert_worker_refuses()?; return }
             let f = poe_fixture()?
             defer poe_test_remove(f.root)
             let script = std.sync.Shared.new_mutex(PoeScript { fix: POE_FIXED })
@@ -209,6 +227,7 @@ test "a wrong fix gets one repair, then the job fails and stays visible" {
     provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
         let vars = poe_test_env()?
         provide { std.sys.Env.Fixed(vars) } {
+            if !poe_linux_sandbox() { poe_assert_worker_refuses()?; return }
             let f = poe_fixture()?
             defer poe_test_remove(f.root)
             let script = std.sync.Shared.new_mutex(PoeScript { fix: "def add(a, b):\n    return a * b\n" })
@@ -233,6 +252,7 @@ test "a commit between Prepare and Verify makes the job stale" {
     provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
         let vars = poe_test_env()?
         provide { std.sys.Env.Fixed(vars) } {
+            if !poe_linux_sandbox() { poe_assert_worker_refuses()?; return }
             let f = poe_fixture()?
             defer poe_test_remove(f.root)
             let script = std.sync.Shared.new_mutex(PoeScript { fix: POE_FIXED })
@@ -250,6 +270,7 @@ test "a changed patch byte blocks Verify, and a stopped job runs nothing more" {
     provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
         let vars = poe_test_env()?
         provide { std.sys.Env.Fixed(vars) } {
+            if !poe_linux_sandbox() { poe_assert_worker_refuses()?; return }
             let f = poe_fixture()?
             defer poe_test_remove(f.root)
             let script = std.sync.Shared.new_mutex(PoeScript { fix: POE_FIXED })
@@ -271,6 +292,7 @@ test "a check that already passes wakes no model" {
     provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
         let vars = poe_test_env()?
         provide { std.sys.Env.Fixed(vars) } {
+            if !poe_linux_sandbox() { poe_assert_worker_refuses()?; return }
             let root = poe_test_dir()?
             defer poe_test_remove(root)
             let project = poe_test_project(root)?
@@ -337,6 +359,7 @@ test "stop during a stage cancels the job and its late result changes nothing" {
     provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
         let vars = poe_test_env()?
         provide { std.sys.Env.Fixed(vars) } {
+            if !poe_linux_sandbox() { poe_assert_worker_refuses()?; return }
             let f = poe_fixture()?
             defer poe_test_remove(f.root)
             let script = std.sync.Shared.new_mutex(PoeScript { fix: POE_FIXED, stop_dir: f.state.clone() })
@@ -398,6 +421,7 @@ test "a commit after Report makes the review stale before it is shown or complet
     provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
         let vars = poe_test_env()?
         provide { std.sys.Env.Fixed(vars) } {
+            if !poe_linux_sandbox() { poe_assert_worker_refuses()?; return }
             for complete in [false, true] {
                 let f = poe_fixture()?
                 defer poe_test_remove(f.root)
@@ -423,6 +447,7 @@ test "the reason for request-changes reaches the next Prepare" {
     provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
         let vars = poe_test_env()?
         provide { std.sys.Env.Fixed(vars) } {
+            if !poe_linux_sandbox() { poe_assert_worker_refuses()?; return }
             let f = poe_fixture()?
             defer poe_test_remove(f.root)
             let script = std.sync.Shared.new_mutex(PoeScript { fix: POE_FIXED })
@@ -442,6 +467,7 @@ test "an unfinished Prepare publishes nothing, and Report stands on host facts w
     provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
         let vars = poe_test_env()?
         provide { std.sys.Env.Fixed(vars) } {
+            if !poe_linux_sandbox() { poe_assert_worker_refuses()?; return }
             for report_fails in [false, true] {
                 let f = poe_fixture()?
                 defer poe_test_remove(f.root)
@@ -462,6 +488,7 @@ test "code that exits or skips its way to exit 0 is not a fix" {
     provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
         let vars = poe_test_env()?
         provide { std.sys.Env.Fixed(vars) } {
+            if !poe_linux_sandbox() { poe_assert_worker_refuses()?; return }
             for fix in ["import os\nos._exit(0)\n", "import unittest\ndef add(a, b):\n    raise unittest.SkipTest(\"no\")\n"] {
                 let f = poe_fixture()?
                 defer poe_test_remove(f.root)
@@ -493,6 +520,7 @@ test "a healthy project with data files is never reported as reproduced" {
     provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
         let vars = poe_test_env()?
         provide { std.sys.Env.Fixed(vars) } {
+            if !poe_linux_sandbox() { poe_assert_worker_refuses()?; return }
             // The first is copied, so the check passes; the second is not, and the check names it.
             for (name, said) in [("data.json", "exited 0 on the base revision"), ("data.bin", "names tests/data.bin")] {
                 let root = poe_data_project(name)?

@@ -26,8 +26,22 @@ priv fn poe_probe(dir: str, stage: wire.PoeStage, script: str, timeout_s: u64) -
     provide { wire.Abort.Never } { run_poe_sandbox_check(PoeSandboxHost {}, poe_probe_check(dir, stage, timeout_s))? }
 }
 
+// macOS has no bubblewrap or systemd-run. The check must refuse, and the probe file must not run.
+priv fn poe_assert_sandbox_refused() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, PoeFault } {
+    let vars = std.sys.EnvMap.from(poe_bus_vars())?
+    let root = poe_test_dir()?
+    defer poe_test_remove(root)
+    let sentinel = std.path.join(root, "ran")
+    poe_test_write(root, "tests/test_probe.py", "open(\"$sentinel\", \"w\")\n")?
+    provide { std.sys.Env.Fixed(vars), wire.Abort.Never } {
+        assert (try run_poe_sandbox_check(PoeSandboxHost {}, poe_probe_check(root, .Investigate, 10))) is .Err(.Refused { .. })
+        assert !std.sys.Fs.exists(sentinel)?
+    }
+}
+
 test "the sandbox hides the home, network, sockets, git metadata and keys, and writes stay in a throwaway overlay" {
     provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        if !poe_linux_sandbox() { poe_assert_sandbox_refused()?; return }
         let real_home = std.sys.Env.var_non_empty("HOME") ?? "/root"
         let vars = std.sys.EnvMap.from(poe_bus_vars())?
         let root = poe_test_dir()?
@@ -69,6 +83,7 @@ test "the sandbox hides the home, network, sockets, git metadata and keys, and w
 
 test "a writable stage writes to a throwaway overlay, and output is redacted and bounded" {
     provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        if !poe_linux_sandbox() { poe_assert_sandbox_refused()?; return }
         let vars = std.sys.EnvMap.from(poe_bus_vars())?
         let root = poe_test_dir()?
         defer poe_test_remove(root)
@@ -110,6 +125,7 @@ test "without bubblewrap or systemd-run nothing runs, and an unlisted command is
 
 test "a timeout kills the whole process group, also a child that left its session, and returns promptly" {
     provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
+        if !poe_linux_sandbox() { poe_assert_sandbox_refused()?; return }
         let vars = std.sys.EnvMap.from(poe_bus_vars())?
         let root = poe_test_dir()?
         defer poe_test_remove(root)
@@ -136,15 +152,17 @@ test "a timeout kills the whole process group, also a child that left its sessio
 test "a timed out command takes its whole process group with it, without any sandbox" {
     provide { std.sys.Host, std.sys.FsSys, std.tasks.Tasks.Deterministic } {
         let marker = "${500000 + std.sys.Process.pid().to_u64()}"
-        let env: Vec<str> = ["PATH=/usr/bin"]
-        let script = "/usr/bin/sleep \"$$1\" & /usr/bin/sleep \"$$1\" & /usr/bin/sleep 0.2; /usr/bin/pgrep -c -f \"^/usr/bin/sleep $$1\"; wait"
+        let env: Vec<str> = ["PATH=/usr/bin:/bin"]
+        let sleep = if std.os.target() is .MacOs { "/bin/sleep" } else { "/usr/bin/sleep" }
+        let shell = if std.os.target() is .MacOs { "/bin/sh" } else { "/usr/bin/sh" }
+        let script = "$sleep \"$$1\" & $sleep \"$$1\" & $sleep 0.2; /usr/bin/pgrep -c -f \"^$sleep $$1\"; wait"
         provide { wire.Abort.Never } {
-            let ran = poe_exec("/usr/bin/sh", ["-c", script, "sh", marker.clone()], env, 1500, 4096)?
+            let ran = poe_exec(shell, ["-c", script, "sh", marker.clone()], env, 1500, 4096)?
             // Both ran before the timeout.
             assert ran.timed_out && poe_text(ran.out.view_of(), "pgrep")? == "2\n"
             let left = true
             for _ in 0..100 {
-                if poe_exec("/usr/bin/pgrep", ["-f", "^/usr/bin/sleep $marker"], env, 10_000, 4096)?.code == 1 { left = false; break }
+                if poe_exec("/usr/bin/pgrep", ["-f", "^$sleep $marker"], env, 10_000, 4096)?.code == 1 { left = false; break }
             }
             assert !left
         }

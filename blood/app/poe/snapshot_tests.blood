@@ -2,12 +2,16 @@
 namespace app
 
 // A disposable folder directly under /tmp: the sandbox refuses hidden path parts, which TempDir names have.
+// resolve() so macOS /tmp, a symlink to /private/tmp, is not the path Poe is given.
 priv fn poe_test_dir() -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let nonce = std.sys.Random.bytes(8) catch { _ => fail std.sys.IoError { path: "/tmp", kind: .NotFound } }
     let dir = "/tmp/poe-test-${std.enc.hex_str(nonce.view_of())}"
     std.sys.Fs.create_dir_mode(dir, 0o700)?
-    dir
+    std.sys.Fs.resolve(dir)?
 }
+
+// The live sandbox is Linux-only: bubblewrap, systemd-run and a user bus.
+priv fn poe_linux_sandbox() -> bool { std.os.target() is .Linux }
 
 priv fn poe_test_remove(dir: str) needs { std.sys.Fs } {
     let gone = try std.sys.Fs.remove_tree(dir)
