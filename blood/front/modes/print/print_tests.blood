@@ -24,6 +24,14 @@ priv fn reply(text: str, stop: wire.StopReason, error: Option<str>) -> wire.Assi
 }
 
 priv fn script(kind: str, prompt: str) -> Vec<wire.Event> {
+    if kind == "read-only" {
+        return [
+            .Reset { messages: [.Assistant(reply("old answer", .Stop, .None))] },
+            .Status(wire.Status { cwd: "/w", busy: true }),
+            .Notice { text: "session.jsonl: Permission denied", is_error: true },
+            .Settled { aborted: false },
+        ]
+    }
     let user: wire.Message = .User { content: [.Text { text: prompt.clone() }], at_ms: 1 }
     let done = if kind == "error" {
         reply("", .Error, .Some("bad key"))
@@ -89,6 +97,16 @@ test "text mode sends a failed reply to stderr and exits 1" {
         assert ran.code == 1
         assert ran.out == ""
         assert ran.err == "bad key\n"
+    }
+}
+
+// Regression for #37.
+test "text mode reports a failed prompt instead of printing the previous session reply" {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let ran = run_script("read-only", .Text, ["new question"])?
+        assert ran.out == ""
+        assert ran.err == "session.jsonl: Permission denied\n"
+        assert ran.code == 1
     }
 }
 
