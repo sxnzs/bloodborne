@@ -23,6 +23,18 @@ test "parse_args defaults to verify" {
         }
         _ => assert(false),
     }
+    let g0 = parse_args(["bloodborne-gates"]) catch { BadArgs { .. } => return assert(false) }
+    match g0 {
+        .BloodborneGates { opts } => assert(!opts.ci),
+        _ => assert(false),
+    }
+    let g1 = parse_args(["bloodborne-gates", "--ci"]) catch { BadArgs { .. } => return assert(false) }
+    match g1 {
+        .BloodborneGates { opts } => assert(opts.ci),
+        _ => assert(false),
+    }
+    let bad_g: Option<Command> = try parse_args(["bloodborne-gates", "--parallel"])
+    assert(bad_g.is_none())
 }
 
 test "parse_args parses bench flags and defaults" {

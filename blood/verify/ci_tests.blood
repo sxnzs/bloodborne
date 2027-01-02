@@ -54,3 +54,41 @@ test "format_step_summary_md renders table, escapes pipes, and includes REPRO on
     assert(md.contains("Total: 700ms | Binary: 12345 bytes"))
     assert(md.contains("REPRO: `scripts/verify-native.sh`"))
 }
+
+test "write_github_step_summary appends and preserves pre-existing content" {
+    let summary_path = "step-summary.md"
+    let steps_a: [StepResult] = [
+        StepResult { name: "check", ok: true, elapsed_ms: 10, detail: "", repro: "cd blood && blood check" },
+    ]
+    let steps_b: [StepResult] = [
+        StepResult { name: "smoke", ok: true, elapsed_ms: 20, detail: "bloodborne 0.5.3", repro: "" },
+    ]
+    let env_map = std.sys.EnvMap.from([("GITHUB_STEP_SUMMARY", summary_path.clone())])?
+    provide { std.sys.Env.Fixed(env_map), std.sys.MemFs, std.sys.Stdio.Capture } {
+        // File without trailing newline: existing content must remain intact and heading on its own line.
+        std.sys.write_text(summary_path, "### prior step\nprior line") catch { std.sys.IoError { .. } => return assert(false) }
+        write_github_step_summary(steps_a, true, 10, .None)
+        write_github_step_summary(steps_b, true, 20, .Some(42))
+        let out = std.sys.Fs.read_text(summary_path) catch {
+            std.sys.IoError { .. } => return assert(false),
+            std.Malformed { .. } => return assert(false),
+        }
+        assert(out.starts_with("### prior step\nprior line\n### verify - ok\n"))
+        assert(out.contains("| `check` | ok | 10ms |  |"))
+        assert(out.contains("| `smoke` | ok | 20ms | bloodborne 0.5.3 |"))
+        assert(out.contains("Total: 20ms | Binary: 42 bytes"))
+
+        // Missing file is created by OpenHow.Append.
+        let fresh_path = "fresh-summary.md"
+        let fresh_env = std.sys.EnvMap.from([("GITHUB_STEP_SUMMARY", fresh_path.clone())])?
+        provide { std.sys.Env.Fixed(fresh_env) } {
+            write_github_step_summary(steps_a, true, 10, .None)
+        }
+        let fresh = std.sys.Fs.read_text(fresh_path) catch {
+            std.sys.IoError { .. } => return assert(false),
+            std.Malformed { .. } => return assert(false),
+        }
+        assert(fresh.contains("### verify - ok"))
+        assert(fresh.contains("| `check` | ok | 10ms |  |"))
+    }
+}

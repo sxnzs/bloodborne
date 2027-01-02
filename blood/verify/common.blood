@@ -35,22 +35,6 @@ priv fn parse_quoted_field(text: str, key: str) -> Option<str> {
     .None
 }
 
-/// Parses `VmHWM:\t<N> kB` from Linux `/proc/<pid>/status`.
-pub fn parse_vmhwm_kb(status_text: str) -> Option<u64> {
-    for raw_line in status_text.lines() {
-        let line = raw_line.trim()
-        if line.starts_with("VmHWM:") {
-            let rest = line[6..line.len()].trim()
-            let digits = first_token(rest)
-            let parsed: Option<u64> = try std.num.parse_u64(digits)
-            if parsed.is_some() {
-                return parsed
-            }
-        }
-    }
-    .None
-}
-
 /// Parses `MemTotal: <N> kB` from Linux `/proc/meminfo`.
 pub fn parse_mem_total_kb(meminfo: str) -> Option<u64> {
     for raw_line in meminfo.lines() {
@@ -249,13 +233,28 @@ pub fn resolve_blood_dir() -> str needs { std.sys.Fs } {
     }
 }
 
-/// Reads `/proc/<pid>/status` and returns `VmHWM` in KiB, or 0 when unavailable (e.g. non-Linux).
-pub fn read_proc_vmhwm_kb(pid: u32) -> u64 needs { std.sys.Fs } {
-    let bytes = std.sys.Fs.read("/proc/$pid/status") catch {
-        std.sys.IoError { .. } => return 0,
+/// Detaches `child`, reaps it with `wait4(2)` (portable on Linux and macOS), asserts exit code 0,
+/// and returns its peak RSS in bytes from `rusage.ru_maxrss`.
+pub fn wait_child_peak_rss(move child: std.sys.IoChild, path: str) -> Option<u64> needs { std.sys.Process } fails { std.sys.IoError } {
+    let pid: u32 = match child.detach() {
+        .Ok(p) => p,
+        .Err(std.sys.IoDetachError { child: detached_child, error }) => {
+            detached_child.abort()
+            fail error
+        }
     }
-    let text = str.from_utf8_lossy(bytes.view_of())
-    parse_vmhwm_kb(text) ?? 0
+    let (exit, usage) = std.perf.wait4_rusage(pid.to_i32()) catch {
+        std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: path.clone() },
+    }
+    match exit {
+        .Code { code } => {
+            if code != 0 {
+                fail std.sys.IoError { kind: .Other { code: code.to_i32() }, path: path.clone() }
+            }
+        }
+        _ => fail std.sys.IoError { kind: .Other { code: 1 }, path: path.clone() },
+    }
+    usage.peak_rss_bytes
 }
 
 /// Closes a temporary directory, logging any cleanup error to stderr instead of discarding it.

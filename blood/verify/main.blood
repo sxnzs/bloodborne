@@ -1,4 +1,4 @@
-// Entrypoint for `blood run verify -- [verify|bench|upstream|smoke-archive|help]`.
+// Entrypoint for `blood run verify -- [verify|bloodborne-gates|bench|upstream|smoke-archive|help]`.
 namespace verify
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
@@ -17,6 +17,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
             0
         }
         .Verify { opts } => run_verify(opts),
+        .BloodborneGates { opts } => run_bloodborne_gates(opts),
         .Bench { opts } => run_bench(opts),
         .Upstream { opts } => run_upstream(opts),
         .SmokeArchive { opts } => run_smoke_archive(opts),

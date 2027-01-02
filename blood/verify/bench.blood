@@ -19,7 +19,13 @@ priv struct BenchSession {
 priv struct RpcMeasure {
     answers: Vec<str>
     open_ns: u64
-    peak_bytes: u64
+    peak_bytes: Option<u64>
+    rest_ns: u64
+}
+
+priv struct RpcDriveResult {
+    answers: Vec<str>
+    open_ns: u64
     rest_ns: u64
 }
 
@@ -57,7 +63,7 @@ priv fn resolve_abs_path(p: str) -> str needs { std.sys.Fs } {
     std.sys.Fs.resolve(p) catch { std.sys.IoError { .. } => p.clone() }
 }
 
-priv fn rpc_session(target: RpcTarget, requests: [str], last: [str]) -> RpcMeasure needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+priv fn rpc_session(target: RpcTarget, requests: [str], last: [str]) -> RpcMeasure needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let start_timer = std.time.Timer.start()
     let cmd = std.sys.command(target.bin)
     std.sys.in_dir(mut cmd, target.cwd)
@@ -70,17 +76,14 @@ priv fn rpc_session(target: RpcTarget, requests: [str], last: [str]) -> RpcMeasu
     let child = std.sys.spawn_io(cmd, opts)?
     let res = try { drive_rpc_child(mut child, start_timer, target, requests, last)? }
     match res {
-        .Ok(measured) => {
-            let exit = child.wait()?
-            match exit {
-                .Code { code } => {
-                    if code != 0 {
-                        fail std.sys.IoError { kind: .Other { code: code.to_i32() }, path: target.bin.clone() }
-                    }
-                }
-                _ => fail std.sys.IoError { kind: .Other { code: 1 }, path: target.bin.clone() },
+        .Ok(driven) => {
+            let peak_bytes = wait_child_peak_rss(move child, target.bin)?
+            RpcMeasure {
+                answers: driven.answers,
+                open_ns: driven.open_ns,
+                peak_bytes,
+                rest_ns: driven.rest_ns,
             }
-            measured
         }
         .Err(err) => {
             child.abort()
@@ -89,9 +92,7 @@ priv fn rpc_session(target: RpcTarget, requests: [str], last: [str]) -> RpcMeasu
     }
 }
 
-priv fn drive_rpc_child(mut child: std.sys.IoChild, start_timer: std.time.Timer, target: RpcTarget, requests: [str], last: [str]) -> RpcMeasure needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
-    let pid = child.pid()
-
+priv fn drive_rpc_child(mut child: std.sys.IoChild, start_timer: std.time.Timer, target: RpcTarget, requests: [str], last: [str]) -> RpcDriveResult needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let req_bytes = std.bytes.Bytes.with_capacity(256)
     let id: u64 = 0
     for r in requests {
@@ -109,7 +110,6 @@ priv fn drive_rpc_child(mut child: std.sys.IoChild, start_timer: std.time.Timer,
 
     let answers: Vec<str> = []
     let open_ns: u64 = 0
-    let peak_bytes: u64 = 0
     let rest_timer = std.time.Timer.start()
     let closed = false
 
@@ -148,7 +148,6 @@ priv fn drive_rpc_child(mut child: std.sys.IoChild, start_timer: std.time.Timer,
                     open_ns = start_timer.elapsed_ns()
                 }
                 if answers.len() >= requests.len() {
-                    peak_bytes = read_proc_vmhwm_kb(pid) * 1024
                     rest_timer = std.time.Timer.start()
                     if !last.is_empty() {
                         let last_bytes = std.bytes.Bytes.with_capacity(last.len() * 48)
@@ -176,7 +175,7 @@ priv fn drive_rpc_child(mut child: std.sys.IoChild, start_timer: std.time.Timer,
         }
     }
     let rest_ns = rest_timer.elapsed_ns()
-    RpcMeasure { answers, open_ns, peak_bytes, rest_ns }
+    RpcDriveResult { answers, open_ns, rest_ns }
 }
 
 /// Returns true when a JSONL line is an RPC response object.
@@ -224,28 +223,9 @@ priv fn measure_startup_once(bin: str, cwd: str, home: str, args: [str]) -> Star
     let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }
     let timer = std.time.Timer.start()
     let child = std.sys.spawn_io(cmd, opts)?
-    let pid: u32 = match child.detach() {
-        .Ok(p) => p,
-        .Err(std.sys.IoDetachError { child: detached_child, error }) => {
-            detached_child.abort()
-            fail error
-        }
-    }
-    let waited = std.perf.wait4_rusage(pid.to_i32()) catch {
-        std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: bin.clone() },
-    }
+    let peak_rss_bytes = wait_child_peak_rss(move child, bin)?
     let elapsed_ns = timer.elapsed_ns()
-    let exit = waited.0
-    let usage = waited.1
-    match exit {
-        .Code { code } => {
-            if code != 0 {
-                fail std.sys.IoError { kind: .Other { code: code.to_i32() }, path: bin.clone() }
-            }
-        }
-        _ => fail std.sys.IoError { kind: .Other { code: 1 }, path: bin.clone() },
-    }
-    StartupSample { elapsed_ns, peak_rss_bytes: usage.peak_rss_bytes }
+    StartupSample { elapsed_ns, peak_rss_bytes }
 }
 
 priv fn ordered_subjects(subjects: [Subject], round: u64) -> Vec<Subject> {
@@ -323,7 +303,7 @@ priv fn subject_index(subjects: [Subject], name: str) -> u64 {
     0
 }
 
-priv fn build_session_table(subjects: [Subject], sessions: [BenchSession], cwd: str, home: str, runs: u64, include_list_models: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+priv fn build_session_table(subjects: [Subject], sessions: [BenchSession], cwd: str, home: str, runs: u64, include_list_models: bool) -> str needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let rows: Vec<str> = [
         "| Session | Binary | Open (ms) | Peak RSS (MiB) | Peak / file | Engine job (ms) |",
         "| --- | --- | ---: | ---: | ---: | ---: |",
@@ -384,7 +364,9 @@ priv fn build_session_table(subjects: [Subject], sessions: [BenchSession], cwd: 
                 let worked = rpc_session(target, state_reqs, jobs.view_of())?
                 if round > 0 {
                     open_by_subj[idx].push(opened.open_ns)
-                    peak_by_subj[idx].push(opened.peak_bytes)
+                    if opened.peak_bytes is .Some(b) {
+                        peak_by_subj[idx].push(b)
+                    }
                     let delta_ns = worked.rest_ns.to_f64() - opened.rest_ns.to_f64()
                     let per_job_ms = (delta_ns / 1_000_000.0) / BENCH_JOBS.to_f64()
                     job_by_subj[idx].push(per_job_ms)
@@ -395,11 +377,16 @@ priv fn build_session_table(subjects: [Subject], sessions: [BenchSession], cwd: 
         let i: u64 = 0
         while i < subjects.len() {
             let open_ms = fmt_ns_ms(median_u64(open_by_subj[i].view_of()), 1)
-            let peak_med = median_u64(peak_by_subj[i].view_of()).to_f64()
-            let mib = fmt_fixed(peak_med / BENCH_MIB, 0)
-            let ratio = if sess.bytes > 0 { fmt_fixed(peak_med / sess.bytes.to_f64(), 1) } else { "0.0" }
+            let (mib, ratio) = if peak_by_subj[i].is_empty() {
+                ("n/a", "n/a")
+            } else {
+                let peak_med = median_u64(peak_by_subj[i].view_of()).to_f64()
+                let m = fmt_fixed(peak_med / BENCH_MIB, 0)
+                let r = if sess.bytes > 0 { "${fmt_fixed(peak_med / sess.bytes.to_f64(), 1)}x" } else { "0.0x" }
+                (m, r)
+            }
             let job_ms = fmt_fixed(median_f64(job_by_subj[i].view_of()), 3)
-            rows.push("| ${sess.name} | ${subjects[i].name} | $open_ms | $mib | ${ratio}x | $job_ms |")
+            rows.push("| ${sess.name} | ${subjects[i].name} | $open_ms | $mib | $ratio | $job_ms |")
             i += 1
         }
     }
@@ -541,7 +528,7 @@ priv fn run_bench_in(opts: BenchOptions, subjects: [Subject], blood_dir: str, sc
             $output
 
             - Medians of ${opts.runs} runs after one warmup, with the binaries interleaved. The sessions are synthetic and the same on every run.
-            - Open is the time from process start to the first RPC answer. Peak RSS is `VmHWM` at that point.
+            - Open is the time from process start to the first RPC answer. Peak RSS is `rusage.ru_maxrss` via `wait4(2)` (portable on Linux and macOS).
             - Engine job is what $BENCH_JOBS `set_auto_compaction` commands add to the time from the open session to the exit, divided by $BENCH_JOBS.
             """
         std.sys.write_text(report_path, report) catch {

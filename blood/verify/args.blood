@@ -11,6 +11,11 @@ pub struct VerifyOptions {
     pub ci: bool = false
 }
 
+@derive(Copy)
+pub struct GatesOptions {
+    pub ci: bool = false
+}
+
 pub struct BenchOptions {
     pub base: Option<str> = .None
     pub bin: Option<str> = .None
@@ -37,6 +42,7 @@ pub struct SmokeArchiveOptions {
 
 pub enum Command {
     Verify { opts: VerifyOptions }
+    BloodborneGates { opts: GatesOptions }
     Bench { opts: BenchOptions }
     Upstream { opts: UpstreamOptions }
     SmokeArchive { opts: SmokeArchiveOptions }
@@ -48,6 +54,7 @@ pub const USAGE: str = """
 
     Subcommands:
       verify [--parallel] [--ci]      Run full native verification (default)
+      bloodborne-gates [--ci]         Run Bloodborne binary smoke, scaling gate, and PTY harness
       bench [options]                 Benchmark RPC session scaling and cold startup
         --base BIN                    Compare interleaved against an earlier binary
         --bin BIN                     Binary to measure (default BLOODBORNE_BIN or out/bloodborne)
@@ -74,6 +81,7 @@ pub fn parse_args(args: [str]) -> Command fails { BadArgs } {
     match first {
         "--help" | "-h" | "help" => .Help,
         "verify" => parse_verify_args(args[1..args.len()])?,
+        "bloodborne-gates" => parse_bloodborne_gates_args(args[1..args.len()])?,
         "bench" => parse_bench_args(args[1..args.len()])?,
         "upstream" => parse_upstream_args(args[1..args.len()])?,
         "smoke-archive" => parse_smoke_archive_args(args[1..args.len()])?,
@@ -102,6 +110,20 @@ priv fn parse_verify_args(args: [str]) -> Command fails { BadArgs } {
         }
     }
     .Verify { opts: VerifyOptions { parallel, ci } }
+}
+
+priv fn parse_bloodborne_gates_args(args: [str]) -> Command fails { BadArgs } {
+    let ci = false
+    for arg in args {
+        if arg == "--ci" {
+            ci = true
+        } else if arg == "--help" || arg == "-h" {
+            return .Help
+        } else {
+            fail BadArgs { message: "unknown bloodborne-gates option '$arg'" }
+        }
+    }
+    .BloodborneGates { opts: GatesOptions { ci } }
 }
 
 priv fn parse_bench_args(args: [str]) -> Command fails { BadArgs } {

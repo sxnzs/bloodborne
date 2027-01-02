@@ -156,9 +156,10 @@ pub fn run_isolated_smoke(bin_path: str, home: str, args: [str], label: str) -> 
     out.stdout
 }
 
-/// Opens a session in RPC mode, waits for `get_state` response, samples `/proc/<pid>/status` `VmHWM`,
-/// sends `SCALING_JOBS` `set_auto_compaction` commands, closes stdin, and returns `(peak_kb, elapsed_ms)`.
-priv fn measure_scaling_session(bin_path: str, home: str, session_path: str) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+/// Opens a session in RPC mode, waits for `get_state` response, sends `SCALING_JOBS`
+/// `set_auto_compaction` commands, closes stdin, reaps with `wait4(2)` for portable peak RSS
+/// (Linux and macOS), and returns `(peak_kb, elapsed_ms)`.
+priv fn measure_scaling_session(bin_path: str, home: str, session_path: str) -> (Option<u64>, u64) needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(bin_path)
     std.sys.arg(mut cmd, "--mode")
     std.sys.arg(mut cmd, "rpc")
@@ -169,17 +170,13 @@ priv fn measure_scaling_session(bin_path: str, home: str, session_path: str) -> 
     let child = std.sys.spawn_io(cmd, opts)?
     let res = try { drive_scaling_child(mut child, session_path)? }
     match res {
-        .Ok(pair) => {
-            let exit = child.wait()?
-            match exit {
-                .Code { code } => {
-                    if code != 0 {
-                        fail std.sys.IoError { kind: .Other { code: code.to_i32() }, path: session_path.clone() }
-                    }
-                }
-                _ => fail std.sys.IoError { kind: .Other { code: 1 }, path: session_path.clone() },
+        .Ok(took_ms) => {
+            let peak_bytes = wait_child_peak_rss(move child, session_path)?
+            let peak_kb: Option<u64> = match peak_bytes {
+                .Some(b) => .Some(b / 1024),
+                .None => .None,
             }
-            pair
+            (peak_kb, took_ms)
         }
         .Err(err) => {
             child.abort()
@@ -188,8 +185,7 @@ priv fn measure_scaling_session(bin_path: str, home: str, session_path: str) -> 
     }
 }
 
-priv fn drive_scaling_child(mut child: std.sys.IoChild, session_path: str) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
-    let pid = child.pid()
+priv fn drive_scaling_child(mut child: std.sys.IoChild, session_path: str) -> u64 needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let open_req = "{\"type\":\"get_state\",\"id\":\"open\"}\n"
     child.write_all(std.bytes.of_str(open_req).view_of())?
 
@@ -230,8 +226,6 @@ priv fn drive_scaling_child(mut child: std.sys.IoChild, session_path: str) -> (u
         fail std.sys.IoError { kind: .BrokenPipe, path: session_path.clone() }
     }
 
-    let peak_kb = read_proc_vmhwm_kb(pid)
-
     let batch = std.bytes.Bytes.with_capacity(SCALING_JOBS * 44)
     let j: u64 = 0
     while j < SCALING_JOBS {
@@ -249,8 +243,7 @@ priv fn drive_scaling_child(mut child: std.sys.IoChild, session_path: str) -> (u
             break
         }
     }
-    let took_ms = timer.elapsed_ms()
-    (peak_kb, took_ms)
+    timer.elapsed_ms()
 }
 
 priv fn expected_blood_version(blood_dir: str) -> str needs { std.sys.Fs } {
@@ -372,6 +365,33 @@ pub fn run_verify(opts: VerifyOptions) -> u8 needs { std.sys.Env, std.sys.Fs, st
     code
 }
 
+/// Runs only Bloodborne's repo-specific gates (smoke checks, RPC scaling gate, and live PTY harness)
+/// against an already-built `out/bloodborne`.
+pub fn run_bloodborne_gates(opts: GatesOptions) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let total_timer = std.time.Timer.start()
+    let blood_dir = resolve_blood_dir()
+    let env_vars = current_env_pairs()
+    let ci = opts.ci || is_ci_env(std.sys.Env.var("CI"))
+    let db_override: Option<str> = std.sys.Env.var("BLOOD_DB")
+    let jobs_cap = detect_low_mem_jobs()
+    let steps: Vec<StepResult> = []
+    let bin = join_rel(blood_dir, "out/bloodborne")
+    let bin_stat = std.sys.Fs.stat(bin) catch {
+        std.sys.IoError { path, kind, .. } => {
+            return record_step_fail(mut steps, "binary", 0, "out/bloodborne missing or unreadable", "cd blood && blood build app --release -o out/bloodborne", "${kind.message()} at $path", total_timer.elapsed_ms(), .None)
+        }
+    }
+    let tmp = std.r#test.TempDir.with_prefix("bloodborne-gates-") catch {
+        std.sys.IoError { path, kind, .. } => {
+            return record_step_fail(mut steps, "tempdir", 0, "failed to create temp dir", "cd blood && blood run verify -- bloodborne-gates", "${kind.message()} at $path", total_timer.elapsed_ms(), .Some(bin_stat.len))
+        }
+    }
+    let tmp_path = tmp.path().clone()
+    let code = run_bloodborne_gates_with_tmp(blood_dir, tmp_path, bin, bin_stat.len, ci, db_override, env_vars, jobs_cap, mut steps, total_timer, "bloodborne-gates", "cd blood && blood run verify -- bloodborne-gates")
+    close_temp_dir(move tmp)
+    code
+}
+
 priv fn run_verify_with_tmp(
     blood_dir: str,
     tmp: str,
@@ -446,25 +466,42 @@ priv fn run_verify_with_tmp(
     let bin_bytes = bin_stat.len
     record_step_ok(mut steps, ci, "build-release", build_ms, "$bin_bytes bytes", "cd blood && blood build app --release -o out/bloodborne")
 
+    run_bloodborne_gates_with_tmp(blood_dir, tmp, bin, bin_bytes, ci, db_override, env_vars, jobs_cap, mut steps, total_timer, "verify", "scripts/verify-native.sh")
+}
+
+priv fn run_bloodborne_gates_with_tmp(
+    blood_dir: str,
+    tmp: str,
+    bin: str,
+    bin_bytes: u64,
+    ci: bool,
+    db_override: Option<str>,
+    env_vars: [(str, str)],
+    jobs_cap: Option<str>,
+    mut steps: Vec<StepResult>,
+    total_timer: std.time.Timer,
+    run_label: str,
+    default_repro: str,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     // Smoke checks in an isolated empty HOME
     let t_smoke = std.time.Timer.start()
     let home = "$tmp/home"
     std.sys.Fs.create_dir(home) catch {
         std.sys.IoError { path, kind, .. } => {
-            return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "mkdir failed", "scripts/verify-native.sh", "${kind.message()} at $path", total_timer.elapsed_ms(), .Some(bin_bytes))
+            return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "mkdir failed", default_repro, "${kind.message()} at $path", total_timer.elapsed_ms(), .Some(bin_bytes))
         }
     }
     let pkg_text = std.sys.Fs.read_text(join_rel(blood_dir, "app/package.blood")) catch {
         std.sys.IoError { path, kind, .. } => {
-            return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "read app/package.blood failed", "scripts/verify-native.sh", "${kind.message()} at $path", total_timer.elapsed_ms(), .Some(bin_bytes))
+            return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "read app/package.blood failed", default_repro, "${kind.message()} at $path", total_timer.elapsed_ms(), .Some(bin_bytes))
         }
         std.Malformed { .. } => {
-            return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "app/package.blood is not valid UTF-8", "scripts/verify-native.sh", "", total_timer.elapsed_ms(), .Some(bin_bytes))
+            return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "app/package.blood is not valid UTF-8", default_repro, "", total_timer.elapsed_ms(), .Some(bin_bytes))
         }
     }
     let expected_ver = parse_version_from_package(pkg_text) ?? ""
     if expected_ver.is_empty() {
-        return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "could not parse version from app/package.blood", "scripts/verify-native.sh", "", total_timer.elapsed_ms(), .Some(bin_bytes))
+        return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "could not parse version from app/package.blood", default_repro, "", total_timer.elapsed_ms(), .Some(bin_bytes))
     }
 
     let got_ver = (run_isolated_smoke(bin, home, ["--version"], "--version") catch {
@@ -508,46 +545,64 @@ priv fn run_verify_with_tmp(
     if !fish_comp.contains("complete -c bloodborne") {
         return record_step_fail(mut steps, "smoke", t_smoke.elapsed_ms(), "completions fish output invalid", "$bin completions fish", "", total_timer.elapsed_ms(), .Some(bin_bytes))
     }
-    record_step_ok(mut steps, ci, "smoke", t_smoke.elapsed_ms(), "bloodborne $got_ver", "scripts/verify-native.sh")
+    record_step_ok(mut steps, ci, "smoke", t_smoke.elapsed_ms(), "bloodborne $got_ver", default_repro)
 
-    // Native RPC session scaling gate (Linux /proc)
-    if path_exists("/proc/self/status") {
-        let t_scale = std.time.Timer.start()
-        let small_path = "$tmp/small.jsonl"
-        let large_path = "$tmp/large.jsonl"
-        let small_bytes = write_scaling_session(small_path, tmp, SCALING_SMALL_TURNS) catch {
-            std.sys.IoError { path, kind, .. } => {
-                return record_step_fail(mut steps, "scaling", t_scale.elapsed_ms(), "write small session failed", "scripts/verify-native.sh", "${kind.message()} at $path", total_timer.elapsed_ms(), .Some(bin_bytes))
-            }
+    // Native RPC session scaling gate (portable via wait4(2) rusage on Linux and macOS)
+    let t_scale = std.time.Timer.start()
+    let small_path = "$tmp/small.jsonl"
+    let large_path = "$tmp/large.jsonl"
+    let small_bytes = write_scaling_session(small_path, tmp, SCALING_SMALL_TURNS) catch {
+        std.sys.IoError { path, kind, .. } => {
+            return record_step_fail(mut steps, "scaling", t_scale.elapsed_ms(), "write small session failed", default_repro, "${kind.message()} at $path", total_timer.elapsed_ms(), .Some(bin_bytes))
         }
-        let large_bytes = write_scaling_session(large_path, tmp, SCALING_LARGE_TURNS) catch {
-            std.sys.IoError { path, kind, .. } => {
-                return record_step_fail(mut steps, "scaling", t_scale.elapsed_ms(), "write large session failed", "scripts/verify-native.sh", "${kind.message()} at $path", total_timer.elapsed_ms(), .Some(bin_bytes))
-            }
-        }
-        let (small_peak, small_ms) = measure_scaling_session(bin, home, small_path) catch {
-            std.sys.IoError { path, kind, .. } => {
-                return record_step_fail(mut steps, "scaling", t_scale.elapsed_ms(), "small session failed", "scripts/verify-native.sh", "${kind.message()} at $path", total_timer.elapsed_ms(), .Some(bin_bytes))
-            }
-        }
-        let (large_peak, large_ms) = measure_scaling_session(bin, home, large_path) catch {
-            std.sys.IoError { path, kind, .. } => {
-                return record_step_fail(mut steps, "scaling", t_scale.elapsed_ms(), "large session failed", "scripts/verify-native.sh", "${kind.message()} at $path", total_timer.elapsed_ms(), .Some(bin_bytes))
-            }
-        }
-        let added_kb = (large_bytes.to_i64() - small_bytes.to_i64()) / 1024
-        let added_rss_kb = large_peak.to_i64() - small_peak.to_i64()
-        let scale_detail = "+${added_rss_kb}KB RSS / +${added_kb}KB file, ${small_ms}ms/${large_ms}ms (${SCALING_JOBS} jobs)"
-        if !ci {
-            stdout_ln("verify: $added_kb KB more session took $added_rss_kb KB more memory; $SCALING_JOBS jobs took $small_ms ms and $large_ms ms") catch {
-                std.sys.IoError { .. } => return 1,
-            }
-        }
-        if check_scaling_bounds(added_kb, added_rss_kb, small_ms, large_ms) is .Some(reason) {
-            return record_step_fail(mut steps, "scaling", t_scale.elapsed_ms(), reason, "scripts/verify-native.sh", scale_detail, total_timer.elapsed_ms(), .Some(bin_bytes))
-        }
-        record_step_ok(mut steps, ci, "scaling", t_scale.elapsed_ms(), scale_detail, "scripts/verify-native.sh")
     }
+    let large_bytes = write_scaling_session(large_path, tmp, SCALING_LARGE_TURNS) catch {
+        std.sys.IoError { path, kind, .. } => {
+            return record_step_fail(mut steps, "scaling", t_scale.elapsed_ms(), "write large session failed", default_repro, "${kind.message()} at $path", total_timer.elapsed_ms(), .Some(bin_bytes))
+        }
+    }
+    let (small_peak, small_ms) = measure_scaling_session(bin, home, small_path) catch {
+        std.sys.IoError { path, kind, .. } => {
+            return record_step_fail(mut steps, "scaling", t_scale.elapsed_ms(), "small session failed", default_repro, "${kind.message()} at $path", total_timer.elapsed_ms(), .Some(bin_bytes))
+        }
+    }
+    let (large_peak, large_ms) = measure_scaling_session(bin, home, large_path) catch {
+        std.sys.IoError { path, kind, .. } => {
+            return record_step_fail(mut steps, "scaling", t_scale.elapsed_ms(), "large session failed", default_repro, "${kind.message()} at $path", total_timer.elapsed_ms(), .Some(bin_bytes))
+        }
+    }
+    let added_kb = (large_bytes.to_i64() - small_bytes.to_i64()) / 1024
+    let (scale_detail, scale_err): (str, Option<str>) = match (small_peak, large_peak) {
+        (.Some(sk), .Some(lk)) => {
+            let added_rss_kb = lk.to_i64() - sk.to_i64()
+            let detail = "+${added_rss_kb}KB RSS / +${added_kb}KB file, ${small_ms}ms/${large_ms}ms (${SCALING_JOBS} jobs)"
+            if !ci {
+                stdout_ln("verify: $added_kb KB more session took $added_rss_kb KB more memory; $SCALING_JOBS jobs took $small_ms ms and $large_ms ms") catch {
+                    std.sys.IoError { .. } => return 1,
+                }
+            }
+            (detail, check_scaling_bounds(added_kb, added_rss_kb, small_ms, large_ms))
+        }
+        _ => {
+            let detail = "RSS n/a / +${added_kb}KB file, ${small_ms}ms/${large_ms}ms (${SCALING_JOBS} jobs)"
+            if !ci {
+                stdout_ln("verify: peak RSS unavailable; $SCALING_JOBS jobs took $small_ms ms and $large_ms ms") catch {
+                    std.sys.IoError { .. } => return 1,
+                }
+            }
+            let time_limit = (3 * small_ms) + 100
+            let err: Option<str> = if large_ms > time_limit {
+                .Some("an engine job gets slower as the session grows (small ${small_ms} ms, large ${large_ms} ms, limit ${time_limit} ms)")
+            } else {
+                .None
+            }
+            (detail, err)
+        }
+    }
+    if scale_err is .Some(reason) {
+        return record_step_fail(mut steps, "scaling", t_scale.elapsed_ms(), reason, default_repro, scale_detail, total_timer.elapsed_ms(), .Some(bin_bytes))
+    }
+    record_step_ok(mut steps, ci, "scaling", t_scale.elapsed_ms(), scale_detail, default_repro)
 
     // Live PTY harness
     let t_pty = std.time.Timer.start()
@@ -562,16 +617,16 @@ priv fn run_verify_with_tmp(
     if !hdrive.ok {
         return record_step_fail(mut steps, "pty-harness", t_pty.elapsed_ms(), "front-harness drive failed", "cd blood && blood build front_harness.main -o /tmp/front-harness && /tmp/front-harness drive", combine_diag(hdrive.stdout, hdrive.stderr), total_timer.elapsed_ms(), .Some(bin_bytes))
     }
-    record_step_ok(mut steps, ci, "pty-harness", t_pty.elapsed_ms(), "pass", "scripts/verify-native.sh")
+    record_step_ok(mut steps, ci, "pty-harness", t_pty.elapsed_ms(), "pass", default_repro)
 
     let total_ms = total_timer.elapsed_ms()
     write_github_step_summary(steps.view_of(), true, total_ms, .Some(bin_bytes))
     if ci {
-        stdout_ln("[ok] verify (${total_ms}ms) bloodborne $got_ver, $bin_bytes bytes") catch {
+        stdout_ln("[ok] $run_label (${total_ms}ms) bloodborne $got_ver, $bin_bytes bytes") catch {
             std.sys.IoError { .. } => return 1,
         }
     } else {
-        stdout_ln("verify: ok (bloodborne $got_ver, $bin_bytes bytes)") catch {
+        stdout_ln("$run_label: ok (bloodborne $got_ver, $bin_bytes bytes)") catch {
             std.sys.IoError { .. } => return 1,
         }
     }
