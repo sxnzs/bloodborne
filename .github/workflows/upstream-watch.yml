@@ -7,7 +7,6 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
   group: upstream-watch
@@ -18,16 +17,21 @@ jobs:
     name: Check upstream Pi and Blood releases
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Setup Blood
-        uses: ./.github/actions/setup-blood
+      - name: Setup blood-ci
+        uses: sxnzs/blood-ci/setup-blood-ci@43ed7bf40897d181a08190905e8b8b3b9de3c6b7 # v0.1.1
+        with:
+          version: v0.1.1
 
       - name: Check upstream releases and sync issues
         env:
           GH_TOKEN: ${{ github.token }}
-        run: cd blood && blood run verify -- upstream --sync-issues
+        run: blood-ci upstream --manifest blood/upstream.json --mode issues

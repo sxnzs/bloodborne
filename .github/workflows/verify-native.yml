@@ -15,46 +15,19 @@ concurrency:
 
 jobs:
   verify:
-    name: verify (${{ matrix.os_name }}-${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            os: ubuntu-24.04
-            os_name: linux
-          - arch: arm64
-            os: ubuntu-24.04-arm
-            os_name: linux
-          - arch: arm64
-            os: macos-15
-            os_name: macos
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Blood
-        uses: ./.github/actions/setup-blood
-
-      - name: Verify
-        run: scripts/verify-native.sh --ci
-
-      - name: Package
-        run: scripts/build-blood-release.sh --skip-build
-
-      - name: Smoke archive
-        run: cd blood && blood run verify -- smoke-archive out/release/bloodborne-${{ matrix.os_name }}-${{ matrix.arch }}.tar.gz ${{ matrix.os_name }} ${{ matrix.arch }}
-
-      # A release publishes these: they run on older systems than an archive built on a rolling distribution.
-      - name: Keep the archive
-        if: github.event_name == 'push'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: bloodborne-${{ matrix.os_name }}-${{ matrix.arch }}
-          path: blood/out/release/*.tar.gz
-          if-no-files-found: error
-          retention-days: 14
+    uses: sxnzs/blood-ci/.github/workflows/verify.yml@43ed7bf40897d181a08190905e8b8b3b9de3c6b7 # v0.1.1
+    with:
+      workdir: blood
+      binary: app
+      out: out/bloodborne
+      no-caps: vm
+      smoke-version: true
+      smoke-help: true
+      extra-cmd: ../scripts/bloodborne-gates.sh
+      package-cmd: scripts/build-blood-release.sh --skip-build
+      archive-pattern: blood/out/release/bloodborne-{os}-{arch}.tar.gz
+      archive-bin: bloodborne
+      version-file: blood/app/package.blood
+      archive-check-cmd: doctor
+      archive-expect: "[ok] bloodborne"
+      artifact-name: bloodborne
